@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -17,11 +18,16 @@ type fakeCaptureInstaller struct {
 	verifyErr    error
 	installErr   error
 	removeErr    error
+	// installErrFor fails Install for specific tables.
+	installErrFor map[string]error
 }
 
 func (f *fakeCaptureInstaller) Install(_ context.Context, table string) error {
 	if f.installErr != nil {
 		return f.installErr
+	}
+	if err := f.installErrFor[table]; err != nil {
+		return err
 	}
 	f.installs = append(f.installs, table)
 	return nil
@@ -165,7 +171,7 @@ func TestAdminCapture_InstallCommand(t *testing.T) {
 		list := func(context.Context) ([]string, error) {
 			return []string{"public.a", "public.b"}, nil
 		}
-		if err := runCaptureInstall(ctx, fake, list, "", true); err != nil {
+		if err := runCaptureInstall(ctx, io.Discard, fake, list, "", true); err != nil {
 			t.Fatalf("runCaptureInstall --all: %v", err)
 		}
 		want := []string{"public.a", "public.b"}
@@ -178,9 +184,37 @@ func TestAdminCapture_InstallCommand(t *testing.T) {
 			}
 		}
 	})
+	t.Run("prints each table it rewrote", func(t *testing.T) {
+		fake := &fakeCaptureInstaller{}
+		list := func(context.Context) ([]string, error) {
+			return []string{"app.order", "public.Mixed Case"}, nil
+		}
+		var out bytes.Buffer
+		if err := runCaptureInstall(ctx, &out, fake, list, "", true); err != nil {
+			t.Fatalf("runCaptureInstall --all: %v", err)
+		}
+		want := "rewrote capture: app.order\nrewrote capture: public.Mixed Case\ncapture install: 2 table(s) rewritten\n"
+		if out.String() != want {
+			t.Errorf("output = %q, want %q", out.String(), want)
+		}
+	})
+	t.Run("a failure still reports the tables already rewritten", func(t *testing.T) {
+		fake := &fakeCaptureInstaller{installErrFor: map[string]error{"public.b": errors.New("admin: capture install public.b: boom")}}
+		list := func(context.Context) ([]string, error) {
+			return []string{"public.a", "public.b", "public.c"}, nil
+		}
+		var out bytes.Buffer
+		err := runCaptureInstall(ctx, &out, fake, list, "", true)
+		if err == nil || !strings.Contains(err.Error(), "public.b") {
+			t.Fatalf("runCaptureInstall error = %v, want error naming public.b", err)
+		}
+		if out.String() != "rewrote capture: public.a\n" {
+			t.Errorf("output = %q, want only public.a reported", out.String())
+		}
+	})
 	t.Run("table installs one table without listing", func(t *testing.T) {
 		fake := &fakeCaptureInstaller{}
-		if err := runCaptureInstall(ctx, fake, nil, "public.items", false); err != nil {
+		if err := runCaptureInstall(ctx, io.Discard, fake, nil, "public.items", false); err != nil {
 			t.Fatalf("runCaptureInstall --table: %v", err)
 		}
 		if len(fake.installs) != 1 || fake.installs[0] != "public.items" {
@@ -192,13 +226,13 @@ func TestAdminCapture_InstallCommand(t *testing.T) {
 		list := func(context.Context) ([]string, error) {
 			return nil, errors.New("list failed")
 		}
-		if err := runCaptureInstall(ctx, fake, list, "", true); err == nil {
+		if err := runCaptureInstall(ctx, io.Discard, fake, list, "", true); err == nil {
 			t.Fatal("runCaptureInstall with list error = nil, want error")
 		}
 	})
 	t.Run("invalid flags fail before install", func(t *testing.T) {
 		fake := &fakeCaptureInstaller{}
-		if err := runCaptureInstall(ctx, fake, nil, "", false); err == nil {
+		if err := runCaptureInstall(ctx, io.Discard, fake, nil, "", false); err == nil {
 			t.Fatal("runCaptureInstall without --table or --all = nil, want error")
 		}
 		if len(fake.installs) != 0 {

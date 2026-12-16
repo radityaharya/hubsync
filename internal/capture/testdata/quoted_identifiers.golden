@@ -1,10 +1,10 @@
 -- Functions
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_ins"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd Table_ins"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
   INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT 'trading', current_setting('hubsync.node_id'), 'public."Odd ""Table"""', 'I',
+  SELECT 'trading', current_setting('hubsync.node_id'), 'public.Odd Table', 'I',
          jsonb_build_object('Select', n."Select", 'weird "col"', n."weird ""col"""),
          to_jsonb(n)
   FROM new_rows n;
@@ -13,17 +13,17 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_upd"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd Table_upd"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows o WHERE NOT EXISTS (
                SELECT 1 FROM new_rows n
                WHERE (n."Select", n."weird ""col""") = (o."Select", o."weird ""col"""))) THEN
-    RAISE EXCEPTION 'hubsync: primary key of public."Odd ""Table""" cannot change in statement mode';
+    RAISE EXCEPTION 'hubsync: primary key of public.Odd Table cannot change in statement mode';
   END IF;
   INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT 'trading', current_setting('hubsync.node_id'), 'public."Odd ""Table"""', 'U',
+  SELECT 'trading', current_setting('hubsync.node_id'), 'public.Odd Table', 'U',
          jsonb_build_object('Select', n."Select", 'weird "col"', n."weird ""col"""),
          to_jsonb(n)
   FROM new_rows n
@@ -34,12 +34,12 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_del"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd Table_del"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
   INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT 'trading', current_setting('hubsync.node_id'), 'public."Odd ""Table"""', 'D',
+  SELECT 'trading', current_setting('hubsync.node_id'), 'public.Odd Table', 'D',
          jsonb_build_object('Select', o."Select", 'weird "col"', o."weird ""col"""),
          to_jsonb(o)
   FROM old_rows o;
@@ -49,25 +49,25 @@ BEGIN
 END $$;
 
 -- Triggers
-DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."Odd ""Table""";
+DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."Odd Table";
 
-DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."Odd ""Table""";
+DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."Odd Table";
 
-DROP TRIGGER IF EXISTS "hs_cap_del" ON "public"."Odd ""Table""";
+DROP TRIGGER IF EXISTS "hs_cap_del" ON "public"."Odd Table";
 
-CREATE TRIGGER "hs_cap_ins" AFTER INSERT ON "public"."Odd ""Table"""
+CREATE TRIGGER "hs_cap_ins" AFTER INSERT ON "public"."Odd Table"
   REFERENCING NEW TABLE AS new_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd ""Table""_ins"();
+  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd Table_ins"();
 
-CREATE TRIGGER "hs_cap_upd" AFTER UPDATE ON "public"."Odd ""Table"""
+CREATE TRIGGER "hs_cap_upd" AFTER UPDATE ON "public"."Odd Table"
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd ""Table""_upd"();
+  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd Table_upd"();
 
-CREATE TRIGGER "hs_cap_del" AFTER DELETE ON "public"."Odd ""Table"""
+CREATE TRIGGER "hs_cap_del" AFTER DELETE ON "public"."Odd Table"
   REFERENCING OLD TABLE AS old_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd ""Table""_del"();
+  FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd Table_del"();
 
 -- NoTruncate
-DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."Odd ""Table""";
-CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "public"."Odd ""Table"""
+DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."Odd Table";
+CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "public"."Odd Table"
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();

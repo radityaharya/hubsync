@@ -454,3 +454,33 @@ func TestBackfill_UnknownTable(t *testing.T) {
 		t.Errorf("hs_outbox rows = %d, want 0", n)
 	}
 }
+
+// TestBackfill_D028_CanonicalTableNameForQuotedNames: backfill writes the same
+// canonical unquoted <schema>.<relname> into hs_outbox as capture does, for
+// names that need quoting as SQL (reserved words, mixed case, spaces, unicode).
+func TestBackfill_D028_CanonicalTableNameForQuotedNames(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-018")
+	ctx := context.Background()
+	bfExec(t, pool, `CREATE SCHEMA "select"`)
+	for _, name := range []string{"public.order", "select.Mixed Case", "public.T\u00e4ble \u65e5\u672c"} {
+		schema, rel, _ := strings.Cut(name, ".")
+		ident := pgx.Identifier{schema, rel}.Sanitize()
+		bfExec(t, pool, `CREATE TABLE `+ident+` ("user" int PRIMARY KEY, v text)`)
+		bfExec(t, pool, `INSERT INTO `+ident+` VALUES (1, 'a'), (2, 'b')`)
+		bfRegisterTable(t, pool, name, "trading", "row", []string{"user"})
+		if _, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: name}); err != nil {
+			t.Fatalf("Backfill %q: %v", name, err)
+		}
+		if got := bfCount(t, pool, `SELECT count(*) FROM hs_outbox WHERE table_name = $1`, name); got != 2 {
+			var names []string
+			rows, _ := pool.Query(ctx, `SELECT DISTINCT table_name FROM hs_outbox`)
+			for rows.Next() {
+				var n string
+				_ = rows.Scan(&n)
+				names = append(names, n)
+			}
+			rows.Close()
+			t.Errorf("hs_outbox rows named %q = %d, want 2 (outbox names: %q)", name, got, names)
+		}
+	}
+}

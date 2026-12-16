@@ -194,7 +194,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 5)
+	assertVersion(t, pool, 6)
 	assertSchema(t, pool)
 
 	if err := db.Migrate(ctx, pool, "reset"); err != nil {
@@ -211,7 +211,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 5)
+	assertVersion(t, pool, 6)
 	assertSchema(t, pool)
 }
 
@@ -226,12 +226,14 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertVersion(t, pool, 5)
+	assertVersion(t, pool, 6)
 	assertSchema(t, pool)
-	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 5`, 1)
+	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 6`, 1)
 }
 
-// TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
+// TestMigrate_DownOneStep: down rolls back one migration, up reapplies it. The
+// first step (00006) restores the old hs_capture_row; the second (00005) drops
+// hs_txn.started_at.
 func TestMigrate_DownOneStep(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewDB(t)
@@ -241,6 +243,10 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	}
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down: %v", err)
+	}
+	assertVersion(t, pool, 5)
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down (second): %v", err)
 	}
 	assertVersion(t, pool, 4)
 	var hasStartedAt bool
@@ -274,7 +280,7 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 5)
+	assertVersion(t, pool, 6)
 	assertSchema(t, pool)
 }
 
@@ -460,8 +466,10 @@ func TestMigrate_F002_StartedAt(t *testing.T) {
 	if err := db.Migrate(ctx, base, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if err := db.Migrate(ctx, base, "down"); err != nil {
-		t.Fatalf("migrate down to 00004: %v", err)
+	for i := 0; i < 2; i++ { // 00006, then 00005
+		if err := db.Migrate(ctx, base, "down"); err != nil {
+			t.Fatalf("migrate down to 00004: %v", err)
+		}
 	}
 	assertVersion(t, base, 4)
 
@@ -531,7 +539,7 @@ END $$;`, sqlLiteral("store1"))); err != nil {
 		t.Fatalf("migrate up to 00005: %v", err)
 	}
 	after := time.Now().UTC()
-	assertVersion(t, pool, 5)
+	assertVersion(t, pool, 6)
 
 	// Existing rows survive; their started_at is the migration time.
 	var postTxid string

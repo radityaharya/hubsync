@@ -50,6 +50,15 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
 
    `admin capture install` reads the table's `hs_table` row, checks that the primary key in `pg_index` matches `pk_cols`, and is idempotent.
 
+4a. **After upgrading to the release with migration `00006` (D-028 item 5, canonical table names), re-run capture install on every node once**, hub and spokes:
+
+   ```sh
+   hubsync admin migrate up        # hub and agent also do this at start; 00006 replaces hs_capture_row
+   hubsync admin capture install --all
+   ```
+
+   Before this release capture wrote `hs_outbox.table_name` as `format('%I.%I', schema, relname)`, which quotes reserved words, upper case, spaces and non-ASCII characters (`app."order"`), while `hs_table`, `sync.yaml` and apply use the unquoted `app.order`; a batch for such a table was rejected as an unregistered table. The one canonical spelling is now `<schema>.<relname>` with no quoting. Migration `00006` replaces `hs_capture_row`, so row-mode triggers are fixed as soon as the node is migrated. **Statement-mode functions are generated per table and embed the table name, so they stay on the old spelling until `admin capture install --all` rewrites them**; `capture verify` does not compare function bodies and will not tell you. `install --all` is idempotent and prints one `rewrote capture: <table>` line per table plus a total. Tables whose names needed no quoting (`public.sale`) were never affected. Statement-mode functions of tables outside schema `public` are now named `hs_cap_<schema>.<table>_<suffix>` (they used to collide with a same-named table in another schema); `install --all` creates the new functions and re-points the triggers; the previously generated `hs_cap_<table>_*` functions of such tables are left behind unused (drop them by hand once no trigger references them). **Rows already in a node's `hs_outbox` under the old quoted spelling (for example `app."order"`) are not rewritten**: the hub rejects them as an unregistered table. Drain the outbox before upgrading a node that has such tables, or check `SELECT DISTINCT table_name FROM hs_outbox WHERE table_name LIKE '%"%'` after the upgrade and fix them by hand (for example `UPDATE hs_outbox SET table_name = ...` on rows not yet pushed); no tool rewrites them.A schema or table name containing a dot or a double quote is rejected by `admin plan`/`apply`, `capture install` and the capture generator with an error naming the table (rename the table).
+
 5. On **every node**, verify installed triggers, capture mode and key columns against `hs_table` and the catalog. `capture verify` exits non-zero on drift in triggers, mode, key columns or relation kind. It does not compare generated function bodies, so regenerate statement-mode triggers with `capture install` yourself (spec sections 4, 10, step 5):
 
    ```sh

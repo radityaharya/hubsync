@@ -211,9 +211,39 @@ func TestSyncConf_Validate(t *testing.T) {
 			contains: []string{"tables[a]"},
 		},
 		{
-			name:     "table key mixed case",
-			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  public.A:\n    channel: c\n",
-			contains: []string{"tables[public.A]"},
+			name:     "table key with three parts is ambiguous",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  a.b.c:\n    channel: c\n",
+			contains: []string{"tables[a.b.c]", "exactly one dot"},
+		},
+		{
+			name:     "table key with empty schema",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  .a:\n    channel: c\n",
+			contains: []string{"tables[.a]"},
+		},
+		{
+			name:     "table key with empty relation",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  \"public.\":\n    channel: c\n",
+			contains: []string{"tables[public.]"},
+		},
+		{
+			name:     "double quote in relation name is ambiguous",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  'public.with\"quote':\n    channel: c\n",
+			contains: []string{`tables[public.with"quote]`, "double quote"},
+		},
+		{
+			name:     "double quote in schema name is ambiguous",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  'my\"schema.t':\n    channel: c\n",
+			contains: []string{`tables[my"schema.t]`, "double quote"},
+		},
+		{
+			name:     "control character in table key",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  \"public.a\\nb\":\n    channel: c\n",
+			contains: []string{"control character"},
+		},
+		{
+			name:     "relation name longer than 63 bytes",
+			yaml:     "version: 1\nchannels:\n  c: {}\ntables:\n  public." + strings.Repeat("a", 64) + ":\n    channel: c\n",
+			contains: []string{"63 bytes"},
 		},
 		{
 			name:     "table missing channel",
@@ -374,5 +404,45 @@ routes:
 	}
 	if w := f2.Warnings(); len(w) != 0 {
 		t.Errorf("Warnings() = %q, want none", w)
+	}
+}
+
+// TestSyncConf_D028_CanonicalTableNames: table keys are the unquoted catalog
+// spelling <schema>.<relname>; reserved words, mixed case, spaces and unicode
+// are valid because quoting is applied only when SQL text is built (D-028
+// item 5).
+func TestSyncConf_D028_CanonicalTableNames(t *testing.T) {
+	valid := []string{
+		"public.order", "public.user", "app.order", "public.Mixed Case",
+		"select.from", "public.T\u00e4ble", "public.a-b", "public.1st", "public.$x",
+		"Public.A", "public." + strings.Repeat("a", 63), "public.\u00e4" + strings.Repeat("b", 60),
+	}
+	for _, name := range valid {
+		t.Run("valid "+name, func(t *testing.T) {
+			if err := syncconf.ValidateTableName(name); err != nil {
+				t.Fatalf("ValidateTableName(%q) = %v, want nil", name, err)
+			}
+			y := "version: 1\nchannels:\n  c: {}\ntables:\n  \"" + name + "\":\n    channel: c\nroutes:\n  - tables: [\"" + name + "\"]\n    flows: [store->hub]\n"
+			f, err := syncconf.Parse([]byte(y))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			d := f.Normalize()
+			if len(d.Tables) != 1 || d.Tables[0].Table != name {
+				t.Fatalf("Normalize tables = %+v, want key %q unchanged", d.Tables, name)
+			}
+			if len(d.Routes) != 1 || d.Routes[0].Table != name {
+				t.Fatalf("Normalize routes = %+v, want table %q unchanged", d.Routes, name)
+			}
+		})
+	}
+	invalid := []string{"", "order", "a.b.c", ".a", "a.", "public.with\"quote", "my\"schema.t", "public.a\nb", "public.a\x00b", "public.\xff"}
+	for _, name := range invalid {
+		t.Run(fmt.Sprintf("invalid %q", name), func(t *testing.T) {
+			err := syncconf.ValidateTableName(name)
+			if !errors.Is(err, syncconf.ErrInvalid) {
+				t.Fatalf("ValidateTableName(%q) = %v, want ErrInvalid", name, err)
+			}
+		})
 	}
 }

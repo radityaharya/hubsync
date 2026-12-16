@@ -50,6 +50,9 @@ func parseTouchTableName(raw string) (schema, name string, err error) {
 	if raw == "" {
 		return "", "", errors.New("capture: table name is empty")
 	}
+	if strings.ContainsRune(raw, '"') {
+		return "", "", fmt.Errorf("capture: table name %q contains a double quote; not supported (D-028 item 5)", raw)
+	}
 	parts := strings.Split(raw, ".")
 	switch len(parts) {
 	case 1:

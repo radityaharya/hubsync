@@ -47,7 +47,7 @@ func newAdminCaptureInstallCmd() *cobra.Command {
 			}
 			defer pool.Close()
 			inst := admin.NewCaptureInstaller(pool)
-			return runCaptureInstall(ctx, inst, func(listCtx context.Context) ([]string, error) {
+			return runCaptureInstall(ctx, cmd.OutOrStdout(), inst, func(listCtx context.Context) ([]string, error) {
 				return listCaptureTables(listCtx, pool)
 			}, table, all)
 		},
@@ -147,8 +147,15 @@ func validateCaptureRemoveTable(table string) error {
 	return nil
 }
 
+// runCaptureInstall installs capture on one table or on every registered
+// table and prints one "rewrote capture: <table>" line per table whose
+// functions and triggers it (re)wrote. Install is idempotent (CREATE OR REPLACE
+// FUNCTION, DROP then CREATE TRIGGER), so running it again is safe; --all is how
+// operators refresh generated function bodies after a release (capture verify
+// does not compare function bodies).
 func runCaptureInstall(
 	ctx context.Context,
+	out io.Writer,
 	inst admin.CaptureInstaller,
 	list func(context.Context) ([]string, error),
 	table string,
@@ -161,7 +168,7 @@ func runCaptureInstall(
 		if err := inst.Install(ctx, table); err != nil {
 			return fmt.Errorf("admin capture install: %w", err)
 		}
-		return nil
+		return printCaptureRewrote(out, table)
 	}
 	if list == nil {
 		return errors.New("admin capture install: table list is unavailable")
@@ -174,6 +181,19 @@ func runCaptureInstall(
 		if err := inst.Install(ctx, name); err != nil {
 			return fmt.Errorf("admin capture install: %w", err)
 		}
+		if err := printCaptureRewrote(out, name); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(out, "capture install: %d table(s) rewritten\n", len(tables)); err != nil {
+		return fmt.Errorf("admin capture install: write output: %w", err)
+	}
+	return nil
+}
+
+func printCaptureRewrote(out io.Writer, table string) error {
+	if _, err := fmt.Fprintf(out, "rewrote capture: %s\n", table); err != nil {
+		return fmt.Errorf("admin capture install: write output: %w", err)
 	}
 	return nil
 }

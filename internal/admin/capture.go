@@ -43,6 +43,11 @@ func parseTableName(raw string) (schema, name string, err error) {
 	if raw == "" {
 		return "", "", errors.New("table name is empty")
 	}
+	// The canonical spelling is the unquoted <schema>.<relname> (D-028 item 5);
+	// a dot or a double quote inside a part makes it ambiguous. Reject, do not guess.
+	if strings.ContainsRune(raw, '"') {
+		return "", "", fmt.Errorf("table name %q contains a double quote; schema and table names containing a double quote are not supported", raw)
+	}
 	parts := strings.Split(raw, ".")
 	switch len(parts) {
 	case 1:
@@ -50,7 +55,7 @@ func parseTableName(raw string) (schema, name string, err error) {
 	case 2:
 		schema, name = parts[0], parts[1]
 	default:
-		return "", "", fmt.Errorf("table name %q is not schema.table", raw)
+		return "", "", fmt.Errorf("table name %q is not schema.table (names containing a dot in the schema or table part are not supported)", raw)
 	}
 	if schema == "" || name == "" {
 		return "", "", fmt.Errorf("table name %q is not schema.table", raw)

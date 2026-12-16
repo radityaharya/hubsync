@@ -67,8 +67,8 @@ func FuzzParse(f *testing.F) {
 				}
 			}
 			for name, ts := range file.Tables {
-				if !tableNameRE.MatchString(name) {
-					t.Fatalf("accepted table name %q", name)
+				if err := ValidateTableName(name); err != nil {
+					t.Fatalf("accepted table name %q: %v", name, err)
 				}
 				if _, ok := file.Channels[ts.Channel]; !ok {
 					t.Fatalf("table %s references unknown channel %q", name, ts.Channel)
