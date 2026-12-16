@@ -272,7 +272,17 @@ func newFixture(t *testing.T, opts console.Options) *fixture {
 	return &fixture{reader: r, writer: w, auth: a, buf: &buf, h: console.New(d, opts)}
 }
 
+// do sends a request the way the SPA does: state-changing methods carry the
+// CSRF header. doRaw sends exactly what the caller gives it.
 func (f *fixture) do(method, target, body string) *httptest.ResponseRecorder {
+	return f.doRaw(method, target, body, func(r *http.Request) {
+		if method != http.MethodGet && method != http.MethodHead {
+			r.Header.Set("X-Hubsync-Console", "1")
+		}
+	})
+}
+
+func (f *fixture) doRaw(method, target, body string, mutate func(*http.Request)) *httptest.ResponseRecorder {
 	var rd io.Reader
 	if body != "" {
 		rd = strings.NewReader(body)
@@ -280,6 +290,9 @@ func (f *fixture) do(method, target, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, rd)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if mutate != nil {
+		mutate(req)
 	}
 	rec := httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)
@@ -472,7 +485,7 @@ func TestConsole_RequireWrapsMutatingRoutesLikeReads(t *testing.T) {
 		t.Run(ep.name, func(t *testing.T) {
 			f := newFixture(t, console.Options{})
 			f.auth.enforceCSRF = true
-			rec := f.do(ep.method, ep.path, ep.body)
+			rec := f.doRaw(ep.method, ep.path, ep.body, nil)
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("mutating route without CSRF header: status = %d, want 403 from Require", rec.Code)
 			}

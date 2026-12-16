@@ -52,6 +52,14 @@ type server struct {
 
 // New builds the console HTTP handler serving everything under Prefix.
 func New(d Deps, o Options) http.Handler {
+	s := newServer(d, o)
+	h := s.routes()
+	h = s.logging(h)
+	h = s.securityHeaders(h)
+	return h
+}
+
+func newServer(d Deps, o Options) *server {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
@@ -74,7 +82,7 @@ func New(d Deps, o Options) http.Handler {
 	if maxBody <= 0 {
 		maxBody = defaultMaxBody
 	}
-	s := &server{
+	return &server{
 		deps:    d,
 		prefix:  prefix,
 		assets:  assets,
@@ -82,10 +90,6 @@ func New(d Deps, o Options) http.Handler {
 		log:     d.Log,
 		clock:   d.Clock,
 	}
-	h := s.routes()
-	h = s.logging(h)
-	h = s.securityHeaders(h)
-	return h
 }
 
 func (s *server) routes() http.Handler {
@@ -110,7 +114,8 @@ func (s *server) apiRouter() http.Handler {
 	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
 		s.writeErrorBody(w, req, http.StatusMethodNotAllowed, "bad_request", "method not allowed", 0)
 	})
-	r.Post("/login", s.handleLogin)
+	r.Use(s.apiNoStore)
+	r.With(s.requireCSRF).Post("/login", s.handleLogin)
 	r.Group(func(r chi.Router) {
 		r.Use(s.deps.Auth.Require)
 		r.Use(s.recordUser)
@@ -137,6 +142,31 @@ func (s *server) apiRouter() http.Handler {
 		r.Get("/settings", s.handleSettings)
 	})
 	return r
+}
+
+// csrfHeader is the same custom header Auth.Require demands on authenticated
+// state-changing routes. /login has no session yet so Require never sees it;
+// without the header a cross-site form post could make a victim's browser
+// submit wrong passwords and lock the admin out through the throttle.
+const csrfHeader = "X-Hubsync-Console"
+
+func (s *server) requireCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(csrfHeader) != "1" {
+			s.writeErrorBody(w, r, http.StatusForbidden, "forbidden", "forbidden", 0)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// apiNoStore marks every API answer uncacheable before any handler runs, so
+// answers written by the authenticator (401, 403) carry it too.
+func (s *server) apiNoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *server) redirectPrefix(w http.ResponseWriter, r *http.Request) {

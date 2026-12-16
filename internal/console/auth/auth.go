@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,8 +32,7 @@ const (
 	metaKeyEpoch      = "console_session_epoch"
 	metaKeyInitial    = "console_admin_initial"
 
-	epochCacheTTL = 5 * time.Second
-	csrfHeader    = "X-Hubsync-Console"
+	csrfHeader = "X-Hubsync-Console"
 )
 
 var (
@@ -70,11 +68,6 @@ type Auth struct {
 	secure func(*http.Request) bool
 
 	throttle *throttle
-
-	epochMu  sync.Mutex
-	epochVal string
-	epochAt  time.Time
-	epochOK  bool
 }
 
 // New builds the console authenticator. Time, randomness, logging and the
@@ -157,46 +150,6 @@ func (a *Auth) freshEpoch(ctx context.Context) (string, error) {
 	return value, nil
 }
 
-// cachedEpoch reads console_session_epoch with a 5 second in-memory cache.
-func (a *Auth) cachedEpoch(ctx context.Context) (string, error) {
-	now := a.now()
-	a.epochMu.Lock()
-	if a.epochOK {
-		age := now.Sub(a.epochAt)
-		if age >= 0 && age < epochCacheTTL {
-			v := a.epochVal
-			a.epochMu.Unlock()
-			return v, nil
-		}
-	}
-	a.epochMu.Unlock()
-
-	value, err := a.freshEpoch(ctx)
-	if err != nil {
-		return "", err
-	}
-	a.epochMu.Lock()
-	a.epochVal = value
-	a.epochAt = now
-	a.epochOK = true
-	a.epochMu.Unlock()
-	return value, nil
-}
-
-func (a *Auth) setCachedEpoch(value string) {
-	a.epochMu.Lock()
-	a.epochVal = value
-	a.epochAt = a.now()
-	a.epochOK = true
-	a.epochMu.Unlock()
-}
-
-func (a *Auth) invalidateEpoch() {
-	a.epochMu.Lock()
-	a.epochOK = false
-	a.epochMu.Unlock()
-}
-
 func (a *Auth) initialFlag(ctx context.Context) (bool, error) {
 	value, ok, err := a.getMeta(ctx, metaKeyInitial)
 	if err != nil {
@@ -256,7 +209,6 @@ func (a *Auth) EnsureCredentials(ctx context.Context) (Created, error) {
 		if err != nil {
 			return Created{}, fmt.Errorf("console auth: ensure credentials: %w", err)
 		}
-		a.invalidateEpoch()
 		return Created{}, nil
 	}
 
@@ -301,7 +253,6 @@ func (a *Auth) EnsureCredentials(ctx context.Context) (Created, error) {
 	if err != nil {
 		return Created{}, fmt.Errorf("console auth: ensure credentials: %w", err)
 	}
-	a.invalidateEpoch()
 	if !created {
 		return Created{}, nil
 	}
@@ -378,7 +329,6 @@ func (a *Auth) ResetPassword(ctx context.Context) (username, password string, er
 	if err != nil {
 		return "", "", fmt.Errorf("console auth: reset password: %w", err)
 	}
-	a.setCachedEpoch(newEpoch)
 	return username, password, nil
 }
 
@@ -393,9 +343,17 @@ func (a *Auth) RetryAfter(r *http.Request) time.Duration {
 func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request, req dto.LoginRequest) error {
 	now := a.now()
 	ip := clientIP(r)
-	if a.throttle.blocked(now, ip, req.Username) {
+	// reserve checks and records the attempt atomically before the slow
+	// password check, so concurrent guesses cannot outrun the limit.
+	if !a.throttle.reserve(now, ip, req.Username) {
 		return dto.ErrThrottled
 	}
+	failed := false
+	defer func() {
+		if !failed {
+			a.throttle.refund(now, ip, req.Username)
+		}
+	}()
 
 	raw, found, err := a.getMeta(ctx, metaKeyAdmin)
 	if err != nil {
@@ -403,7 +361,7 @@ func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request
 	}
 	if !found {
 		burnPasswordCheck(req.Password)
-		a.throttle.fail(now, ip, req.Username)
+		failed = true
 		return dto.ErrUnauthorized
 	}
 	creds, err := parseCredentials(raw)
@@ -411,7 +369,7 @@ func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request
 		return fmt.Errorf("console auth: login: stored credentials: %w", err)
 	}
 	if !verifyCredentials(creds, req.Username, req.Password) {
-		a.throttle.fail(now, ip, req.Username)
+		failed = true
 		return dto.ErrUnauthorized
 	}
 
@@ -423,7 +381,6 @@ func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return fmt.Errorf("console auth: login: %w", err)
 	}
-	a.setCachedEpoch(epoch)
 	mustChange, err := a.initialFlag(ctx)
 	if err != nil {
 		return fmt.Errorf("console auth: login: %w", err)
@@ -481,7 +438,16 @@ func isStateChanging(method string) bool {
 // console_admin_initial is set. The path is matched by suffix after the mount
 // prefix (/api/me, /api/credentials, /api/logout) so it works both with the
 // full /console/api path and after mount-prefix stripping.
-func allowedDuringInitial(method, path string) bool {
+//
+// The path must be the literal escaped path: a percent-encoded slash (for
+// example /spokes/x%2Fapi%2Fme) decodes to a path ending in /api/me while the
+// router still sees one segment of another route, so any encoded path is
+// refused here.
+func allowedDuringInitial(method, escapedPath string) bool {
+	path := escapedPath
+	if strings.ContainsRune(path, '%') {
+		return false
+	}
 	switch method {
 	case http.MethodGet:
 		return strings.HasSuffix(path, "/api/me")
@@ -530,7 +496,7 @@ func (a *Auth) Require(next http.Handler) http.Handler {
 			writeAuthError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 			return
 		}
-		epoch, err := a.cachedEpoch(ctx)
+		epoch, err := a.freshEpoch(ctx)
 		if err != nil {
 			a.log.Error("console auth: epoch read failed", "error", err)
 			writeAuthError(w, http.StatusInternalServerError, "internal", "internal error")
@@ -571,7 +537,7 @@ func (a *Auth) Require(next http.Handler) http.Handler {
 			writeAuthError(w, http.StatusInternalServerError, "internal", "internal error")
 			return
 		}
-		if initial && !allowedDuringInitial(r.Method, r.URL.Path) {
+		if initial && !allowedDuringInitial(r.Method, r.URL.EscapedPath()) {
 			writeAuthError(w, http.StatusForbidden, "forbidden", "change the initial password")
 			return
 		}
@@ -591,9 +557,15 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 	}
 	now := a.now()
 	ip := clientIP(r)
-	if a.throttle.blocked(now, ip, user) {
+	if !a.throttle.reserve(now, ip, user) {
 		return dto.ErrThrottled
 	}
+	failed := false
+	defer func() {
+		if !failed {
+			a.throttle.refund(now, ip, user)
+		}
+	}()
 
 	raw, found, err := a.getMeta(ctx, metaKeyAdmin)
 	if err != nil {
@@ -610,7 +582,7 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 		return dto.ErrUnauthorized
 	}
 	if !verifyCredentials(creds, user, req.CurrentPassword) {
-		a.throttle.fail(now, ip, user)
+		failed = true
 		return dto.ErrUnauthorized
 	}
 
@@ -657,7 +629,6 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		return fmt.Errorf("console auth: change credentials: %w", err)
 	}
-	a.setCachedEpoch(newEpoch)
 
 	key, err := a.sessionKey(ctx)
 	if err != nil {

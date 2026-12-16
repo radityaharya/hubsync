@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,5 +177,114 @@ func TestConsoleAuth_ThrottleRequestHelpers(t *testing.T) {
 	other.RemoteAddr = "198.51.100.9:5555"
 	if got := a.RetryAfter(other); got != 0 {
 		t.Fatalf("RetryAfter other = %v, want 0 (must not trust X-Forwarded-For)", got)
+	}
+}
+
+// TestSec_ThrottleUsernameVariantsShareOneBucket: the per-user bucket used the
+// raw username, so "admin", "Admin", "ADMIN" and "admin " each got their own 5
+// attempts. Case and surrounding space must not create new buckets.
+func TestSec_ThrottleUsernameVariantsShareOneBucket(t *testing.T) {
+	_, t0 := newThrottleClock()
+	th := newThrottleWithMax(128)
+	ip := "203.0.113.5"
+	for _, u := range []string{"admin", "Admin", "ADMIN", " aDmin", "admin\t"} {
+		th.fail(t0, ip, u)
+	}
+	for _, u := range []string{"admin", "ADMIN", "  Admin  "} {
+		if !th.blocked(t0, ip, u) {
+			t.Errorf("5 failures spread over case/space variants did not block %q", u)
+		}
+	}
+	if th.blocked(t0, ip, "bob") {
+		t.Error("an unrelated username is blocked by the admin variants")
+	}
+}
+
+// TestSec_ThrottleKeysAreBounded: usernames come from a request body of up to
+// 1 MiB. They must not be stored verbatim as map keys (4096 entries of 1 MiB
+// is 4 GiB). Names that can never match a stored username share one bucket.
+func TestSec_ThrottleKeysAreBounded(t *testing.T) {
+	_, t0 := newThrottleClock()
+	th := newThrottleWithMax(64)
+	huge := strings.Repeat("x", 1<<20)
+	th.fail(t0, "203.0.113.5", huge)
+	th.fail(t0, "203.0.113.5", "ünï\x00code")
+	th.fail(t0, "203.0.113.5", "")
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	for k := range th.entries {
+		if len(k.user) > maxUsernameLen {
+			t.Fatalf("throttle key holds a %d byte username, want <= %d", len(k.user), maxUsernameLen)
+		}
+	}
+}
+
+// TestSec_ThrottleIPv6RotationWithinPrefix: a client owning a /64 can use 2^64
+// source addresses, so a per-address window is no window. IPv6 buckets are per
+// /64 and IPv4-mapped addresses equal their IPv4 form.
+func TestSec_ThrottleIPv6RotationWithinPrefix(t *testing.T) {
+	_, t0 := newThrottleClock()
+	th := newThrottleWithMax(256)
+	for i := 0; i < throttleIPLimit; i++ {
+		th.fail(t0, fmt.Sprintf("2001:db8:1:2::%x", i+1), fmt.Sprintf("user%d", i))
+	}
+	if !th.blocked(t0, "2001:db8:1:2:ffff:ffff:ffff:ffff", "fresh") {
+		t.Error("an address in the same /64 is not blocked")
+	}
+	if th.blocked(t0, "2001:db8:1:3::1", "fresh") {
+		t.Error("an address in another /64 is blocked")
+	}
+
+	th2 := newThrottleWithMax(256)
+	for i := 0; i < throttleUserLimit; i++ {
+		th2.fail(t0, "203.0.113.5", "alice")
+	}
+	if !th2.blocked(t0, "::ffff:203.0.113.5", "alice") {
+		t.Error("IPv4-mapped IPv6 form is a different bucket from the IPv4 address")
+	}
+}
+
+// TestSec_ThrottleReserveIsAtomic: blocked() followed by fail() leaves a window
+// in which concurrent requests all pass the check. reserve() checks and
+// records in one critical section.
+func TestSec_ThrottleReserveIsAtomic(t *testing.T) {
+	_, t0 := newThrottleClock()
+	th := newThrottleWithMax(128)
+	var granted atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if th.reserve(t0, "203.0.113.5", "admin") {
+				granted.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := granted.Load(); got != throttleUserLimit {
+		t.Fatalf("reserve granted %d attempts, want exactly %d", got, throttleUserLimit)
+	}
+	if th.reserve(t0, "203.0.113.5", "admin") {
+		t.Fatal("reserve granted an attempt while blocked")
+	}
+}
+
+// TestSec_ThrottleRefund: a verified login must not keep its reservation, or
+// the legitimate admin would burn the per-IP budget by logging in.
+func TestSec_ThrottleRefund(t *testing.T) {
+	_, t0 := newThrottleClock()
+	th := newThrottleWithMax(128)
+	for i := 0; i < 3*throttleIPLimit; i++ {
+		if !th.reserve(t0, "203.0.113.5", "admin") {
+			t.Fatalf("attempt %d refused although every earlier attempt was refunded", i)
+		}
+		th.refund(t0, "203.0.113.5", "admin")
+	}
+	if th.size() != 0 {
+		t.Fatalf("throttle holds %d entries after refunds, want 0", th.size())
 	}
 }

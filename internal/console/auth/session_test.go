@@ -88,13 +88,15 @@ func TestConsoleAuth_SessionTampered(t *testing.T) {
 	} else {
 		badPayload = "A" + badPayload[1:]
 	}
+	// Flip the FIRST character: its six bits are all significant. The last
+	// character of a 43-char signature carries only 4 significant bits, so
+	// changing it can leave the decoded bytes identical (that was the flake).
 	badSig := parts[1]
-	last := badSig[len(badSig)-1]
-	replacement := byte('A')
-	if last == 'A' {
-		replacement = 'B'
+	if badSig[0] == 'A' {
+		badSig = "B" + badSig[1:]
+	} else {
+		badSig = "A" + badSig[1:]
 	}
-	badSig = badSig[:len(badSig)-1] + string(replacement)
 
 	otherKey := make([]byte, 32)
 	copy(otherKey, key)
@@ -192,5 +194,69 @@ func TestConsoleAuth_ClientIP(t *testing.T) {
 				t.Fatalf("clientIP = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+const base64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// TestConsoleAuth_SessionCookieNotMalleable asserts that exactly one cookie
+// string is valid per session. The last character of a base64 segment can
+// carry unused trailing bits that a lenient decoder ignores, so several
+// distinct strings would decode to the same bytes and all verify. The check is
+// exhaustive over the 64 possible last characters of each segment.
+func TestConsoleAuth_SessionCookieNotMalleable(t *testing.T) {
+	key := testKey()
+	// Several payload shapes so the payload segment covers every length mod 3,
+	// that is every number of unused trailing bits (0, 2 or 4).
+	users := []string{"admin", "admin1", "admin12", "a.b_c-d"}
+	for _, user := range users {
+		p := sessionPayload{U: user, E: "1", Exp: 1800000000, MC: false}
+		good, err := signSession(key, p)
+		if err != nil {
+			t.Fatalf("signSession: %v", err)
+		}
+		parts := strings.Split(good, ".")
+		for seg, idx := range map[string]int{"payload": 0, "signature": 1} {
+			canonical := parts[idx]
+			for i := 0; i < len(base64URLAlphabet); i++ {
+				variant := append([]string(nil), parts...)
+				variant[idx] = canonical[:len(canonical)-1] + string(base64URLAlphabet[i])
+				value := variant[0] + "." + variant[1]
+				_, err := parseSession(key, value)
+				isCanonical := value == good
+				if isCanonical && err != nil {
+					t.Errorf("user %q %s: canonical cookie rejected: %v", user, seg, err)
+				}
+				if !isCanonical && err == nil {
+					t.Errorf("user %q %s: non-canonical cookie %q accepted (malleable)", user, seg, value)
+				}
+			}
+		}
+	}
+}
+
+// TestConsoleAuth_SessionRejectsPaddingAndWhitespace asserts that padded,
+// whitespace-laced or re-cased encodings of a valid cookie are rejected.
+func TestConsoleAuth_SessionRejectsPaddingAndWhitespace(t *testing.T) {
+	key := testKey()
+	good, err := signSession(key, sessionPayload{U: "admin", E: "1", Exp: 1800000000})
+	if err != nil {
+		t.Fatalf("signSession: %v", err)
+	}
+	parts := strings.Split(good, ".")
+	cases := map[string]string{
+		"padded signature":   parts[0] + "." + parts[1] + "=",
+		"newline in payload": parts[0][:4] + "\n" + parts[0][4:] + "." + parts[1],
+		"carriage return":    parts[0] + "\r." + parts[1],
+		"std alphabet":       strings.NewReplacer("-", "+", "_", "/").Replace(parts[0]) + "." + parts[1],
+		"leading space":      " " + good,
+	}
+	for name, val := range cases {
+		if val == good {
+			continue // alphabets coincide for this payload, nothing to test
+		}
+		if _, err := parseSession(key, val); err == nil {
+			t.Errorf("%s: parseSession(%q) accepted", name, val)
+		}
 	}
 }

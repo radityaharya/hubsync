@@ -50,7 +50,9 @@ func (s *server) spaPath(rawPath string) (string, bool) {
 	}
 	rel := strings.TrimPrefix(rawPath, s.prefix)
 	for _, seg := range strings.Split(rel, "/") {
-		if seg == ".." {
+		// ".." is traversal; any other leading dot (.env, .git, ..x) is never
+		// part of a built SPA and is refused rather than served.
+		if strings.HasPrefix(seg, ".") || strings.ContainsAny(seg, "\\\x00") {
 			return "", false
 		}
 	}

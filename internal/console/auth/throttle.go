@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -71,9 +73,80 @@ func (t *throttle) countLocked(now time.Time, k throttleKey) int {
 	return len(e.failures)
 }
 
+// invalidUserBucket is the shared bucket for names that can never be a stored
+// username (too long, wrong characters). It keeps map keys small: the username
+// comes from a request body of up to 1 MiB.
+const invalidUserBucket = "\x00invalid"
+
+// normalizeUser maps a login name to its throttle bucket. Case and surrounding
+// space do not create new buckets; stored usernames are lower case.
+func normalizeUser(user string) string {
+	if len(user) > 4*maxUsernameLen {
+		return invalidUserBucket
+	}
+	u := strings.ToLower(strings.TrimSpace(user))
+	if !validUsername(u) {
+		return invalidUserBucket
+	}
+	return u
+}
+
+// normalizeIP maps a client address to its throttle bucket: IPv4-mapped IPv6
+// becomes IPv4 and IPv6 is bucketed per /64, the smallest block one subscriber
+// normally owns.
+func normalizeIP(ip string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is6() {
+		return netip.PrefixFrom(a, 64).Masked().String()
+	}
+	return a.String()
+}
+
+// reserve checks both windows and, when neither is full, records one failure
+// in each in the same critical section. Callers refund it after the
+// credentials verified. Without this a burst of concurrent requests all pass
+// blocked() before the first slow password check records its failure.
+func (t *throttle) reserve(now time.Time, ip, user string) bool {
+	ip, user = normalizeIP(ip), normalizeUser(user)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.countLocked(now, throttleKey{ip: ip, user: user}) >= throttleUserLimit ||
+		t.countLocked(now, throttleKey{ip: ip, all: true}) >= throttleIPLimit {
+		return false
+	}
+	t.addLocked(now, throttleKey{ip: ip, user: user}, throttleUserLimit)
+	t.addLocked(now, throttleKey{ip: ip, all: true}, throttleIPLimit)
+	return true
+}
+
+// refund undoes one reserve.
+func (t *throttle) refund(now time.Time, ip, user string) {
+	ip, user = normalizeIP(ip), normalizeUser(user)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, k := range []throttleKey{{ip: ip, user: user}, {ip: ip, all: true}} {
+		e, ok := t.entries[k]
+		if !ok {
+			continue
+		}
+		e.failures = pruneFailures(now, e.failures)
+		if len(e.failures) > 0 {
+			e.failures = e.failures[:len(e.failures)-1]
+		}
+		if len(e.failures) == 0 {
+			delete(t.entries, k)
+		}
+	}
+}
+
 // blocked reports whether either the per-(ip, username) or per-IP window has
 // reached its failure limit at now.
 func (t *throttle) blocked(now time.Time, ip, user string) bool {
+	ip, user = normalizeIP(ip), normalizeUser(user)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.countLocked(now, throttleKey{ip: ip, user: user}) >= throttleUserLimit {
@@ -84,6 +157,7 @@ func (t *throttle) blocked(now time.Time, ip, user string) bool {
 
 // fail records one failed attempt in both windows.
 func (t *throttle) fail(now time.Time, ip, user string) {
+	ip, user = normalizeIP(ip), normalizeUser(user)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.addLocked(now, throttleKey{ip: ip, user: user}, throttleUserLimit)
@@ -135,6 +209,7 @@ func (t *throttle) evictIfNeededLocked(now time.Time) {
 // succeed clears the user's failure window after a successful verification.
 // The per-IP aggregate is left intact.
 func (t *throttle) succeed(now time.Time, ip, user string) {
+	ip, user = normalizeIP(ip), normalizeUser(user)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.entries, throttleKey{ip: ip, user: user})
@@ -143,6 +218,7 @@ func (t *throttle) succeed(now time.Time, ip, user string) {
 // retryAfter returns the longest remaining block for ip across its aggregate
 // bucket and any per-user buckets.
 func (t *throttle) retryAfter(now time.Time, ip string) time.Duration {
+	ip = normalizeIP(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var max time.Duration
