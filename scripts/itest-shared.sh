@@ -5,12 +5,12 @@
 # for test speed only. Never use these settings in production.
 #
 # Usage: itest-shared.sh up|down
-# Env:   HS_PG_VERSION (default 18), HS_PG_PORT (default 55432)
+# Env:   HS_PG_VERSION (default 18), HS_PG_PORT (default 55442)
 set -euo pipefail
 
 name="hubsync-itest-pg"
 version="${HS_PG_VERSION:-18}"
-port="${HS_PG_PORT:-55432}"
+port="${HS_PG_PORT:-55442}"
 dsn="postgres://postgres:postgres@127.0.0.1:${port}/postgres?sslmode=disable"
 
 case "${1:-}" in
