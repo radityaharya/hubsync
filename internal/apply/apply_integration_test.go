@@ -12,7 +12,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -693,5 +695,146 @@ func TestApply_LargeBatchMemory(t *testing.T) {
 	}
 	if v != "x" {
 		t.Fatalf("last value = %q, want %q", v, "x")
+	}
+}
+
+func TestApply_DeadlockIsUnavailable(t *testing.T) {
+	pool := setupDB(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	mustExec(t, pool, `INSERT INTO app.items (id, name) VALUES (1, 'seed1'), (2, 'seed2')`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	mustExec(t, pool, `CREATE OR REPLACE FUNCTION app.hs_slow_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_sleep(1);
+			RETURN NEW;
+		END $$`)
+	mustExec(t, pool, `CREATE TRIGGER hs_slow_update BEFORE UPDATE ON app.items
+		FOR EACH ROW EXECUTE FUNCTION app.hs_slow_update()`)
+
+	a1 := newApplier(t, pool)
+	a2 := newApplier(t, pool)
+
+	body1 := encodeBatch(t, header(batchID1, 0, 2, 2, 2),
+		batchRow{c: 1, seq: 1, table: "app.items", op: "U", pk: `{"id":1}`, row: `{"id":1,"name":"a1"}`},
+		batchRow{c: 2, seq: 1, table: "app.items", op: "U", pk: `{"id":2}`, row: `{"id":2,"name":"a2"}`})
+	body2 := encodeBatch(t, header(batchID2, 0, 2, 2, 2),
+		batchRow{c: 1, seq: 1, table: "app.items", op: "U", pk: `{"id":2}`, row: `{"id":2,"name":"b2"}`},
+		batchRow{c: 2, seq: 1, table: "app.items", op: "U", pk: `{"id":1}`, row: `{"id":1,"name":"b1"}`})
+
+	type outcome struct {
+		res apply.Result
+		err error
+	}
+	out1 := make(chan outcome, 1)
+	out2 := make(chan outcome, 1)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		res, err := a1.Apply(context.Background(), testPeer, wire.NewDecoder(bytes.NewBuffer(body1)))
+		out1 <- outcome{res: res, err: err}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		res, err := a2.Apply(context.Background(), testPeer, wire.NewDecoder(bytes.NewBuffer(body2)))
+		out2 <- outcome{res: res, err: err}
+	}()
+	close(start)
+	wg.Wait()
+	o1 := <-out1
+	o2 := <-out2
+
+	var failedBody []byte
+	var failedApplier *apply.Applier
+	switch {
+	case o1.err != nil && o2.err == nil:
+		if !errors.Is(o1.err, wire.ErrUnavailable) {
+			t.Fatalf("aborted batch error = %v, want unavailable", o1.err)
+		}
+		if errors.Is(o1.err, wire.ErrApplyFailed) {
+			t.Fatalf("aborted batch error = %v, must not be apply_failed", o1.err)
+		}
+		if o2.res != apply.Applied {
+			t.Fatalf("surviving batch result = %q, want %q", o2.res, apply.Applied)
+		}
+		failedBody, failedApplier = body1, a1
+	case o2.err != nil && o1.err == nil:
+		if !errors.Is(o2.err, wire.ErrUnavailable) {
+			t.Fatalf("aborted batch error = %v, want unavailable", o2.err)
+		}
+		if errors.Is(o2.err, wire.ErrApplyFailed) {
+			t.Fatalf("aborted batch error = %v, must not be apply_failed", o2.err)
+		}
+		if o1.res != apply.Applied {
+			t.Fatalf("surviving batch result = %q, want %q", o1.res, apply.Applied)
+		}
+		failedBody, failedApplier = body2, a2
+	default:
+		t.Fatalf("expected exactly one deadlock: outcome1=%+v outcome2=%+v", o1, o2)
+	}
+
+	mustExec(t, pool, `DROP TRIGGER hs_slow_update ON app.items`)
+	res, err := failedApplier.Apply(context.Background(), testPeer, wire.NewDecoder(bytes.NewBuffer(failedBody)))
+	if err != nil {
+		t.Fatalf("retry aborted batch: %v", err)
+	}
+	if res != apply.Applied {
+		t.Fatalf("retry aborted batch result = %q, want %q", res, apply.Applied)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_applied_batch`); got != 2 {
+		t.Fatalf("hs_applied_batch rows = %d, want 2", got)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.items`); got != 2 {
+		t.Fatalf("items count = %d, want 2", got)
+	}
+}
+
+func TestApply_ContextCancelIsUnavailable(t *testing.T) {
+	pool := setupDB(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	mustExec(t, pool, `CREATE OR REPLACE FUNCTION app.hs_slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_sleep(5);
+			RETURN NEW;
+		END $$`)
+	mustExec(t, pool, `CREATE TRIGGER hs_slow_insert BEFORE INSERT ON app.items
+		FOR EACH ROW EXECUTE FUNCTION app.hs_slow_insert()`)
+	a := newApplier(t, pool)
+
+	body := encodeBatch(t, header(batchID1, 0, 1, 1, 1),
+		batchRow{c: 1, seq: 1, table: "app.items", op: "I", pk: `{"id":1}`, row: `{"id":1,"name":"x"}`})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Apply(ctx, testPeer, wire.NewDecoder(bytes.NewBuffer(body)))
+		done <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("apply with canceled context succeeded, want error")
+		}
+		if !errors.Is(err, wire.ErrUnavailable) {
+			t.Fatalf("apply error = %v, want unavailable", err)
+		}
+		if errors.Is(err, wire.ErrApplyFailed) {
+			t.Fatalf("apply error = %v, must not be apply_failed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("apply did not return after context cancel")
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_applied_batch`); got != 0 {
+		t.Fatalf("hs_applied_batch rows = %d, want 0", got)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.items`); got != 0 {
+		t.Fatalf("items count = %d, want 0", got)
 	}
 }

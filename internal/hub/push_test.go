@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -605,6 +606,8 @@ func TestPush_WireErrorMapping(t *testing.T) {
 		{name: "context canceled", err: context.Canceled, wantStatus: 503, wantCode: "unavailable"},
 		{name: "context deadline", err: context.DeadlineExceeded, wantStatus: 503, wantCode: "unavailable"},
 		{name: "unexpected eof", err: io.ErrUnexpectedEOF, wantStatus: 503, wantCode: "unavailable"},
+		{name: "unavailable wrapped", err: fmt.Errorf("apply: %w: postgres 40P01", wire.ErrUnavailable), wantStatus: 503, wantCode: "unavailable"},
+		{name: "apply failed wrapped", err: fmt.Errorf("apply: %w: postgres 23505", wire.ErrApplyFailed), wantStatus: 422, wantCode: "apply_failed"},
 		{name: "unknown error", err: errors.New("secret=" + pushTestSecret), wantStatus: 422, wantCode: "apply_failed"},
 	}
 	for _, tc := range cases {

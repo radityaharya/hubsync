@@ -15,7 +15,6 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/clock"
@@ -429,18 +428,6 @@ func splitTableName(name string) (string, string, error) {
 		return "", "", fmt.Errorf("table name %q is not schema-qualified", name)
 	}
 	return parts[0], parts[1], nil
-}
-
-func classifyError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		// Never include PgError.Detail or Message: they can contain row values.
-		return fmt.Errorf("apply: %w: postgres %s", wire.ErrApplyFailed, pgErr.Code)
-	}
-	return err
 }
 
 // decoderCopySource streams rows from a wire.Decoder into COPY hs_stage. PK
