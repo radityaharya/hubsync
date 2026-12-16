@@ -1,0 +1,332 @@
+package apply
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"hubsync/internal/wire"
+	sqlfs "hubsync/sql"
+)
+
+var (
+	tablesInStageSQL  = sqlfs.Must("apply_tables_in_stage.sql")
+	invalidOpSQL      = sqlfs.Must("apply_invalid_op.sql")
+	invalidObjectSQL  = sqlfs.Must("apply_invalid_object.sql")
+	unknownColumnsSQL = sqlfs.Must("apply_unknown_columns.sql")
+	keysetsSQL        = sqlfs.Must("apply_keysets.sql")
+	stageHasDeleteSQL = sqlfs.Must("apply_stage_has_delete.sql")
+)
+
+// applyStagedBatch chooses the fast path per table (set-based collapse) and
+// falls back to the sequential path for tables with a secondary unique or
+// exclusion constraint, or when key sets differ between rows of a table in
+// the same batch. Mixed batches apply the fast tables first and then the
+// sequential tables in the same transaction.
+func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, error) {
+	tables, err := stagedTables(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	if len(tables) == 0 {
+		if a.forceSequential {
+			return "sequential", nil
+		}
+		return "fast", nil
+	}
+	if a.forceSequential {
+		if err := a.applySequential(ctx, tx, tables); err != nil {
+			return "", err
+		}
+		return "sequential", nil
+	}
+
+	type fastPlan struct {
+		name      string
+		upsertSQL string
+		deleteSQL string
+		hasDelete bool
+	}
+	var fastPlans []fastPlan
+	var seqTables []string
+	for _, name := range tables {
+		meta, err := a.metaFor(ctx, tx, name)
+		if err != nil {
+			return "", err
+		}
+		if err := validateStagedTable(ctx, tx, meta, name); err != nil {
+			return "", err
+		}
+		keys, keySets, err := stagedKeySets(ctx, tx, name)
+		if err != nil {
+			return "", err
+		}
+		var hasDelete bool
+		if err := tx.QueryRow(ctx, stageHasDeleteSQL, name).Scan(&hasDelete); err != nil {
+			return "", fmt.Errorf("apply: check staged deletes: %w", err)
+		}
+		if meta.secondaryConstraint || keySets > 1 {
+			seqTables = append(seqTables, name)
+			continue
+		}
+		var upsertSQL string
+		if keySets == 1 {
+			cols := writableForKeys(meta, keys)
+			if len(cols) == 0 {
+				return "", fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
+			}
+			upsertSQL = meta.fastUpsertSQL(cols)
+		}
+		fastPlans = append(fastPlans, fastPlan{
+			name:      name,
+			upsertSQL: upsertSQL,
+			deleteSQL: meta.fastDeleteSQL,
+			hasDelete: hasDelete,
+		})
+	}
+
+	for _, fp := range fastPlans {
+		if fp.hasDelete {
+			if _, err := tx.Exec(ctx, fp.deleteSQL, fp.name); err != nil {
+				if isFastConflict(err) {
+					return a.fallbackSequential(ctx, tx, tables)
+				}
+				return "", fmt.Errorf("apply: table %s: %w", fp.name, err)
+			}
+		}
+		if fp.upsertSQL != "" {
+			if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
+				if isFastConflict(err) {
+					return a.fallbackSequential(ctx, tx, tables)
+				}
+				return "", fmt.Errorf("apply: table %s: %w", fp.name, err)
+			}
+		}
+	}
+	if len(seqTables) > 0 {
+		if err := a.applySequential(ctx, tx, seqTables); err != nil {
+			return "", err
+		}
+	}
+	if len(fastPlans) > 0 {
+		return "fast", nil
+	}
+	return "sequential", nil
+}
+
+func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string) (string, error) {
+	if _, err := tx.Exec(ctx, rollbackSavepointSQL); err != nil {
+		return "", fmt.Errorf("apply: rollback to savepoint: %w", err)
+	}
+	a.invalidateTables()
+	if err := a.applySequential(ctx, tx, allTables); err != nil {
+		return "", err
+	}
+	return "fallback", nil
+}
+
+func isFastConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23505" || pgErr.Code == "23P01"
+}
+
+func stagedTables(ctx context.Context, tx pgx.Tx) ([]string, error) {
+	rows, err := tx.Query(ctx, tablesInStageSQL)
+	if err != nil {
+		return nil, fmt.Errorf("apply: list staged tables: %w", err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("apply: scan staged table: %w", err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("apply: list staged tables: %w", err)
+	}
+	return tables, nil
+}
+
+func validateStagedTable(ctx context.Context, tx pgx.Tx, meta *tableMeta, tableName string) error {
+	var invalidObject bool
+	if err := tx.QueryRow(ctx, invalidObjectSQL, tableName).Scan(&invalidObject); err != nil {
+		return fmt.Errorf("apply: validate staged rows: %w", err)
+	}
+	if invalidObject {
+		return fmt.Errorf("%w: table %s: invalid row object", wire.ErrBadBatch, tableName)
+	}
+
+	localCols := make([]string, 0, len(meta.localSet))
+	for c := range meta.localSet {
+		localCols = append(localCols, c)
+	}
+	rows, err := tx.Query(ctx, unknownColumnsSQL, tableName, localCols)
+	if err != nil {
+		return fmt.Errorf("apply: validate staged columns: %w", err)
+	}
+	if rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			rows.Close()
+			return fmt.Errorf("apply: scan staged column: %w", err)
+		}
+		rows.Close()
+		return fmt.Errorf("%w: table %s: unknown column %q", wire.ErrSchemaMismatch, tableName, k)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("apply: validate staged columns: %w", err)
+	}
+	rows.Close()
+
+	opRows, err := tx.Query(ctx, invalidOpSQL, tableName)
+	if err != nil {
+		return fmt.Errorf("apply: validate staged ops: %w", err)
+	}
+	if opRows.Next() {
+		var op string
+		if err := opRows.Scan(&op); err != nil {
+			opRows.Close()
+			return fmt.Errorf("apply: scan staged op: %w", err)
+		}
+		opRows.Close()
+		return fmt.Errorf("%w: invalid op %q", wire.ErrBadBatch, op)
+	}
+	if err := opRows.Err(); err != nil {
+		opRows.Close()
+		return fmt.Errorf("apply: validate staged ops: %w", err)
+	}
+	opRows.Close()
+	return nil
+}
+
+// stagedKeySets returns the union of keys of row_data for non-delete rows and
+// the number of distinct key sets in the table's staged rows (0, 1, or 2
+// meaning two or more).
+func stagedKeySets(ctx context.Context, tx pgx.Tx, tableName string) ([]string, int, error) {
+	rows, err := tx.Query(ctx, keysetsSQL, tableName)
+	if err != nil {
+		return nil, 0, fmt.Errorf("apply: read staged keysets: %w", err)
+	}
+	defer rows.Close()
+	var keys []string
+	count := 0
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, 0, fmt.Errorf("apply: scan staged keyset: %w", err)
+		}
+		if count == 0 {
+			if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+				return nil, 0, fmt.Errorf("apply: decode staged keyset: %w", err)
+			}
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("apply: read staged keysets: %w", err)
+	}
+	if count > 1 {
+		return nil, count, nil
+	}
+	return keys, count, nil
+}
+
+func writableForKeys(meta *tableMeta, keys []string) []string {
+	present := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		present[k] = struct{}{}
+	}
+	cols := make([]string, 0, len(meta.writable))
+	for _, c := range meta.writable {
+		if _, ok := present[c]; ok {
+			cols = append(cols, c)
+		}
+	}
+	return cols
+}
+
+func (m *tableMeta) fastUpsertSQL(cols []string) string {
+	sig := strings.Join(cols, "\x00")
+	m.fastMu.RLock()
+	q := m.fast[sig]
+	m.fastMu.RUnlock()
+	if q != "" {
+		return q
+	}
+	q = buildFastUpsertSQL(m, cols)
+	m.fastMu.Lock()
+	if existing := m.fast[sig]; existing != "" {
+		q = existing
+	} else {
+		m.fast[sig] = q
+	}
+	m.fastMu.Unlock()
+	return q
+}
+
+func buildFastUpsertSQL(m *tableMeta, cols []string) string {
+	quotedCols := make([]string, len(cols))
+	selectExprs := make([]string, len(cols))
+	setExprs := make([]string, 0, len(cols))
+	for i, c := range cols {
+		q := pgx.Identifier{c}.Sanitize()
+		quotedCols[i] = q
+		selectExprs[i] = "r." + q
+		if _, isPK := m.pkSet[c]; !isPK {
+			setExprs = append(setExprs, q+" = EXCLUDED."+q)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (SELECT DISTINCT ON (pk) op, row_data, commit_no, seq FROM hs_stage WHERE table_name = $1 ORDER BY pk, commit_no DESC, seq DESC) l WHERE l.op <> 'D') ")
+	fmt.Fprintf(&b, "INSERT INTO %s (%s) SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
+		m.quoted,
+		strings.Join(quotedCols, ", "),
+		strings.Join(selectExprs, ", "),
+		m.quoted,
+		strings.Join(m.pkQuoted, ", "))
+	if len(setExprs) == 0 {
+		b.WriteString("DO NOTHING")
+	} else {
+		b.WriteString("DO UPDATE SET ")
+		b.WriteString(strings.Join(setExprs, ", "))
+	}
+	return b.String()
+}
+
+func buildFastDeleteSQL(m *tableMeta) string {
+	selectExprs := make([]string, len(m.pkQuoted))
+	leftCols := make([]string, len(m.pkQuoted))
+	rightCols := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		selectExprs[i] = "r." + q
+		leftCols[i] = "t." + q
+		rightCols[i] = "x." + q
+	}
+	// Any staged delete means the pre-batch row must go before the final
+	// upsert: replaying delete then insert yields a fresh row whose omitted
+	// columns take their defaults, whereas an upsert over the old row would
+	// keep the old values for columns missing from a partial row object.
+	return fmt.Sprintf(
+		"DELETE FROM %s AS t USING ("+
+			"SELECT %s FROM ("+
+			"SELECT DISTINCT pk FROM hs_stage WHERE table_name = $1 AND op = 'D'"+
+			") d, LATERAL jsonb_populate_record(NULL::%s, d.pk) r"+
+			") AS x WHERE (%s) = (%s)",
+		m.quoted,
+		strings.Join(selectExprs, ", "),
+		m.quoted,
+		strings.Join(leftCols, ", "),
+		strings.Join(rightCols, ", "))
+}

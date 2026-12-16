@@ -1,6 +1,7 @@
 // Package apply applies one received batch to the local database in one
-// transaction. The v1 applier always uses the sequential path: one statement
-// per staged row in (commit_no, seq) order.
+// transaction. It collapses each table to the last change per primary key and
+// applies it set-based, using the sequential path for tables with secondary
+// unique or exclusion constraints, differing key sets, or as a fallback.
 package apply
 
 import (
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
@@ -25,15 +27,19 @@ import (
 )
 
 var (
-	txSetupSQL          = sqlfs.Must("apply_tx_setup.sql")
-	deferConstraintsSQL = sqlfs.Must("apply_defer_constraints.sql")
-	insertAppliedSQL    = sqlfs.Must("apply_insert_applied.sql")
-	analyzeStageSQL     = sqlfs.Must("apply_analyze_stage.sql")
-	declareCursorSQL    = sqlfs.Must("apply_declare_cursor.sql")
-	fetchCursorSQL      = sqlfs.Must("apply_fetch_cursor.sql")
-	tableRegisteredSQL  = sqlfs.Must("apply_table_registered.sql")
-	pkColsSQL           = sqlfs.Must("apply_pk_cols.sql")
-	columnsSQL          = sqlfs.Must("apply_columns.sql")
+	txSetupSQL             = sqlfs.Must("apply_tx_setup.sql")
+	deferConstraintsSQL    = sqlfs.Must("apply_defer_constraints.sql")
+	insertAppliedSQL       = sqlfs.Must("apply_insert_applied.sql")
+	analyzeStageSQL        = sqlfs.Must("apply_analyze_stage.sql")
+	declareCursorSQL       = sqlfs.Must("apply_declare_cursor.sql")
+	fetchCursorSQL         = sqlfs.Must("apply_fetch_cursor.sql")
+	tableRegisteredSQL     = sqlfs.Must("apply_table_registered.sql")
+	pkColsSQL              = sqlfs.Must("apply_pk_cols.sql")
+	columnsSQL             = sqlfs.Must("apply_columns.sql")
+	secondarySQL           = sqlfs.Must("apply_secondary_constraint.sql")
+	savepointSQL           = sqlfs.Must("apply_savepoint.sql")
+	rollbackSavepointSQL   = sqlfs.Must("apply_rollback_savepoint.sql")
+	setSequentialTablesSQL = sqlfs.Must("apply_set_sequential_tables.sql")
 )
 
 const (
@@ -43,10 +49,12 @@ const (
 
 // Options configures an Applier.
 type Options struct {
-	Pool    *pgxpool.Pool
-	Logger  *slog.Logger
-	Clock   clock.Clock
-	WorkMem string // default "64MB", applied transaction-locally
+	Pool            *pgxpool.Pool
+	Logger          *slog.Logger
+	Clock           clock.Clock
+	WorkMem         string               // default "64MB", applied transaction-locally
+	ForceSequential bool                 // tests: always use the sequential path
+	Registry        *prometheus.Registry // optional; registers hubsync_apply_path_total
 }
 
 // Result is the outcome of applying one batch.
@@ -60,12 +68,17 @@ const (
 // Applier applies batches to one local database. It caches table metadata
 // from the catalog; the cache is invalidated on a schema mismatch.
 type Applier struct {
-	pool    *pgxpool.Pool
-	log     *slog.Logger
-	workMem string
+	pool            *pgxpool.Pool
+	log             *slog.Logger
+	workMem         string
+	forceSequential bool
+	pathCounter     *prometheus.CounterVec
 
 	mu     sync.RWMutex
 	tables map[string]*tableMeta
+
+	pathMu   sync.RWMutex
+	lastPath string
 }
 
 var errDuplicateBatch = errors.New("apply: duplicate batch")
@@ -83,12 +96,48 @@ func New(o Options) (*Applier, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	var pathCounter *prometheus.CounterVec
+	if o.Registry != nil {
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hubsync_apply_path_total",
+			Help: "Applied batches by apply path (fast, sequential, fallback).",
+		}, []string{"path"})
+		if err := o.Registry.Register(cv); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+				if !ok {
+					return nil, fmt.Errorf("apply: register path metric: %w", err)
+				}
+				cv = existing
+			} else {
+				return nil, fmt.Errorf("apply: register path metric: %w", err)
+			}
+		}
+		pathCounter = cv
+	}
 	return &Applier{
-		pool:    o.Pool,
-		log:     log,
-		workMem: workMem,
-		tables:  make(map[string]*tableMeta),
+		pool:            o.Pool,
+		log:             log,
+		workMem:         workMem,
+		forceSequential: o.ForceSequential,
+		pathCounter:     pathCounter,
+		tables:          make(map[string]*tableMeta),
 	}, nil
+}
+
+// LastPath returns the path used by the last successfully applied batch:
+// "fast", "sequential" or "fallback".
+func (a *Applier) LastPath() string {
+	a.pathMu.RLock()
+	defer a.pathMu.RUnlock()
+	return a.lastPath
+}
+
+func (a *Applier) setPath(path string) {
+	a.pathMu.Lock()
+	a.lastPath = path
+	a.pathMu.Unlock()
 }
 
 type stagedRow struct {
@@ -101,16 +150,21 @@ type stagedRow struct {
 }
 
 type tableMeta struct {
-	schema     string
-	table      string
-	quoted     string // sanitized schema.table
-	pkCols     []string
-	pkQuoted   []string
-	pkSet      map[string]struct{}
-	localSet   map[string]struct{}
-	writable   []string // attnum order, excluding generated and dropped
-	upsertBase string   // everything before the conflict action
-	deleteSQL  string
+	schema              string
+	table               string
+	quoted              string // sanitized schema.table
+	pkCols              []string
+	pkQuoted            []string
+	pkSet               map[string]struct{}
+	localSet            map[string]struct{}
+	writable            []string // attnum order, excluding generated and dropped
+	upsertBase          string   // everything before the conflict action
+	deleteSQL           string
+	fastDeleteSQL       string
+	secondaryConstraint bool
+
+	fastMu sync.RWMutex
+	fast   map[string]string // column-set signature -> upsert SQL
 }
 
 // Apply applies ONE batch from dec in ONE transaction (spec section 8). The
@@ -122,6 +176,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		return "", fmt.Errorf("apply: header: %w", err)
 	}
 
+	path := ""
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -162,9 +217,21 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			}
 		}
 
-		if err := a.applyStagedRows(ctx, tx); err != nil {
+		// The spec describes rolling back the fast path and retrying the
+		// batch sequentially in a new transaction. The decoder is a one-shot
+		// stream, so the rows cannot be staged again without holding the whole
+		// batch in memory. A savepoint gives the same observable result: the
+		// applied-batch row and staged rows predate it and survive, while every
+		// fast-path change and the failed statement are rolled back before the
+		// sequential path replays the staged rows in the same transaction.
+		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
+			return fmt.Errorf("apply: savepoint: %w", err)
+		}
+		p, err := a.applyStagedBatch(ctx, tx)
+		if err != nil {
 			return err
 		}
+		path = p
 		return nil
 	})
 	if errors.Is(err, errDuplicateBatch) {
@@ -177,11 +244,25 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 		return "", classifyError(err)
 	}
-	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount)
+	a.setPath(path)
+	if a.pathCounter != nil {
+		a.pathCounter.WithLabelValues(path).Inc()
+	}
+	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)
 	return Applied, nil
 }
 
-func (a *Applier) applyStagedRows(ctx context.Context, tx pgx.Tx) error {
+func (a *Applier) applySequential(ctx context.Context, tx pgx.Tx, tables []string) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	tableJSON, err := json.Marshal(tables)
+	if err != nil {
+		return fmt.Errorf("apply: encode sequential tables: %w", err)
+	}
+	if _, err := tx.Exec(ctx, setSequentialTablesSQL, string(tableJSON)); err != nil {
+		return fmt.Errorf("apply: set sequential tables: %w", err)
+	}
 	if _, err := tx.Exec(ctx, declareCursorSQL); err != nil {
 		return fmt.Errorf("apply: declare cursor: %w", err)
 	}
@@ -336,21 +417,29 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		return nil, fmt.Errorf("%w: table %s has no primary key", wire.ErrApplyFailed, tableName)
 	}
 
+	var secondary bool
+	if err := tx.QueryRow(ctx, secondarySQL, schema, table).Scan(&secondary); err != nil {
+		return nil, fmt.Errorf("apply: read constraints %s: %w", tableName, err)
+	}
+
 	m := &tableMeta{
-		schema:   schema,
-		table:    table,
-		quoted:   pgx.Identifier{schema, table}.Sanitize(),
-		pkCols:   pkCols,
-		pkQuoted: make([]string, len(pkCols)),
-		pkSet:    make(map[string]struct{}, len(pkCols)),
-		localSet: localSet,
-		writable: writable,
+		schema:              schema,
+		table:               table,
+		quoted:              pgx.Identifier{schema, table}.Sanitize(),
+		pkCols:              pkCols,
+		pkQuoted:            make([]string, len(pkCols)),
+		pkSet:               make(map[string]struct{}, len(pkCols)),
+		localSet:            localSet,
+		writable:            writable,
+		secondaryConstraint: secondary,
+		fast:                make(map[string]string),
 	}
 	for i, c := range pkCols {
 		m.pkQuoted[i] = pgx.Identifier{c}.Sanitize()
 		m.pkSet[c] = struct{}{}
 	}
 	m.deleteSQL = buildDeleteSQL(m)
+	m.fastDeleteSQL = buildFastDeleteSQL(m)
 	return m, nil
 }
 
