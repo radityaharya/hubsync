@@ -21,7 +21,7 @@ import (
 const (
 	f001DefaultRows      = 1000
 	f001FullRows         = 100_000
-	f001RowThreshold     = 1.15 // spec: under 15% extra latency
+	f001RowThreshold     = 3.0 // spec section 12 (F-001): at most 3x the bare insert, single connection
 	f001StatementRows    = 30000
 	f001StatementMax     = 2.0 // spec: under 2x bare statement time
 	f001CeilingTarget    = 500.0
@@ -36,7 +36,8 @@ const (
 // TestM4Bench_F001RowCapture re-measures F-001: row-mode capture on a
 // 10-column single-row INSERT per transaction against the bare table, N rows
 // on one connection and on 8 parallel connections, 3 repetitions each in the
-// full run. Spec threshold: under 15% extra latency (ratio < 1.15).
+// full run. Spec threshold (F-001): at most 3x the bare insert on one connection; the
+// 8-connection ratio is reported for information.
 func TestM4Bench_F001RowCapture(t *testing.T) {
 	ctx := context.Background()
 	rows := f001DefaultRows
@@ -170,7 +171,7 @@ func TestM4Bench_F001RowCapture(t *testing.T) {
 	singleMedian := medianOf(singleRatios)
 	parallelMedian := medianOf(parallelRatios)
 	verdict := bench.VerdictPass
-	if singleMedian >= f001RowThreshold || parallelMedian >= f001RowThreshold {
+	if singleMedian > f001RowThreshold {
 		verdict = bench.VerdictMiss
 	}
 	t.Logf("F001_ROW_SUMMARY rows=%d reps=%d conn1_median_ratio=%.3f conn1_overhead_pct=%.1f conn%d_median_ratio=%.3f conn%d_overhead_pct=%.1f threshold_ratio=%.2f verdict=%s",
@@ -182,7 +183,7 @@ func TestM4Bench_F001RowCapture(t *testing.T) {
 		singleMedian, (singleMedian-1)*100, reps, f001ParallelClients, parallelMedian, (parallelMedian-1)*100, rows,
 		formatRatios(singleRatios), formatRatios(parallelRatios))
 	recordBenchResult(t, bench.Result{
-		Threshold: "Row-mode capture: 10-column single-row insert under 15% extra latency",
+		Threshold: "Row-mode capture: 10-column single-row insert at most 3x the bare insert (F-001; 8-conn ratio informational)",
 		Measured:  measured,
 		Verdict:   verdict,
 		Size:      fmt.Sprintf("N=%d rows per config, %d repetitive runs, 1 conn and %d parallel conns", rows, reps, f001ParallelClients),

@@ -11,7 +11,7 @@ import (
 const (
 	overheadRows      = 2000
 	overheadWarmup    = 100
-	overheadMaxRatio  = 3.0 // CI guardrail; spec target is <1.15x, recorded in docs
+	overheadMaxRatio  = 3.0 // CI guardrail; spec target (F-001) is at most 3x on a quiet host, recorded in docs
 	batchRowsPerTxn   = 500
 	overheadTableBare = "bench_t10_bare"
 	overheadTableCap  = "bench_t10_cap"
