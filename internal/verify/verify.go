@@ -99,10 +99,12 @@ func BucketIndex(hash int64, ranges int) int {
 	if ranges <= 0 {
 		return 0
 	}
+	mag := uint64(hash) //nolint:gosec // reinterpret bits so MinInt64 can be negated safely below
 	if hash < 0 {
-		hash = -hash
+		// Negate in uint64 so MinInt64 does not overflow back to negative.
+		mag = -mag
 	}
-	return int(hash % int64(ranges))
+	return int(mag % uint64(ranges)) //nolint:gosec // remainder is below ranges, so it fits in int
 }
 
 // Compare reads both databases in REPEATABLE READ READ ONLY transactions and
@@ -188,11 +190,25 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, schema, name, key string) (pk
 		return nil, true, fmt.Errorf("relation %s is not an ordinary table (relkind %q)", key, relkind)
 	}
 
-	err = tx.QueryRow(ctx, sqlHSTablePK, key).Scan(&pk)
+	// A missing hs_table relation aborts the surrounding transaction, so probe
+	// it inside a savepoint that can be rolled back before falling back to the
+	// catalog primary key.
+	nested, err := tx.Begin(ctx)
 	if err != nil {
+		return nil, true, fmt.Errorf("read hs_table: begin savepoint: %w", err)
+	}
+	err = nested.QueryRow(ctx, sqlHSTablePK, key).Scan(&pk)
+	if err == nil {
+		if cerr := nested.Commit(ctx); cerr != nil {
+			return nil, true, fmt.Errorf("read hs_table: release savepoint: %w", cerr)
+		}
+	} else {
 		var pgErr *pgconn.PgError
 		missingHSTable := errors.Is(err, pgx.ErrNoRows) ||
 			(errors.As(err, &pgErr) && pgErr.Code == "42P01")
+		if rerr := nested.Rollback(ctx); rerr != nil && !errors.Is(rerr, pgx.ErrTxClosed) {
+			return nil, true, fmt.Errorf("read hs_table: rollback savepoint: %w", rerr)
+		}
 		if !missingHSTable {
 			return nil, true, fmt.Errorf("read hs_table: %w", err)
 		}
