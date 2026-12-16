@@ -24,6 +24,7 @@ import { queueColumns } from "./columns"
 import { RemoveSpokeDialog } from "./RemoveSpokeDialog"
 import {
   fmtAgoLong,
+  fmtAttempts,
   fmtBytes,
   fmtClock,
   fmtCompact,
@@ -431,6 +432,8 @@ export default function SpokeDetailPage() {
                         <td className="font-mono" style={{ color: col.differs ? "#FBBF24" : undefined }}>
                           {col.local_known ? (
                             col.local
+                          ) : compareAllUnknown ? (
+                            <span className="not-collected">—</span>
                           ) : (
                             <span className="not-collected">this spoke's row is not visible to the hub</span>
                           )}
@@ -444,7 +447,7 @@ export default function SpokeDetailPage() {
                 <div className="lbl">this spoke's row is not visible to the hub for every column above</div>
               )}
               <div className="lbl">
-                since {fmtClock(failing.since)} · {failing.attempts} of {failing.max_attempts} retries ·{" "}
+                since {fmtClock(failing.since)} · {fmtAttempts(failing.attempts, failing.max_attempts)} ·{" "}
                 {failing.queued_behind} queued behind
               </div>
               <div className="flex flex-wrap items-center gap-2">

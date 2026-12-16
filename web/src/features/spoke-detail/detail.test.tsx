@@ -88,7 +88,10 @@ describe("spoke detail", () => {
     expect(within(waitingTile as HTMLElement).queryByText("0")).not.toBeInTheDocument()
 
     expect(screen.getAllByText("not collected").length).toBeGreaterThanOrEqual(4)
-    expect(screen.getAllByText("this spoke's row is not visible to the hub").length).toBeGreaterThanOrEqual(4)
+    // When no column is known the explanation is said once under the table, not
+    // repeated in every row.
+    expect(screen.getAllByText("this spoke's row is not visible to the hub for every column above")).toHaveLength(1)
+    expect(screen.queryAllByText("this spoke's row is not visible to the hub")).toHaveLength(0)
 
     await user.click(screen.getByRole("button", { name: "Skip this change" }))
     const dialog = await screen.findByRole("alertdialog")

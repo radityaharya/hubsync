@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   fmtAgoLong,
+  fmtAttempts,
   fmtAxisDuration,
   fmtBytes,
   fmtCompact,
@@ -107,5 +108,17 @@ describe("fmtAxisDuration", () => {
     const got = fmtAxisDuration(secs)
     expect(got).toBe(want)
     expect(got).not.toContain(" ")
+  })
+})
+
+describe("fmtAttempts", () => {
+  it.each([
+    [0, 10, "0 of 10 retries"],
+    [3, 10, "3 of 10 retries"],
+    [10, 10, "gave up after 10 attempts, retry limit 10"],
+    [11, 10, "gave up after 11 attempts, retry limit 10"],
+    [5, 0, "5 of 0 retries"],
+  ])("%s of %s -> %s", (a, m, want) => {
+    expect(fmtAttempts(a, m)).toBe(want)
   })
 })

@@ -170,3 +170,10 @@ export function fmtRangeLabel(range: string): string {
       return range
   }
 }
+
+// fmtAttempts words the retry counter of a failing batch. Past the limit the
+// hub stops retrying on its own, so "11 of 10 retries" is shown as "gave up".
+export function fmtAttempts(attempts: number, max: number): string {
+  if (max > 0 && attempts >= max) return `gave up after ${attempts} attempts, retry limit ${max}`
+  return `${attempts} of ${max} retries`
+}
