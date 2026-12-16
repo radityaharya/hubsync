@@ -121,6 +121,22 @@ CHANGELOG.md (the human can reverse the maintainer's
 - D-025: `admin rewind --node N` moves the hub's send cursors, and
   `admin rewind --local` moves a spoke's push cursor; both use
   `hs_txn.started_at` (ruling, user can reverse).
+- D-028 item 5 (canonical table names, **operators must act on upgrade**): the one
+  spelling of a table name in `hs_table`, `hs_outbox`, wire rows, `hs_stage`,
+  `sync.yaml` and routes is the unquoted `<schema>.<relname>` (`app.order`,
+  `public.Mixed Case`); capture no longer writes the `format('%I.%I')` spelling
+  (`app."order"`) that apply rejected as an unregistered table. Migration
+  `00006_capture_canonical_table_name.sql` replaces `hs_capture_row` (row mode is
+  fixed by migrating). Statement-mode functions embed the name, so run
+  `hubsync admin capture install --all` on every node after upgrading
+  (idempotent; now prints `rewrote capture: <table>` per table);
+  `capture verify` does not compare function bodies. Statement-mode function
+  names for tables outside schema `public` are now `hs_cap_<schema>.<table>_<suffix>`.
+  `sync.yaml` accepts any catalog spelling (reserved words, mixed case, spaces,
+  unicode); a schema or table name containing a dot or a double quote is
+  rejected by `admin plan`/`apply`, `capture install` and the generator with an
+  error naming the table. Outbox rows already captured under the quoted
+  spelling are not rewritten. See `docs/runbooks/schema-migration.md`.
 - F-001: row-mode capture target is at most 3x the bare single-row insert
   (amended from under 15%); measured 1.9x-2.9x on a shared loaded host and
   2.443x in the M4 full run (`docs/benchmarks/RESULTS.md`). The commit ticket
