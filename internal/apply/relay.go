@@ -1,0 +1,214 @@
+package apply
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"hubsync/internal/wire"
+	sqlfs "hubsync/sql"
+)
+
+// Relay (spec section 8): on the hub, after the data steps, the applier copies
+// the collapsed rows of relay tables into hs_outbox with their original origin
+// and calls hs_register once per channel touched, so the hub transaction takes
+// the hub commit ticket.
+//
+// Non-LWW tables relay each collapsed staged row (last change per primary key)
+// verbatim: op, pk, row_data and origin exactly as capture would have written
+// them, except the row is inserted by the applier rather than by a trigger.
+//
+// LWW tables relay only rows whose incoming version actually took effect (the
+// incoming version is the post-apply local version: incoming_won or no
+// conflict). A losing incoming row is not relayed. Because the set-based LWW
+// upsert does not return winning keys, the relayed row_data is the post-apply
+// local row (to_jsonb of the final row in the table), which is what the hub
+// actually holds after apply. Deletes on LWW tables are rejected by the apply
+// step itself, so no LWW delete can be relayed.
+
+const storeNodeGroup = "store"
+
+var (
+	relayTableChannelSQL = sqlfs.Must("apply_relay_table_channel.sql")
+	relayRoutesSQL       = sqlfs.Must("apply_relay_routes.sql")
+	relayInsertSQL       = sqlfs.Must("apply_relay_insert.sql")
+	relayRegisterSQL     = sqlfs.Must("apply_relay_register.sql")
+	relayMaxTxnRowsSQL   = sqlfs.Must("apply_relay_max_txn_rows.sql")
+)
+
+type relayRoute struct {
+	fromGroup string
+	toGroup   string
+}
+
+// isRelayRoute reports whether a route row makes its table a relay table:
+// the hub relays a store->store route (spec section 6).
+func isRelayRoute(fromGroup, toGroup string) bool {
+	return fromGroup == storeNodeGroup && toGroup == storeNodeGroup
+}
+
+func anyRelayRoute(routes []relayRoute) bool {
+	for _, r := range routes {
+		if isRelayRoute(r.fromGroup, r.toGroup) {
+			return true
+		}
+	}
+	return false
+}
+
+// relayChannelForTable reads the table's channel from hs_table.
+func relayChannelForTable(ctx context.Context, tx pgx.Tx, tableName string) (string, error) {
+	var channel string
+	if err := tx.QueryRow(ctx, relayTableChannelSQL, tableName).Scan(&channel); err != nil {
+		return "", fmt.Errorf("apply: read table channel: %w", err)
+	}
+	return channel, nil
+}
+
+// relayRouteForTable reports whether an enabled store->store route exists for
+// the table.
+func relayRouteForTable(ctx context.Context, tx pgx.Tx, tableName string) (bool, error) {
+	rows, err := tx.Query(ctx, relayRoutesSQL, tableName)
+	if err != nil {
+		return false, fmt.Errorf("apply: read relay routes: %w", err)
+	}
+	defer rows.Close()
+	var routes []relayRoute
+	for rows.Next() {
+		var r relayRoute
+		if err := rows.Scan(&r.fromGroup, &r.toGroup); err != nil {
+			return false, fmt.Errorf("apply: scan relay route: %w", err)
+		}
+		routes = append(routes, r)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("apply: read relay routes: %w", err)
+	}
+	return anyRelayRoute(routes), nil
+}
+
+type relayCount struct {
+	channel string
+	table   string
+	rows    int64
+}
+
+// applyRelay writes relay rows for every relay table present in hs_stage and
+// registers each channel once. It must run inside the apply transaction after
+// the data steps.
+func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, error) {
+	if !a.relay {
+		return nil, nil
+	}
+	tables, err := stagedTables(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	channelRows := make(map[string]int64)
+	var counts []relayCount
+	for _, name := range tables {
+		meta, err := a.metaFor(ctx, tx, name)
+		if err != nil {
+			return nil, err
+		}
+		if !meta.Relay {
+			continue
+		}
+		if meta.channel == "" {
+			return nil, fmt.Errorf("apply: relay table %s has no channel", name)
+		}
+		stmt := string(relayInsertSQL)
+		if meta.LWW {
+			stmt = buildLWWRelaySQL(meta)
+		}
+		tag, err := tx.Exec(ctx, stmt, name, meta.channel)
+		if err != nil {
+			return nil, fmt.Errorf("apply: relay table %s: %w", name, err)
+		}
+		n := tag.RowsAffected()
+		if n == 0 {
+			continue
+		}
+		channelRows[meta.channel] += n
+		counts = append(counts, relayCount{channel: meta.channel, table: name, rows: n})
+	}
+	if len(counts) == 0 {
+		return nil, nil
+	}
+
+	channels := make([]string, 0, len(channelRows))
+	for channel := range channelRows {
+		channels = append(channels, channel)
+	}
+	sort.Strings(channels)
+
+	var maxRows int64
+	if err := tx.QueryRow(ctx, relayMaxTxnRowsSQL).Scan(&maxRows); err != nil {
+		return nil, fmt.Errorf("apply: read max_txn_rows: %w", err)
+	}
+	var total int64
+	for _, channel := range channels {
+		n := channelRows[channel]
+		if n > maxRows {
+			return nil, fmt.Errorf("%w: relayed %d rows in channel %s exceeds max_txn_rows %d",
+				wire.ErrApplyFailed, n, channel, maxRows)
+		}
+		total += n
+	}
+	if total > maxRows {
+		return nil, fmt.Errorf("%w: relayed %d rows exceeds max_txn_rows %d",
+			wire.ErrApplyFailed, total, maxRows)
+	}
+	for _, channel := range channels {
+		n := channelRows[channel]
+		if n == 0 {
+			continue
+		}
+		if _, err := tx.Exec(ctx, relayRegisterSQL, channel, n); err != nil {
+			return nil, fmt.Errorf("apply: register relayed rows for channel %s: %w", channel, err)
+		}
+	}
+	return counts, nil
+}
+
+// buildLWWRelaySQL builds the per-table relay insert for a last-write-wins
+// table. It relays only keys whose post-apply local (updated_at, updated_by)
+// equals the incoming version, i.e. the incoming write took effect or there
+// was no conflict; row_data is the post-apply local row.
+func buildLWWRelaySQL(m *tableMeta) string {
+	keySelects := make([]string, len(m.pkQuoted))
+	pkLeft := make([]string, len(m.pkQuoted))
+	pkRight := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
+		pkLeft[i] = "t." + q
+		pkRight[i] = fmt.Sprintf("i.k%d", i)
+	}
+	return fmt.Sprintf(`WITH last AS (
+  SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq
+    FROM hs_stage
+   WHERE table_name = $1
+   ORDER BY pk, commit_no DESC, seq DESC
+), inc AS (
+  SELECT l.origin, l.table_name, l.op, l.pk, l.commit_no, l.seq,
+         r.updated_at, r.updated_by, %s
+    FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r
+)
+INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+SELECT $2, i.origin, i.table_name, i.op, i.pk, to_jsonb(t)
+  FROM inc i
+  JOIN %s t ON (%s) = (%s)
+ WHERE i.op <> 'D'
+   AND t.updated_at = i.updated_at
+   AND t.updated_by COLLATE "C" = i.updated_by COLLATE "C"
+ ORDER BY i.commit_no, i.seq`,
+		strings.Join(keySelects, ", "),
+		m.quoted,
+		m.quoted,
+		strings.Join(pkLeft, ", "),
+		strings.Join(pkRight, ", "))
+}

@@ -54,7 +54,8 @@ type Options struct {
 	Clock           clock.Clock
 	WorkMem         string               // default "64MB", applied transaction-locally
 	ForceSequential bool                 // tests: always use the sequential path
-	Registry        *prometheus.Registry // optional; registers hubsync_apply_path_total and hubsync_conflicts_total
+	Relay           bool                 // hub only: relay store->store rows into hs_outbox
+	Registry        *prometheus.Registry // optional; registers apply, conflict and relay metrics
 }
 
 // Result is the outcome of applying one batch.
@@ -72,8 +73,10 @@ type Applier struct {
 	log             *slog.Logger
 	workMem         string
 	forceSequential bool
+	relay           bool
 	pathCounter     *prometheus.CounterVec
 	conflictCounter *prometheus.CounterVec
+	relayCounter    *prometheus.CounterVec
 
 	mu     sync.RWMutex
 	tables map[string]*tableMeta
@@ -137,13 +140,35 @@ func New(o Options) (*Applier, error) {
 		}
 		conflictCounter = cv
 	}
+	var relayCounter *prometheus.CounterVec
+	if o.Registry != nil {
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hubsync_relay_rows_total",
+			Help: "Rows relayed into the hub outbox by channel and table.",
+		}, []string{"channel", "table"})
+		if err := o.Registry.Register(cv); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+				if !ok {
+					return nil, fmt.Errorf("apply: register relay metric: %w", err)
+				}
+				cv = existing
+			} else {
+				return nil, fmt.Errorf("apply: register relay metric: %w", err)
+			}
+		}
+		relayCounter = cv
+	}
 	return &Applier{
 		pool:            o.Pool,
 		log:             log,
 		workMem:         workMem,
 		forceSequential: o.ForceSequential,
+		relay:           o.Relay,
 		pathCounter:     pathCounter,
 		conflictCounter: conflictCounter,
+		relayCounter:    relayCounter,
 		tables:          make(map[string]*tableMeta),
 	}, nil
 }
@@ -175,6 +200,7 @@ type tableMeta struct {
 	schema              string
 	table               string
 	quoted              string // sanitized schema.table
+	channel             string // hs_table.channel
 	pkCols              []string
 	pkQuoted            []string
 	pkSet               map[string]struct{}
@@ -185,6 +211,7 @@ type tableMeta struct {
 	fastDeleteSQL       string
 	secondaryConstraint bool
 	LWW                 bool // any enabled hs_route for this table has lww = true
+	Relay               bool // an enabled store->store hs_route exists for this table
 
 	fastMu sync.RWMutex
 	fast   map[string]string // column-set signature -> upsert SQL
@@ -201,6 +228,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 
 	path := ""
 	var tally *conflictTally
+	var relayed []relayCount
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -257,6 +285,12 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 		path = p
 		tally = t
+		if a.relay {
+			relayed, err = a.applyRelay(ctx, tx)
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if errors.Is(err, errDuplicateBatch) {
@@ -278,6 +312,11 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			for decision, n := range decisions {
 				a.conflictCounter.WithLabelValues(table, decision).Add(float64(n))
 			}
+		}
+	}
+	if a.relayCounter != nil {
+		for _, rc := range relayed {
+			a.relayCounter.WithLabelValues(rc.channel, rc.table).Add(float64(rc.rows))
 		}
 	}
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)
@@ -422,6 +461,15 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		return nil, fmt.Errorf("%w: unregistered table %s", wire.ErrBadBatch, tableName)
 	}
 
+	channel, err := relayChannelForTable(ctx, tx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	isRelay, err := relayRouteForTable(ctx, tx, tableName)
+	if err != nil {
+		return nil, err
+	}
+
 	schema, table, err := splitTableName(tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", wire.ErrBadBatch, err)
@@ -496,6 +544,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		schema:              schema,
 		table:               table,
 		quoted:              pgx.Identifier{schema, table}.Sanitize(),
+		channel:             channel,
 		pkCols:              pkCols,
 		pkQuoted:            make([]string, len(pkCols)),
 		pkSet:               make(map[string]struct{}, len(pkCols)),
@@ -503,6 +552,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		writable:            writable,
 		secondaryConstraint: secondary,
 		LWW:                 lww,
+		Relay:               isRelay,
 		fast:                make(map[string]string),
 	}
 	for i, c := range pkCols {
