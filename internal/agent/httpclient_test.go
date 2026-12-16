@@ -60,8 +60,8 @@ func TestNewHTTPClient_CustomCA(t *testing.T) {
 	if tr.TLSHandshakeTimeout != 10*time.Second {
 		t.Errorf("TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
 	}
-	if tr.ResponseHeaderTimeout != 60*time.Second {
-		t.Errorf("ResponseHeaderTimeout = %v, want 60s", tr.ResponseHeaderTimeout)
+	if tr.ResponseHeaderTimeout != 10*time.Minute {
+		t.Errorf("ResponseHeaderTimeout = %v, want 10m (D-021)", tr.ResponseHeaderTimeout)
 	}
 	if tr.IdleConnTimeout != 90*time.Second {
 		t.Errorf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)

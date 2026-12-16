@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+// responseHeaderTimeout bounds the wait for the hub's response after the whole
+// batch body is sent. The hub answers only after it has applied the batch, and
+// the sequential applier does about 1,200 rows/s, so a 100,000-row transaction
+// needs roughly 80 s. The spec text says "60 s idle read"; a 60 s limit made
+// such a batch impossible to push (the agent cancelled, the hub rolled back,
+// the retry timed out again). See DECISIONS.md D-021. Revisit when the
+// set-based fast path (M2) lands.
+const responseHeaderTimeout = 10 * time.Minute
+
 // NewHTTPClient builds the agent's HTTP client. When caFile is non-empty its
 // PEM certificates are added to the system root pool.
 func NewHTTPClient(caFile string) (*http.Client, error) {
@@ -35,7 +44,7 @@ func NewHTTPClient(caFile string) (*http.Client, error) {
 		DialContext:           dialer.DialContext,
 		TLSClientConfig:       tlsConf,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
