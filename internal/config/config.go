@@ -71,6 +71,16 @@ type HubConfig struct {
 	LoadTTL             time.Duration `yaml:"load_ttl"`
 	OnRowError          string        `yaml:"on_row_error"` // block | dead_letter
 	TokenGrace          time.Duration `yaml:"token_grace"`
+	Console             ConsoleConfig `yaml:"console"`
+}
+
+// ConsoleConfig configures the optional web console served by the hub.
+type ConsoleConfig struct {
+	Enabled     bool          `yaml:"enabled"`     // default true
+	Listen      string        `yaml:"listen"`      // empty: served on hub.admin_listen
+	Environment string        `yaml:"environment"` // sidebar label, default "prod"
+	LagTarget   time.Duration `yaml:"lag_target"`  // must be positive, default 30s
+	PublicURL   string        `yaml:"public_url"`  // empty: request host
 }
 
 // Default returns a Config with all default values applied.
@@ -98,6 +108,11 @@ func Default() *Config {
 			LoadTTL:             30 * time.Minute,
 			OnRowError:          "block",
 			TokenGrace:          24 * time.Hour,
+			Console: ConsoleConfig{
+				Enabled:     true,
+				Environment: "prod",
+				LagTarget:   30 * time.Second,
+			},
 		},
 	}
 }
@@ -405,6 +420,9 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if h.TokenGrace < 0 {
 		add("hub.token_grace", "must not be negative")
+	}
+	if h.Console.LagTarget <= 0 {
+		add("hub.console.lag_target", "must be positive")
 	}
 }
 

@@ -13,3 +13,6 @@ hub:
   max_outbox_age: 168h
   max_concurrent_loads: 2
   on_row_error: block
+  console:
+    enabled: true
+    public_url: https://127.0.0.1:18443

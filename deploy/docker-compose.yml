@@ -55,6 +55,8 @@ services:
   hub-1:
     image: hubsync:dev
     command: ["hub", "--config", "/etc/hubsync/config.yaml"]
+    ports:
+      - "127.0.0.1:19090:9090"
     volumes:
       - ./config/hub-1.yaml:/etc/hubsync/config.yaml:ro
       - ./secrets:/etc/hubsync/secrets:ro
@@ -66,6 +68,8 @@ services:
   hub-2:
     image: hubsync:dev
     command: ["hub", "--config", "/etc/hubsync/config.yaml"]
+    ports:
+      - "127.0.0.1:19093:9090"
     volumes:
       - ./config/hub-2.yaml:/etc/hubsync/config.yaml:ro
       - ./secrets:/etc/hubsync/secrets:ro

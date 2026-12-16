@@ -106,6 +106,18 @@ tokens.
 - Ownership of application tables and write privileges are checked by
   `hubsync admin ownership check`.
 
+## Web console
+
+The web console is mounted by the hub process (default `hub.console.enabled: true`) on the admin listener, `hub.admin_listen` (default `127.0.0.1:9090`) under `/console/`; `GET /` on that listener redirects to `/console/`. The public hub listener never serves the console. When `hub.console.listen` is set, the console is served on that address instead, using the hub TLS configuration when `hub.tls_cert_file`/`hub.tls_key_file` are set; without TLS the hub logs a WARN that credentials travel in clear unless behind a TLS proxy. The admin listener and any plaintext console listener must stay on localhost or a private interface.
+
+- **Credentials:** stored only in the hub database `hs_meta` key `console_admin` as `v1|<username>|<salt hex>|<iterations>|<pbkdf2-sha256 hex>` (PBKDF2-SHA256, 600,000 iterations, 16-byte salt, standard library `crypto/pbkdf2`). The session signing key is `hs_meta` key `console_session_key` (32 random bytes, hex). Both live in the hub database so `hub-1` and `hub-2` share them; they are never in a file or the config.
+- **First run:** with no `console_admin`, the hub creates user `admin` with a random 20-character password (no look-alike characters) and logs the message `console: initial credentials generated` at WARN once, from only the hub whose insert won, plus one plain-text line on stderr so it survives JSON logging. The password is printed once and must be changed at first login (`Me.must_change: true`); until then every console API endpoint except `GET /me`, `POST /credentials` and `POST /logout` answers `403 forbidden` "change the initial password". Restarts and the other hub never log the credentials again.
+- **Changing it:** `POST /console/api/credentials` verifies the current password, enforces 12+ characters and not equal to the username, stores a new hash, bumps `console_session_epoch` so every other session dies, and sets a fresh cookie. The new password is never logged. `hubsync admin console reset-password` generates a new password, stores its hash, bumps the session epoch and prints the username and new password once to stdout; it writes nothing to logs.
+- **Sessions:** cookie `hubsync_console` is `HttpOnly`, `SameSite=Strict`, `Path=/console`, 12-hour lifetime, and `Secure` when the request came over TLS or carried `X-Forwarded-Proto: https`. Session values are HMAC-SHA256 signed and carry the epoch. State-changing methods require the `X-Hubsync-Console: 1` header as a CSRF guard.
+- **Login throttle:** 5 failures in 5 minutes per client IP and username (and 20 per IP) in memory, then `429 busy` with `Retry-After`; wrong username and wrong password return the same `401 unauthorized` body, and comparison is constant-time.
+- **Response headers:** every console response carries `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; API responses are `Cache-Control: no-store`. Logs record method, path, status, duration, user and request id, never request bodies or passwords.
+- **Not collected:** agent disk and memory, capture cost, uptime, compression ratio per spoke, RTT, per-stage latency and standby lag are `null` in the DTO and shown as "not collected" because agents do not report them in `/hello` yet. In-memory history restarts with the hub.
+
 ## Logs
 
 - Logs are structured `slog` records with `node_id`, `peer`, `batch_id`,
@@ -128,6 +140,7 @@ tokens.
 | `hubsync admin node token show --node N` | Show previous-token validity and expiry | 0 ok, 1 error |
 | `hubsync admin security check` | Check hs_* privileges, `hs_node.token_hash` access, plaintext hub config and agent token file mode | 0 clean, 3 issues found, 1 error |
 | `hubsync admin ownership check` | Check application table ownership and write privileges | 3 issues found (see ownership docs) |
+| `hubsync admin console reset-password` | Generate a new console password, invalidate sessions and print username + password once to stdout | 0 ok, 1 error |
 
 ## Known gaps for v1
 
