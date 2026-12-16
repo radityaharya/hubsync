@@ -28,6 +28,7 @@ CREATE TABLE hs_txn_default    PARTITION OF hs_txn    DEFAULT;
 CREATE TABLE hs_outbox_default PARTITION OF hs_outbox DEFAULT;
 
 -- +goose StatementBegin
+-- fails if hs_*_default holds rows for a requested day; see contract section 9 S1
 CREATE FUNCTION hs_ensure_partitions(p_from date, p_days int) RETURNS int LANGUAGE plpgsql AS $$
 DECLARE d date; t text; n int := 0;
 BEGIN
