@@ -514,3 +514,241 @@ routes:
 		t.Errorf("ReadCurrent after failed apply = %+v, want baseline %+v", cur, baselineCurrent)
 	}
 }
+
+func syncPKCols(t *testing.T, pool *pgxpool.Pool, table string) []string {
+	t.Helper()
+	var cols []string
+	err := pool.QueryRow(context.Background(),
+		`SELECT pk_cols FROM hs_table WHERE table_name = $1`, table).Scan(&cols)
+	if err != nil {
+		t.Fatalf("read pk_cols for %s: %v", table, err)
+	}
+	if cols == nil {
+		cols = []string{}
+	}
+	return cols
+}
+
+func TestApply_FillsPKColsFromCatalog(t *testing.T) {
+	pool := syncPool(t)
+	ctx := context.Background()
+	plancheckExec(t, pool, `
+		CREATE TABLE public.product (
+		  product_id int PRIMARY KEY,
+		  name text
+		);
+		CREATE TABLE public.price (
+		  product_id int NOT NULL,
+		  store_id int NOT NULL,
+		  amount bigint NOT NULL,
+		  PRIMARY KEY (store_id, product_id)
+		)`)
+
+	cfg := syncParse(t, `version: 1
+channels:
+  catalog: {}
+tables:
+  public.product:
+    channel: catalog
+  public.price:
+    channel: catalog
+routes:
+  - tables: [public.product, public.price]
+    flows: [hub->store]
+`)
+	if _, err := admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	if got, want := syncPKCols(t, pool, "public.product"), []string{"product_id"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("public.product pk_cols = %v, want %v", got, want)
+	}
+	if got, want := syncPKCols(t, pool, "public.price"), []string{"store_id", "product_id"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("public.price pk_cols = %v, want %v (primary key index order)", got, want)
+	}
+}
+
+func TestApply_UpdatesPKColsWhenPKChanges(t *testing.T) {
+	pool := syncPool(t)
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.product (product_id int PRIMARY KEY, alt_id int NOT NULL)`)
+	cfg := syncParse(t, `version: 1
+channels:
+  catalog: {}
+tables:
+  public.product:
+    channel: catalog
+routes:
+  - tables: [public.product]
+    flows: [hub->store]
+`)
+	if _, err := admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true}); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+	if got, want := syncPKCols(t, pool, "public.product"), []string{"product_id"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("initial pk_cols = %v, want %v", got, want)
+	}
+
+	plancheckExec(t, pool, `
+		ALTER TABLE public.product DROP CONSTRAINT product_pkey;
+		ALTER TABLE public.product ADD PRIMARY KEY (alt_id, product_id)`)
+
+	plan, err := admin.Plan(ctx, pool, cfg)
+	if err != nil {
+		t.Fatalf("Plan after PK change: %v", err)
+	}
+	if plan.NeedsConfirm || plan.Blocked {
+		t.Errorf("Plan after PK change NeedsConfirm/Blocked = %v/%v, want false/false", plan.NeedsConfirm, plan.Blocked)
+	}
+	var found bool
+	for _, c := range plan.Changes {
+		if c.Object == "table" && c.Key == "public.product" && c.Field == "pk_cols" {
+			found = true
+			if c.Risk != "" {
+				t.Errorf("pk_cols change risk = %q, want none", c.Risk)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("Plan changes = %+v, want an informational table public.product pk_cols change", plan.Changes)
+	}
+
+	res, err := admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true})
+	if err != nil {
+		t.Fatalf("Apply after PK change: %v", err)
+	}
+	if res.NoChange {
+		t.Errorf("Apply after PK change NoChange = true, want false")
+	}
+	if got, want := syncPKCols(t, pool, "public.product"), []string{"alt_id", "product_id"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("pk_cols after PK change = %v, want %v", got, want)
+	}
+}
+
+func TestApply_NoPKStatementWarningKeepsEmpty(t *testing.T) {
+	pool := syncPool(t)
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.nopk (id int, name text)`)
+	plancheckExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('c')`)
+	plancheckExec(t, pool, `
+		INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.nopk', 'c', 'statement', '{}')`)
+
+	cfg := syncParse(t, `version: 1
+channels:
+  c: {}
+tables:
+  public.nopk:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.nopk]
+    flows: [store->hub]
+`)
+	plan, err := admin.Plan(ctx, pool, cfg)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	var sawPKMissing bool
+	for _, p := range plan.Problems {
+		if p.Code == "pk_missing" && p.Table == "public.nopk" {
+			sawPKMissing = true
+		}
+	}
+	if !sawPKMissing {
+		t.Errorf("Plan problems = %+v, want pk_missing for public.nopk", plan.Problems)
+	}
+	for _, c := range plan.Changes {
+		if c.Field == "pk_cols" {
+			t.Errorf("unexpected pk_cols change for table without PK: %+v", c)
+		}
+	}
+
+	_, err = admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true})
+	if err != nil && !errors.Is(err, admin.ErrPlanErrors) {
+		t.Fatalf("Apply error = %v, want nil or ErrPlanErrors", err)
+	}
+	if got := syncPKCols(t, pool, "public.nopk"); len(got) != 0 {
+		t.Errorf("pk_cols for table without PK = %v, want empty", got)
+	}
+}
+
+func TestApply_ThenCaptureInstallWorksWithoutManualUpdate(t *testing.T) {
+	pool := syncPool(t)
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.product (product_id int PRIMARY KEY, name text)`)
+
+	cfg := syncParse(t, `version: 1
+channels:
+  catalog: {}
+tables:
+  public.product:
+    channel: catalog
+routes:
+  - tables: [public.product]
+    flows: [hub->store]
+`)
+	if _, err := admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.product"); err != nil {
+		t.Fatalf("capture install after Apply: %v", err)
+	}
+	plancheckExec(t, pool, `INSERT INTO public.product (product_id, name) VALUES (7, 'widget')`)
+
+	var op, channel, pkProductID, rowName string
+	err := pool.QueryRow(ctx, `
+		SELECT op, channel, pk->>'product_id', row_data->>'name'
+		  FROM hs_outbox
+		 WHERE table_name = 'public.product'`).Scan(&op, &channel, &pkProductID, &rowName)
+	if err != nil {
+		t.Fatalf("read captured hs_outbox row: %v", err)
+	}
+	if op != "I" || channel != "catalog" || pkProductID != "7" || rowName != "widget" {
+		t.Errorf("captured outbox row = op=%q channel=%q pk.product_id=%q name=%q, want I/catalog/7/widget",
+			op, channel, pkProductID, rowName)
+	}
+}
+
+func TestApply_ThenBackfillWorks(t *testing.T) {
+	pool := syncPool(t)
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.product (product_id int PRIMARY KEY, name text)`)
+	plancheckExec(t, pool, `INSERT INTO public.product (product_id, name) VALUES (1, 'a'), (2, 'b')`)
+
+	cfg := syncParse(t, `version: 1
+channels:
+  catalog: {}
+tables:
+  public.product:
+    channel: catalog
+routes:
+  - tables: [public.product]
+    flows: [hub->store]
+`)
+	if _, err := admin.Apply(ctx, pool, cfg, admin.ApplyOptions{Confirm: true}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: "public.product"})
+	if err != nil {
+		t.Fatalf("Backfill after Apply: %v", err)
+	}
+	if res.Rows != 2 || res.Chunks != 1 {
+		t.Fatalf("Backfill result = %+v, want Rows=2 Chunks=1", res)
+	}
+	var n int
+	var pkIDs string
+	err = pool.QueryRow(ctx, `
+		SELECT count(*), coalesce(string_agg(pk->>'product_id', ',' ORDER BY pk->>'product_id'), '')
+		  FROM hs_outbox
+		 WHERE table_name = 'public.product' AND op = 'I'`).Scan(&n, &pkIDs)
+	if err != nil {
+		t.Fatalf("read backfilled outbox: %v", err)
+	}
+	if n != 2 || pkIDs != "1,2" {
+		t.Errorf("backfilled outbox rows = %d pk ids %q, want 2 and \"1,2\"", n, pkIDs)
+	}
+}

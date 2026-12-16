@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,8 +67,15 @@ func m2ApplySync(t testing.TB, pool *pgxpool.Pool, yaml string, pkCols map[strin
 	if err != nil {
 		t.Fatalf("admin.Apply: %v", err)
 	}
-	for table, cols := range pkCols {
-		m2Exec(t, pool, `UPDATE hs_table SET pk_cols = $2::text[] WHERE table_name = $1`, table, cols)
+	for table, want := range pkCols {
+		var got []string
+		if err := pool.QueryRow(context.Background(),
+			`SELECT pk_cols FROM hs_table WHERE table_name = $1`, table).Scan(&got); err != nil {
+			t.Fatalf("read hs_table.pk_cols for %s: %v", table, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("admin.Apply set %s pk_cols=%v, want %v from catalog", table, got, want)
+		}
 	}
 	return f.Normalize(), res.ConfigVersion
 }
