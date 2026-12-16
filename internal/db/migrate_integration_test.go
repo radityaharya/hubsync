@@ -86,6 +86,8 @@ func assertSchema(t *testing.T, pool *pgxpool.Pool) {
 		"hs_block_truncate()",
 		"hs_commit_ticket()",
 		"hs_ensure_partitions(date,integer)",
+		"hs_touch()",
+		"hs_block_lww_delete()",
 	}
 	for _, sig := range functions {
 		var ok bool
@@ -175,7 +177,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 3)
+	assertVersion(t, pool, 4)
 	assertSchema(t, pool)
 
 	if err := db.Migrate(ctx, pool, "reset"); err != nil {
@@ -192,7 +194,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 3)
+	assertVersion(t, pool, 4)
 	assertSchema(t, pool)
 }
 
@@ -207,9 +209,9 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertVersion(t, pool, 3)
+	assertVersion(t, pool, 4)
 	assertSchema(t, pool)
-	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 3`, 1)
+	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 4`, 1)
 }
 
 // TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
@@ -223,20 +225,28 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down: %v", err)
 	}
-	assertVersion(t, pool, 2)
+	assertVersion(t, pool, 3)
+	for _, sig := range []string{"public.hs_touch()", "public.hs_block_lww_delete()"} {
+		var ok bool
+		if err := pool.QueryRow(ctx, `SELECT to_regprocedure($1) IS NOT NULL`, sig).Scan(&ok); err != nil {
+			t.Fatalf("to_regprocedure(%s): %v", sig, err)
+		}
+		if ok {
+			t.Errorf("%s still exists after down", sig)
+		}
+	}
 	var ok bool
 	if err := pool.QueryRow(ctx, `SELECT to_regprocedure('public.hs_register(text,bigint)') IS NOT NULL`).Scan(&ok); err != nil {
 		t.Fatalf("to_regprocedure: %v", err)
 	}
-	if ok {
-		t.Errorf("hs_register still exists after down")
+	if !ok {
+		t.Errorf("hs_register missing after rolling back 00004")
 	}
-	assertCount(t, pool, `SELECT count(*) FROM pg_trigger WHERE tgname = 'hs_commit_ticket'`, 0)
 
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 3)
+	assertVersion(t, pool, 4)
 	assertSchema(t, pool)
 }
 
