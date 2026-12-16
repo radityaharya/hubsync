@@ -19,6 +19,7 @@ import (
 
 	"hubsync/internal/apply"
 	"hubsync/internal/clock"
+	"hubsync/internal/load"
 	"hubsync/internal/wire"
 )
 
@@ -26,14 +27,17 @@ const maxHeaderBytes = 64 << 10
 
 // Options configures a hub Server.
 type Options struct {
-	NodeID       string
-	Pool         *pgxpool.Pool
-	Clock        clock.Clock
-	Logger       *slog.Logger
-	Version      string
-	Registry     *prometheus.Registry // non-nil; caller creates; never the global default
-	ApplyWorkers int                  // max concurrent applies; default 4
-	Applier      *apply.Applier       // optional; built from Pool/Clock/Logger when nil
+	NodeID             string
+	Pool               *pgxpool.Pool
+	Clock              clock.Clock
+	Logger             *slog.Logger
+	Version            string
+	Registry           *prometheus.Registry   // non-nil; caller creates; never the global default
+	ApplyWorkers       int                    // max concurrent applies; default 4
+	Applier            *apply.Applier         // optional; built from Pool/Clock/Logger when nil
+	MaxConcurrentLoads int                    // default 2
+	LoadTTL            time.Duration          // default 30 min
+	NewLoadID          func() (string, error) // optional; default load.NewRandomID
 }
 
 // Server is the hub HTTP server.
@@ -57,6 +61,7 @@ type Server struct {
 	maxPushBody  int64
 	pushBatches  *prometheus.CounterVec
 	pushDuration *prometheus.HistogramVec
+	loads        *load.Registry
 
 	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
 	shutdownGrace time.Duration
@@ -108,6 +113,12 @@ func New(o Options) (*Server, error) {
 	s.applySem = make(chan struct{}, workers)
 	s.pushActive = make(map[pushKey]struct{})
 	s.maxPushBody = wire.MaxUncompressedBody
+	s.loads = load.NewRegistry(load.RegistryOptions{
+		Clock:         clk,
+		TTL:           o.LoadTTL,
+		MaxConcurrent: o.MaxConcurrentLoads,
+		NewID:         o.NewLoadID,
+	})
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
@@ -248,6 +259,23 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *tls.Config) error {
 	if public == nil || admin == nil {
 		return errors.New("hub: public and admin listeners are required")
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	if s.loads != nil {
+		var janitorWG sync.WaitGroup
+		janitorWG.Add(1)
+		go func() {
+			defer janitorWG.Done()
+			s.loads.Run(runCtx)
+		}()
+		defer func() {
+			cancelRun()
+			janitorWG.Wait()
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.loads.Shutdown(relCtx)
+		}()
 	}
 	pubSrv := &http.Server{
 		Handler:           s.Handler(),

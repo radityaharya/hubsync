@@ -281,6 +281,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		var wait time.Duration
 		if err == nil {
 			a.backoff.Reset()
+			loading := needsLoad(resp)
+			if loading {
+				a.stopWorkers()
+			}
 			if a.shouldSyncConfig(ctx, resp) {
 				if syncErr := a.SyncConfig(ctx); syncErr != nil && ctx.Err() == nil {
 					a.logger.Warn("config sync failed",
@@ -289,12 +293,23 @@ func (a *Agent) Run(ctx context.Context) error {
 					)
 				}
 			}
-			if resp != nil && resp.NodeStatus == "active" {
+			if loading {
+				if loadErr := a.Load(ctx); loadErr != nil && ctx.Err() == nil {
+					a.logger.Warn("load failed",
+						logging.KeyNodeID, a.nodeID,
+						"error", loadErr,
+					)
+					wait = a.loadRetryWait(loadErr)
+				} else {
+					wait = 0
+				}
+			} else if resp != nil && resp.NodeStatus == "active" {
 				a.syncWorkers(ctx)
+				wait = a.pollInterval
 			} else {
 				a.stopWorkers()
+				wait = a.pollInterval
 			}
-			wait = a.pollInterval
 		} else {
 			a.stopWorkers()
 			if ctx.Err() != nil {

@@ -1,0 +1,242 @@
+package load
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"hubsync/internal/clock"
+)
+
+type fakeReleaser struct {
+	mu    sync.Mutex
+	calls int
+	done  chan struct{}
+}
+
+func (f *fakeReleaser) Release(context.Context) {
+	f.mu.Lock()
+	f.calls++
+	if f.done != nil {
+		select {
+		case <-f.done:
+		default:
+			close(f.done)
+		}
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeReleaser) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestTLOAD_Registry_TTLReleaseWithFakeClock(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	r := NewRegistry(RegistryOptions{
+		Clock: clk,
+		TTL:   30 * time.Minute,
+		NewID: func() (string, error) { return "load-1", nil },
+		// Use a short sweep interval; the janitor goroutine runs in real time
+		// and checks the injected fake clock.
+		SweepInterval: 5 * time.Millisecond,
+	})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(runCtx)
+	rel := &fakeReleaser{}
+	s, err := r.Begin(context.Background(), BeginSpec{
+		NodeID: "store1", Snapshot: "00000003-0000000A-1",
+		Channels: map[string]int64{"catalog": 7},
+		Tables:   map[string]string{"public.product": ""},
+	}, rel)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if s.ID != "load-1" || !s.ExpiresAt.Equal(clk.Now().Add(30*time.Minute)) {
+		t.Fatalf("session = %+v", s)
+	}
+	if got, err := r.Lookup(context.Background(), "load-1", "store1"); err != nil || got != s {
+		t.Fatalf("Lookup = %v, %v", got, err)
+	}
+
+	// Advance past the TTL and let the janitor release it.
+	clk.Advance(31 * time.Minute)
+	deadline := time.Now().Add(2 * time.Second)
+	for rel.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rel.count() != 1 {
+		t.Fatalf("release calls = %d, want 1", rel.count())
+	}
+	if _, err := r.Lookup(context.Background(), "load-1", "store1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Lookup after TTL err = %v, want ErrNotFound", err)
+	}
+	// Sweeping again never releases twice.
+	r.Sweep(context.Background())
+	if rel.count() != 1 {
+		t.Fatalf("release calls after second sweep = %d, want 1", rel.count())
+	}
+}
+
+func TestTLOAD_Registry_MaxConcurrentLoads(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	ids := []string{"l1", "l2", "l3", "l4"}
+	next := 0
+	r := NewRegistry(RegistryOptions{
+		Clock: clk, TTL: time.Minute, MaxConcurrent: 2,
+		NewID: func() (string, error) { id := ids[next]; next++; return id, nil },
+	})
+	spec := func(node string) BeginSpec {
+		return BeginSpec{NodeID: node, Snapshot: "00000003-0000000A-1", Channels: map[string]int64{}, Tables: map[string]string{}}
+	}
+	r1 := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), spec("store1"), r1); err != nil {
+		t.Fatalf("begin store1: %v", err)
+	}
+	r2 := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), spec("store2"), r2); err != nil {
+		t.Fatalf("begin store2: %v", err)
+	}
+	if _, err := r.Begin(context.Background(), spec("store3"), &fakeReleaser{}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("third begin err = %v, want ErrBusy", err)
+	}
+	if err := r.Complete(context.Background(), "l1", "store1"); err != nil {
+		t.Fatalf("Complete l1: %v", err)
+	}
+	if r1.count() != 1 {
+		t.Fatalf("complete release calls = %d, want 1", r1.count())
+	}
+	if _, err := r.Begin(context.Background(), spec("store3"), &fakeReleaser{}); err != nil {
+		t.Fatalf("begin after complete: %v", err)
+	}
+}
+
+func TestTLOAD_Registry_ReplaceSameNodeReleasesOld(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	ids := []string{"old", "new"}
+	next := 0
+	r := NewRegistry(RegistryOptions{
+		Clock: clk, TTL: time.Minute, MaxConcurrent: 1,
+		NewID: func() (string, error) { id := ids[next]; next++; return id, nil },
+	})
+	spec := BeginSpec{NodeID: "store1", Snapshot: "00000003-0000000A-1", Channels: map[string]int64{}, Tables: map[string]string{}}
+	oldRel := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), spec, oldRel); err != nil {
+		t.Fatalf("begin old: %v", err)
+	}
+	newRel := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), spec, newRel); err != nil {
+		t.Fatalf("begin new: %v", err)
+	}
+	if oldRel.count() != 1 {
+		t.Fatalf("old release calls = %d, want 1", oldRel.count())
+	}
+	if _, err := r.Lookup(context.Background(), "old", "store1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old Lookup err = %v, want ErrNotFound", err)
+	}
+	if _, err := r.Lookup(context.Background(), "new", "store1"); err != nil {
+		t.Fatalf("new Lookup err = %v", err)
+	}
+	if newRel.count() != 0 {
+		t.Fatalf("new premature release = %d", newRel.count())
+	}
+}
+
+func TestTLOAD_Registry_FinishIdempotencyWindow(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	r := NewRegistry(RegistryOptions{
+		Clock: clk, TTL: time.Hour,
+		NewID: func() (string, error) { return "l1", nil },
+	})
+	rel := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), BeginSpec{NodeID: "store1", Snapshot: "A", Channels: map[string]int64{}, Tables: map[string]string{}}, rel); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := r.Complete(context.Background(), "l1", "store1"); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if !r.Finished("l1", "store1") {
+		t.Fatal("Finished within retention = false")
+	}
+	if r.Finished("l1", "store2") {
+		t.Fatal("Finished matched wrong node")
+	}
+	if err := r.Complete(context.Background(), "l1", "store1"); err != nil {
+		t.Fatalf("second Complete: %v", err)
+	}
+	if rel.count() != 1 {
+		t.Fatalf("release calls = %d, want 1", rel.count())
+	}
+	clk.Advance(61 * time.Second)
+	if r.Finished("l1", "store1") {
+		t.Fatal("Finished after retention = true")
+	}
+	if err := r.Complete(context.Background(), "l1", "store1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Complete after retention err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestTLOAD_SnapshotIDValidation(t *testing.T) {
+	valid := []string{"00000003-0000000A-1", "A", "0-9-F"}
+	for _, s := range valid {
+		if !ValidSnapshotID(s) {
+			t.Errorf("ValidSnapshotID(%q) = false, want true", s)
+		}
+	}
+	bad := []string{
+		"", "'", "00000003-0000000A-1'; DROP TABLE hs_node; --",
+		"00000003-0000000a-1", "00 00", "00;00", "00\n",
+	}
+	for _, s := range bad {
+		if ValidSnapshotID(s) {
+			t.Errorf("ValidSnapshotID(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestTLOAD_RewriteFilterTokens(t *testing.T) {
+	cases := []struct {
+		name, expr, target, want string
+		wantErr                  bool
+	}{
+		{"plain target", "o.row_data->>'store_id' = :target", "store1", "o.row_data->>'store_id' = 'store1'", false},
+		{"cast target", "(o.row_data->>'store_id')::text = :target::text", "store1", "(o.row_data->>'store_id')::text = 'store1'::text", false},
+		{"literal untouched", "o.row_data->>'x' = ':target' AND o.row_data->>'store_id' = :target", "store1", "o.row_data->>'x' = ':target' AND o.row_data->>'store_id' = 'store1'", false},
+		{"quote escaped", "o.row_data->>'s' = :target", "store'1", "o.row_data->>'s' = 'store''1'", false},
+		{"unknown param", "o.row_data->>'x' = :other", "store1", "", true},
+		{"malicious filter", "o.row_data->>'x' = :target; DROP TABLE x", "store1", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RewriteFilter(tc.expr, tc.target)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("RewriteFilter accepted %q", tc.expr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RewriteFilter: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got  %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTLOAD_NewRandomID(t *testing.T) {
+	id, err := NewRandomID()
+	if err != nil {
+		t.Fatalf("NewRandomID: %v", err)
+	}
+	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		t.Fatalf("id = %q, want 32 lowercase hex chars", id)
+	}
+}

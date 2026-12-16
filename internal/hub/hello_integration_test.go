@@ -197,11 +197,21 @@ func TestHub_Hello_Blocked(t *testing.T) {
 }
 
 func TestHub_Hello_Statuses(t *testing.T) {
-	for _, status := range []string{"needs_load", "loading", "active"} {
-		t.Run(status, func(t *testing.T) {
+	cases := []struct {
+		status     string
+		wantStatus string
+		wantReload bool
+		wantStored string
+	}{
+		{"needs_load", "loading", true, "loading"},
+		{"loading", "loading", true, "loading"},
+		{"active", "active", false, "active"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.status, func(t *testing.T) {
 			env := newTestEnv(t)
-			token := "token-" + status
-			insertNode(t, env.pool, "store1", "store", status, hub.HashToken(token))
+			token := "token-" + tc.status
+			insertNode(t, env.pool, "store1", "store", tc.status, hub.HashToken(token))
 
 			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 1))
 			if rec.Code != http.StatusOK {
@@ -211,8 +221,25 @@ func TestHub_Hello_Statuses(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			if resp.NodeStatus != status {
-				t.Errorf("node_status = %q, want %q", resp.NodeStatus, status)
+			if resp.NodeStatus != tc.wantStatus {
+				t.Errorf("node_status = %q, want %q", resp.NodeStatus, tc.wantStatus)
+			}
+			gotReload := false
+			for _, d := range resp.Directives {
+				if d == "reload_required" {
+					gotReload = true
+				}
+			}
+			if gotReload != tc.wantReload {
+				t.Errorf("reload_required directive = %v, want %v (directives=%v)", gotReload, tc.wantReload, resp.Directives)
+			}
+			var stored string
+			if err := env.pool.QueryRow(context.Background(),
+				`SELECT status FROM hs_node WHERE node_id = 'store1'`).Scan(&stored); err != nil {
+				t.Fatalf("query node status: %v", err)
+			}
+			if stored != tc.wantStored {
+				t.Errorf("stored status = %q, want %q", stored, tc.wantStored)
 			}
 		})
 	}
