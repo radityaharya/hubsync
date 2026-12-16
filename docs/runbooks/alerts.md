@@ -12,7 +12,7 @@ Reference for every alert in spec section 10: the metric expression, threshold, 
 
 ## Status
 
-Status: no `hubsync` admin commands are required; metric names and thresholds are the spec section 10 contract.
+Status: no `hubsync` admin commands are required; metric names and thresholds are the spec section 10 contract. The current binary exports its own metric names (listed with registering files in the [root README](../../README.md#metrics)); for example `hubsync_push_batches_total` / `hubsync_pull_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` are present while spec names `hubsync_batches_total`, `hubsync_rows_applied_total` and `hubsync_apply_duration_seconds` are not. Alert on the actual binary names when scraping this branch.
 
 ## Steps
 

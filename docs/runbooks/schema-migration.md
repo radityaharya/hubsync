@@ -13,7 +13,7 @@ Roll out an application schema change across the hub and all spokes without losi
 
 ## Status
 
-Status: `hubsync admin migrate up|down|status` — implemented (CLI command in code today; migration procedure is spec section 10); `hubsync admin capture install --table T` — planned (needs M1); `hubsync admin capture verify` — planned (needs M1).
+Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin capture install --table T` — implemented; `hubsync admin capture verify` — implemented (`--table` is not a verify flag; verify compares all `hs_table` rows on the node, exit 0 on success and non-zero on drift).
 
 ## Steps
 

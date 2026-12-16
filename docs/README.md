@@ -5,10 +5,14 @@ Index of the contract, decisions, operator runbooks and deployment assets.
 ## Contract
 
 - [Engineering spec](spec.md) — normative DDL (section 3), wire format (section 7), operations (section 10) and milestones.
+- [CLI reference](cli.md) — generated from the binary's `--help` output by `scripts/gen-cli-docs.sh`; `make docs-check` fails if it is stale.
+- [Changelog](../CHANGELOG.md) — unreleased history grouped by milestone and open known limitations.
+
+Admin commands named by the spec that are not on this branch yet: `hubsync admin node token rotate` and `hubsync admin security check` — planned (M4-security).
 
 ## Runbooks
 
-Operator procedures. Each runbook lists a `Status:` line per `hubsync` command it uses, based on what exists in the code today: `implemented` or `planned (needs M<n>)`.
+Operator procedures. Each runbook lists a `Status:` line per `hubsync` command it uses, based on what exists in the code on this branch: `implemented`, `NOT YET`, or `planned (<milestone/security>)`.
 
 | Runbook | Purpose |
 | --- | --- |
@@ -24,6 +28,7 @@ Operator procedures. Each runbook lists a `Status:` line per `hubsync` command i
 ## Deployment and development
 
 - [deploy/](../deploy/) — Compose stack, hub/agent configs (`config/`), `sync.yaml` example, dev secrets note, HAProxy, toxiproxy, seed schemas, observability configs.
-- [Makefile](../Makefile) targets: `lint`, `test`, `itest PKG=...`, `smoke`, `sim SEEDS=...`, `bench`, `soak`, `build`, `image`, `migrate-up`, `up`, `down`, `logs`, `psql`, `reset`, `cover`, `ci`.
+- [Makefile](../Makefile) targets: `lint`, `test`, `itest PKG=...`, `itest-shared PKG=...`, `smoke`, `sim SEEDS=...`, `sim-db SEEDS=...`, `bench`, `soak`, `build`, `release`, `version`, `docs-check`, `image`, `migrate-up`, `up`, `down`, `logs`, `psql`, `reset`, `cover`, `ci`.
 - [AGENTS.md](../AGENTS.md) — repository conventions and process rules.
-- [Root README](../README.md) — quick start.
+- [Root README](../README.md) — overview, architecture, quick start, configuration and metrics reference.
+- [.github/workflows/release.yml](../.github/workflows/release.yml) — tag-triggered release workflow (static binaries, GitHub release, multi-arch GHCR image).
