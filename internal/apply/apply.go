@@ -55,7 +55,12 @@ type Options struct {
 	WorkMem         string               // default "64MB", applied transaction-locally
 	ForceSequential bool                 // tests: always use the sequential path
 	Relay           bool                 // hub only: relay store->store rows into hs_outbox
-	Registry        *prometheus.Registry // optional; registers apply, conflict and relay metrics
+	Registry        *prometheus.Registry // optional; registers apply, conflict, relay and dead-letter metrics
+	// OnRowError reads the on_row_error mode (block | dead_letter). Nil uses
+	// hs_meta key on_row_error, cached for 10 s with Clock. Called inside the
+	// apply transaction; a read error fails the batch rather than guessing.
+	OnRowError    func(ctx context.Context, tx pgx.Tx) (string, error)
+	DeadLetterCap int // max failing transactions dead-lettered per batch; <=0 means 64
 }
 
 // Result is the outcome of applying one batch.
@@ -69,14 +74,19 @@ const (
 // Applier applies batches to one local database. It caches table metadata
 // from the catalog; the cache is invalidated on a schema mismatch.
 type Applier struct {
-	pool            *pgxpool.Pool
-	log             *slog.Logger
-	workMem         string
-	forceSequential bool
-	relay           bool
-	pathCounter     *prometheus.CounterVec
-	conflictCounter *prometheus.CounterVec
-	relayCounter    *prometheus.CounterVec
+	pool              *pgxpool.Pool
+	log               *slog.Logger
+	clk               clock.Clock
+	workMem           string
+	forceSequential   bool
+	relay             bool
+	onRowError        func(ctx context.Context, tx pgx.Tx) (string, error)
+	deadLetterCap     int
+	pathCounter       *prometheus.CounterVec
+	conflictCounter   *prometheus.CounterVec
+	relayCounter      *prometheus.CounterVec
+	deadLetterCounter *prometheus.CounterVec
+	dl                deadLetterState
 
 	mu     sync.RWMutex
 	tables map[string]*tableMeta
@@ -160,16 +170,52 @@ func New(o Options) (*Applier, error) {
 		}
 		relayCounter = cv
 	}
+	var deadLetterCounter *prometheus.CounterVec
+	if o.Registry != nil {
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hubsync_dead_letter_txns_total",
+			Help: "Transactions dead-lettered by channel.",
+		}, []string{"channel"})
+		if err := o.Registry.Register(cv); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+				if !ok {
+					return nil, fmt.Errorf("apply: register dead letter metric: %w", err)
+				}
+				cv = existing
+			} else {
+				return nil, fmt.Errorf("apply: register dead letter metric: %w", err)
+			}
+		}
+		deadLetterCounter = cv
+	}
+	clk := o.Clock
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	onRowError := o.OnRowError
+	if onRowError == nil {
+		onRowError = defaultOnRowError
+	}
+	deadLetterCap := o.DeadLetterCap
+	if deadLetterCap <= 0 {
+		deadLetterCap = defaultDeadLetterCap
+	}
 	return &Applier{
-		pool:            o.Pool,
-		log:             log,
-		workMem:         workMem,
-		forceSequential: o.ForceSequential,
-		relay:           o.Relay,
-		pathCounter:     pathCounter,
-		conflictCounter: conflictCounter,
-		relayCounter:    relayCounter,
-		tables:          make(map[string]*tableMeta),
+		pool:              o.Pool,
+		log:               log,
+		clk:               clk,
+		workMem:           workMem,
+		forceSequential:   o.ForceSequential,
+		relay:             o.Relay,
+		onRowError:        onRowError,
+		deadLetterCap:     deadLetterCap,
+		pathCounter:       pathCounter,
+		conflictCounter:   conflictCounter,
+		relayCounter:      relayCounter,
+		deadLetterCounter: deadLetterCounter,
+		tables:            make(map[string]*tableMeta),
 	}, nil
 }
 
@@ -226,9 +272,11 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		return "", fmt.Errorf("apply: header: %w", err)
 	}
 
+	a.resetDeadLettered()
 	path := ""
 	var tally *conflictTally
 	var relayed []relayCount
+	var deadLettered []deadLetterItem
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -280,9 +328,67 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			return fmt.Errorf("apply: savepoint: %w", err)
 		}
 		p, t, err := a.applyStagedBatch(ctx, tx)
-		if err != nil {
-			return err
+
+		var mode string
+		modeRead := false
+		readMode := func() (string, error) {
+			if modeRead {
+				return mode, nil
+			}
+			m, mErr := a.rowErrorMode(ctx, tx)
+			if mErr != nil {
+				return "", mErr
+			}
+			mode = m
+			modeRead = true
+			return mode, nil
 		}
+
+		if err == nil {
+			// In dead_letter mode force deferred constraints before commit so a
+			// deferred violation can be attributed to its transaction by
+			// bisection. Block mode keeps commit-time checking unchanged.
+			m, mErr := readMode()
+			if mErr != nil {
+				return mErr
+			}
+			if m == rowErrorDeadLetter {
+				if cerr := checkDeferredConstraints(ctx, tx); cerr != nil {
+					err = cerr
+				}
+			}
+		}
+		if err != nil {
+			if !isDeadLetterable(err) {
+				return err
+			}
+			// The failed statement may have aborted the savepoint's
+			// subtransaction; recover before reading the mode. Block mode
+			// still rolls back the whole transaction when err is returned.
+			if _, rerr := tx.Exec(ctx, rollbackSavepointSQL); rerr != nil {
+				return fmt.Errorf("apply: rollback savepoint: %w", rerr)
+			}
+			m, mErr := readMode()
+			if mErr != nil {
+				return mErr
+			}
+			if m != rowErrorDeadLetter {
+				return err
+			}
+			if _, rerr := tx.Exec(ctx, releaseSavepointSQL); rerr != nil {
+				return fmt.Errorf("apply: release savepoint: %w", rerr)
+			}
+			dp, dt, dr, items, derr := a.applyDeadLettered(ctx, tx, h, err)
+			if derr != nil {
+				return derr
+			}
+			path = dp
+			tally = dt
+			relayed = dr
+			deadLettered = items
+			return nil
+		}
+
 		path = p
 		tally = t
 		if a.relay {
@@ -319,6 +425,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			a.relayCounter.WithLabelValues(rc.channel, rc.table).Add(float64(rc.rows))
 		}
 	}
+	a.recordDeadLettered(h, peer, deadLettered)
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)
 	return Applied, nil
 }
@@ -361,6 +468,9 @@ func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, table
 			return fmt.Errorf("apply: fetch staged rows: %w", rowsErr)
 		}
 		if len(chunk) == 0 {
+			if _, err := tx.Exec(ctx, closeApplyCursorSQL); err != nil {
+				return fmt.Errorf("apply: close staged rows cursor: %w", err)
+			}
 			return nil
 		}
 		for _, r := range chunk {
