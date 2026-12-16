@@ -58,6 +58,7 @@ services:
     volumes:
       - ./config/hub-1.yaml:/etc/hubsync/config.yaml:ro
       - ./secrets:/etc/hubsync/secrets:ro
+      - ./sync.yaml:/etc/hubsync/sync.yaml:ro
     depends_on:
       pg-hub:
         condition: service_healthy
