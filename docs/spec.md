@@ -129,7 +129,7 @@ CREATE TABLE hs_channel (
 );
 
 CREATE TABLE hs_table (              -- one row per synced table, on every node
-  table_name    text PRIMARY KEY,    -- schema-qualified, e.g. public.stocktake_line
+  table_name    text PRIMARY KEY,    -- canonical <schema>.<relname>, unquoted, e.g. public.stocktake_line (see Table names)
   channel       text NOT NULL REFERENCES hs_channel,
   capture_mode  text NOT NULL CHECK (capture_mode IN ('row','statement')),
   pk_cols       text[] NOT NULL
@@ -232,6 +232,10 @@ CREATE TABLE hs_dead_letter (        -- only used when on_row_error = dead_lette
 );
 ```
 
+### Table names
+
+There is one canonical spelling of a table name everywhere Hubsync stores or compares it (`hs_table.table_name`, `hs_outbox.table_name`, wire rows, `hs_stage`, `sync.yaml` keys and route tables, routing predicates): the schema name and the relation name exactly as in the catalog, joined by one dot, with no quoting, for example `app.order`, `public.Mixed Case`, `select.user`. Quoting (`pgx.Identifier.Sanitize`, `format('%I')`) is applied only where SQL text is built. A schema or relation name that contains a dot or a double quote cannot be split back unambiguously in this spelling, so `hubsync admin plan` and `apply`, `capture install` and the capture generator reject such a table with an error naming it (D-028 item 5).
+
 ### Rules for application tables
 
 - Every synced table has a primary key and is registered in `hs_table` with one channel. Multi-writer keys are never serial: use `(site_id, local_id)`, UUIDv7, or another globally unique value.
@@ -284,7 +288,7 @@ CREATE FUNCTION hs_capture_row() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   ch  text := TG_ARGV[0];
   org text := current_setting('hubsync.node_id');
-  tbl text := format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME);
+  tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
   jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; i int;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -389,7 +393,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 | Command | Behaviour |
 | --- | --- |
 | `hubsync admin init` | Create control tables and functions, set database-level settings, register the node |
-| `hubsync admin capture install --table T` | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, generate and create the triggers for its `capture_mode`; idempotent |
+| `hubsync admin capture install --table T` (or `--all`) | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, generate and create the triggers for its `capture_mode`; idempotent. `--all` does this for every `hs_table` row and prints `rewrote capture: <table>` for each table it rewrote |
 | `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog; non-zero exit on drift |
 | `hubsync admin capture remove --table T` | Drop the triggers and the generated functions |
 
