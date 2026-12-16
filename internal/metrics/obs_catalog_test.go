@@ -270,7 +270,22 @@ func TestObs_LabelCardinality(t *testing.T) {
 }
 
 func TestObs_ApplyMetricsExportedByHubAndAgent(t *testing.T) {
-	t.Skip("bug outside scope: internal/hub/server.go and internal/agent/pull.go call apply.New without Registry, so hubsync_apply_path_total, hubsync_conflicts_total, hubsync_relay_rows_total and hubsync_dead_letter_txns_total are not on /metrics; see QUESTIONS")
+	// Regression: hub.New and the agent built their applier without a
+	// Registry, so the apply, conflict, relay and dead-letter metrics never
+	// reached /metrics in production.
+	regs := buildRegistries(t)
+	for _, owner := range []string{"hub", "agent"} {
+		for _, name := range []string{
+			"hubsync_apply_path_total",
+			"hubsync_conflicts_total",
+			"hubsync_relay_rows_total",
+			"hubsync_dead_letter_txns_total",
+		} {
+			if _, ok := regs[owner][name]; !ok {
+				t.Errorf("%s registry is missing %s", owner, name)
+			}
+		}
+	}
 }
 
 func TestObs_SpecMetricNamesExported(t *testing.T) {

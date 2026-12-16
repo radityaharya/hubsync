@@ -243,7 +243,7 @@ func TestConsoleWire_HubConsoleEndToEnd(t *testing.T) {
 			}
 		}
 		resp, body := doRequest(t, noRedirect, http.MethodGet, adminURL+"/console/", nil, nil)
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Hubsync console is not built") {
+		if resp.StatusCode != http.StatusOK || !consoleRootBody(string(body)) {
 			t.Errorf("GET admin /console/ = %d body %q, want built-in not-built page", resp.StatusCode, string(body))
 		}
 		for _, path := range []string{"/console/", "/console/api/login", "/console/api/me"} {
@@ -490,7 +490,7 @@ func TestConsoleWire_HubConsoleOwnListenPlaintextWarns(t *testing.T) {
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && strings.Contains(string(body), "Hubsync console is not built") {
+			if resp.StatusCode == http.StatusOK && consoleRootBody(string(body)) {
 				break
 			}
 		}

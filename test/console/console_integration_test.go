@@ -39,7 +39,7 @@ func TestConsoleWire_EmbeddedSPARootAndAPIEnvelope(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /console/ status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "Hubsync console is not built") {
+	if !consoleRootBody(rec.Body.String()) {
 		t.Errorf("GET /console/ body = %q, want built-in fallback page", rec.Body.String())
 	}
 	if got := rec.Header().Get("Content-Security-Policy"); got == "" {
@@ -58,4 +58,11 @@ func TestConsoleWire_EmbeddedSPARootAndAPIEnvelope(t *testing.T) {
 	if body.Error.Code != "unauthorized" {
 		t.Errorf("unauthorized code = %q, want unauthorized", body.Error.Code)
 	}
+}
+
+// consoleRootBody reports whether body is a console root page: the built-in
+// "not built" page (no web build embedded) or the built SPA shell (after
+// `make web`). Tests must pass in both states.
+func consoleRootBody(body string) bool {
+	return strings.Contains(body, "Hubsync console is not built") || strings.Contains(body, `id="root"`)
 }

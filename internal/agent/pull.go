@@ -50,7 +50,7 @@ func buildPullState(o Options, log *slog.Logger, clk clock.Clock, reg *prometheu
 	case o.Applier != nil:
 		ap = o.Applier
 	case o.Pool != nil:
-		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk})
+		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk, Registry: reg})
 		if err != nil {
 			return nil, fmt.Errorf("agent: applier: %w", err)
 		}
