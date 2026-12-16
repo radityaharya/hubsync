@@ -20,9 +20,6 @@ import (
 // ErrRewindForward is returned when the rewind target is in the future.
 var ErrRewindForward = errors.New("admin: rewind target is in the future")
 
-// ErrNodeNotFound is returned when rewind names an unknown node or the hub.
-var ErrNodeNotFound = errors.New("admin: node not found")
-
 var (
 	adminRewindNodeSQL          = sqlfs.Must("admin_rewind_node.sql")
 	adminRewindCursorsSQL       = sqlfs.Must("admin_rewind_cursors.sql")
