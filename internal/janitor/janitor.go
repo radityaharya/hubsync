@@ -68,6 +68,10 @@ type Options struct {
 	BatchRetention   time.Duration // default 7d
 	AppliedRetention time.Duration // default 30d
 	Sleeper          clock.Sleeper // default clock.RealSleeper{}
+	// LocalGroup is "hub" or "store". Empty selects the node_group of the
+	// hs_node row whose node_id is current_setting('hubsync.node_id'); if no
+	// such row exists the janitor fails safe and drops no partition.
+	LocalGroup string
 }
 
 // Janitor creates daily partitions ahead of time and moves rows held by the
@@ -82,6 +86,7 @@ type Janitor struct {
 	batchRetention   time.Duration
 	appliedRetention time.Duration
 	sleeper          clock.Sleeper
+	localGroup       string
 }
 
 // New validates o and applies defaults.
@@ -103,6 +108,10 @@ func New(o Options) (*Janitor, error) {
 	}
 	if o.AppliedRetention < 0 {
 		return nil, fmt.Errorf("janitor: applied retention %s must not be negative", o.AppliedRetention)
+	}
+	if o.LocalGroup != "" && o.LocalGroup != localGroupHub && o.LocalGroup != localGroupStore {
+		return nil, fmt.Errorf("janitor: local group %q must be %q or %q",
+			o.LocalGroup, localGroupHub, localGroupStore)
 	}
 	if o.Interval == 0 {
 		o.Interval = defaultInterval
@@ -138,6 +147,7 @@ func New(o Options) (*Janitor, error) {
 		batchRetention:   o.BatchRetention,
 		appliedRetention: o.AppliedRetention,
 		sleeper:          o.Sleeper,
+		localGroup:       o.LocalGroup,
 	}, nil
 }
 

@@ -75,10 +75,11 @@ func assertAttached(t *testing.T, pool *pgxpool.Pool, parent, child string, want
 func newJanitor(t *testing.T, pool *pgxpool.Pool, c clock.Clock, daysAhead int) *janitor.Janitor {
 	t.Helper()
 	j, err := janitor.New(janitor.Options{
-		Pool:      pool,
-		Clock:     c,
-		Logger:    discardLogger(),
-		DaysAhead: daysAhead,
+		Pool:       pool,
+		Clock:      c,
+		Logger:     discardLogger(),
+		DaysAhead:  daysAhead,
+		LocalGroup: "hub",
 	})
 	if err != nil {
 		t.Fatalf("janitor.New: %v", err)
@@ -563,11 +564,12 @@ func TestJanitorRun_ReturnsNilOnCancel(t *testing.T) {
 	fake := &clock.Fake{T: base}
 	sleeper := &cancelAfterSleeper{c: fake, cancel: cancel}
 	j, err := janitor.New(janitor.Options{
-		Pool:     pool,
-		Clock:    fake,
-		Logger:   discardLogger(),
-		Interval: 5 * time.Minute,
-		Sleeper:  sleeper,
+		Pool:       pool,
+		Clock:      fake,
+		Logger:     discardLogger(),
+		Interval:   5 * time.Minute,
+		Sleeper:    sleeper,
+		LocalGroup: "hub",
 	})
 	if err != nil {
 		t.Fatalf("janitor.New: %v", err)

@@ -81,6 +81,7 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 	if err != nil {
 		return err
 	}
+	reg := prometheus.NewRegistry()
 	a, err := agent.New(agent.Options{
 		NodeID:       cfg.NodeID,
 		HubURL:       cfg.Agent.HubURL,
@@ -92,7 +93,7 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		Logger:       logger,
 		Version:      version,
 		PollInterval: cfg.Agent.PollInterval,
-		Registry:     prometheus.NewRegistry(),
+		Registry:     reg,
 	})
 	if err != nil {
 		return err
@@ -116,6 +117,11 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	janStop, err := startJanitor(runCtx, pool, "store", 0, logger, reg)
+	if err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+	defer janStop()
 
 	admSrv := &http.Server{
 		Handler:           a.AdminHandler(),
