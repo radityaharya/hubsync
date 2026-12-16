@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared itest-versions smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
 
 lint:
 	golangci-lint run ./...
@@ -28,6 +28,17 @@ itest-shared:
 	trap 'if [ "$${KEEP:-}" != 1 ]; then scripts/itest-shared.sh down; fi' EXIT; \
 	dsn=$$(scripts/itest-shared.sh up); \
 	HS_PG_DSN="$$dsn" go test -race -count=1 -tags integration -p 4 $(PKG)
+
+# Run the shared integration suite against several Postgres majors, one after
+# another, each on its own port starting at HS_PG_PORT (default 56421).
+# Example: make itest-versions VERSIONS="14 16 17" PKG="./internal/outbox/..."
+VERSIONS ?= 14 16 18
+itest-versions:
+	@set -e; port="$${HS_PG_PORT:-56421}"; for v in $(VERSIONS); do \
+		echo "== Postgres $$v on port $$port"; \
+		HS_PG_VERSION="$$v" HS_PG_PORT="$$port" $(MAKE) itest-shared PKG="$(PKG)"; \
+		port=$$((port + 1)); \
+	done
 
 # Hub restore rehearsal (test/restore): live hub + spokes, snapshot, restore,
 # admin rewind/backfill/reload. Uses the shared Postgres unless HS_PG_DSN is set.
