@@ -1,0 +1,15 @@
+node_id: hub
+role: hub
+database_url: postgres://postgres:postgres@pg-hub:5432/postgres?sslmode=disable
+log: { level: info, format: json }
+compression: zstd
+hub:
+  listen: :8443
+  admin_listen: :9090
+  tls_cert_file: /etc/hubsync/secrets/tls.crt
+  tls_key_file: /etc/hubsync/secrets/tls.key
+  apply_workers: 16
+  channel_backlog_limit: 2000000
+  max_outbox_age: 168h
+  max_concurrent_loads: 2
+  on_row_error: block

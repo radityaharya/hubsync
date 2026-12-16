@@ -1,0 +1,14 @@
+[
+  {
+    "name": "store1",
+    "listen": "0.0.0.0:8443",
+    "upstream": "lb:8443",
+    "enabled": true
+  },
+  {
+    "name": "store2",
+    "listen": "0.0.0.0:8444",
+    "upstream": "lb:8443",
+    "enabled": true
+  }
+]

@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: hubsync
+    orgId: 1
+    folder: Hubsync
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

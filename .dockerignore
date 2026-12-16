@@ -1,0 +1,11 @@
+.git
+.gitignore
+.github
+bin
+cover.out
+test/smoke/out
+*.log
+.env
+deploy
+docs
+assets
