@@ -48,7 +48,7 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
 
    `admin capture install` reads the table's `hs_table` row, checks that the primary key in `pg_index` matches `pk_cols`, and is idempotent.
 
-5. On **every node**, verify installed triggers, capture mode and key columns against `hs_table` and the catalog. `capture verify` exits non-zero on drift; it fails until statement-mode triggers have been regenerated (spec sections 4, 10, step 5):
+5. On **every node**, verify installed triggers, capture mode and key columns against `hs_table` and the catalog. `capture verify` exits non-zero on drift in triggers, mode, key columns or relation kind. It does not compare generated function bodies, so regenerate statement-mode triggers with `capture install` yourself (spec sections 4, 10, step 5):
 
    ```sh
    hubsync admin capture verify
@@ -101,7 +101,7 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
 
 ## Rollback and failure modes
 
-- **`capture verify` non-zero after a migration:** regenerate triggers with `hubsync admin capture install --table T` on that node; a statement-mode migration that changed columns without regenerating leaves the generated functions stale until re-run (spec section 10, step 5).
+- **`capture verify` non-zero after a migration:** the trigger set, mode or key columns drifted; fix them with `hubsync admin capture install --table T` on that node. Verify does not detect stale function bodies: after any statement-mode migration, and after upgrading hubsync, re-run `capture install` anyway (spec section 10, step 5).
 - **Spoke holds batches with `schema_mismatch`:** the batch is held and retried, never dropped or partially applied. Roll the spoke to the new schema/code; do not skip the batch (spec sections 7, 10).
 - **Bad expand migration:** fix forward with another backward-compatible expand migration; do not drop or rename a column in the same release (spec section 10, step 1).
 - **Premature contract:** if an old column was dropped while a live outbox partition still mentions it, stop contract rollout, restore the column as nullable/default in an expand migration, and escalate rather than editing outbox partitions or batches.
