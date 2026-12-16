@@ -1,0 +1,157 @@
+rule_files:
+  - hubsync.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_peer_lag_seconds{peer="store-017",channel="trading"}'
+        values: '1000+0x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HubsyncTradingLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: store-017
+              channel: trading
+            exp_annotations:
+              summary: "trading channel lag above 900 s for 10 minutes"
+              description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_peer_lag_seconds{peer="store-017",channel="catalog"}'
+        values: '4000+0x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncCatalogLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+              channel: catalog
+            exp_annotations:
+              summary: "catalog channel lag above 1 hour"
+              description: "Age of the oldest unacked catalog transaction exceeded the 3600 s threshold."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_peer_lag_seconds{peer="store-017",channel="stocktake"}'
+        values: '22000+0x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncStocktakeLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+              channel: stocktake
+            exp_annotations:
+              summary: "stocktake channel lag above 6 hours"
+              description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold."
+
+  - interval: 1h
+    input_series:
+      - series: 'hubsync_peer_last_seen_timestamp{peer="store-017"}'
+        values: '0x4'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: HubsyncPeerLastSeenStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+            exp_annotations:
+              summary: "peer has not completed /hello for over 1 hour"
+              description: "A peer last successful /hello is older than 3600 s; confirm the spoke is active."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_default_partition_rows'
+        values: '1x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncDefaultPartitionRows
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "rows in a DEFAULT partition"
+              description: "hs_txn_default or hs_outbox_default holds rows; the value must be 0."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_outbox_partitions'
+        values: '2x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncFuturePartitionsLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "fewer than two future outbox partitions attached"
+              description: "hubsync_outbox_partitions is below the janitor lookahead proxy (today plus 3 days normally gives 4); verify future partition coverage in SQL."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_commit_ticket_waiters'
+        values: '25+0x8'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: HubsyncCommitTicketWaitersHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "commit ticket waiters above 20 for 5 minutes"
+              description: "Capture sessions are queueing on the commit ticket lock; the commit ceiling is reached."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_push_batches_total{channel="trading",result="failed"}'
+        values: '0 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HubsyncBatchFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              channel: trading
+              result: failed
+            exp_annotations:
+              summary: "a batch entered the failed state"
+              description: "A push or pull batch was counted with result=failed in the last 5 minutes."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_pull_batches_total{channel="trading",result="blocked"}'
+        values: '0 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HubsyncChannelBlocked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              channel: trading
+              result: blocked
+            exp_annotations:
+              summary: "a peer channel is blocked"
+              description: "A pull batch was counted with result=blocked in the last 5 minutes."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_clock_skew_seconds{peer="store-017"}'
+        values: '-5+0x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncClockSkewHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+            exp_annotations:
+              summary: "peer clock skew above 2 seconds"
+              description: "The absolute peer-minus-hub clock skew reported in /v1/hello exceeded 2 s on a node that uses LWW tables."

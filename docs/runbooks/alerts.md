@@ -2,85 +2,176 @@
 
 ## Purpose
 
-Reference for every alert in spec section 10: the metric expression, threshold, and the first three checks to run. Metrics come from the hub admin listener `/metrics` (`hubsync_*` names in spec section 10); do not expose that listener publicly (spec section 10).
+Reference for every alert in spec section 10 and in `deploy/observability/rules/hubsync.rules.yml`: the metric expression, threshold, severity, meaning, first checks and fix. Metrics come from the hub and agent admin listeners `/metrics` (`hubsync_*` names in spec section 10); do not expose those listeners publicly (spec section 10).
 
 ## Preconditions
 
-- Prometheus-style scraping is configured for the hub admin listener (see `deploy/observability/prometheus.yml`; the admin listener is bound to localhost or a private interface, spec section 10).
-- You can read hub metrics and query the hub's `hs_*` tables as `hubsync` or a read-only operator role.
+- Prometheus scrapes the hub and agent admin listeners (see `deploy/observability/prometheus.yml`; the admin listeners are bound to localhost or a private interface, spec section 10).
+- The rule file `deploy/observability/rules/hubsync.rules.yml` is loaded by Prometheus and the dashboard `deploy/observability/grafana/dashboards/hubsync.json` is provisioned by Grafana.
+- You can read metrics and query the hub's `hs_*` tables as `hubsync` or a read-only operator role.
 - You know the hub configuration values in spec section 10: `channel_backlog_limit`, `max_outbox_age`, `apply_workers`, `on_row_error`.
 
 ## Status
 
-Status: no `hubsync` admin commands are required; metric names and thresholds are the spec section 10 contract. The current binary exports its own metric names (listed with registering files in the [root README](../../README.md#metrics)); for example `hubsync_push_batches_total` / `hubsync_pull_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` are present while spec names `hubsync_batches_total`, `hubsync_rows_applied_total` and `hubsync_apply_duration_seconds` are not. Alert on the actual binary names when scraping this branch.
+Status: metric names and thresholds are the spec section 10 contract; the exported names this branch actually provides are listed in the [root README](../../README.md#metrics). Rules and dashboards use the exported names: `hubsync_push_batches_total` / `hubsync_pull_batches_total` instead of `hubsync_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` instead of `hubsync_rows_applied_total` / `hubsync_apply_duration_seconds`. `HubsyncFuturePartitionsLow` uses `hubsync_outbox_partitions` as a proxy because section 10 has no separate future-partition metric; confirm future coverage with the SQL check in that entry.
 
-## Steps
+## Alert entries
 
-### 1. Channel lag
+### HubsyncTradingLagHigh
 
-- **Metric expression / thresholds:** `hubsync_peer_lag_seconds{channel="trading"} > 900` for 10 minutes; `hubsync_peer_lag_seconds{channel="catalog"} > 3600`; `hubsync_peer_lag_seconds{channel="stocktake"} > 21600` (spec section 10: `trading` lag above 900 s for 10 minutes; `catalog` above 1 hour; `stocktake` above 6 hours). `hubsync_peer_lag_seconds{peer,channel}` is the age of the oldest transaction not acked by the peer.
-- **First three checks:**
-  1. Check the hub peer backlog and last seen: `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_last_seen_timestamp{peer}`.
-  2. Check the sending side's cursor and open batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor ORDER BY peer, channel;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status <> 'acked' ORDER BY created_at;` (on the hub for hub-to-store, on the spoke for store-to-hub; spec section 3).
-  3. Check node status and logs: `SELECT node_id, node_group, status, last_seen FROM hs_node ORDER BY node_id;` and hub/agent structured logs (`node_id`, `peer`, `batch_id`, `table`; never row contents).
+**Severity:** critical
 
-### 2. Peer last seen
+**Meaning:** `hubsync_peer_lag_seconds{channel="trading"} > 900` for 10 minutes. `hubsync_peer_lag_seconds` is the age of the oldest transaction not acked by the peer (spec section 10: `trading` lag above 900 s for 10 minutes).
 
-- **Metric expression / threshold:** `time() - hubsync_peer_last_seen_timestamp{peer="store-017"} > 3600`, i.e. `hubsync_peer_last_seen_timestamp` older than 1 hour for an active spoke (spec section 10). `hubsync_peer_last_seen_timestamp{peer}` is the last successful `/hello` timestamp.
-- **First three checks:**
-  1. Confirm the node is an active spoke: `SELECT node_id, node_group, status, last_seen FROM hs_node WHERE node_id = 'store-017';` and compare `last_seen` with the metric.
-  2. Check the agent process and its network/TLS path; a bad token gives `401 unauthorized` and a 5 minute backoff, a blocked/disabled node gives `403 node_blocked` and retries `/hello` every 5 minutes (spec section 7).
-  3. Check the node's health/admin metrics and logs for repeated hello errors, and confirm `agent.hub_url`, `agent.token_file`, `agent.tls_ca_file` in config (spec section 10).
+**First check:**
+1. Check the hub peer backlog and last seen: `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_last_seen_timestamp{peer}`.
+2. Check the sending side's cursor and open batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor ORDER BY peer, channel;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status <> 'acked' ORDER BY created_at;` (on the hub for hub-to-store, on the spoke for store-to-hub; spec section 3).
+3. Check node status and logs: `SELECT node_id, node_group, status, last_seen FROM hs_node ORDER BY node_id;` and hub/agent structured logs (`node_id`, `peer`, `batch_id`, `table`; never row contents).
 
-### 3. Default partition rows / future partitions
+**Fix:** Clear the blocking cause on the trading channel: resume a blocked or failed batch with `hubsync admin batch retry` or, for poison data, `hubsync admin batch skip --confirm`; restore a stalled spoke via `/hello` and `hs_node.status`; keep `trading` reserved workers and priority intact and follow runbook `stocktake-night.md` during stocktake pressure.
 
-- **Metric expression / threshold:** `hubsync_default_partition_rows > 0` (must be 0), or fewer than 2 future partitions attached for `hs_txn`/`hs_outbox` (spec section 10). `hubsync_default_partition_rows` is rows in the DEFAULT partitions; `hubsync_outbox_partitions` is the number of attached daily partitions (section 10 has no separate future-partition metric, so inspect partitions via SQL as well).
-- **First three checks:**
-  1. Count DEFAULT rows directly on the hub:
-     ```sql
-     SELECT count(*) AS txn_default_rows FROM hs_txn_default;
-     SELECT count(*) AS outbox_default_rows FROM hs_outbox_default;
-     ```
-  2. List attached partitions and check coverage through today plus 3 days:
-     ```sql
-     SELECT p.relname AS parent, c.relname AS partition
-     FROM pg_inherits i
-     JOIN pg_class c ON c.oid = i.inhrelid
-     JOIN pg_class p ON p.oid = i.inhparent
-     WHERE p.relname IN ('hs_txn', 'hs_outbox')
-     ORDER BY p.relname, c.relname;
-     ```
-  3. Check that the janitor is running every 5 minutes and creating partitions one day at a time up to 3 days ahead; if a DEFAULT partition holds rows the janitor alerts and moves each such day's rows into the day partition in one transaction (spec section 10). Check for blocked operations: long/idle transactions prevent partition drops (`idle_in_transaction_session_timeout` 60 s on application roles; spec sections 5, 10).
+### HubsyncCatalogLagHigh
 
-### 4. Commit ticket waiters
+**Severity:** warning
 
-- **Metric expression / threshold:** `hubsync_commit_ticket_waiters > 20` for 5 minutes (commit ceiling reached; spec section 10). `hubsync_commit_ticket_waiters` is sessions waiting on the commit ticket lock, sampled from `pg_locks`.
-- **First three checks:**
-  1. Inspect sessions and lock waits on the hub/spoke database:
-     ```sql
-     SELECT pid, state, xact_start, wait_event_type, wait_event, query
-     FROM pg_stat_activity
-     WHERE state <> 'idle' OR xact_start IS NOT NULL
-     ORDER BY xact_start NULLS LAST LIMIT 20;
-     ```
-  2. Check for forbidden patterns on synchronised databases: `SET CONSTRAINTS ALL IMMEDIATE` in capturing transactions and prepared (two-phase) transactions (`SELECT * FROM pg_prepared_xacts;`); both cause ticket-lock stalls (spec sections 5, 15).
-  3. Check application write batching on bulk tables (HHT count lines in chunks of 500 to 2,000 rows per transaction) and expected capturing commit rate against the commit ticket ceiling (roughly 500 to 2,000 capturing commits/s per node; spec sections 5, 14).
+**Meaning:** `hubsync_peer_lag_seconds{channel="catalog"} > 3600`. Catalog lag above 1 hour (spec section 10).
 
-### 5. Failed batch or blocked peer channel
+**First check:**
+1. Compare per-peer lag and backlog: `hubsync_peer_lag_seconds{peer,channel="catalog"}` and `hubsync_peer_backlog_rows{peer,channel="catalog"}`.
+2. Inspect cursors and open catalog batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor WHERE channel = 'catalog' ORDER BY peer;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE channel = 'catalog' AND status <> 'acked' ORDER BY created_at;`.
+3. Check `hs_node` status and hub/agent logs for the affected peer.
 
-- **Metric expression / threshold:** any batch in `failed` or any peer channel `blocked` (spec section 10). Counter: `hubsync_batches_total{channel,direction,result}` includes `failed`; alert on an increase (`increase(hubsync_batches_total{result="failed"}[5m]) > 0`) and verify state in SQL.
-- **First three checks:**
-  1. Find failed batches on the sending side: `SELECT batch_id, peer, channel, from_no, to_no, status, attempts, last_error, created_at FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
-  2. Read `last_error` and check the blocked node/channel status: `SELECT node_id, node_group, status, last_seen FROM hs_node WHERE status = 'blocked' ORDER BY node_id;`. Use runbook `blocked-channel.md` for `admin batch retry|skip` and `dead_letter`.
-  3. Check dead letters and recent apply errors: `SELECT id, at, batch_id, commit_no, error FROM hs_dead_letter ORDER BY id DESC LIMIT 20;`; logs carry `peer`, `batch_id`, `table`. `max_attempts` defaults to 10; `on_row_error` defaults to `block`.
+**Fix:** Retry or skip the stuck catalog batch using `hubsync admin batch retry` / `hubsync admin batch skip --confirm` after fixing the cause; if a spoke is offline or blocked, restore connectivity/sync with runbook `blocked-channel.md` and confirm the cursor advances.
 
-### 6. Clock skew
+### HubsyncStocktakeLagHigh
 
-- **Metric expression / threshold:** `abs(hubsync_clock_skew_seconds{peer="store-017"}) > 2` on a node that uses LWW tables (spec section 10; metric is peer clock minus hub clock). Threshold is 2 seconds.
-- **First three checks:**
-  1. Confirm the node uses a last-write-wins table (for example a `customer` route with `lww = true`): `SELECT route_id, table_name, from_group, to_group, lww FROM hs_route WHERE lww ORDER BY route_id;`.
-  2. Check NTP/time sync on both the spoke and hub hosts, and the peer's reported clock in `/v1/hello` (spec section 8).
-  3. Review recent conflict decisions on LWW tables: `SELECT table_name, decision, count(*) FROM hs_conflict_log GROUP BY table_name, decision ORDER BY table_name, decision;`; skew can pick a surprising winner, keeping shared tables few and using NTP mitigates it (spec sections 8, 15).
+**Severity:** warning
+
+**Meaning:** `hubsync_peer_lag_seconds{channel="stocktake"} > 21600`. Stocktake lag above 6 hours (spec section 10).
+
+**First check:**
+1. Check `hubsync_peer_backlog_rows{peer,channel="stocktake"}` and `hubsync_peer_lag_seconds{peer,channel="stocktake"}`.
+2. Check open stocktake batches and cursor progress: `SELECT batch_id, peer, channel, status, attempts, last_error, created_at FROM hs_batch WHERE channel = 'stocktake' AND status <> 'acked' ORDER BY created_at;` and `SELECT peer, acked_no, updated_at FROM hs_cursor WHERE channel = 'stocktake';`.
+3. Confirm expected stocktake burst and hub admission/apply capacity: `hubsync_admission_total`, `hubsync_apply_workers_in_use`, and `hubsync_commit_ticket_waiters`.
+
+**Fix:** Let stocktake drain through admission backpressure if `trading` is healthy; retry a failed stocktake batch or skip poison data with confirmation; follow runbook `stocktake-night.md` and do not change priorities mid-run.
+
+### HubsyncPeerLastSeenStale
+
+**Severity:** warning
+
+**Meaning:** `time() - hubsync_peer_last_seen_timestamp > 3600`: last successful `/hello` older than 1 hour for a peer (spec section 10). The metric has no active flag, so confirm the spoke is active.
+
+**First check:**
+1. Confirm the node is an active spoke: `SELECT node_id, node_group, status, last_seen FROM hs_node WHERE node_id = 'store-017';` and compare `last_seen` with the metric.
+2. Check the agent process and its network/TLS path; a bad token gives `401 unauthorized` and a 5 minute backoff, a blocked/disabled node gives `403 node_blocked` and retries `/hello` every 5 minutes (spec section 7).
+3. Check the node's health/admin metrics and logs for repeated hello errors, and confirm `agent.hub_url`, `agent.token_file`, `agent.tls_ca_file` in config (spec section 10).
+
+**Fix:** Restore the spoke agent process, network path, TLS trust or token from runbook `add-a-spoke.md` / `spoke-replacement.md`; if the node is disabled, follow the documented enable path rather than editing `hs_node` blindly.
+
+### HubsyncDefaultPartitionRows
+
+**Severity:** critical
+
+**Meaning:** `hubsync_default_partition_rows > 0`. Rows landed in `hs_txn_default` or `hs_outbox_default`; the value must be 0 (spec section 10).
+
+**First check:**
+1. Count DEFAULT rows directly on the hub:
+   ```sql
+   SELECT count(*) AS txn_default_rows FROM hs_txn_default;
+   SELECT count(*) AS outbox_default_rows FROM hs_outbox_default;
+   ```
+2. List attached partitions and check coverage through today plus 3 days:
+   ```sql
+   SELECT p.relname AS parent, c.relname AS partition
+   FROM pg_inherits i
+   JOIN pg_class c ON c.oid = i.inhrelid
+   JOIN pg_class p ON p.oid = i.inhparent
+   WHERE p.relname IN ('hs_txn', 'hs_outbox')
+   ORDER BY p.relname, c.relname;
+   ```
+3. Check that the janitor is running every 5 minutes and creating partitions one day at a time up to 3 days ahead; check for long/idle transactions that block partition operations (`idle_in_transaction_session_timeout` 60 s on application roles; spec sections 5, 10).
+
+**Fix:** Keep the janitor running and let it repair each day's rows into the day partition in one transaction; do not delete rows from DEFAULT partitions by hand. Fix long-running transactions or missing `hs_ensure_partitions` calls if the janitor cannot repair.
+
+### HubsyncFuturePartitionsLow
+
+**Severity:** warning
+
+**Meaning:** `hubsync_outbox_partitions < 3`. The spec asks to alert when fewer than 2 future partitions are attached; `hubsync_outbox_partitions` counts all attached daily partitions (today plus 3 days normally gives 4) and is the available proxy.
+
+**First check:**
+1. List attached `hs_outbox` partitions and their bounds:
+   ```sql
+   SELECT c.relname, pg_get_expr(c.relpartbound, c.oid)
+   FROM pg_inherits i
+   JOIN pg_class c ON c.oid = i.inhrelid
+   WHERE i.inhparent = 'hs_outbox'::regclass
+     AND i.inhrelid <> 'hs_outbox_default'::regclass
+   ORDER BY c.relname;
+   ```
+2. Confirm partitions exist for today and at least the next 2 days (janitor creates today through today+3).
+3. Check janitor logs for failed partition creation and blocking locks.
+
+**Fix:** Let the 5-minute janitor run create missing partitions one day at a time; if it is failing, clear the blocking transaction/lock and rerun the janitor, or call `SELECT hs_ensure_partitions((now() AT TIME ZONE 'UTC')::date, 4);` after understanding the failure.
+
+### HubsyncCommitTicketWaitersHigh
+
+**Severity:** critical
+
+**Meaning:** `hubsync_commit_ticket_waiters > 20` for 5 minutes: commit ticket ceiling reached (spec section 10).
+
+**First check:**
+1. Inspect sessions and lock waits on the database:
+   ```sql
+   SELECT pid, state, xact_start, wait_event_type, wait_event, query
+   FROM pg_stat_activity
+   WHERE state <> 'idle' OR xact_start IS NOT NULL
+   ORDER BY xact_start NULLS LAST LIMIT 20;
+   ```
+2. Check for forbidden patterns on synchronised databases: `SET CONSTRAINTS ALL IMMEDIATE` in capturing transactions and prepared (two-phase) transactions (`SELECT * FROM pg_prepared_xacts;`); both cause ticket-lock stalls (spec sections 5, 15).
+3. Check application write batching on bulk tables (HHT count lines in chunks of 500 to 2,000 rows per transaction) and expected capturing commit rate against the commit ticket ceiling (roughly 500 to 2,000 capturing commits/s per node; spec sections 5, 14).
+
+**Fix:** Batch bulk application writes and remove forbidden patterns; long transactions delay only themselves but prepared transactions and `SET CONSTRAINTS ALL IMMEDIATE` stall ticket acquisition.
+
+### HubsyncBatchFailed
+
+**Severity:** critical
+
+**Meaning:** `increase(hubsync_push_batches_total{result="failed"}[5m]) > 0 or increase(hubsync_pull_batches_total{result="failed"}[5m]) > 0`: any batch in `failed` (spec section 10).
+
+**First check:**
+1. Find failed batches on the sending side: `SELECT batch_id, peer, channel, from_no, to_no, status, attempts, last_error, created_at FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
+2. Read `last_error` and check the blocked node/channel status: `SELECT node_id, node_group, status, last_seen FROM hs_node WHERE status = 'blocked' ORDER BY node_id;`. Use runbook `blocked-channel.md` for `admin batch retry|skip` and `dead_letter`.
+3. Check dead letters and recent apply errors: `SELECT id, at, batch_id, commit_no, error FROM hs_dead_letter ORDER BY id DESC LIMIT 20;`; logs carry `peer`, `batch_id`, `table`. `max_attempts` defaults to 10; `on_row_error` defaults to `block`.
+
+**Fix:** Fix the root cause from `last_error` (schema, constraint, receiver failure), then `hubsync admin batch retry ID`; if the batch is poison and data loss is accepted, `hubsync admin batch skip ID --confirm`. Follow runbook `blocked-channel.md`; do not retry blindly.
+
+### HubsyncChannelBlocked
+
+**Severity:** critical
+
+**Meaning:** `increase(hubsync_pull_batches_total{result="blocked"}[5m]) > 0`: a peer channel returned `blocked` after reaching the failed-attempt limit (spec section 10).
+
+**First check:**
+1. Check open/failed batches for the channel: `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status IN ('failed','sent','ready') ORDER BY created_at;`.
+2. Check hub/agent logs for `channel blocked`, the batch id, and `max_attempts`; check `hs_node.status` for `blocked`.
+3. Inspect `hs_dead_letter` and apply errors for the channel.
+
+**Fix:** Use runbook `blocked-channel.md`: fix the cause and `hubsync admin batch retry ID`, or skip poison data with `hubsync admin batch skip ID --confirm`; the channel unblocks only after the failed batch is retried or skipped.
+
+### HubsyncClockSkewHigh
+
+**Severity:** warning
+
+**Meaning:** `abs(hubsync_clock_skew_seconds) > 2` on a node that uses LWW tables (spec section 10; metric is peer clock minus hub clock).
+
+**First check:**
+1. Confirm the node uses a last-write-wins table (for example a `customer` route with `lww = true`): `SELECT route_id, table_name, from_group, to_group, lww FROM hs_route WHERE lww ORDER BY route_id;`.
+2. Check NTP/time sync on both the spoke and hub hosts, and the peer's reported clock in `/v1/hello` (spec section 8).
+3. Review recent conflict decisions on LWW tables: `SELECT table_name, decision, count(*) FROM hs_conflict_log GROUP BY table_name, decision ORDER BY table_name, decision;`; skew can pick a surprising winner, keeping shared tables few and using NTP mitigates it (spec sections 8, 15).
+
+**Fix:** Fix NTP/time synchronization on the affected host; keep shared LWW tables few and review `hs_conflict_log` for wrong winners until skew returns within 2 seconds.
 
 ## Verification
 
@@ -90,7 +181,7 @@ Status: no `hubsync` admin commands are required; metric names and thresholds ar
 
 ## Rollback and failure modes
 
-- **Alert from missing metrics / scrape failure:** check the hub admin listener binding and `/metrics` scrape target; the admin listener is never public (spec section 10).
+- **Alert from missing metrics / scrape failure:** check the hub/agent admin listener binding and `/metrics` scrape target; the admin listeners are never public (spec section 10).
 - **False-positive lag after restore or a new spoke load:** expected while rewound spokes re-push and snapshot loads complete; verify against `hs_cursor`, `hs_batch` and `/v1/hello` status before acting (spec sections 9, 10; runbook `hub-restore.md`).
 - **Alert storms during a stocktake night:** `429 channel_busy` backpressure and rising `stocktake` backlog can be normal while `trading` stays under its threshold; follow runbook `stocktake-night.md` and avoid changing priorities mid-run (spec section 14).
 - **Default partition alert:** keep the janitor running and let it repair each day; do not delete rows from DEFAULT partitions by hand (spec section 10).
