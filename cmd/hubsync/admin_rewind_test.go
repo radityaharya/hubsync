@@ -35,8 +35,9 @@ func TestAdminRewindCmd_Flags(t *testing.T) {
 	if got, err := cmd.Flags().GetString("to"); err != nil || got != "2026-12-16T02:00:00Z" {
 		t.Errorf("--to = %q, %v; want RFC3339 value", got, err)
 	}
-	if !strings.Contains(cmd.Long, "hs_batch.created_at") || !strings.Contains(cmd.Long, "RFC3339") {
-		t.Errorf("rewind help = %q, want it to document created_at and RFC3339", cmd.Long)
+	if !strings.Contains(cmd.Long, "started_at") || !strings.Contains(cmd.Long, "RFC3339") ||
+		strings.Contains(cmd.Long, "hs_batch.created_at") {
+		t.Errorf("rewind help = %q, want it to document started_at and RFC3339, not hs_batch.created_at", cmd.Long)
 	}
 }
 

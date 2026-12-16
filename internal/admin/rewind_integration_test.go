@@ -46,7 +46,7 @@ func rewindStream(t *testing.T, ctx context.Context, c outbox.Cutter, b *outbox.
 	return col.rows
 }
 
-func rewindSeedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel string, commitNo int64, id int, v string) {
+func rewindSeedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel string, commitNo int64, id int, v string, startedAt time.Time) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -71,6 +71,11 @@ func rewindSeedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channe
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit seed: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE hs_txn SET started_at = $3 WHERE channel = $1 AND commit_no = $2`,
+		channel, commitNo, startedAt); err != nil {
+		t.Fatalf("set started_at %s commit %d: %v", channel, commitNo, err)
 	}
 }
 
@@ -133,9 +138,16 @@ func TestAdminRewind_MiddleRecutAndBeforeEverything(t *testing.T) {
 			t.Fatalf("insert channel %s: %v", ch, err)
 		}
 	}
+	now := time.Now().UTC().Truncate(time.Second)
+	base := now.Add(-10 * 24 * time.Hour)
+	started := map[string][]time.Time{
+		"catalog": {base, base.Add(time.Hour), base.Add(2 * time.Hour)},
+		"trading": {base.Add(3 * time.Hour), base.Add(4 * time.Hour), base.Add(5 * time.Hour)},
+		"shared":  {base.Add(6 * time.Hour), base.Add(7 * time.Hour), base.Add(8 * time.Hour)},
+	}
 	for ci, ch := range channels {
 		for i := 1; i <= 3; i++ {
-			rewindSeedTxn(t, ctx, pool, ch, int64(i), ci*10+i, ch+"-row-"+strconv.Itoa(i))
+			rewindSeedTxn(t, ctx, pool, ch, int64(i), ci*10+i, ch+"-row-"+strconv.Itoa(i), started[ch][i-1])
 		}
 	}
 
@@ -165,26 +177,9 @@ func TestAdminRewind_MiddleRecutAndBeforeEverything(t *testing.T) {
 		}
 	}
 
-	now := time.Now().UTC().Truncate(time.Second)
-	base := now.Add(-10 * 24 * time.Hour)
-	created := map[string][]time.Time{
-		"catalog": {base, base.Add(24 * time.Hour), base.Add(48 * time.Hour)},
-		"trading": {base.Add(72 * time.Hour), base.Add(96 * time.Hour), base.Add(120 * time.Hour)},
-		"shared":  {base.Add(144 * time.Hour), base.Add(168 * time.Hour), base.Add(192 * time.Hour)},
-	}
-	for _, ch := range channels {
-		for i, rec := range batches[ch] {
-			if _, err := pool.Exec(ctx,
-				`UPDATE hs_batch SET created_at = $2, acked_at = $2 WHERE batch_id = $1`,
-				rec.batch.ID, created[ch][i]); err != nil {
-				t.Fatalf("set created_at %s #%d: %v", ch, i+1, err)
-			}
-		}
-	}
-
-	// Rewind to trading batch 2's created_at: catalog is untouched, trading
-	// keeps batch 1 and re-cuts batches 2 and 3, shared rewinds to 0.
-	to := created["trading"][1]
+	// Rewind to trading transaction 2's started_at: catalog is untouched,
+	// trading keeps batch 1 and re-cuts batches 2 and 3, shared rewinds to 0.
+	to := started["trading"][1]
 	res, err := admin.Rewind(ctx, pool, peer, to, "tester")
 	if err != nil {
 		t.Fatalf("Rewind: %v", err)
@@ -305,8 +300,9 @@ func TestAdminRewind_UnackedBatchDeleted(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`); err != nil {
 		t.Fatalf("insert channel: %v", err)
 	}
-	rewindSeedTxn(t, ctx, pool, "trading", 1, 1, "one")
-	rewindSeedTxn(t, ctx, pool, "trading", 2, 2, "two")
+	now := time.Now().UTC().Truncate(time.Second)
+	rewindSeedTxn(t, ctx, pool, "trading", 1, 1, "one", now.Add(-10*24*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 2, 2, "two", now.Add(-24*time.Hour))
 
 	cutter := outbox.New(outbox.Options{Pool: pool})
 	b1, err := cutter.Next(ctx, peer, "trading")
@@ -320,23 +316,16 @@ func TestAdminRewind_UnackedBatchDeleted(t *testing.T) {
 	if err != nil || b2 == nil {
 		t.Fatalf("Next b2 = (%+v, %v)", b2, err)
 	}
-	now := time.Now().UTC().Truncate(time.Second)
-	if _, err := pool.Exec(ctx, `UPDATE hs_batch SET created_at = $2 WHERE batch_id = $1`,
-		b1.ID, now.Add(-10*24*time.Hour)); err != nil {
-		t.Fatalf("set b1 created_at: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE hs_batch SET created_at = $2 WHERE batch_id = $1`,
-		b2.ID, now.Add(-24*time.Hour)); err != nil {
-		t.Fatalf("set b2 created_at: %v", err)
-	}
 
 	res, err := admin.Rewind(ctx, pool, peer, now.Add(-5*24*time.Hour), "tester")
 	if err != nil {
 		t.Fatalf("Rewind: %v", err)
 	}
-	want := map[string]admin.RewindChannel{"trading": {From: 1, To: 1}}
-	if res.BatchesReset != 1 || !reflect.DeepEqual(res.Channels, want) {
-		t.Fatalf("Rewind result = %+v, want 1 batch reset and %+v", res, want)
+	// Transaction 2 started after the target: its batch is deleted, while the
+	// cursor is already at commit_no-1 (batch 1 acks transaction 1) so it does
+	// not move.
+	if res.BatchesReset != 1 || len(res.Channels) != 0 {
+		t.Fatalf("Rewind result = %+v, want 1 batch reset and no cursor movement", res)
 	}
 	ids := rewindBatchIDs(t, ctx, pool, peer, "trading")
 	if len(ids) != 1 || ids[0] != b1.ID {
@@ -351,6 +340,60 @@ func TestAdminRewind_UnackedBatchDeleted(t *testing.T) {
 	}
 	if again.FromNo != 1 || again.ToNo != 2 {
 		t.Fatalf("recut batch range = (%d,%d], want (1,2]", again.FromNo, again.ToNo)
+	}
+}
+
+func TestAdminRewind_BeforeEverythingSetsCursorZero(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const peer = "store-017"
+	rewindRegisterNode(t, ctx, pool, peer)
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`); err != nil {
+		t.Fatalf("insert channel: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	base := now.Add(-10 * 24 * time.Hour)
+	for i := 1; i <= 3; i++ {
+		rewindSeedTxn(t, ctx, pool, "trading", int64(i), i, "row-"+strconv.Itoa(i),
+			base.Add(time.Duration(i)*time.Hour))
+	}
+
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	for i := 0; i < 3; i++ {
+		b, err := cutter.Next(ctx, peer, "trading")
+		if err != nil || b == nil {
+			t.Fatalf("Next #%d = (%+v, %v)", i+1, b, err)
+		}
+		if err := cutter.Ack(ctx, b.ID); err != nil {
+			t.Fatalf("Ack #%d: %v", i+1, err)
+		}
+	}
+	if got := rewindCursor(t, ctx, pool, peer, "trading"); got != 3 {
+		t.Fatalf("cursor before rewind = %d, want 3", got)
+	}
+
+	res, err := admin.Rewind(ctx, pool, peer, base.Add(-time.Hour), "tester")
+	if err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	want := map[string]admin.RewindChannel{"trading": {From: 3, To: 0}}
+	if res.BatchesReset != 3 || !reflect.DeepEqual(res.Channels, want) {
+		t.Fatalf("Rewind result = %+v, want 3 batches reset and %+v", res, want)
+	}
+	if got := rewindCursor(t, ctx, pool, peer, "trading"); got != 0 {
+		t.Fatalf("cursor after rewind = %d, want 0", got)
+	}
+	if ids := rewindBatchIDs(t, ctx, pool, peer, "trading"); len(ids) != 0 {
+		t.Fatalf("batches after rewind = %v, want none", ids)
+	}
+
+	// Next re-cuts from transaction 1 again.
+	b, err := cutter.Next(ctx, peer, "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next after rewind = (%+v, %v)", b, err)
+	}
+	if b.FromNo != 0 || b.ToNo != 1 {
+		t.Fatalf("recut batch range = (%d,%d], want (0,1]", b.FromNo, b.ToNo)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/admin"
 	"hubsync/internal/db"
 	"hubsync/internal/testutil"
 )
@@ -128,6 +129,22 @@ func assertSchema(t *testing.T, pool *pgxpool.Pool) {
 		t.Errorf("hs_commit_ticket constraint trigger on hs_txn: got %d, want 1", trig)
 	}
 
+	var startedAtOK bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = 'hs_txn'
+			  AND column_name = 'started_at'
+			  AND data_type = 'timestamp with time zone'
+			  AND is_nullable = 'NO'
+			  AND column_default = 'now()'
+		)`).Scan(&startedAtOK); err != nil {
+		t.Fatalf("hs_txn.started_at column query: %v", err)
+	}
+	if !startedAtOK {
+		t.Errorf("hs_txn.started_at missing or not timestamptz NOT NULL DEFAULT now()")
+	}
+
 	// Today and 3 future daily partitions of hs_txn and hs_outbox, plus both DEFAULT partitions.
 	var utcToday time.Time
 	if err := pool.QueryRow(ctx, `SELECT (now() AT TIME ZONE 'UTC')::date`).Scan(&utcToday); err != nil {
@@ -177,7 +194,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 4)
+	assertVersion(t, pool, 5)
 	assertSchema(t, pool)
 
 	if err := db.Migrate(ctx, pool, "reset"); err != nil {
@@ -194,7 +211,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 4)
+	assertVersion(t, pool, 5)
 	assertSchema(t, pool)
 }
 
@@ -209,9 +226,9 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertVersion(t, pool, 4)
+	assertVersion(t, pool, 5)
 	assertSchema(t, pool)
-	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 4`, 1)
+	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 5`, 1)
 }
 
 // TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
@@ -225,14 +242,25 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down: %v", err)
 	}
-	assertVersion(t, pool, 3)
+	assertVersion(t, pool, 4)
+	var hasStartedAt bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = 'hs_txn' AND column_name = 'started_at'
+		)`).Scan(&hasStartedAt); err != nil {
+		t.Fatalf("started_at column query after down: %v", err)
+	}
+	if hasStartedAt {
+		t.Errorf("hs_txn.started_at still exists after rolling back 00005")
+	}
 	for _, sig := range []string{"public.hs_touch()", "public.hs_block_lww_delete()"} {
 		var ok bool
 		if err := pool.QueryRow(ctx, `SELECT to_regprocedure($1) IS NOT NULL`, sig).Scan(&ok); err != nil {
 			t.Fatalf("to_regprocedure(%s): %v", sig, err)
 		}
-		if ok {
-			t.Errorf("%s still exists after down", sig)
+		if !ok {
+			t.Errorf("%s missing after rolling back 00005", sig)
 		}
 	}
 	var ok bool
@@ -240,13 +268,13 @@ func TestMigrate_DownOneStep(t *testing.T) {
 		t.Fatalf("to_regprocedure: %v", err)
 	}
 	if !ok {
-		t.Errorf("hs_register missing after rolling back 00004")
+		t.Errorf("hs_register missing after rolling back 00005")
 	}
 
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 4)
+	assertVersion(t, pool, 5)
 	assertSchema(t, pool)
 }
 
@@ -406,4 +434,183 @@ func TestTCAP2_RowCaptureRollback(t *testing.T) {
 
 	assertCount(t, pool, `SELECT count(*) FROM hs_outbox`, 0)
 	assertCount(t, pool, `SELECT count(*) FROM hs_txn`, 0)
+}
+
+func columnExists(t *testing.T, pool *pgxpool.Pool, table, column string) bool {
+	t.Helper()
+	var ok bool
+	if err := pool.QueryRow(context.Background(), `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+		)`, table, column).Scan(&ok); err != nil {
+		t.Fatalf("column %s.%s query: %v", table, column, err)
+	}
+	return ok
+}
+
+// TestMigrate_F002_StartedAt: migration 00005 adds hs_txn.started_at on a
+// database that already holds captured rows and partitions. Existing rows and
+// outbox rows survive, existing rows get the migration time, partitions
+// inherit the column, future partitions from hs_ensure_partitions have it,
+// and new captured rows record the transaction start time (now()).
+func TestMigrate_F002_StartedAt(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.NewDB(t)
+	if err := db.Migrate(ctx, base, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	if err := db.Migrate(ctx, base, "down"); err != nil {
+		t.Fatalf("migrate down to 00004: %v", err)
+	}
+	assertVersion(t, base, 4)
+
+	if _, err := base.Exec(ctx, fmt.Sprintf(`
+DO $$
+BEGIN
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.node_id = %%L', current_database(), %s);
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.max_txn_rows = %%L', current_database(), '500000');
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.cross_channel = %%L', current_database(), 'reject');
+END $$;`, sqlLiteral("store1"))); err != nil {
+		t.Fatalf("alter database settings: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, testutil.DSN(t, base))
+	if err != nil {
+		t.Fatalf("new pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+
+	mustExec(t, pool, `CREATE TABLE public.items (id int PRIMARY KEY, name text NOT NULL)`)
+	mustExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('demo')`)
+	mustExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.items', 'demo', 'row', ARRAY['id'])`)
+	if err := admin.NewCaptureInstaller(pool).Install(ctx, "public.items"); err != nil {
+		t.Fatalf("capture install: %v", err)
+	}
+	if columnExists(t, pool, "hs_txn", "started_at") {
+		t.Fatal("hs_txn.started_at exists before migration 00005")
+	}
+
+	// Create a partition at 00004 to prove the migration adds the column to
+	// partitions that already exist.
+	var futureDay time.Time
+	if err := pool.QueryRow(ctx, `SELECT ((now() AT TIME ZONE 'UTC')::date + 20)::date`).Scan(&futureDay); err != nil {
+		t.Fatalf("future day: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `SELECT hs_ensure_partitions($1::date, 1)`, futureDay); err != nil {
+		t.Fatalf("hs_ensure_partitions future day: %v", err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO public.items (id, name) VALUES (1, 'alpha')`); err != nil {
+		t.Fatalf("insert item: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit item: %v", err)
+	}
+
+	var preTxid string
+	var preCommit, preRows int64
+	if err := pool.QueryRow(ctx, `SELECT txid::text, commit_no, row_count
+		FROM hs_txn WHERE channel = 'demo'`).Scan(&preTxid, &preCommit, &preRows); err != nil {
+		t.Fatalf("read pre-migration hs_txn: %v", err)
+	}
+	if preCommit <= 0 || preRows != 1 {
+		t.Fatalf("pre-migration hs_txn = commit %d rows %d, want committed with 1 row", preCommit, preRows)
+	}
+	assertCount(t, pool, `SELECT count(*) FROM hs_outbox`, 1)
+
+	before := time.Now().UTC()
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up to 00005: %v", err)
+	}
+	after := time.Now().UTC()
+	assertVersion(t, pool, 5)
+
+	// Existing rows survive; their started_at is the migration time.
+	var postTxid string
+	var postCommit, postRows int64
+	var startedAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT txid::text, commit_no, row_count, started_at
+		FROM hs_txn WHERE channel = 'demo'`).Scan(&postTxid, &postCommit, &postRows, &startedAt); err != nil {
+		t.Fatalf("read post-migration hs_txn: %v", err)
+	}
+	if postTxid != preTxid || postCommit != preCommit || postRows != preRows {
+		t.Errorf("hs_txn row changed by migration: before txid=%s commit=%d rows=%d, after txid=%s commit=%d rows=%d",
+			preTxid, preCommit, preRows, postTxid, postCommit, postRows)
+	}
+	if startedAt.Before(before.Add(-time.Second)) || startedAt.After(after.Add(time.Second)) {
+		t.Errorf("pre-migration row started_at = %s, want migration time between %s and %s",
+			startedAt, before, after)
+	}
+	assertCount(t, pool, `SELECT count(*) FROM hs_outbox`, 1)
+
+	// Existing partitions and the DEFAULT partition inherit the column.
+	var today time.Time
+	if err := pool.QueryRow(ctx, `SELECT (now() AT TIME ZONE 'UTC')::date`).Scan(&today); err != nil {
+		t.Fatalf("today: %v", err)
+	}
+	for _, table := range []string{
+		"hs_txn_default",
+		"hs_txn_" + today.Format("20060102"),
+		"hs_txn_" + futureDay.Format("20060102"),
+	} {
+		if !columnExists(t, pool, table, "started_at") {
+			t.Errorf("partition %s missing started_at", table)
+		}
+	}
+
+	// Partitions created after the migration also have the column.
+	laterDay := futureDay.AddDate(0, 0, 1)
+	if _, err := pool.Exec(ctx, `SELECT hs_ensure_partitions($1::date, 1)`, laterDay); err != nil {
+		t.Fatalf("hs_ensure_partitions later day: %v", err)
+	}
+	if part := "hs_txn_" + laterDay.Format("20060102"); !columnExists(t, pool, part, "started_at") {
+		t.Errorf("new partition %s missing started_at", part)
+	}
+
+	// A new captured row records now(): the transaction start time, not the
+	// time of the insert or commit.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin 2: %v", err)
+	}
+	var txStart time.Time
+	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&txStart); err != nil {
+		t.Fatalf("tx start time: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_sleep(0.05)`); err != nil {
+		t.Fatalf("sleep: %v", err)
+	}
+	var beforeInsert time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&beforeInsert); err != nil {
+		t.Fatalf("insert time: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO public.items (id, name) VALUES (2, 'beta')`); err != nil {
+		t.Fatalf("insert beta: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit beta: %v", err)
+	}
+
+	var newStarted time.Time
+	var newCommit int64
+	if err := pool.QueryRow(ctx, `
+		SELECT started_at, commit_no FROM hs_txn
+		WHERE channel = 'demo' AND commit_no > $1
+		ORDER BY commit_no LIMIT 1`, preCommit).Scan(&newStarted, &newCommit); err != nil {
+		t.Fatalf("read new hs_txn: %v", err)
+	}
+	if !newStarted.Equal(txStart) {
+		t.Errorf("new txn started_at = %s, want transaction start time %s", newStarted, txStart)
+	}
+	if !newStarted.Before(beforeInsert) {
+		t.Errorf("new txn started_at = %s, want before insert time %s", newStarted, beforeInsert)
+	}
 }

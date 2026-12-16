@@ -121,39 +121,59 @@ func TestMetrics_PeerLagAndBacklogReflectUnackedRows(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	firstCommit := queryInt(t, pool, `SELECT min(commit_no) FROM hs_txn
+		WHERE channel = 'trading' AND commit_no IS NOT NULL`)
+	lastCommit := queryInt(t, pool, `SELECT max(commit_no) FROM hs_txn
+		WHERE channel = 'trading' AND commit_no IS NOT NULL`)
+	exec(t, pool, `UPDATE hs_txn SET started_at = $1
+		WHERE channel = 'trading' AND commit_no = $2`, t0.Add(-30*time.Second), firstCommit)
+	exec(t, pool, `UPDATE hs_txn SET started_at = $1
+		WHERE channel = 'trading' AND commit_no = $2`, t0.Add(-10*time.Second), lastCommit)
+
 	fc := &clock.Fake{T: t0}
 	c := newCollector(pool, fc)
 
 	labels := map[string]string{"peer": "store1", "channel": "trading"}
-	// Backlog rows exist but no batch has been cut yet: backlog reports the
-	// sum and lag reports 0 until the next cut (documented under-report).
+	// Lag is the age of the next unacked transaction: the earliest commit_no
+	// above acked_no started 30 s before the fake clock.
 	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); int64(got) != unacked {
 		t.Fatalf("backlog = %v, want %d", got, unacked)
 	}
-	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); got != 0 {
-		t.Fatalf("lag with no open batch = %v, want 0", got)
+	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); math.Abs(got-30) > 0.001 {
+		t.Fatalf("lag = %v, want 30", got)
 	}
 
-	// An open batch created 30 s before the hub clock sets the lag.
+	// An open batch created long before the transactions does not change lag:
+	// the metric comes from hs_txn.started_at, not hs_batch.created_at.
 	batchID := "0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"
-	createdAt := t0.Add(-30 * time.Second)
 	exec(t, pool, `INSERT INTO hs_batch
 		(batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, created_at)
-		VALUES ($1, 'store1', 'trading', 0, 2, 2, 3, 'sent', $2)`, batchID, createdAt)
+		VALUES ($1, 'store1', 'trading', 0, $2, 2, 3, 'sent', $3)`,
+		batchID, lastCommit, t0.Add(-100*time.Second))
 	fc.Advance(6 * time.Second)
-	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); got <= 0 || math.Abs(got-36) > 0.001 {
+	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); math.Abs(got-36) > 0.001 {
 		t.Fatalf("lag with open batch = %v, want 36", got)
 	}
 	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); int64(got) != unacked {
 		t.Fatalf("backlog with open batch = %v, want %d", got, unacked)
 	}
 
-	// Ack every transaction and close the batch: backlog and lag drop to 0.
+	// Acking the first transaction moves lag to the next unacked transaction.
+	exec(t, pool, `UPDATE hs_cursor SET acked_no = $1
+		WHERE peer = 'store1' AND channel = 'trading'`, firstCommit)
+	fc.Advance(6 * time.Second)
+	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); math.Abs(got-22) > 0.001 {
+		t.Fatalf("lag after first ack = %v, want 22", got)
+	}
+	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); got != 1 {
+		t.Fatalf("backlog after first ack = %v, want 1", got)
+	}
+
+	// Ack every transaction: backlog and lag drop to 0 even while a batch is
+	// still open.
 	exec(t, pool, `UPDATE hs_cursor
 		SET acked_no = (SELECT max(commit_no) FROM hs_txn WHERE channel = 'trading')
 		WHERE peer = 'store1' AND channel = 'trading'`)
-	exec(t, pool, `UPDATE hs_batch SET status = 'acked', acked_at = $1 WHERE batch_id = $2`,
-		t0.Add(36*time.Second), batchID)
 	fc.Advance(6 * time.Second)
 	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); got != 0 {
 		t.Fatalf("backlog after ack = %v, want 0", got)

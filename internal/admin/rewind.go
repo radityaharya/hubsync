@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +22,7 @@ var ErrRewindForward = errors.New("admin: rewind target is in the future")
 var (
 	adminRewindNodeSQL          = sqlfs.Must("admin_rewind_node.sql")
 	adminRewindCursorsSQL       = sqlfs.Must("admin_rewind_cursors.sql")
+	adminRewindTxnsSQL          = sqlfs.Must("admin_rewind_txns.sql")
 	adminRewindDeleteBatchesSQL = sqlfs.Must("admin_rewind_delete_batches.sql")
 	adminRewindSetCursorSQL     = sqlfs.Must("admin_rewind_set_cursor.sql")
 )
@@ -39,16 +39,17 @@ type RewindResult struct {
 	BatchesReset int
 }
 
-// Rewind moves a spoke's cursors on the hub back to TS and deletes the batches
-// created at or after TS for that peer, so the hub re-cuts and re-sends the
-// transactions after the rewind point.
+// Rewind moves a spoke's cursors on the hub back to the transaction time TS
+// and deletes the batches that contain transactions started at or after TS, so
+// the hub re-cuts and re-sends those transactions.
 //
-// hs_txn has no timestamp column (only the day date), so the rewind point is
-// derived from hs_batch.created_at: for each channel, the node's cursor
-// acked_no is set to the from_no of the earliest batch for (node, channel)
-// with created_at >= to, and every batch for that peer and channel with
-// created_at >= to is deleted (acked and unacked rows alike). Channels with no
-// such batch are left untouched, which makes a repeated rewind idempotent.
+// For each channel, the rewind point is the smallest commit_no among hs_txn
+// rows with started_at >= to. The node's cursor acked_no is set to that
+// commit_no - 1 when it is lower than the current acked_no, and every batch
+// for that node and channel with to_no >= that commit_no (acked and unacked)
+// is deleted. Channels with no such transaction are left untouched, which
+// makes a repeated rewind idempotent; deleting a batch whose cursor is already
+// at commit_no - 1 re-cuts it without reporting a cursor movement.
 // The node's status is not changed. Rewind runs in one transaction and logs a
 // WARN line with by, node and to.
 func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, by string) (RewindResult, error) {
@@ -100,49 +101,43 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		}
 		crows.Close()
 
-		type deletedChannel struct {
-			minFromNo int64
-			count     int
+		type channelCandidate struct {
+			channel  string
+			commitNo int64
 		}
-		deleted := make(map[string]*deletedChannel)
-		drows, err := tx.Query(ctx, adminRewindDeleteBatchesSQL, node, toUTC)
+		var candidates []channelCandidate
+		trows, err := tx.Query(ctx, adminRewindTxnsSQL, toUTC)
 		if err != nil {
-			return fmt.Errorf("delete hs_batch: %w", err)
+			return fmt.Errorf("read rewind transactions: %w", err)
 		}
-		for drows.Next() {
-			var channel string
-			var fromNo int64
-			if err := drows.Scan(&channel, &fromNo); err != nil {
-				drows.Close()
-				return fmt.Errorf("scan deleted hs_batch: %w", err)
+		for trows.Next() {
+			var c channelCandidate
+			if err := trows.Scan(&c.channel, &c.commitNo); err != nil {
+				trows.Close()
+				return fmt.Errorf("scan rewind transactions: %w", err)
 			}
-			agg := deleted[channel]
-			if agg == nil {
-				agg = &deletedChannel{minFromNo: fromNo}
-				deleted[channel] = agg
-			} else if fromNo < agg.minFromNo {
-				agg.minFromNo = fromNo
-			}
-			agg.count++
+			candidates = append(candidates, c)
 		}
-		if err := drows.Err(); err != nil {
-			drows.Close()
-			return fmt.Errorf("delete hs_batch: %w", err)
+		if err := trows.Err(); err != nil {
+			trows.Close()
+			return fmt.Errorf("read rewind transactions: %w", err)
 		}
-		drows.Close()
+		trows.Close()
 
-		channels := make([]string, 0, len(deleted))
-		for channel := range deleted {
-			channels = append(channels, channel)
-		}
-		sort.Strings(channels)
-		for _, channel := range channels {
-			agg := deleted[channel]
-			if _, err := tx.Exec(ctx, adminRewindSetCursorSQL, node, channel, agg.minFromNo, now); err != nil {
-				return fmt.Errorf("set cursor for channel %s: %w", channel, err)
+		for _, cand := range candidates {
+			from := cursors[cand.channel]
+			target := cand.commitNo - 1
+			if target < from {
+				if _, err := tx.Exec(ctx, adminRewindSetCursorSQL, node, cand.channel, target, now); err != nil {
+					return fmt.Errorf("set cursor for channel %s: %w", cand.channel, err)
+				}
+				res.Channels[cand.channel] = RewindChannel{From: from, To: target}
 			}
-			res.Channels[channel] = RewindChannel{From: cursors[channel], To: agg.minFromNo}
-			res.BatchesReset += agg.count
+			tag, err := tx.Exec(ctx, adminRewindDeleteBatchesSQL, node, cand.channel, cand.commitNo)
+			if err != nil {
+				return fmt.Errorf("delete hs_batch for channel %s: %w", cand.channel, err)
+			}
+			res.BatchesReset += int(tag.RowsAffected())
 		}
 		return nil
 	})
