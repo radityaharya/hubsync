@@ -22,10 +22,11 @@ func newRootCmd() *cobra.Command {
 		Short:   "Hub-and-spoke PostgreSQL sync engine",
 		Version: version,
 	}
+	root.PersistentFlags().String("config", "", "path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)")
 	root.AddCommand(
 		stubCmd("hub", "Run the hub HTTP server"),
 		stubCmd("agent", "Run the spoke agent"),
-		stubCmd("admin", "Administrative commands"),
+		newAdminCmd(),
 	)
 	return root
 }
