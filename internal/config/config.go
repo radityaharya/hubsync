@@ -1,0 +1,464 @@
+// Package config loads and validates hubsync process configuration.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Role string
+
+const (
+	RoleHub   Role = "hub"
+	RoleAgent Role = "agent"
+)
+
+var ErrInvalid = errors.New("config: invalid")
+
+var nodeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+type Config struct {
+	NodeID          string      `yaml:"node_id"`
+	Role            Role        `yaml:"role"`
+	DatabaseURL     string      `yaml:"database_url"`
+	DatabaseURLFile string      `yaml:"database_url_file"` // secret form; exactly one of the two
+	Log             LogConfig   `yaml:"log"`
+	Compression     string      `yaml:"compression"` // zstd | gzip
+	Agent           AgentConfig `yaml:"agent"`
+	Hub             HubConfig   `yaml:"hub"`
+}
+
+type LogConfig struct {
+	Level  string `yaml:"level"`  // debug | info | warn | error
+	Format string `yaml:"format"` // json | text
+}
+
+type AgentConfig struct {
+	HubURL              string        `yaml:"hub_url"`
+	TokenFile           string        `yaml:"token_file"`
+	Token               string        `yaml:"-"`                  // filled by Load from TokenFile
+	TLSCAFile           string        `yaml:"tls_ca_file"`        // optional PEM bundle trusted for the hub cert, added to system roots
+	AdminListen         string        `yaml:"admin_listen"`       // /healthz /readyz /metrics
+	InsecurePlaintext   bool          `yaml:"insecure_plaintext"` // allow http:// hub_url (in-process tests only)
+	PollInterval        time.Duration `yaml:"poll_interval"`
+	MaxParallelChannels int           `yaml:"max_parallel_channels"`
+	MaxAttempts         int           `yaml:"max_attempts"`
+}
+
+type HubConfig struct {
+	Listen              string        `yaml:"listen"`
+	AdminListen         string        `yaml:"admin_listen"`
+	TLSCertFile         string        `yaml:"tls_cert_file"`
+	TLSKeyFile          string        `yaml:"tls_key_file"`
+	InsecurePlaintext   bool          `yaml:"insecure_plaintext"` // serve plain HTTP (in-process tests only)
+	ApplyWorkers        int           `yaml:"apply_workers"`
+	ChannelBacklogLimit int64         `yaml:"channel_backlog_limit"`
+	MaxOutboxAge        time.Duration `yaml:"max_outbox_age"`
+	MaxConcurrentLoads  int           `yaml:"max_concurrent_loads"`
+	OnRowError          string        `yaml:"on_row_error"` // block | dead_letter
+	TokenGrace          time.Duration `yaml:"token_grace"`
+}
+
+// Default returns a Config with all default values applied.
+func Default() *Config {
+	return &Config{
+		Log: LogConfig{
+			Level:  "info",
+			Format: "json",
+		},
+		Compression: "zstd",
+		Agent: AgentConfig{
+			TLSCAFile:           "",
+			PollInterval:        5 * time.Second,
+			MaxParallelChannels: 2,
+			MaxAttempts:         10,
+			AdminListen:         "127.0.0.1:9091",
+		},
+		Hub: HubConfig{
+			Listen:              ":8443",
+			AdminListen:         "127.0.0.1:9090",
+			ApplyWorkers:        16,
+			ChannelBacklogLimit: 2000000,
+			MaxOutboxAge:        168 * time.Hour,
+			MaxConcurrentLoads:  2,
+			OnRowError:          "block",
+			TokenGrace:          24 * time.Hour,
+		},
+	}
+}
+
+// Load reads the YAML file at path, applies environment overrides and secret
+// files, validates the result and returns it. Relative *_file paths are
+// resolved against the directory containing path.
+func Load(path string, environ []string) (*Config, error) {
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	return Parse(doc, environ, filepath.Dir(path))
+}
+
+// Parse loads config from yamlDoc. environ is in os.Environ form. baseDir
+// resolves relative *_file paths.
+func Parse(yamlDoc []byte, environ []string, baseDir string) (*Config, error) {
+	c := Default()
+
+	dec := yaml.NewDecoder(bytes.NewReader(yamlDoc))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: yaml: %w", ErrInvalid, err)
+	}
+
+	if err := applyEnv(c, environ); err != nil {
+		return nil, err
+	}
+
+	c.resolvePaths(baseDir)
+
+	if err := c.loadSecrets(); err != nil {
+		return nil, err
+	}
+
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Config) resolvePaths(baseDir string) {
+	resolve := func(p string) string {
+		if p == "" || filepath.IsAbs(p) || baseDir == "" {
+			return p
+		}
+		return filepath.Join(baseDir, p)
+	}
+	c.DatabaseURLFile = resolve(c.DatabaseURLFile)
+	c.Agent.TokenFile = resolve(c.Agent.TokenFile)
+	c.Agent.TLSCAFile = resolve(c.Agent.TLSCAFile)
+	c.Hub.TLSCertFile = resolve(c.Hub.TLSCertFile)
+	c.Hub.TLSKeyFile = resolve(c.Hub.TLSKeyFile)
+}
+
+func (c *Config) loadSecrets() error {
+	if c.DatabaseURLFile != "" && c.DatabaseURL == "" {
+		v, err := readSecret(c.DatabaseURLFile, "database_url_file")
+		if err != nil {
+			return err
+		}
+		c.DatabaseURL = v
+		c.DatabaseURLFile = ""
+	}
+	if c.Role == RoleAgent && c.Agent.TokenFile != "" {
+		v, err := readSecret(c.Agent.TokenFile, "agent.token_file")
+		if err != nil {
+			return err
+		}
+		c.Agent.Token = v
+	}
+	return nil
+}
+
+func readSecret(path, field string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s: %w", ErrInvalid, field, err)
+	}
+	v := strings.TrimRight(string(b), "\r\n\t ")
+	if v == "" {
+		return "", fmt.Errorf("%w: %s: secret file %s is empty", ErrInvalid, field, path)
+	}
+	return v, nil
+}
+
+var durationType = reflect.TypeOf(time.Duration(0))
+
+type envTarget struct {
+	key   string
+	path  string
+	field reflect.Value
+}
+
+func collectEnvTargets(prefix string, v reflect.Value, out *[]envTarget) {
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := f.Tag.Get("yaml")
+		if tag == "-" {
+			continue
+		}
+		if tag == "" {
+			tag = f.Name
+		}
+		path := tag
+		if prefix != "" {
+			path = prefix + "." + tag
+		}
+		fv := v.Field(i)
+		if fv.Kind() == reflect.Struct && fv.Type() != durationType {
+			collectEnvTargets(path, fv, out)
+			continue
+		}
+		key := "HUBSYNC_" + strings.ToUpper(strings.ReplaceAll(path, ".", "__"))
+		*out = append(*out, envTarget{key: key, path: path, field: fv})
+	}
+}
+
+func applyEnv(c *Config, environ []string) error {
+	var targets []envTarget
+	collectEnvTargets("", reflect.ValueOf(c).Elem(), &targets)
+	byKey := make(map[string]envTarget, len(targets))
+	for _, t := range targets {
+		byKey[t.key] = t
+	}
+
+	for _, entry := range environ {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(key, "HUBSYNC_") || key == "HUBSYNC_CONFIG" {
+			continue
+		}
+		t, found := byKey[key]
+		if !found {
+			return fmt.Errorf("%w: %s: unknown environment variable", ErrInvalid, key)
+		}
+		if err := setEnvField(t.field, val); err != nil {
+			return fmt.Errorf("%w: %s: %s: %w", ErrInvalid, t.path, key, err)
+		}
+	}
+	return nil
+}
+
+func setEnvField(f reflect.Value, val string) error {
+	if f.Type() == durationType {
+		d, err := time.ParseDuration(val)
+		if err != nil {
+			return err
+		}
+		f.SetInt(int64(d))
+		return nil
+	}
+	switch f.Kind() {
+	case reflect.String:
+		f.SetString(val)
+	case reflect.Int:
+		n, err := strconv.ParseInt(val, 10, 0)
+		if err != nil {
+			return err
+		}
+		f.SetInt(n)
+	case reflect.Int64:
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			return err
+		}
+		f.SetInt(n)
+	case reflect.Bool:
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return err
+		}
+		f.SetBool(b)
+	default:
+		return fmt.Errorf("unsupported field type %s", f.Type())
+	}
+	return nil
+}
+
+// Validate returns all configuration violations joined into one error.
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(path, format string, args ...any) {
+		errs = append(errs, fmt.Errorf("%w: %s: %s", ErrInvalid, path, fmt.Sprintf(format, args...)))
+	}
+
+	if !nodeIDPattern.MatchString(c.NodeID) {
+		add("node_id", "must match %s", nodeIDPattern.String())
+	}
+	switch c.Role {
+	case RoleHub:
+		if c.NodeID != "hub" {
+			add("node_id", "must be %q for role hub", "hub")
+		}
+	case RoleAgent:
+		if c.NodeID == "hub" {
+			add("node_id", "must not be %q for role agent", "hub")
+		}
+	default:
+		add("role", "must be hub or agent (got %q)", c.Role)
+	}
+
+	if (c.DatabaseURL == "") == (c.DatabaseURLFile == "") {
+		add("database_url", "exactly one of database_url and database_url_file is required")
+	}
+
+	if !oneOf(c.Log.Level, "debug", "info", "warn", "error") {
+		add("log.level", "must be one of debug, info, warn, error (got %q)", c.Log.Level)
+	}
+	if !oneOf(c.Log.Format, "json", "text") {
+		add("log.format", "must be json or text (got %q)", c.Log.Format)
+	}
+	if !oneOf(c.Compression, "zstd", "gzip") {
+		add("compression", "must be zstd or gzip (got %q)", c.Compression)
+	}
+
+	switch c.Role {
+	case RoleAgent:
+		c.validateAgent(add)
+	case RoleHub:
+		c.validateHub(add)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (c *Config) validateAgent(add func(path, format string, args ...any)) {
+	a := c.Agent
+	if a.HubURL == "" {
+		add("agent.hub_url", "required")
+	} else if u, err := url.Parse(a.HubURL); err != nil {
+		add("agent.hub_url", "invalid URL: %v", err)
+	} else if u.Host == "" {
+		add("agent.hub_url", "missing host")
+	} else {
+		switch u.Scheme {
+		case "https":
+		case "http":
+			if !a.InsecurePlaintext {
+				add("agent.hub_url", "http requires insecure_plaintext: true")
+			}
+		default:
+			add("agent.hub_url", "scheme must be https (got %q)", u.Scheme)
+		}
+	}
+	if a.Token == "" {
+		add("agent.token_file", "token required")
+	}
+	if a.PollInterval < 100*time.Millisecond {
+		add("agent.poll_interval", "must be at least 100ms")
+	}
+	if a.MaxParallelChannels < 1 {
+		add("agent.max_parallel_channels", "must be at least 1")
+	}
+	if a.MaxAttempts < 1 {
+		add("agent.max_attempts", "must be at least 1")
+	}
+	if a.AdminListen == "" {
+		add("agent.admin_listen", "required")
+	}
+	if a.TLSCAFile != "" {
+		checkFile(add, "agent.tls_ca_file", a.TLSCAFile)
+	}
+}
+
+func (c *Config) validateHub(add func(path, format string, args ...any)) {
+	h := c.Hub
+	if h.Listen == "" {
+		add("hub.listen", "required")
+	}
+	if h.AdminListen == "" {
+		add("hub.admin_listen", "required")
+	}
+	switch {
+	case h.TLSCertFile != "" && h.TLSKeyFile != "":
+	case h.TLSCertFile != "" || h.TLSKeyFile != "":
+		add("hub.tls_cert_file", "tls_cert_file and tls_key_file must be set together")
+	case !h.InsecurePlaintext:
+		add("hub.tls_cert_file", "tls_cert_file and tls_key_file or insecure_plaintext: true required")
+	}
+	if h.TLSCertFile != "" {
+		checkFile(add, "hub.tls_cert_file", h.TLSCertFile)
+	}
+	if h.TLSKeyFile != "" {
+		checkFile(add, "hub.tls_key_file", h.TLSKeyFile)
+	}
+	if h.ApplyWorkers < 1 {
+		add("hub.apply_workers", "must be at least 1")
+	}
+	if h.ChannelBacklogLimit < 1 {
+		add("hub.channel_backlog_limit", "must be at least 1")
+	}
+	if h.MaxOutboxAge < 24*time.Hour {
+		add("hub.max_outbox_age", "must be at least 24h")
+	}
+	if h.MaxConcurrentLoads < 1 {
+		add("hub.max_concurrent_loads", "must be at least 1")
+	}
+	if !oneOf(h.OnRowError, "block", "dead_letter") {
+		add("hub.on_row_error", "must be block or dead_letter (got %q)", h.OnRowError)
+	}
+	if h.TokenGrace < 0 {
+		add("hub.token_grace", "must not be negative")
+	}
+}
+
+func checkFile(add func(path, format string, args ...any), path, file string) {
+	info, err := os.Stat(file)
+	if err != nil {
+		add(path, "must exist and be readable: %v", err)
+		return
+	}
+	if info.IsDir() {
+		add(path, "must be a file, got a directory")
+	}
+}
+
+func oneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
+// Redacted returns a copy of c safe for logging: the agent token and the
+// database password are removed.
+func (c *Config) Redacted() Config {
+	r := *c
+	r.Agent.Token = ""
+	r.DatabaseURL = redactURLPassword(r.DatabaseURL)
+	return r
+}
+
+func redactURLPassword(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "REDACTED"
+	}
+	if u.User != nil {
+		if _, ok := u.User.Password(); ok {
+			u.User = url.UserPassword(u.User.Username(), "REDACTED")
+			return u.String()
+		}
+	}
+	return raw
+}
+
+// String implements fmt.Stringer without printing secrets.
+func (c *Config) String() string {
+	type plain Config
+	r := c.Redacted()
+	return fmt.Sprintf("%+v", plain(r))
+}
+
+// LogValue implements slog.LogValuer without printing secrets.
+func (c *Config) LogValue() slog.Value {
+	type plain Config
+	r := c.Redacted()
+	return slog.AnyValue(plain(r))
+}
