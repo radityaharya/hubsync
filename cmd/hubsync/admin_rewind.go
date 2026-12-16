@@ -18,13 +18,14 @@ func newAdminRewindCmd() *cobra.Command {
 	var node, to string
 	cmd := &cobra.Command{
 		Use:   "rewind",
-		Short: "Move a spoke's cursor back on the hub so recent batches are re-sent",
-		Long: "Move a spoke's cursor back on the hub so recent batches are re-sent.\n\n" +
-			"hs_txn has no timestamp column, so the rewind point uses hs_batch.created_at: " +
-			"for each channel the cursor acked_no is set to the from_no of the earliest batch " +
-			"for (node, channel) with created_at >= --to, and all batches for that peer and " +
-			"channel created at or after --to are deleted. --to must be an RFC3339 timestamp " +
-			"(for example 2026-12-16T02:00:00Z) and cannot be in the future. The node status is unchanged.",
+		Short: "Move a spoke's cursor back on the hub so recent transactions are re-sent",
+		Long: "Move a spoke's cursor back on the hub so transactions started at or after --to are re-cut and re-sent.\n\n" +
+			"The rewind point uses hs_txn.started_at: for each channel the smallest commit_no " +
+			"of a transaction with started_at >= --to sets the cursor acked_no to commit_no - 1 " +
+			"when that is lower than the current acked_no, and all batches for that peer and " +
+			"channel with to_no >= commit_no are deleted. Channels with no such transactions are " +
+			"untouched. --to must be an RFC3339 timestamp (for example 2026-12-16T02:00:00Z) and " +
+			"cannot be in the future. The node status is unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if node == "" {

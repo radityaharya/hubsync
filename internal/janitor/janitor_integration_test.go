@@ -105,17 +105,18 @@ func insertOutboxRows(t *testing.T, pool *pgxpool.Pool, day time.Time, channel s
 }
 
 type txnRow struct {
-	Day      string
-	Txid     string
-	Channel  string
-	CommitNo sql.NullInt64
-	RowCount int
+	Day       string
+	Txid      string
+	Channel   string
+	CommitNo  sql.NullInt64
+	RowCount  int
+	StartedAt time.Time
 }
 
 func readTxnRows(t *testing.T, pool *pgxpool.Pool, day time.Time) []txnRow {
 	t.Helper()
 	rows, err := pool.Query(context.Background(), `
-		SELECT day::text, txid::text, channel, commit_no, row_count
+		SELECT day::text, txid::text, channel, commit_no, row_count, started_at
 		FROM hs_txn WHERE day = $1
 		ORDER BY channel, txid::text`, day)
 	if err != nil {
@@ -125,7 +126,7 @@ func readTxnRows(t *testing.T, pool *pgxpool.Pool, day time.Time) []txnRow {
 	var out []txnRow
 	for rows.Next() {
 		var r txnRow
-		if err := rows.Scan(&r.Day, &r.Txid, &r.Channel, &r.CommitNo, &r.RowCount); err != nil {
+		if err := rows.Scan(&r.Day, &r.Txid, &r.Channel, &r.CommitNo, &r.RowCount, &r.StartedAt); err != nil {
 			t.Fatalf("scan hs_txn: %v", err)
 		}
 		out = append(out, r)
@@ -290,11 +291,16 @@ func TestJanitorRunOnce_RepairsDefaultRows(t *testing.T) {
 	d := base.AddDate(0, 0, 10)
 	insertTxnRow(t, pool, d, "repair")
 	insertOutboxRows(t, pool, d, "repair", 2)
+	wantStarted := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	mustExec(t, pool, `UPDATE hs_txn SET started_at = $2 WHERE day = $1::date`, d, wantStarted)
 
 	beforeTxn := readTxnRows(t, pool, d)
 	beforeOutbox := readOutboxRows(t, pool, d)
 	if len(beforeTxn) != 1 || len(beforeOutbox) != 2 {
 		t.Fatalf("setup rows: txn=%d outbox=%d", len(beforeTxn), len(beforeOutbox))
+	}
+	if !beforeTxn[0].StartedAt.Equal(wantStarted) {
+		t.Fatalf("setup started_at = %s, want %s", beforeTxn[0].StartedAt, wantStarted)
 	}
 
 	// Plain partition creation for a day with DEFAULT rows must fail.
@@ -331,7 +337,9 @@ func TestJanitorRunOnce_RepairsDefaultRows(t *testing.T) {
 	}
 
 	if after := readTxnRows(t, pool, d); !reflect.DeepEqual(beforeTxn, after) {
-		t.Fatalf("hs_txn rows changed by repair:\nbefore=%+v\nafter=%+v", beforeTxn, after)
+		t.Fatalf("hs_txn rows changed by repair (including started_at):\nbefore=%+v\nafter=%+v", beforeTxn, after)
+	} else if !after[0].StartedAt.Equal(wantStarted) {
+		t.Fatalf("repaired started_at = %s, want %s", after[0].StartedAt, wantStarted)
 	}
 	if after := readOutboxRows(t, pool, d); !reflect.DeepEqual(beforeOutbox, after) {
 		t.Fatalf("hs_outbox rows changed by repair:\nbefore=%+v\nafter=%+v", beforeOutbox, after)
