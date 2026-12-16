@@ -55,9 +55,13 @@ type Options struct {
 	PollInterval time.Duration
 	Registry     *prometheus.Registry
 
-	Outbox              outbox.Cutter // default: outbox.New from Pool
-	MaxParallelChannels int           // default 2
-	Compression         string        // default "zstd"
+	Outbox outbox.Cutter // default: outbox.New from Pool
+	// MaxParallelChannels bounds concurrent in-flight channel batches and is
+	// also the number of persistent per-channel workers that can push at once
+	// (default 2). Each worker holds one slot for one batch. With 1, channels
+	// share a single slot, so a slow batch on one channel delays the others.
+	MaxParallelChannels int    // default 2
+	Compression         string // default "zstd"
 }
 
 // metaQuerier is the subset of *pgxpool.Pool used to read hs_meta.
@@ -86,6 +90,9 @@ type Agent struct {
 	lastResp wire.HelloResponse
 	lastAt   time.Time
 	hasLast  bool
+
+	workersMu sync.Mutex
+	workers   map[string]*channelWorker
 }
 
 // fallbackRand uses math/rand/v2 when no Rand is injected.
@@ -253,8 +260,12 @@ func (a *Agent) Hello(ctx context.Context) (*wire.HelloResponse, error) {
 	return &out, nil
 }
 
-// Run loops until ctx is done and returns nil.
+// Run loops until ctx is done and returns nil. An active hello keeps one
+// persistent worker per enabled channel running; any non-active status or a
+// failed hello (including 401/403) stops all workers until a later active
+// hello.
 func (a *Agent) Run(ctx context.Context) error {
+	defer a.stopWorkers()
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -264,22 +275,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err == nil {
 			a.backoff.Reset()
 			if resp != nil && resp.NodeStatus == "active" {
-				if perr := a.PushCycle(ctx); perr != nil {
-					a.logger.Warn("push cycle failed",
-						logging.KeyNodeID, a.nodeID,
-						logging.KeyPeer, hubPeer,
-						"error", perr,
-					)
-				}
-				if ctx.Err() != nil {
-					return nil
-				}
-				if a.pushMoved() {
-					continue
-				}
+				a.syncWorkers(ctx)
+			} else {
+				a.stopWorkers()
 			}
 			wait = a.pollInterval
 		} else {
+			a.stopWorkers()
 			if ctx.Err() != nil {
 				return nil
 			}
