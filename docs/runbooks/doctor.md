@@ -1,0 +1,74 @@
+# Doctor preflight
+
+## Purpose
+
+Tell an operator what is wrong with a hub or agent deployment before they start the process. `hubsync doctor` is read-only: it loads the same configuration as `hubsync hub` / `hubsync agent`, opens the database without running DDL, reads PostgreSQL settings and catalog state, runs the same capture verification as `hubsync admin capture verify`, and for agents probes the hub with `GET /readyz` and the read-only `GET /v1/config?since=0` endpoint.
+
+## Preconditions
+
+- A configuration file for the process being checked (see spec section 10).
+- The database role in `database_url` can connect and read `pg_settings`, `pg_catalog` and the `hs_*` control tables.
+- For agents: the hub URL is reachable from the spoke host, the token file exists, and `agent.hub_url` matches the hub's public listener (TLS is verified by the agent HTTP client; use `agent.tls_ca_file` for a private CA).
+- Nothing is changed by the command: no migrations, no capture install, no temporary tables.
+
+## Status
+
+Status: `hubsync doctor` — implemented (`--config`, `--json`); `hubsync admin capture install` — implemented; `hubsync admin migrate up` — implemented. The capture check reuses `admin.CaptureInstaller.Verify` (`internal/admin`), the same code path as `hubsync admin capture verify`; `internal/verify` remains the row-count and checksum comparison used by `hubsync admin verify`.
+
+## Usage
+
+```sh
+hubsync doctor --config /etc/hubsync/config.yaml
+hubsync doctor --config /etc/hubsync/config.yaml --json
+```
+
+Exit codes:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every check is `ok`. |
+| `1` | No failures, at least one `warn` (fix suggestions are printed). |
+| `2` | At least one `fail` (the process should not be started until it is fixed). |
+
+`--json` prints the report as JSON: `node_id`, `role`, and a `checks` array of `{name, status, detail, fix}` where `status` is `ok`, `warn` or `fail`. Tokens, passwords and row contents are never printed.
+
+## Checks
+
+| Check | What it verifies | Status |
+| --- | --- | --- |
+| `config` | The file parses, environment overrides apply and validation passes (spec section 10). | `ok` / `fail` |
+| `role` | `role` is `hub` or `agent` and `node_id` matches it. | `ok` / `fail` |
+| `database` | A connection can be opened and `Ping` succeeds; the latency is reported. | `ok` / `fail` |
+| `server_version` | `server_version_num` is at least 14 (spec minimum). `wal_level` is reported but not required. | `ok` / `fail` |
+| `privileges` | The `hs_*` tables exist, or the connection role can `CREATE` in schema `public` so migrations can create them. | `ok` / `fail` |
+| `schema` | All expected `hs_*` tables exist and the database migration version equals the binary's embedded version. | `ok` / `fail` |
+| `capture` | Capture verification reports no drift (trigger, mode, key columns, orphan triggers), using the same check as `hubsync admin capture verify`. | `ok` / `fail` |
+| `capture_functions` | Reminder that capture verification does not compare generated function bodies (spec section 10, schema migrations step 5): re-run `hubsync admin capture install --all` after a release or table schema migration. | `ok` (informational) |
+| `max_connections` | For hubs, `max_connections` covers `hub.apply_workers + 8`, the pool size `hubsync hub` opens. | `ok` / `fail`; `ok` not applicable for agents |
+| `track_functions` | Reports `track_functions`; `capture_mean_ms` telemetry requires `pl` or `all`. | `ok` (informational, fix hint when off) |
+| `timeouts` | Warns when `statement_timeout` is non-zero (can cancel long applies) or `idle_in_transaction_session_timeout` is set below the spec's 60 s starting point (can drop long apply transactions). | `ok` / `warn` |
+| `pg_stat_statements` | Reports whether the extension is installed or available. | `ok` (informational) |
+| `hub_reachability` | For agents: `GET <agent.hub_url>/readyz` with the agent TLS settings. | `ok` / `fail`; `ok` not applicable for hubs |
+| `clock_skew` | Local time minus the hub response `Date` header: `warn` above 5 s, `fail` above 60 s, `warn` if the header is missing. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
+| `token_file` | The token file is a non-empty regular file, owner-readable and not world-readable; group/other permission bits produce a `warn`, world-readable produces a `fail`. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
+| `token_auth` | For agents: the token is accepted using `GET /v1/config?since=0` (read-only in the hub handler) with `Authorization: Bearer` and `X-Node-Id`; `401` and `403` fail with a hint. | `ok` / `fail`; `ok` not applicable for hubs |
+| `disk_free` | When `agent.data_dir` is set: free bytes on the filesystem. `fail` under 512 MiB free, `warn` under 2 GiB free or under 10% of the total. | `ok` / `warn` / `fail` |
+| `console` | For hubs: reports `hub.console.enabled`, environment and listen address; an unset `public_url` is informational with a hint when the hub is behind a reverse proxy. | `ok` (informational); `ok` not applicable for agents |
+
+## Interpreting failures
+
+- **`config` failed:** fix the YAML or the secret file named in the detail; the other checks do not run.
+- **`database` failed:** the DSN, network, TLS or PostgreSQL process is wrong; the database-dependent checks are reported as not run.
+- **`schema` failed with missing tables:** run `hubsync admin migrate up` on that database. If the version is behind, run the same command. If the database version is ahead of the binary, upgrade the binary first (spec section 10, schema migrations).
+- **`privileges` failed:** grant create on schema `public` to the `hubsync` role (or run migrations as the owner role).
+- **`capture` failed:** after migrations, run `hubsync admin capture install --all`; `capture_functions` is a reminder to rerun it after releases that change generated trigger functions.
+- **`max_connections` failed:** raise PostgreSQL `max_connections` to `apply_workers + 8` or more, or lower `hub.apply_workers`.
+- **`hub_reachability` failed:** check the URL, DNS, firewall and `agent.tls_ca_file`. `401`/`403` from `token_auth` mean the token or `hs_node` row does not match, not a network problem.
+- **`clock_skew` warned/failed:** point both hosts at the same NTP/chrony source; LWW tables alert when skew exceeds 2 s (spec section 10, alerts).
+- **`timeouts` warned:** unset `statement_timeout` for the hubsync role or database, and keep `idle_in_transaction_session_timeout` at the spec starting point of `60s`.
+- **`disk_free` warned/failed:** free space on the filesystem holding the PostgreSQL data directory before it fills; partition drops and vacuum need headroom.
+
+## Notes
+
+- The checks and their fix hints live in `internal/doctor`; SQL for the read-only settings and catalog queries lives in `sql/doctor_settings.sql`, `sql/doctor_privileges.sql`, `sql/doctor_hs_tables.sql` and `sql/doctor_pg_stat_statements.sql`.
+- `hubsync doctor` does not replace `hubsync admin verify` (data comparison between hub and node) or the add-a-spoke verification steps in [add a spoke](add-a-spoke.md).
