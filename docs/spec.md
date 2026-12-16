@@ -799,7 +799,8 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 | --- | --- |
 | `hubsync admin node reload --node N` | Set `needs_load`; the next `/hello` triggers the snapshot load |
 | `hubsync admin backfill --table T [--node N]` | Re-emit every current row of T from the local node as `I` rows |
-| `hubsync admin rewind --node N --to TS` | Move a spoke's cursor back so it re-pushes recent changes (hub restored from backup) |
+| `hubsync admin rewind --node N --to TS` | Run against the hub: move the hub's send cursors for spoke N back to transaction time TS, so the hub re-sends its changes to N (hub restored from backup) |
+| `hubsync admin rewind --local --to TS` | Run against a spoke's own database: move the spoke's push cursor (`hs_cursor` peer `hub`) back to TS so it re-pushes its changes to the hub. Covers only outbox data still retained; older rows need `admin backfill` |
 | `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke (M4) |
 
 ### Rules
@@ -891,7 +892,7 @@ Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbo
 
 - Hub processes are stateless; run two or more behind a load balancer. All state is in the hub's Postgres, so a standard primary and standby setup (Patroni or a managed service) is the HA story. There are no replication slots to recreate after a failover.
 - `hs_commit_seq` is replicated with the database. After promotion, a gap in commit numbers is possible and harmless.
-- Back up the hub with PITR. After restoring the hub to a point in the past, spokes may have acked data the hub no longer holds: run `hubsync admin rewind --node N --to TS` for each spoke (or `reload`), and expect duplicates, which are harmless.
+- Back up the hub with PITR. After restoring the hub to a point in the past, spokes may have acked data the hub no longer holds: run `hubsync admin rewind --local --to TS` on each spoke (so it re-pushes) and `hubsync admin rewind --node N --to TS` on the hub (so it re-sends), or `reload`, and expect duplicates, which are harmless. Spoke-origin rows older than the spoke's retained outbox partitions are recovered with `hubsync admin backfill`.
 - A spoke restored from backup must run `hubsync admin node reload --node N`.
 
 ### Schema migrations (expand and contract)
