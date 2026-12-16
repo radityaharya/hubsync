@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
 
 lint:
 	golangci-lint run ./...
@@ -100,12 +100,10 @@ cover:
 ci: lint test itest image smoke
 	$(MAKE) sim SEEDS=20
 
-<<<<<<< HEAD
 bench-full:
 	scripts/bench-full.sh
-=======
+
 # Hub HA failover integration test: starts its own primary/standby
 # streaming-replication pair with docker (HS_HA_PORT_BASE, default 55930).
 ha:
 	go test -count=1 -tags integration -timeout 20m ./test/ha/...
->>>>>>> m0
