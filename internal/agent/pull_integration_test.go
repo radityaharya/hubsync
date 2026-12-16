@@ -797,17 +797,20 @@ func TestTAPPLY5_AdminRetryUnblocks(t *testing.T) {
 	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 670 AND name = 'same_txn'`); got != 1 {
 		t.Fatalf("other row of poison transaction not applied after retry")
 	}
-	// Cursor advanced and no open batch remains.
-	if got := pullCount(t, h.Pool, `SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, a.NodeID); got != 0 {
-		t.Fatalf("unacked catalog batches after retry = %d, want 0", got)
-	}
+	// Cursor advanced and no open batch remains. The agent commits the apply
+	// and only then posts the ack, so the data can be visible on the spoke a
+	// moment before the hub marks the batch acked: wait for the ack.
+	pullWaitFor(t, 10*time.Second, "no open catalog batch after retry", func() bool {
+		return pullCount(t, h.Pool, `SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, a.NodeID) == 0
+	})
 	maxCommit := iQueryInt(t, ctx, h.Pool,
 		`SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
-	acked := iQueryInt(t, ctx, h.Pool,
-		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
-	if acked < maxCommit {
-		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
-	}
+	// The agent commits the apply and only then posts the ack, so the row can
+	// be visible on the spoke a moment before the hub advances the cursor.
+	pullWaitFor(t, 10*time.Second, "hub catalog cursor reaches the last commit", func() bool {
+		return iQueryInt(t, ctx, h.Pool,
+			`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID) >= maxCommit
+	})
 }
 
 func TestTAPPLY5_AdminSkipUnblocks(t *testing.T) {
@@ -847,9 +850,10 @@ func TestTAPPLY5_AdminSkipUnblocks(t *testing.T) {
 	}
 	maxCommit := iQueryInt(t, ctx, h.Pool,
 		`SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
-	acked := iQueryInt(t, ctx, h.Pool,
-		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
-	if acked < maxCommit {
-		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
-	}
+	// The agent commits the apply and only then posts the ack, so the row can
+	// be visible on the spoke a moment before the hub advances the cursor.
+	pullWaitFor(t, 10*time.Second, "hub catalog cursor reaches the last commit", func() bool {
+		return iQueryInt(t, ctx, h.Pool,
+			`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID) >= maxCommit
+	})
 }
