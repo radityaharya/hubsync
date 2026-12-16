@@ -6,6 +6,8 @@ compression: zstd
 agent:
   hub_url: https://toxiproxy:8444
   token_file: /etc/hubsync/secrets/store2.token
+  tls_ca_file: /etc/hubsync/secrets/tls.crt
+  admin_listen: ":9091"
   poll_interval: 5s
   max_parallel_channels: 2
   max_attempts: 10
