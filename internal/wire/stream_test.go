@@ -11,7 +11,6 @@ import (
 )
 
 func TestWire_Stream1M(t *testing.T) {
-	const maxHeapGrowth = 32 << 20
 	bigField := strings.Repeat("x", 850)
 	payload := json.RawMessage(`{"site_id":17,"sale_id":9001,"total":"125000.00","detail":"` + bigField + `"}`)
 	if len(payload) < 900 {

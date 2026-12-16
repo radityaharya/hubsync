@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -228,7 +229,7 @@ func (d *Decoder) Next() (*Row, error) {
 	}
 
 	row := &Row{}
-	if err := d.decodeStrict(line, func(key string, raw []byte) error {
+	if err := d.decodeStrict(line, rowRequiredFields, func(key string, raw []byte) error {
 		return setRowField(row, key, raw)
 	}); err != nil {
 		return nil, d.fail(fmt.Errorf("%w: row %d: %v", ErrBadBatch, d.rowsRead+1, err))
@@ -256,7 +257,7 @@ func (d *Decoder) decodeHeader(line []byte) (*Header, error) {
 		return nil, badBatch("header is not a JSON object")
 	}
 	var h Header
-	if err := d.decodeStrict(line, func(key string, raw []byte) error {
+	if err := d.decodeStrict(line, headerRequiredFields, func(key string, raw []byte) error {
 		return setHeaderField(&h, key, raw)
 	}); err != nil {
 		return nil, fmt.Errorf("%w: header: %v", ErrBadBatch, err)
@@ -312,14 +313,12 @@ func validateRow(r *Row, h *Header) error {
 }
 
 // decodeStrict parses one JSON object line and calls handle for each top-level
-// field. Like encoding/json, keys match case-insensitively and the last
-// duplicate key wins. That is safe here: unknown keys are rejected, every
-// decoded field is validated after decoding (ranges, op, object shape,
-// ordering), and PK/Row stay raw JSON objects passed through as text. The
-// encoder emits exact lower-case keys and never duplicates them.
-func (d *Decoder) decodeStrict(line []byte, handle func(key string, raw []byte) error) error {
+// field. The parser is exact: keys match case-sensitively, unknown keys are
+// rejected, duplicate keys are rejected, and every field in required must be
+// present. PK/Row stay raw JSON objects passed through as text.
+func (d *Decoder) decodeStrict(line []byte, required uint32, handle func(key string, raw []byte) error) error {
 	p := jsonParser{b: line}
-	return p.parseObject(handle)
+	return p.parseObject(handle, required)
 }
 
 func setHeaderField(h *Header, key string, raw []byte) error {
@@ -328,6 +327,9 @@ func setHeaderField(h *Header, key string, raw []byte) error {
 		s, err := parseJSONStringValue(raw)
 		if err != nil {
 			return err
+		}
+		if len(s) != 36 {
+			return errors.New("invalid batch_id")
 		}
 		id, err := uuid.Parse(s)
 		if err != nil {
@@ -468,12 +470,19 @@ func (d *Decoder) readLine() ([]byte, error) {
 			if len(line) == 0 {
 				return nil, io.EOF
 			}
+			if !utf8.Valid(line) {
+				return nil, badBatch("invalid UTF-8")
+			}
 			return line, nil
 		}
 		if err != nil {
 			return nil, compressionError(err)
 		}
-		return line[:len(line)-1], nil
+		line = line[:len(line)-1]
+		if !utf8.Valid(line) {
+			return nil, badBatch("invalid UTF-8")
+		}
+		return line, nil
 	}
 }
 

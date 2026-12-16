@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"compress/flate"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -11,14 +12,66 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// compressionError classifies an error from a decompressor. Exceeding the
-// decoder memory or window limit is too_large; any other corrupt, truncated
-// or unsupported compressed stream is a bad batch.
+// compressionError classifies an error from a decompressor or the transport
+// underneath it. Exceeding the decoder memory or window limit is too_large;
+// corrupt compressed content is a bad batch; transport errors (truncated
+// bodies, resets, context cancellation) are unavailable so the sender retries.
 func compressionError(err error) error {
 	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
 		return fmt.Errorf("%w: %w", ErrTooLarge, err)
 	}
-	return fmt.Errorf("%w: %w", ErrBadBatch, err)
+	if isCorruptCompressionError(err) {
+		return fmt.Errorf("%w: %w", ErrBadBatch, err)
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// isCorruptCompressionError reports whether err is a deterministic corrupt
+// compressed-stream error rather than a transport failure.
+func isCorruptCompressionError(err error) bool {
+	var corrupt flate.CorruptInputError
+	if errors.As(err, &corrupt) {
+		return true
+	}
+	for _, target := range []error{
+		gzip.ErrHeader,
+		gzip.ErrChecksum,
+		zstd.ErrMagicMismatch,
+		zstd.ErrReservedBlockType,
+		zstd.ErrCRCMismatch,
+		zstd.ErrUnknownDictionary,
+		zstd.ErrBlockTooSmall,
+		zstd.ErrCompressedSizeTooBig,
+		zstd.ErrUnexpectedBlockSize,
+		zstd.ErrWindowSizeTooSmall,
+		zstd.ErrFrameSizeExceeded,
+		zstd.ErrFrameSizeMismatch,
+		zstd.ErrSnappyCorrupt,
+		zstd.ErrSnappyTooLarge,
+		zstd.ErrSnappyUnsupported,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	// The zstd decoder also returns unexported errors for corrupt frames.
+	msg := err.Error()
+	for _, marker := range []string{
+		"invalid input:",
+		"corrupt stream",
+		"corrupt block",
+		"corrupted input",
+		"block too small",
+		"unexpected block size",
+		"literal block was treeless",
+		"reserved bit set on frame header",
+		"snappy:",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // Encoding is an HTTP Content-Encoding value understood by Hubsync.

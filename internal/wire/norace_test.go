@@ -2,4 +2,7 @@
 
 package wire
 
-const streamRows = 1_000_000
+const (
+	streamRows    = 1_000_000
+	maxHeapGrowth = 32 << 20
+)

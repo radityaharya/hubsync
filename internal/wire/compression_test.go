@@ -2,9 +2,13 @@ package wire
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 
@@ -104,43 +108,50 @@ func newCompressErrorForTest(enc Encoding) error {
 	return err
 }
 
-func TestWire_BadBatch_CorruptCompression(t *testing.T) {
-	valid := encodeBatch(t, testHeader(1), []*Row{testRow()})
-	compress := func(enc Encoding) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		w, err := NewCompressWriter(&buf, enc)
-		if err != nil {
-			t.Fatalf("NewCompressWriter(%s): %v", enc, err)
-		}
-		if _, err := w.Write(valid); err != nil {
-			t.Fatalf("write %s: %v", enc, err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("close %s: %v", enc, err)
-		}
-		return buf.Bytes()
+func compressBatch(t *testing.T, enc Encoding, valid []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := NewCompressWriter(&buf, enc)
+	if err != nil {
+		t.Fatalf("NewCompressWriter(%s): %v", enc, err)
 	}
-	gz := compress(EncGzip)
+	if _, err := w.Write(valid); err != nil {
+		t.Fatalf("write %s: %v", enc, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close %s: %v", enc, err)
+	}
+	return buf.Bytes()
+}
+
+func TestWire_CorruptCompression_BadBatch(t *testing.T) {
+	valid := encodeBatch(t, testHeader(1), []*Row{testRow()})
+	gz := compressBatch(t, EncGzip, valid)
 	if len(gz) < 20 {
 		t.Fatalf("gzip body unexpectedly short: %d", len(gz))
 	}
+	badChecksum := append([]byte(nil), gz...)
+	badChecksum[len(badChecksum)-8] ^= 0xff // corrupt the CRC32 trailer
+	corruptDeflate := append([]byte(nil), gz...)
+	if len(corruptDeflate) < 20 {
+		t.Fatalf("gzip body unexpectedly short: %d", len(corruptDeflate))
+	}
+	corruptDeflate[len(corruptDeflate)-10] ^= 0xff // flip a deflate payload byte
 	tests := []struct {
 		name string
 		enc  Encoding
 		body []byte
 	}{
 		{name: "gzip garbage", enc: EncGzip, body: []byte("this is definitely not a gzip stream")},
-		{name: "gzip truncated", enc: EncGzip, body: gz[:len(gz)/2]},
+		{name: "gzip bad checksum", enc: EncGzip, body: badChecksum},
+		{name: "gzip corrupt deflate", enc: EncGzip, body: corruptDeflate},
 		{name: "zstd bad magic", enc: EncZstd, body: []byte("this is definitely not a zstd frame")},
-		{name: "zstd truncated", enc: EncZstd, body: compress(EncZstd)[:12]},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r, err := NewDecompressReader(bytes.NewReader(tc.body), tc.enc)
 			if err == nil {
-				dec := NewDecoder(r)
-				_, err = dec.Header()
+				_, _, err = decodeAll(r)
 				_ = r.Close()
 			}
 			if err == nil {
@@ -156,6 +167,83 @@ func TestWire_BadBatch_CorruptCompression(t *testing.T) {
 		})
 	}
 }
+
+type netErrorAfterReader struct {
+	data []byte
+	off  int
+	err  error
+}
+
+func (r *netErrorAfterReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, r.err
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	return n, nil
+}
+
+type testNetError struct{ msg string }
+
+func (e testNetError) Error() string   { return e.msg }
+func (e testNetError) Timeout() bool   { return false }
+func (e testNetError) Temporary() bool { return false }
+
+func TestWire_TruncatedTransport_Retryable(t *testing.T) {
+	valid := encodeBatch(t, testHeader(1), []*Row{testRow()})
+	gz := compressBatch(t, EncGzip, valid)
+	zs := compressBatch(t, EncZstd, valid)
+	if len(gz) < 20 || len(zs) < 20 {
+		t.Fatalf("compressed bodies unexpectedly short: gzip=%d zstd=%d", len(gz), len(zs))
+	}
+
+	// Cut the transport after the header line and part of the first row.
+	cut := bytes.IndexByte(valid, '\n') + 12
+	partial := valid[:cut]
+	if cut <= 0 || cut >= len(valid) {
+		t.Fatalf("bad cut offset %d for body length %d", cut, len(valid))
+	}
+
+	tests := []struct {
+		name string
+		r    io.Reader
+		enc  Encoding
+	}{
+		{name: "gzip cut in half", r: bytes.NewReader(gz[:len(gz)/2]), enc: EncGzip},
+		{name: "zstd cut in half", r: bytes.NewReader(zs[:len(zs)/2]), enc: EncZstd},
+		{name: "identity net.ErrClosed mid-row", r: &netErrorAfterReader{data: partial, err: net.ErrClosed}, enc: EncIdentity},
+		{name: "identity custom net.Error mid-row", r: &netErrorAfterReader{data: partial, err: testNetError{msg: "connection reset by peer"}}, enc: EncIdentity},
+		{name: "gzip net.Error mid-stream", r: &netErrorAfterReader{data: gz[:len(gz)/2], err: testNetError{msg: "connection reset by peer"}}, enc: EncGzip},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			r, err := NewDecompressReader(tc.r, tc.enc)
+			if err == nil {
+				dec := NewDecoder(r)
+				_, err = dec.Header()
+				if err == nil {
+					_, err = dec.Next()
+				}
+				_ = r.Close()
+			}
+			if err == nil {
+				t.Fatal("expected error on truncated transport")
+			}
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("error %v does not wrap ErrUnavailable", err)
+			}
+			if errors.Is(err, ErrBadBatch) {
+				t.Fatalf("error %v must not wrap ErrBadBatch", err)
+			}
+			if status, code := Status(err); status != 503 || code != "unavailable" {
+				t.Fatalf("Status = (%d, %q), want (503, unavailable)", status, code)
+			}
+		})
+	}
+}
+
+var _ net.Error = testNetError{}
 
 func TestWire_BadBatch_OversizeWindow(t *testing.T) {
 	// Build a zstd frame whose window descriptor advertises 128 MiB, above the
@@ -203,9 +291,25 @@ func TestWire_CompressionErrorMapping(t *testing.T) {
 	}{
 		{name: "decoder size exceeded", err: zstd.ErrDecoderSizeExceeded, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
 		{name: "window exceeded", err: zstd.ErrWindowSizeExceeded, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
-		{name: "magic mismatch", err: zstd.ErrMagicMismatch, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
-		{name: "unexpected eof", err: io.ErrUnexpectedEOF, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
 		{name: "wrapped size exceeded", err: fmt.Errorf("frame: %w", zstd.ErrDecoderSizeExceeded), wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+		{name: "magic mismatch", err: zstd.ErrMagicMismatch, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "reserved block type", err: zstd.ErrReservedBlockType, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "crc mismatch", err: zstd.ErrCRCMismatch, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "unknown dictionary", err: zstd.ErrUnknownDictionary, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "block too small", err: zstd.ErrBlockTooSmall, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "compressed size too big", err: zstd.ErrCompressedSizeTooBig, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "gzip header", err: gzip.ErrHeader, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "gzip checksum", err: gzip.ErrChecksum, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "flate corrupt input", err: flate.CorruptInputError(3), wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "wrapped flate corrupt input", err: fmt.Errorf("gzip: %w", flate.CorruptInputError(3)), wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "unexpected eof", err: io.ErrUnexpectedEOF, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "clean eof", err: io.EOF, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "context canceled", err: context.Canceled, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "context deadline", err: context.DeadlineExceeded, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "net closed", err: net.ErrClosed, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "net error", err: testNetError{msg: "reset"}, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "wrapped net error", err: fmt.Errorf("read: %w", testNetError{msg: "reset"}), wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "generic error", err: errors.New("boom"), wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -14,12 +14,53 @@ var (
 	errJSONTrailing = errors.New("trailing data after JSON object")
 )
 
+const (
+	keyBatchID uint32 = 1 << iota
+	keyNode
+	keyChannel
+	keySchemaVersion
+	keyFromNo
+	keyToNo
+	keyTxnCount
+	keyRowCount
+	keyC
+	keySeq
+	keyOrigin
+	keyT
+	keyOp
+	keyPK
+	keyRow
+)
+
+const (
+	headerRequiredFields = keyBatchID | keyNode | keyChannel | keySchemaVersion |
+		keyFromNo | keyToNo | keyTxnCount | keyRowCount
+	rowRequiredFields = keyC | keySeq | keyOrigin | keyT | keyOp | keyPK | keyRow
+)
+
+type knownKey struct {
+	name string
+	bit  uint32
+}
+
 // knownKeys is the union of header and row field names. Field handlers reject
 // keys that do not belong to their object.
-var knownKeys = [...]string{
-	"batch_id", "node", "channel", "schema_version", "from_no", "to_no",
-	"txn_count", "row_count",
-	"c", "seq", "origin", "t", "op", "pk", "row",
+var knownKeys = [...]knownKey{
+	{"batch_id", keyBatchID},
+	{"node", keyNode},
+	{"channel", keyChannel},
+	{"schema_version", keySchemaVersion},
+	{"from_no", keyFromNo},
+	{"to_no", keyToNo},
+	{"txn_count", keyTxnCount},
+	{"row_count", keyRowCount},
+	{"c", keyC},
+	{"seq", keySeq},
+	{"origin", keyOrigin},
+	{"t", keyT},
+	{"op", keyOp},
+	{"pk", keyPK},
+	{"row", keyRow},
 }
 
 type jsonParser struct {
@@ -40,19 +81,24 @@ func (p *jsonParser) skipSpace() {
 }
 
 // parseObject parses a top-level JSON object, calling handle for every field
-// with the raw bytes of its value. Unknown keys are rejected by handle.
-func (p *jsonParser) parseObject(handle func(key string, raw []byte) error) error {
+// with the raw bytes of its value. Keys are exact and unique; every key in
+// required must be present.
+func (p *jsonParser) parseObject(handle func(key string, raw []byte) error, required uint32) error {
 	p.skipSpace()
 	if p.i >= len(p.b) || p.b[p.i] != '{' {
 		return errJSONSyntax
 	}
 	p.i++
 	p.skipSpace()
+	var seen uint32
 	if p.i < len(p.b) && p.b[p.i] == '}' {
 		p.i++
 		p.skipSpace()
 		if p.i != len(p.b) {
 			return errJSONTrailing
+		}
+		if seen&required != required {
+			return errors.New("missing required field")
 		}
 		return nil
 	}
@@ -65,10 +111,14 @@ func (p *jsonParser) parseObject(handle func(key string, raw []byte) error) erro
 		if !ok {
 			return errJSONSyntax
 		}
-		key, ok := canonicalKey(p.b[p.i:end])
+		key, bit, ok := canonicalKey(p.b[p.i:end])
 		if !ok {
 			return errors.New("unknown field")
 		}
+		if seen&bit != 0 {
+			return errors.New("duplicate field")
+		}
+		seen |= bit
 		p.i = end
 		p.skipSpace()
 		if p.i >= len(p.b) || p.b[p.i] != ':' {
@@ -95,6 +145,9 @@ func (p *jsonParser) parseObject(handle func(key string, raw []byte) error) erro
 			p.skipSpace()
 			if p.i != len(p.b) {
 				return errJSONTrailing
+			}
+			if seen&required != required {
+				return errors.New("missing required field")
 			}
 			return nil
 		default:
@@ -312,10 +365,16 @@ func scanJSONString(b []byte, start int) (int, bool) {
 				if i+4 >= len(b) {
 					return i, false
 				}
+				var r rune
 				for k := 1; k <= 4; k++ {
-					if _, ok := hexVal(b[i+k]); !ok {
+					v, ok := hexVal(b[i+k])
+					if !ok {
 						return i, false
 					}
+					r = r<<4 | v
+				}
+				if r == 0 {
+					return i, false
 				}
 				i += 5
 			default:
@@ -443,46 +502,40 @@ func unquoteJSONString(span []byte) (string, bool) {
 	return string(out), true
 }
 
-func foldEqual(b []byte, s string) bool {
-	if len(b) != len(s) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := b[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != s[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func lookupKeyFold(b []byte) (string, bool) {
+func lookupKey(b []byte) (string, uint32, bool) {
 	for _, k := range knownKeys {
-		if foldEqual(b, k) {
-			return k, true
+		if len(b) != len(k.name) {
+			continue
+		}
+		match := true
+		for i := 0; i < len(b); i++ {
+			if b[i] != k.name[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return k.name, k.bit, true
 		}
 	}
-	return "", false
+	return "", 0, false
 }
 
-func canonicalKey(span []byte) (string, bool) {
+func canonicalKey(span []byte) (string, uint32, bool) {
 	if len(span) < 2 {
-		return "", false
+		return "", 0, false
 	}
 	inner := span[1 : len(span)-1]
 	for _, c := range inner {
 		if c == '\\' {
 			s, ok := unquoteJSONString(span)
 			if !ok {
-				return "", false
+				return "", 0, false
 			}
-			return lookupKeyFold([]byte(s))
+			return lookupKey([]byte(s))
 		}
 	}
-	return lookupKeyFold(inner)
+	return lookupKey(inner)
 }
 
 func parseJSONStringValue(raw []byte) (string, error) {

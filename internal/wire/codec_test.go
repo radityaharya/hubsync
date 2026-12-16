@@ -384,21 +384,6 @@ func TestWire_Decoder_JSONParsing(t *testing.T) {
 		}
 	})
 
-	t.Run("case-insensitive keys and last duplicate wins", func(t *testing.T) {
-		body := `{"BATCH_ID":"` + testBatchID + `","Node":"store-017","CHANNEL":"trading","Schema_Version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
-			`{"c":5,"seq":1,"origin":"old","ORIGIN":"store-017","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
-		h, rows, err := decodeAll(strings.NewReader(body))
-		if err != nil {
-			t.Fatalf("decodeAll: %v", err)
-		}
-		if h.Node != "store-017" {
-			t.Fatalf("node = %q", h.Node)
-		}
-		if rows[0].Origin != "store-017" {
-			t.Fatalf("origin = %q, want last duplicate value", rows[0].Origin)
-		}
-	})
-
 	t.Run("escaped key matches field", func(t *testing.T) {
 		body := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
 			`{"\u0063":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
@@ -437,6 +422,13 @@ func TestWire_Decoder_JSONParsing(t *testing.T) {
 		{name: "exponent missing digits", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":1e}}`},
 		{name: "deep nesting", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":` + deep + `}}`},
 		{name: "unknown escaped key", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1},"\u0078":1}`},
+		{name: "capital row key", line: `{"C":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "duplicate pk key", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"pk":{"id":2},"row":{"id":1}}`},
+		{name: "row missing op", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","pk":{"id":1},"row":{"id":1}}`},
+		{name: "row missing row", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1}}`},
+		{name: "header missing row_count", line: `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1}`},
+		{name: "header missing batch_id", line: `{"node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":0}`},
+		{name: "header capital key", line: `{"Batch_ID":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":0}`},
 	}
 	for _, tc := range malformed {
 		t.Run(tc.name, func(t *testing.T) {
@@ -455,6 +447,75 @@ func TestWire_Decoder_JSONParsing(t *testing.T) {
 			}
 			if status, code := Status(err); status != 400 || code != "bad_batch" {
 				t.Fatalf("Status = (%d, %q), want (400, bad_batch)", status, code)
+			}
+		})
+	}
+}
+
+func TestWire_UTF8AndNUL(t *testing.T) {
+	header := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}`
+	bad := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "invalid utf8 in origin",
+			body: header + "\n" + "{\"c\":5,\"seq\":1,\"origin\":\"s\xff\",\"t\":\"public.t\",\"op\":\"I\",\"pk\":{\"id\":1},\"row\":{\"id\":1}}\n",
+		},
+		{
+			name: "invalid utf8 in header",
+			body: strings.Replace(header, `"node":"n"`, "\"node\":\"n\xff\"", 1) + "\n" +
+				`{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n",
+		},
+		{
+			name: "invalid utf8 in row payload",
+			body: header + "\n" + "{\"c\":5,\"seq\":1,\"origin\":\"n\",\"t\":\"public.t\",\"op\":\"I\",\"pk\":{\"id\":1},\"row\":{\"s\":\"a\xfe\"}}\n",
+		},
+		{
+			name: "nul escape in string",
+			body: header + "\n" + `{"c":5,"seq":1,"origin":"s\u0000x","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n",
+		},
+		{
+			name: "nul escape in nested row",
+			body: header + "\n" + `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"s":"a\u0000b"}}` + "\n",
+		},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := decodeAll(strings.NewReader(tc.body))
+			if !errors.Is(err, ErrBadBatch) {
+				t.Fatalf("error = %v, want ErrBadBatch", err)
+			}
+			if status, code := Status(err); status != 400 || code != "bad_batch" {
+				t.Fatalf("Status = (%d, %q), want (400, bad_batch)", status, code)
+			}
+		})
+	}
+
+	good := []struct {
+		name string
+		row  string
+	}{
+		{
+			name: "valid multi-byte utf8",
+			row:  `{"c":5,"seq":1,"origin":"café 日本語 🙂","t":"public.t","op":"I","pk":{"id":1},"row":{"s":"ключ"}}`,
+		},
+		{
+			name: "unicode escape",
+			row:  `{"c":5,"seq":1,"origin":"caf\u00e9","t":"public.t","op":"I","pk":{"id":1},"row":{"s":"a\u00e9b"}}`,
+		},
+	}
+	for _, tc := range good {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rows, err := decodeAll(strings.NewReader(header + "\n" + tc.row + "\n"))
+			if err != nil {
+				t.Fatalf("decodeAll: %v", err)
+			}
+			if tc.name == "valid multi-byte utf8" && rows[0].Origin != "café 日本語 🙂" {
+				t.Fatalf("origin = %q", rows[0].Origin)
+			}
+			if tc.name == "unicode escape" && rows[0].Origin != "café" {
+				t.Fatalf("origin = %q", rows[0].Origin)
 			}
 		})
 	}
@@ -598,6 +659,9 @@ func TestWire_BadBatch(t *testing.T) {
 		{name: "header trailing tokens", body: validHeader + " {}\n"},
 		{name: "zero batch id", body: strings.Replace(validHeader, testBatchID, "00000000-0000-0000-0000-000000000000", 1) + "\n"},
 		{name: "bad batch id", body: strings.Replace(validHeader, testBatchID, "not-a-uuid", 1) + "\n"},
+		{name: "batch id braces", body: strings.Replace(validHeader, testBatchID, "{"+testBatchID+"}", 1) + "\n"},
+		{name: "batch id urn", body: strings.Replace(validHeader, testBatchID, "urn:uuid:"+testBatchID, 1) + "\n"},
+		{name: "batch id no dashes", body: strings.Replace(validHeader, testBatchID, strings.ReplaceAll(testBatchID, "-", ""), 1) + "\n"},
 		{name: "empty node", body: strings.Replace(validHeader, `"store-017"`, `""`, 1) + "\n"},
 		{name: "empty channel", body: strings.Replace(validHeader, `"trading"`, `""`, 1) + "\n"},
 		{name: "negative from_no", body: strings.Replace(validHeader, `"from_no":0`, `"from_no":-1`, 1) + "\n"},
