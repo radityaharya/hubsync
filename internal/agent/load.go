@@ -278,6 +278,12 @@ func (a *Agent) loadCopyTable(ctx context.Context, tx pgx.Tx, loadID, snapshot, 
 	}
 	tag, err := tx.Conn().PgConn().CopyFrom(ctx, stream, copySQL)
 	if err != nil {
+		// pgx reports a failed source reader to the server (CopyFail) and returns
+		// the server's error, so the Go error type of the read failure is lost.
+		// A cut or corrupt table stream is a transport problem: surface it as such.
+		if rerr := stream.readErr(); rerr != nil {
+			return fmt.Errorf("agent: load %s: %w: table stream: %w", table, wire.ErrUnavailable, rerr)
+		}
 		return fmt.Errorf("agent: load %s: copy: %w", table, err)
 	}
 	if err := stream.Verify(tag.RowsAffected()); err != nil {
@@ -318,6 +324,10 @@ func openLoadTableStream(resp *http.Response) (*loadTableStream, error) {
 func (s *loadTableStream) Read(p []byte) (int, error) { return s.reader.Read(p) }
 
 func (s *loadTableStream) Close() error { return s.reader.Close() }
+
+// readErr is the first non-EOF error the table stream returned to the COPY, or
+// nil. It is never io.EOF (D-018: io.ErrUnexpectedEOF stays what it is).
+func (s *loadTableStream) readErr() error { return s.reader.firstErr() }
 
 // Verify drains the body (so the client has parsed the trailers), then checks
 // that the trailers are present and match the rows COPYed and the decompressed
@@ -380,6 +390,7 @@ type loadTableReader struct {
 	r      io.ReadCloser
 	closed bool
 	n      int64
+	err    error // first read error other than io.EOF
 }
 
 var errLoadReaderClosed = errors.New("agent: load: table stream closed")
@@ -392,7 +403,16 @@ func (l *loadTableReader) Read(p []byte) (int, error) {
 	}
 	n, err := l.r.Read(p)
 	l.n += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) && l.err == nil {
+		l.err = err
+	}
 	return n, err
+}
+
+func (l *loadTableReader) firstErr() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.err
 }
 
 func (l *loadTableReader) Close() error {
