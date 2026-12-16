@@ -22,6 +22,7 @@ var (
 	adminCaptureRelationSQL   = sqlfs.Must("admin_capture_relation.sql")
 	adminCapturePKColsSQL     = sqlfs.Must("admin_capture_pk_cols.sql")
 	adminCaptureTriggersSQL   = sqlfs.Must("admin_capture_triggers.sql")
+	adminCaptureRowCompareSQL = sqlfs.Must("admin_capture_row_compare.sql")
 	errCaptureModeUnsupported = errors.New("admin: unsupported capture mode")
 )
 
@@ -128,12 +129,20 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 			return fmt.Errorf("primary key mismatch: hs_table.pk_cols=%v catalog=%v", pkCols, catalogPK)
 		}
 
+		rowCompare := false
+		if mode == "statement" {
+			if err := tx.QueryRow(ctx, adminCaptureRowCompareSQL, schema, name).Scan(&rowCompare); err != nil {
+				return fmt.Errorf("read column type catalog: %w", err)
+			}
+		}
+
 		t := capture.Table{
-			Schema:  schema,
-			Name:    name,
-			Channel: channel,
-			PKCols:  pkCols,
-			Mode:    mode,
+			Schema:      schema,
+			Name:        name,
+			Channel:     channel,
+			PKCols:      pkCols,
+			Mode:        mode,
+			JSONCompare: !rowCompare,
 		}
 		script, err := capture.Install(t)
 		if err != nil {

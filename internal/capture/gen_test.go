@@ -84,6 +84,66 @@ func formatRemove(remove, expected []string) string {
 // docs/spec.md section 4 up to the normalisations documented on normalizeSQL.
 // The spec shows the ins and upd functions and all triggers, and describes del
 // only in a comment; del is covered by the golden test below.
+func TestTCAP4_StatementFunctionsUseRowCompareAndDisableJIT(t *testing.T) {
+	tbl := Table{
+		Schema:  "public",
+		Name:    "stocktake_line",
+		Channel: "stocktake",
+		PKCols:  []string{"store_id", "stocktake_id", "line_no"},
+		Mode:    "statement",
+	}
+	script, err := Install(tbl)
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if len(script.Functions) != 3 {
+		t.Fatalf("Functions = %d, want 3", len(script.Functions))
+	}
+	for i, fn := range script.Functions {
+		if !strings.Contains(fn, "LANGUAGE plpgsql SET jit = off AS $$") {
+			t.Errorf("Functions[%d] lacks function-level SET jit = off:\n%s", i, fn)
+		}
+		if strings.Contains(fn, "enable_mergejoin") {
+			t.Errorf("Functions[%d] sets enable_mergejoin, which F-003 did not approve", i)
+		}
+	}
+	upd := script.Functions[1]
+	if !strings.Contains(upd, "WHERE n IS DISTINCT FROM o;") {
+		t.Errorf("UPDATE function does not use the row comparison filter:\n%s", upd)
+	}
+	if strings.Contains(upd, "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)") {
+		t.Errorf("UPDATE function still uses the JSONB comparison:\n%s", upd)
+	}
+}
+
+func TestTCAP4_StatementUpdateFunctionCanKeepJSONBCompare(t *testing.T) {
+	tbl := Table{
+		Schema:      "public",
+		Name:        "events",
+		Channel:     "trading",
+		PKCols:      []string{"id"},
+		Mode:        "statement",
+		JSONCompare: true,
+	}
+	script, err := Install(tbl)
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if len(script.Functions) != 3 {
+		t.Fatalf("Functions = %d, want 3", len(script.Functions))
+	}
+	upd := script.Functions[1]
+	if !strings.Contains(upd, "WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);") {
+		t.Errorf("UPDATE function does not use the JSONB comparison:\n%s", upd)
+	}
+	if strings.Contains(upd, "WHERE n IS DISTINCT FROM o") {
+		t.Errorf("UPDATE function uses the row comparison despite JSONCompare:\n%s", upd)
+	}
+	if !strings.Contains(upd, "LANGUAGE plpgsql SET jit = off AS $$") {
+		t.Errorf("UPDATE function lacks function-level SET jit = off:\n%s", upd)
+	}
+}
+
 func TestTCAP7_StatementModeStocktakeLineMatchesSpecReference(t *testing.T) {
 	tbl := Table{
 		Schema:  "public",
@@ -91,6 +151,10 @@ func TestTCAP7_StatementModeStocktakeLineMatchesSpecReference(t *testing.T) {
 		Channel: "stocktake",
 		PKCols:  []string{"store_id", "stocktake_id", "line_no"},
 		Mode:    "statement",
+		// The spec reference shows the fallback JSONB comparison; F-003 keeps
+		// that comparison for tables whose columns lack a btree equality
+		// operator, while row-comparable tables use n IS DISTINCT FROM o.
+		JSONCompare: true,
 	}
 	script, err := Install(tbl)
 	if err != nil {
@@ -131,9 +195,12 @@ func TestTCAP7_StatementModeStocktakeLineMatchesSpecReference(t *testing.T) {
 //     the unquoted identifiers in the reference;
 //   - CREATE OR REPLACE FUNCTION becomes CREATE FUNCTION, because the reference
 //     shows initial creation while generated functions are reinstalled
-//     idempotently with CREATE OR REPLACE.
+//     idempotently with CREATE OR REPLACE;
+//   - the function-level SET jit = off option added by F-003 is dropped, because
+//     the reference predates F-003.
 func normalizeSQL(s string) string {
 	s = strings.ReplaceAll(s, "CREATE OR REPLACE FUNCTION", "CREATE FUNCTION")
+	s = strings.ReplaceAll(s, " LANGUAGE plpgsql SET jit = off AS $$", " LANGUAGE plpgsql AS $$")
 	s = strings.ReplaceAll(s, `"`, "")
 	return strings.Join(strings.Fields(s), " ")
 }

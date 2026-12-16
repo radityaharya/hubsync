@@ -1,5 +1,5 @@
 -- Functions
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_ins"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_ins"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -13,7 +13,7 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_upd"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_upd"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -28,13 +28,13 @@ BEGIN
          to_jsonb(n)
   FROM new_rows n
   JOIN old_rows o ON (o."Select", o."weird ""col""") = (n."Select", n."weird ""col""")
-  WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);
+  WHERE n IS DISTINCT FROM o;
   GET DIAGNOSTICS cnt = ROW_COUNT;
   IF cnt > 0 THEN PERFORM hs_register('trading', cnt); END IF;
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_del"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_Odd ""Table""_del"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
