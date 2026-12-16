@@ -83,25 +83,27 @@ Also: `hs_batch` has no `failed` rows on any node, `hubsync admin migrate status
 A new agent against an old hub. D-027: the old hub decodes `/v1/hello` strictly and rejects the unknown `telemetry` field. Observed, new agent, old hub:
 
 ```text
-level=WARN msg="hello failed" node_id=store-1 wait=634.690678ms error="invalid hello body"
+level=WARN msg="hello failed" node_id=store-1 wait=... error="hub rejected hello: it does not accept this agent's hello body; the hub is probably older than this agent, upgrade the hub first (docs/runbooks/upgrade.md)"
 ```
 
-repeated with exponential backoff (observed waits from about 0.2 s up to several seconds, capped at 5 minutes by spec section 7). What the test asserted about this state:
+The agent retries with exponential backoff (observed waits from about 0.2 s up to several seconds, capped at 5 minutes by spec section 7) but writes this WARN at most once per minute; the repeats in between are logged at DEBUG. The hub's own answer is `400 bad_batch "invalid hello body"`, which the agent recognises and rewrites into the message above. The token and the request body are never logged. What the test asserted about this state:
 
 - The agent process stays up and retries; it does not exit.
 - It never syncs, but its data is intact: the local tables are untouched, the capture triggers keep filling the outbox (observed backlog of unacked `trading` transactions growing from 145 to 243 in four seconds), and no batch is marked `failed`.
 - The other, old agents are unaffected (no `hello failed` in their logs).
 - Recovery needs no manual step: upgrade the hub (section 1); the waiting agent's next hello succeeds, the backlog drains, convergence is exact and `admin verify` is clean.
 
-**Known gap.** The message `invalid hello body` does not say the hub is too old or that the hub must be upgraded first. That is why this runbook exists. A skipped reproduction is in `test/upgrade` (`TestUPG3b_AgentFirstErrorNamesTheCause`). Until the message is fixed: if a freshly upgraded agent logs `hello failed ... invalid hello body` and nothing else is wrong, check which hubsync binary the hub process runs (`hubsync --version` on the hub host, and the path in its service definition) and upgrade the hub first. To go back instead, stop the agent and start the old binary: nothing needs to be undone because the old agent and the new agent read the same database.
+If a freshly upgraded agent logs `hub rejected hello`, check which hubsync binary the hub process runs (`hubsync --version` on the hub host, and the path in its service definition) and upgrade the hub first. To go back instead, stop the agent and start the old binary: nothing needs to be undone because the old agent and the new agent read the same database. Regression test: `TestUPG3b_AgentFirstErrorNamesTheCause`.
 
 ### Hub down during the upgrade
 
 Agents log `hello failed ... connection refused` and back off; their captured changes wait in the spoke outbox (spec section 5). When the hub is back they resume without operator action. `ERROR ... ack batch failed ... context canceled` lines in a process log at the moment of a SIGTERM are shutdown noise (a request was cut off mid-flight); the batch is re-sent or re-acked after restart and apply is idempotent.
 
-### `hs_meta.schema_version` is stale after `migrate up`
+### `hs_meta.schema_version` follows the migrations
 
-Spec section 10 step 6 says `hs_meta.schema_version` is bumped by each migration and reported in `/hello`. Observed: `admin migrate up` (and hub or agent start, which run the same migrator) takes goose from 4 to 5 but `hs_meta.schema_version` stays `4`; only `admin init` writes it. Use `hubsync admin migrate status` as the authority for the schema version of a database, not `hs_meta`. Do not re-run `admin init` just to refresh the value: it also writes `max_txn_rows` and `cross_channel` database settings from its flags (defaults 500000 and `reject`). Skipped reproduction: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta`.
+Spec section 10 step 6: `hs_meta.schema_version` equals the goose version of the database and is reported in `/hello` and the console. `admin migrate up`, `admin migrate down`, and `hubsync hub` and `hubsync agent` at start (which run the same migrator) set it after the migrations finish, so a database initialised by the previous release (`admin init` wrote `4`) shows `5` or `6` after the first start of the new binary. The write is one idempotent `INSERT ... ON CONFLICT DO UPDATE` of the single key `schema_version`; it is a separate statement after goose, not inside a migration, so a binary rollback does not depend on it. `admin migrate status` and `hs_meta.schema_version` give the same number. If a start is interrupted between the last migration and that write, the next `migrate up` or start repairs it. You never need to re-run `admin init` to refresh it. Regression tests: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta` and, in `internal/db`, `TestUPG4_MigrateKeepsSchemaVersionMeta`, `TestUPG4_InitAtV4ThenUp`.
+
+After a binary rollback the old binary does not touch the value: a schema 6 database stays at `6` until someone runs `migrate down` with the new binary (which lowers it) or the new binary starts again.
 
 ## Rollback of the binary
 

@@ -622,3 +622,108 @@ END $$;`, sqlLiteral("store1"))); err != nil {
 		t.Errorf("new txn started_at = %s, want before insert time %s", newStarted, beforeInsert)
 	}
 }
+
+// metaSchemaVersion reads hs_meta.schema_version ("" when absent).
+func metaSchemaVersion(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var v string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT coalesce((SELECT value FROM hs_meta WHERE key = 'schema_version'), '')`).Scan(&v); err != nil {
+		t.Fatalf("read hs_meta.schema_version: %v", err)
+	}
+	return v
+}
+
+func assertMetaSchemaVersion(t *testing.T, pool *pgxpool.Pool, want int64) {
+	t.Helper()
+	if got := metaSchemaVersion(t, pool); got != fmt.Sprint(want) {
+		t.Fatalf("hs_meta.schema_version = %q, want %d", got, want)
+	}
+}
+
+// TestUPG4_MigrateKeepsSchemaVersionMeta: spec section 10 step 6. hs_meta
+// .schema_version equals the goose version after up, after down (lowered) and
+// after up again, and an older value written by `admin init` at schema 4 is
+// refreshed by the next up. Other hs_meta keys are untouched.
+func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewDB(t)
+
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	assertVersion(t, pool, 6)
+	assertMetaSchemaVersion(t, pool, 6)
+
+	// up again is a no-op and stays correct.
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up (second): %v", err)
+	}
+	assertMetaSchemaVersion(t, pool, 6)
+
+	mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store1')`)
+
+	// down lowers it, one step at a time.
+	for _, want := range []int64{5, 4} {
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down: %v", err)
+		}
+		assertVersion(t, pool, want)
+		assertMetaSchemaVersion(t, pool, want)
+	}
+
+	// `admin init` at schema 4 wrote "4"; up to current must refresh it.
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up after down: %v", err)
+	}
+	assertVersion(t, pool, 6)
+	assertMetaSchemaVersion(t, pool, 6)
+
+	// A stale value (init at v4, then a binary that never synced the meta).
+	mustExec(t, pool, `UPDATE hs_meta SET value = '4' WHERE key = 'schema_version'`)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up with stale meta: %v", err)
+	}
+	assertMetaSchemaVersion(t, pool, 6)
+
+	var node string
+	if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'node_id'`).Scan(&node); err != nil || node != "store1" {
+		t.Fatalf("node_id meta = %q, %v; want store1", node, err)
+	}
+	assertCount(t, pool, `SELECT count(*) FROM hs_meta WHERE key = 'schema_version'`, 1)
+
+	// reset drops hs_meta entirely; it must not fail, and up recreates the value.
+	if err := db.Migrate(ctx, pool, "reset"); err != nil {
+		t.Fatalf("migrate reset: %v", err)
+	}
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up after reset: %v", err)
+	}
+	assertMetaSchemaVersion(t, pool, 6)
+}
+
+// TestUPG4_InitAtV4ThenUp: a database initialised at goose version 4
+// (hs_meta.schema_version = 4 as written by the old `admin init`) and then
+// migrated up with the current binary reports the current version.
+func TestUPG4_InitAtV4ThenUp(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewDB(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down: %v", err)
+		}
+	}
+	assertVersion(t, pool, 4)
+	// What the previous release's `admin init` wrote.
+	mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store1'), ('schema_version', '4')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	assertVersion(t, pool, 6)
+	assertMetaSchemaVersion(t, pool, 6)
+}
