@@ -26,6 +26,7 @@ func newAdminCmd() *cobra.Command {
 		newAdminInitCmd(),
 		newAdminNodeCmd(),
 		newAdminCaptureCmd(),
+		newAdminPlanCmd(), newAdminApplyCmd(),
 	)
 	return cmd
 }
