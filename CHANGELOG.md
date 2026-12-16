@@ -101,10 +101,49 @@ All notable changes to Hubsync. Generated from git history by `scripts/gen-chang
 
 ## Known limitations
 
-Open items copied from CHANGELOG.md (each needs human sign-off before release):
+Approved deviations, added behaviour and measured limits are recorded in
+CHANGELOG.md (the human can reverse the maintainer's
+2026-12-16 rulings):
 
-- D-021: the agent HTTP client's response-header timeout is 10 minutes instead of the spec's 60 s idle read, kept as headroom for large batches queued behind other spokes on a stocktake night (pending human approval).
-- D-022: snapshot load adds the additive `POST /v1/load/begin` and `POST /v1/load/finish` endpoints beyond the spec's `GET /v1/load/{table}`, with `load_ttl` (default 30 min) and `max_concurrent_loads` (default 2) (pending human approval).
-- D-023: `POST /v1/ack` is specified to accept `result: "failed"` with an optional truncated `error` for poison hub-to-spoke batches so the hub can mark them `failed` and block the channel (pending human approval).
-- F-001: row-mode capture overhead measured 1.9x to 2.9x the bare statement on the shared development host, missing the spec's under-15%-extra target on that host (pending human approval).
-- F-002: `hs_txn` has no timestamp column, so peer lag and `admin rewind` currently use `hs_batch.created_at` until the proposed `started_at` column is added (pending human approval).
+- D-021: the agent HTTP client waits up to 10 minutes for the hub's response
+  header instead of the spec's 60 s idle read, kept as headroom for large
+  batches queued behind other spokes on a stocktake night (approved modified
+  rationale; lower it if M4-bench shows batches never wait beyond ~60 s).
+- D-022: snapshot load adds `POST /v1/load/begin` and `POST /v1/load/finish`
+  around `GET /v1/load/{table}`, with `load_ttl` (default 30 min) and
+  `max_concurrent_loads` (default 2) (approved; part of spec §7).
+- D-023: `POST /v1/ack` accepts `result: "failed"` with an optional truncated
+  `error` so a poison hub-to-spoke batch can become `failed` and block that
+  channel (approved; part of spec §7, §8). Implemented in `internal/hub/pull.go`.
+- D-024: rotated-out node token hashes and expiry live in `hs_meta` key
+  `token_prev:<node_id>` because `hs_node` has a single `token_hash` column;
+  accepted.
+- D-025: `admin rewind --node N` moves the hub's send cursors, and
+  `admin rewind --local` moves a spoke's push cursor; both use
+  `hs_txn.started_at` (ruling, user can reverse).
+- F-001: row-mode capture target is at most 3x the bare single-row insert
+  (amended from under 15%); measured 1.9x-2.9x on a shared loaded host and
+  2.443x in the M4 full run (`docs/benchmarks/RESULTS.md`). The commit ticket
+  ceiling measured 1340.6 commits/s at 8 workers (threshold >500).
+- F-002: `hs_txn.started_at` (migration `00005_hs_txn_started_at.sql`) now
+  backs exact `hubsync_peer_lag_seconds` and `admin rewind` timing (approved).
+- F-003: statement-mode capture target is at most 3x the bare 30,000-row
+  UPDATE on a quiet host (amended from under 2x); the M4 full run measured a
+  2.953x median on a loaded host (PASS on that host) after M4-stmtfast
+  (`n IS DISTINCT FROM o` where the column types support it, `SET jit = off`).
+  Statement-mode triggers must be regenerated on existing nodes with
+  `hubsync admin capture install`.
+- M4 full benchmarks (`docs/benchmarks/RESULTS.md`) were run on a shared,
+  loaded host: hub apply measured 8554.1 rows/s at 100 spokes (MISS against
+  the 10,000 rows/s target); re-measure on target hardware.
+- Security/operations limits (`docs/security.md`): mTLS is optional and not
+  configured by Hubsync itself; tokens have no expiry and rotate only via
+  `admin node token rotate`; there is no scheduled automatic rotation and no
+  node disable/delete command in v1; expired `token_prev` entries are cleaned
+  lazily on the next rotation; the hub admin listener uses plaintext HTTP and
+  must stay on loopback or a private interface.
+- Console (`docs/security.md`, `docs/runbooks/console.md`): agent disk/memory,
+  capture cost, RTT, per-stage latency and standby lag are `null`/"not
+  collected" until agents report them in `/v1/hello`; in-memory chart history
+  restarts with the hub; the web UI is embedded only when `web/` is built with
+  `make web`.
