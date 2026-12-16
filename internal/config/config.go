@@ -68,6 +68,7 @@ type HubConfig struct {
 	ChannelBacklogLimit int64         `yaml:"channel_backlog_limit"`
 	MaxOutboxAge        time.Duration `yaml:"max_outbox_age"`
 	MaxConcurrentLoads  int           `yaml:"max_concurrent_loads"`
+	LoadTTL             time.Duration `yaml:"load_ttl"`
 	OnRowError          string        `yaml:"on_row_error"` // block | dead_letter
 	TokenGrace          time.Duration `yaml:"token_grace"`
 }
@@ -94,6 +95,7 @@ func Default() *Config {
 			ChannelBacklogLimit: 2000000,
 			MaxOutboxAge:        168 * time.Hour,
 			MaxConcurrentLoads:  2,
+			LoadTTL:             30 * time.Minute,
 			OnRowError:          "block",
 			TokenGrace:          24 * time.Hour,
 		},
@@ -394,6 +396,9 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if h.MaxConcurrentLoads < 1 {
 		add("hub.max_concurrent_loads", "must be at least 1")
+	}
+	if h.LoadTTL <= 0 {
+		add("hub.load_ttl", "must be positive")
 	}
 	if !oneOf(h.OnRowError, "block", "dead_letter") {
 		add("hub.on_row_error", "must be block or dead_letter (got %q)", h.OnRowError)

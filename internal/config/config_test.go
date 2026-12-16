@@ -53,9 +53,20 @@ func TestConfig_Defaults(t *testing.T) {
 	h := c.Hub
 	if h.Listen != ":8443" || h.AdminListen != "127.0.0.1:9090" || h.ApplyWorkers != 16 ||
 		h.ChannelBacklogLimit != 2000000 || h.MaxOutboxAge != 168*time.Hour ||
-		h.MaxConcurrentLoads != 2 || h.OnRowError != "block" || h.TokenGrace != 24*time.Hour ||
+		h.MaxConcurrentLoads != 2 || h.LoadTTL != 30*time.Minute ||
+		h.OnRowError != "block" || h.TokenGrace != 24*time.Hour ||
 		h.InsecurePlaintext || h.TLSCertFile != "" || h.TLSKeyFile != "" {
 		t.Errorf("hub defaults = %+v", h)
+	}
+}
+
+func TestConfig_HubLoadDefaults(t *testing.T) {
+	c := Default()
+	if c.Hub.MaxConcurrentLoads != 2 {
+		t.Errorf("hub.max_concurrent_loads default = %d, want 2", c.Hub.MaxConcurrentLoads)
+	}
+	if c.Hub.LoadTTL != 30*time.Minute {
+		t.Errorf("hub.load_ttl default = %s, want 30m", c.Hub.LoadTTL)
 	}
 }
 
@@ -149,6 +160,7 @@ hub:
   channel_backlog_limit: 500
   max_outbox_age: 24h
   max_concurrent_loads: 3
+  load_ttl: 15m
   on_row_error: dead_letter
   token_grace: 0s
 `,
@@ -159,7 +171,8 @@ hub:
 				}
 				if h.Listen != ":9443" || h.AdminListen != ":9190" || h.ApplyWorkers != 4 ||
 					h.ChannelBacklogLimit != 500 || h.MaxOutboxAge != 24*time.Hour ||
-					h.MaxConcurrentLoads != 3 || h.OnRowError != "dead_letter" || h.TokenGrace != 0 {
+					h.MaxConcurrentLoads != 3 || h.LoadTTL != 15*time.Minute ||
+					h.OnRowError != "dead_letter" || h.TokenGrace != 0 {
 					t.Errorf("hub = %+v", h)
 				}
 			},
@@ -218,6 +231,7 @@ agent:
 		"HUBSYNC_AGENT__INSECURE_PLAINTEXT=true",
 		"HUBSYNC_HUB__APPLY_WORKERS=7",
 		"HUBSYNC_HUB__MAX_OUTBOX_AGE=48h",
+		"HUBSYNC_HUB__LOAD_TTL=10m",
 	}
 	c, err := Load(cfgPath, env)
 	if err != nil {
@@ -232,7 +246,7 @@ agent:
 	if c.Agent.HubURL != "https://hub.example.com" {
 		t.Errorf("hub_url = %q", c.Agent.HubURL)
 	}
-	if c.Hub.ApplyWorkers != 7 || c.Hub.MaxOutboxAge != 48*time.Hour {
+	if c.Hub.ApplyWorkers != 7 || c.Hub.MaxOutboxAge != 48*time.Hour || c.Hub.LoadTTL != 10*time.Minute {
 		t.Errorf("env did not override hub: %+v", c.Hub)
 	}
 }
@@ -445,6 +459,7 @@ func TestConfig_Validate_Rules(t *testing.T) {
 			c.Hub.ChannelBacklogLimit = 1
 			c.Hub.ApplyWorkers = 1
 			c.Hub.MaxConcurrentLoads = 1
+			c.Hub.LoadTTL = time.Second
 		}},
 		{name: "valid node_id 63 chars", base: validAgentConfig, mutate: func(c *Config) {
 			id := "a" + strings.Repeat("b", 61) + "9"
@@ -527,6 +542,8 @@ func TestConfig_Validate_Rules(t *testing.T) {
 		{name: "hub channel_backlog_limit 0", base: validHubConfig, mutate: func(c *Config) { c.Hub.ChannelBacklogLimit = 0 }, wantErr: true},
 		{name: "hub max_outbox_age too short", base: validHubConfig, mutate: func(c *Config) { c.Hub.MaxOutboxAge = 23 * time.Hour }, wantErr: true},
 		{name: "hub max_concurrent_loads 0", base: validHubConfig, mutate: func(c *Config) { c.Hub.MaxConcurrentLoads = 0 }, wantErr: true},
+		{name: "hub load_ttl zero", base: validHubConfig, mutate: func(c *Config) { c.Hub.LoadTTL = 0 }, wantErr: true},
+		{name: "hub load_ttl negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.LoadTTL = -time.Second }, wantErr: true},
 		{name: "hub token_grace negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.TokenGrace = -time.Second }, wantErr: true},
 	}
 	for _, tc := range tests {
