@@ -121,12 +121,14 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	}
 
 	srv, err := hub.New(hub.Options{
-		NodeID:   cfg.NodeID,
-		Pool:     pool,
-		Clock:    clock.Real{},
-		Logger:   logger,
-		Version:  version,
-		Registry: prometheus.NewRegistry(),
+		NodeID:             cfg.NodeID,
+		Pool:               pool,
+		Clock:              clock.Real{},
+		Logger:             logger,
+		Version:            version,
+		Registry:           prometheus.NewRegistry(),
+		MaxConcurrentLoads: cfg.Hub.MaxConcurrentLoads,
+		LoadTTL:            cfg.Hub.LoadTTL,
 	})
 	if err != nil {
 		return err
