@@ -231,6 +231,7 @@ func TestSim_CheckerRunsAllAndAggregates(t *testing.T) {
 
 func TestSim_NoWallClockOrGlobalRand(t *testing.T) {
 	forbidden := []string{"time.Now(", "rand.Intn(", "rand.Int(", `"math/rand"`}
+	var files []string
 	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -238,9 +239,16 @@ func TestSim_NoWallClockOrGlobalRand(t *testing.T) {
 		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
+		files = append(files, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
 		b, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
 		src := string(b)
 		for _, f := range forbidden {
@@ -248,9 +256,5 @@ func TestSim_NoWallClockOrGlobalRand(t *testing.T) {
 				t.Errorf("%s contains forbidden %q", path, f)
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }

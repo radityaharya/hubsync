@@ -15,7 +15,7 @@ import (
 func NewHTTPClient(caFile string) (*http.Client, error) {
 	tlsConf := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile != "" {
-		pemData, err := os.ReadFile(caFile)
+		pemData, err := os.ReadFile(caFile) //nolint:gosec // path comes from operator config (agent.tls_ca_file)
 		if err != nil {
 			return nil, fmt.Errorf("agent: read CA file: %w", err)
 		}

@@ -85,7 +85,7 @@ type Agent struct {
 // fallbackRand uses math/rand/v2 when no Rand is injected.
 type fallbackRand struct{}
 
-func (fallbackRand) Int64N(n int64) int64 { return rand.Int64N(n) }
+func (fallbackRand) Int64N(n int64) int64 { return rand.Int64N(n) } //nolint:gosec // backoff jitter, not security-sensitive
 
 // New validates o and builds an Agent.
 func New(o Options) (*Agent, error) {
@@ -215,7 +215,7 @@ func (a *Agent) Hello(ctx context.Context) (*wire.HelloResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent: hello: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, wire.DecodeError(resp)
 	}

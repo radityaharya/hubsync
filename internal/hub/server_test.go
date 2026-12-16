@@ -281,7 +281,8 @@ func TestHub_RunForceClosesAfterGrace(t *testing.T) {
 
 	cancel()
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		_ = err // forced shutdown may return an error; this test only checks that Run returns
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after the grace period")
 	}

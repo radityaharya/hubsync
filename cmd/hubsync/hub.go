@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -99,8 +100,12 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 		return err
 	}
 
+	maxConns := cfg.Hub.ApplyWorkers + 8
+	if maxConns < 8 || maxConns > math.MaxInt32 {
+		return fmt.Errorf("hub: apply_workers %d out of range", cfg.Hub.ApplyWorkers)
+	}
 	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{
-		MaxConns: int32(cfg.Hub.ApplyWorkers + 8),
+		MaxConns: int32(maxConns),
 		Logger:   logger,
 	})
 	if err != nil {
