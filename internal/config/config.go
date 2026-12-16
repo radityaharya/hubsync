@@ -456,21 +456,112 @@ func (c *Config) Redacted() Config {
 	return r
 }
 
+// redactURLPassword masks the password in a pgx connection string. pgx accepts
+// two forms: a postgres:// URL (password in the userinfo or in a "password"
+// query parameter) and a libpq keyword/value string ("password=..."). A value
+// that cannot be parsed with confidence is replaced as a whole.
 func redactURLPassword(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	if strings.HasPrefix(raw, "postgres://") || strings.HasPrefix(raw, "postgresql://") {
+		return redactPostgresURL(raw)
+	}
+	return redactKeywordDSN(raw)
+}
+
+func redactPostgresURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "REDACTED"
 	}
+	changed := false
 	if u.User != nil {
 		if _, ok := u.User.Password(); ok {
 			u.User = url.UserPassword(u.User.Username(), "REDACTED")
-			return u.String()
+			changed = true
 		}
 	}
-	return raw
+	q := u.Query()
+	for k := range q {
+		if strings.EqualFold(k, "password") {
+			q.Set(k, "REDACTED")
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// redactKeywordDSN replaces the value of every password keyword in a libpq
+// keyword/value connection string, keeping the rest of the text.
+func redactKeywordDSN(raw string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(raw) {
+		// Whitespace between pairs is kept as is.
+		if isDSNSpace(raw[i]) {
+			out.WriteByte(raw[i])
+			i++
+			continue
+		}
+		keyStart := i
+		for i < len(raw) && raw[i] != '=' && !isDSNSpace(raw[i]) {
+			i++
+		}
+		key := raw[keyStart:i]
+		sep := i
+		for i < len(raw) && isDSNSpace(raw[i]) {
+			i++
+		}
+		if i >= len(raw) || raw[i] != '=' {
+			return "REDACTED"
+		}
+		i++
+		for i < len(raw) && isDSNSpace(raw[i]) {
+			i++
+		}
+		if i < len(raw) && raw[i] == '\'' {
+			i++
+			closed := false
+			for i < len(raw) {
+				if raw[i] == '\\' && i+1 < len(raw) {
+					i += 2
+					continue
+				}
+				if raw[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "REDACTED"
+			}
+		} else {
+			for i < len(raw) && !isDSNSpace(raw[i]) {
+				if raw[i] == '\\' && i+1 < len(raw) {
+					i++
+				}
+				i++
+			}
+		}
+		if strings.EqualFold(key, "password") {
+			out.WriteString(raw[keyStart:sep])
+			out.WriteString("=REDACTED")
+		} else {
+			out.WriteString(raw[keyStart:i])
+		}
+	}
+	return out.String()
+}
+
+func isDSNSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
 }
 
 // String implements fmt.Stringer without printing secrets.

@@ -402,10 +402,7 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 // batch failed. When attempts exceed MaxAttempts it returns ErrBatchBlocked
 // wrapped; blocking the peer is left to the caller.
 func (c *cutter) Fail(ctx context.Context, id uuid.UUID, cause error) error {
-	lastError := ""
-	if cause != nil {
-		lastError = truncateRunes(cause.Error(), maxLastErrorRunes)
-	}
+	lastError := lastErrorText(cause)
 	var attempts int
 	err := c.pool.QueryRow(ctx, sqlFailBatch, id, lastError).Scan(&attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -434,6 +431,16 @@ func (c *cutter) notOpen(ctx context.Context, id uuid.UUID, op string) error {
 
 func withPredicate(tmpl, pred string) string {
 	return strings.Replace(tmpl, predicateMarker, pred, 1)
+}
+
+// lastErrorText renders cause for hs_batch.last_error. The text can come from a
+// peer (a decoded error envelope), and PostgreSQL text rejects NUL and invalid
+// UTF-8, which would make the UPDATE fail and lose the recorded attempt.
+func lastErrorText(cause error) string {
+	if cause == nil {
+		return ""
+	}
+	return truncateRunes(strings.ToValidUTF8(strings.ReplaceAll(cause.Error(), "\x00", ""), "\uFFFD"), maxLastErrorRunes)
 }
 
 func truncateRunes(s string, n int) string {

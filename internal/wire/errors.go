@@ -187,16 +187,30 @@ func DecodeError(resp *http.Response) error {
 		}
 	}
 
-	retry := time.Duration(body.Error.RetryAfterS) * time.Second
+	retry := retryAfterDuration(int64(body.Error.RetryAfterS))
+	if retry < 0 {
+		retry = 0
+	}
 	if retry <= 0 && resp.Header != nil {
 		if h := strings.TrimSpace(resp.Header.Get("Retry-After")); h != "" {
-			if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
-				retry = time.Duration(secs) * time.Second
+			if secs, err := strconv.ParseInt(h, 10, 64); err == nil && secs > 0 {
+				retry = retryAfterDuration(secs)
 			}
 		}
 	}
 
 	return &Error{Kind: kind, Msg: msg, RetryAfter: retry}
+}
+
+// retryAfterDuration converts a peer supplied number of seconds to a Duration.
+// The peer is untrusted: a value too large for a Duration saturates instead of
+// overflowing to a negative duration.
+func retryAfterDuration(secs int64) time.Duration {
+	const maxSecs = int64(math.MaxInt64 / int64(time.Second))
+	if secs > maxSecs {
+		return time.Duration(maxSecs) * time.Second
+	}
+	return time.Duration(secs) * time.Second
 }
 
 func errorKindFor(status int, code string) error {

@@ -108,6 +108,14 @@ func scanFilterTokens(s string) ([]FilterToken, error) {
 			for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
 				i++
 			}
+		case c == '\\':
+			// Not a PostgreSQL operator character outside a literal: a syntax
+			// error at query time, so reject it when the config is validated.
+			return nil, errors.New("backslash is only allowed inside string literals")
+		case c < 0x20 || c == 0x7f:
+			// Whitespace was handled above. Any other control character is
+			// either ignored by this lexer or fatal to the query (NUL).
+			return nil, errors.New("control characters are not allowed")
 		case c >= 0x80:
 			return nil, errors.New("non-ASCII characters are only allowed inside string literals")
 		default:

@@ -107,11 +107,23 @@ func substituteTarget(expr string) (string, error) {
 			return "", fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
 		b.WriteString(expr[last:tok.Start])
+		// Keep $4 a token of its own: "AND:target" must not become the
+		// identifier "and$4" and "1:target" must not become "1$4".
+		if tok.Start > 0 && glues(expr[tok.Start-1]) {
+			b.WriteByte(' ')
+		}
 		b.WriteString("$4")
 		last = tok.End
 	}
 	b.WriteString(expr[last:])
 	return b.String(), nil
+}
+
+// glues reports whether c, directly before a parameter, would merge with it
+// into one token (identifier, number or doubled quote).
+func glues(c byte) bool {
+	return c == '_' || c == '.' || c == '\'' || c >= 0x80 ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // quoteLiteral renders s as a PostgreSQL string literal with quote doubling.
