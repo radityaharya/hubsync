@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -243,15 +244,99 @@ func TestHub_Hello_BodyTooLarge(t *testing.T) {
 
 	body := []byte(`{"node_id":"store1","agent_version":"` + strings.Repeat("a", 65<<10) + `"}`)
 	rec := doHello(t, env.srv.Handler(), "store1", token, body)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
 	}
 	var envl wire.Envelope
 	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
 		t.Fatalf("decode error envelope: %v", err)
 	}
-	if envl.Error.Code != "bad_batch" {
-		t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+	if envl.Error.Code != "too_large" {
+		t.Errorf("code = %q, want too_large", envl.Error.Code)
+	}
+}
+
+func TestHub_Hello_BadBodyStaysBadBatch(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	valid := helloBody(t, "store1", 1)
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"malformed json", []byte(`{"node_id":`)},
+		{"wrong field type", []byte(`{"node_id":123}`)},
+		{"trailing data", append(append([]byte{}, valid...), []byte(` {}`)...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if envl.Error.Code != "bad_batch" {
+				t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+			}
+		})
+	}
+}
+
+func TestHub_Hello_SchemaVersionRange(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	invalid := []int64{-1, -2147483648 - 1, 2147483647 + 1}
+	for _, sv := range invalid {
+		t.Run(fmt.Sprintf("reject_%d", sv), func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", sv))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if envl.Error.Code != "bad_batch" {
+				t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+			}
+			if envl.Error.Message != "invalid schema_version" {
+				t.Errorf("message = %q, want %q", envl.Error.Message, "invalid schema_version")
+			}
+			var seen bool
+			if err := env.pool.QueryRow(context.Background(),
+				`SELECT last_seen IS NOT NULL FROM hs_node WHERE node_id = 'store1'`).
+				Scan(&seen); err != nil {
+				t.Fatalf("query node: %v", err)
+			}
+			if seen {
+				t.Errorf("invalid schema_version updated last_seen")
+			}
+		})
+	}
+
+	for _, sv := range []int64{0, 2147483647} {
+		t.Run(fmt.Sprintf("accept_%d", sv), func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", sv))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			var stored *int
+			if err := env.pool.QueryRow(context.Background(),
+				`SELECT schema_version FROM hs_node WHERE node_id = 'store1'`).
+				Scan(&stored); err != nil {
+				t.Fatalf("query node: %v", err)
+			}
+			if stored == nil || int64(*stored) != sv {
+				t.Errorf("schema_version = %v, want %d", stored, sv)
+			}
+		})
 	}
 }
 

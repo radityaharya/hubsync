@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -31,16 +32,20 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	var req wire.HelloRequest
 	if err := dec.Decode(&req); err != nil {
-		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid hello body"))
+		writeHelloDecodeError(w, err)
 		return
 	}
 	var trailing struct{}
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid hello body"))
+		writeHelloDecodeError(w, err)
 		return
 	}
 	if req.NodeID != nodeID {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "node_id does not match X-Node-Id"))
+		return
+	}
+	if req.SchemaVersion < 0 || req.SchemaVersion > math.MaxInt32 {
+		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid schema_version"))
 		return
 	}
 
@@ -91,4 +96,13 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		s.log.Warn("write hello response failed", logging.KeyNodeID, nodeID, "error", err)
 	}
+}
+
+func writeHelloDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		wire.WriteError(w, wire.Errorf(wire.ErrTooLarge, 0, "hello body too large"))
+		return
+	}
+	wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid hello body"))
 }

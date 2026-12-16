@@ -152,6 +152,137 @@ func TestAuth_LookupErrorIsInternal(t *testing.T) {
 	}
 }
 
+type countingLookup struct {
+	calls int
+}
+
+func (c *countingLookup) TokenHash(_ context.Context, _ string) ([]byte, string, error) {
+	c.calls++
+	return nil, "", pgx.ErrNoRows
+}
+
+func TestAuth_InvalidNodeIDRejectedBeforeLookup(t *testing.T) {
+	const unauthorizedBody = `{"error":{"code":"unauthorized","message":"unauthorized"}}`
+	const marker = "ZyxQ"
+
+	cases := []struct {
+		name       string
+		nodeHeader string
+		forbidden  []string
+	}{
+		{"oversized 1MB", strings.Repeat("a", 1<<20), []string{strings.Repeat("a", 64)}},
+		{"newline", marker + "\nforged", []string{marker, "forged"}},
+		{"quotes", marker + `"quoted`, []string{marker}},
+		{"uppercase", "STORE1", []string{"STORE1"}},
+		{"leading hyphen", "-store1", []string{"-store1"}},
+		{"too long", strings.Repeat("b", 64), []string{strings.Repeat("b", 64)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			lookup := &countingLookup{}
+			h := Auth(lookup, logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+			req.Header.Set("Authorization", "Bearer some-token")
+			req.Header.Set("X-Node-Id", tc.nodeHeader)
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := rec.Body.String(); got != unauthorizedBody {
+				t.Fatalf("body = %q, want %q", got, unauthorizedBody)
+			}
+			if lookup.calls != 0 {
+				t.Fatalf("lookup called %d times, want 0", lookup.calls)
+			}
+			logged := buf.String()
+			for _, f := range tc.forbidden {
+				if strings.Contains(logged, f) {
+					t.Fatalf("raw X-Node-Id leaked into logs: %s", logged)
+				}
+			}
+			if !strings.Contains(logged, "invalid X-Node-Id") {
+				t.Fatalf("expected invalid X-Node-Id reason in logs: %s", logged)
+			}
+		})
+	}
+}
+
+func TestAuth_MissingAuthInvalidNodeIDNotLogged(t *testing.T) {
+	cases := []struct {
+		name       string
+		nodeHeader string
+		wantNodeID string
+		forbidden  string
+	}{
+		{"invalid node id", "ZyxQ\nforged", `"node_id":""`, "ZyxQ"},
+		{"quoted node id", `ZyxQ"quoted`, `"node_id":""`, "ZyxQ"},
+		{"uppercase node id", "STORE1", `"node_id":""`, "STORE1"},
+		{"valid node id", "store1", `"node_id":"store1"`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			lookup := &countingLookup{}
+			h := Auth(lookup, logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+			req.Header.Set("X-Node-Id", tc.nodeHeader)
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			logged := buf.String()
+			if !strings.Contains(logged, tc.wantNodeID) {
+				t.Fatalf("log does not contain %s: %s", tc.wantNodeID, logged)
+			}
+			if tc.forbidden != "" && strings.Contains(logged, tc.forbidden) {
+				t.Fatalf("raw X-Node-Id leaked into logs: %s", logged)
+			}
+		})
+	}
+}
+
+func TestAuth_CanceledLookupLogsDebug(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lookup := fakeLookup{err: context.Canceled}
+	h := Auth(lookup, logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+	req.Header.Set("Authorization", "Bearer some-token")
+	req.Header.Set("X-Node-Id", "store1")
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "canceled") {
+		t.Fatalf("internal error leaked: %s", rec.Body.String())
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, `"level":"DEBUG"`) {
+		t.Fatalf("expected DEBUG log for canceled lookup: %s", logged)
+	}
+	if strings.Contains(logged, `"level":"ERROR"`) {
+		t.Fatalf("canceled lookup logged at ERROR: %s", logged)
+	}
+}
+
 func TestAuth_TokenNeverLogged(t *testing.T) {
 	const token = "super-secret-token-value-xyz"
 	var buf bytes.Buffer

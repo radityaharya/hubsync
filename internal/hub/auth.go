@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,10 @@ type NodeLookup interface {
 	// A missing node must return an error matching pgx.ErrNoRows.
 	TokenHash(ctx context.Context, nodeID string) (hash []byte, status string, err error)
 }
+
+var nodeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+func validNodeID(s string) bool { return nodeIDPattern.MatchString(s) }
 
 type nodeContextKey struct{}
 
@@ -50,14 +55,23 @@ func Auth(l NodeLookup, log *slog.Logger) func(http.Handler) http.Handler {
 				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
 			}
 
+			nodeID := strings.TrimSpace(r.Header.Get("X-Node-Id"))
+			logNodeID := ""
+			if validNodeID(nodeID) {
+				logNodeID = nodeID
+			}
+
 			scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 			if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
-				fail(r.Header.Get("X-Node-Id"), "missing or malformed authorization header")
+				fail(logNodeID, "missing or malformed authorization header")
 				return
 			}
-			nodeID := strings.TrimSpace(r.Header.Get("X-Node-Id"))
 			if nodeID == "" {
 				fail("", "missing X-Node-Id")
+				return
+			}
+			if !validNodeID(nodeID) {
+				fail("", "invalid X-Node-Id")
 				return
 			}
 
@@ -65,6 +79,11 @@ func Auth(l NodeLookup, log *slog.Logger) func(http.Handler) http.Handler {
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					fail(nodeID, "unknown node")
+					return
+				}
+				if errors.Is(err, context.Canceled) {
+					log.Debug("auth lookup canceled", logging.KeyNodeID, nodeID, "error", err)
+					wire.WriteError(w, fmt.Errorf("hub: auth lookup: %w", err))
 					return
 				}
 				log.Error("auth lookup failed", logging.KeyNodeID, nodeID, "error", err)

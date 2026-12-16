@@ -21,6 +21,8 @@ import (
 	"hubsync/internal/wire"
 )
 
+const maxHeaderBytes = 64 << 10
+
 // Options configures a hub Server.
 type Options struct {
 	NodeID   string
@@ -43,6 +45,8 @@ type Server struct {
 	peerLastSeen *prometheus.GaugeVec
 	handler      http.Handler
 	admin        http.Handler
+	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
+	shutdownGrace time.Duration
 }
 
 // New builds a hub server. It does not connect to the database beyond using
@@ -167,7 +171,9 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 // Run serves the public and admin listeners until ctx is done, then shuts
-// both down with a 10 second grace period. A nil tlsConf serves plaintext.
+// both down with a grace period (10 seconds by default; open connections are
+// force-closed when it expires). A nil tlsConf serves public plaintext; the
+// admin listener is always plaintext.
 func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *tls.Config) error {
 	if public == nil || admin == nil {
 		return errors.New("hub: public and admin listeners are required")
@@ -176,13 +182,14 @@ func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *t
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
 		TLSConfig:         tlsConfigFor(tlsConf),
 	}
 	admSrv := &http.Server{
 		Handler:           s.AdminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		TLSConfig:         tlsConfigFor(tlsConf),
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	type serveResult struct {
@@ -191,10 +198,10 @@ func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *t
 	}
 	results := make(chan serveResult, 2)
 	var wg sync.WaitGroup
-	serve := func(name string, srv *http.Server, ln net.Listener) {
+	serve := func(name string, srv *http.Server, ln net.Listener, useTLS bool) {
 		defer wg.Done()
 		var err error
-		if srv.TLSConfig != nil {
+		if useTLS {
 			err = srv.ServeTLS(ln, "", "")
 		} else {
 			err = srv.Serve(ln)
@@ -202,8 +209,8 @@ func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *t
 		results <- serveResult{name: name, err: err}
 	}
 	wg.Add(2)
-	go serve("public", pubSrv, public)
-	go serve("admin", admSrv, admin)
+	go serve("public", pubSrv, public, pubSrv.TLSConfig != nil)
+	go serve("admin", admSrv, admin, false)
 
 	var firstErr error
 	pending := 2
@@ -216,13 +223,23 @@ func (s *Server) Run(ctx context.Context, public, admin net.Listener, tlsConf *t
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := pubSrv.Shutdown(shutdownCtx); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("hub: shutdown public: %w", err)
+	grace := s.shutdownGrace
+	if grace <= 0 {
+		grace = 10 * time.Second
 	}
-	if err := admSrv.Shutdown(shutdownCtx); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("hub: shutdown admin: %w", err)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	pubErr := pubSrv.Shutdown(shutdownCtx)
+	admErr := admSrv.Shutdown(shutdownCtx)
+	if errors.Is(pubErr, context.DeadlineExceeded) || errors.Is(admErr, context.DeadlineExceeded) {
+		_ = pubSrv.Close()
+		_ = admSrv.Close()
+	}
+	if pubErr != nil && firstErr == nil {
+		firstErr = fmt.Errorf("hub: shutdown public: %w", pubErr)
+	}
+	if admErr != nil && firstErr == nil {
+		firstErr = fmt.Errorf("hub: shutdown admin: %w", admErr)
 	}
 	for i := 0; i < pending; i++ {
 		res := <-results
