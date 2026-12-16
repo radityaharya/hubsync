@@ -1,6 +1,9 @@
 package wire
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // HelloRequest is the body of POST /v1/hello.
 type HelloRequest struct {
@@ -25,4 +28,31 @@ type HelloResponse struct {
 	NodeStatus    string         `json:"node_status"`   // hs_node.status
 	RetryAfterS   map[string]int `json:"retry_after_s"` // per channel; empty in M0
 	Directives    []string       `json:"directives"`    // "reload_required" | "config_changed"; empty in M0 = []
+}
+
+// MarshalJSON encodes nil RetryAfterS and Directives as {} and [] rather than
+// null, so clients and tests can always iterate them.
+func (r HelloResponse) MarshalJSON() ([]byte, error) {
+	retry := r.RetryAfterS
+	if retry == nil {
+		retry = map[string]int{}
+	}
+	directives := r.Directives
+	if directives == nil {
+		directives = []string{}
+	}
+	type alias struct {
+		ServerTime    time.Time      `json:"server_time"`
+		ConfigVersion int64          `json:"config_version"`
+		NodeStatus    string         `json:"node_status"`
+		RetryAfterS   map[string]int `json:"retry_after_s"`
+		Directives    []string       `json:"directives"`
+	}
+	return json.Marshal(alias{
+		ServerTime:    r.ServerTime,
+		ConfigVersion: r.ConfigVersion,
+		NodeStatus:    r.NodeStatus,
+		RetryAfterS:   retry,
+		Directives:    directives,
+	})
 }

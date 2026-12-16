@@ -115,6 +115,20 @@ func TestWire_Errorf(t *testing.T) {
 	if plain.Error() != ErrUnavailable.Error() {
 		t.Fatalf("Error() = %q, want %q", plain.Error(), ErrUnavailable.Error())
 	}
+	var nilErr *Error
+	if nilErr.Error() == "" {
+		t.Fatal("nil Error() returned empty string")
+	}
+	if nilErr.Unwrap() != nil {
+		t.Fatal("nil Unwrap() should be nil")
+	}
+	empty := &Error{}
+	if empty.Error() == "" {
+		t.Fatal("empty Error() returned empty string")
+	}
+	if got := codeForKind(errors.New("other")); got != "internal" {
+		t.Fatalf("codeForKind unknown = %q, want internal", got)
+	}
 }
 
 func TestWire_ErrorEnvelope(t *testing.T) {
@@ -311,7 +325,7 @@ func TestWire_DecodeError(t *testing.T) {
 		{
 			name:     "unknown code 4xx",
 			resp:     makeResp(418, `{"error":{"code":"teapot","message":"short"}}`),
-			wantKind: ErrBadBatch,
+			wantKind: ErrUnavailable,
 			wantMsg:  "short",
 		},
 		{
@@ -323,8 +337,8 @@ func TestWire_DecodeError(t *testing.T) {
 		{
 			name:     "invalid json body 400",
 			resp:     makeResp(400, `not json at all`),
-			wantKind: ErrBadBatch,
-			wantMsg:  "bad_batch",
+			wantKind: ErrUnavailable,
+			wantMsg:  "unavailable",
 		},
 		{
 			name:     "empty body 503",
@@ -366,6 +380,47 @@ func TestWire_DecodeError(t *testing.T) {
 			}
 			if status, _ := Status(err); status == 0 {
 				t.Fatal("Status returned zero")
+			}
+		})
+	}
+}
+
+func TestWire_DecodeError_ProxyStatus(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		wantKind   error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "408 request timeout no envelope", status: 408, body: ``, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "405 method not allowed html", status: 405, body: `<html>method not allowed</html>`, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "502 bad gateway no envelope", status: 502, body: ``, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "504 gateway timeout no envelope", status: 504, body: `{"error":{"code":"unknown_proxy","message":"x"}}`, wantKind: ErrUnavailable, wantStatus: 503, wantCode: "unavailable"},
+		{name: "bare 413", status: 413, body: ``, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+		{name: "413 html proxy body", status: 413, body: `<html>too large</html>`, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: tc.status,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			err := DecodeError(resp)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !errors.Is(err, tc.wantKind) {
+				t.Fatalf("DecodeError = %v, want kind %v", err, tc.wantKind)
+			}
+			if errors.Is(err, ErrBadBatch) {
+				t.Fatalf("proxy status %d must not become ErrBadBatch", tc.status)
+			}
+			status, code := Status(err)
+			if status != tc.wantStatus || code != tc.wantCode {
+				t.Fatalf("Status = (%d, %q), want (%d, %q)", status, code, tc.wantStatus, tc.wantCode)
 			}
 		})
 	}

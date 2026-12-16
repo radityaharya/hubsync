@@ -2,6 +2,7 @@ package wire
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -9,6 +10,16 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 )
+
+// compressionError classifies an error from a decompressor. Exceeding the
+// decoder memory or window limit is too_large; any other corrupt, truncated
+// or unsupported compressed stream is a bad batch.
+func compressionError(err error) error {
+	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	}
+	return fmt.Errorf("%w: %w", ErrBadBatch, err)
+}
 
 // Encoding is an HTTP Content-Encoding value understood by Hubsync.
 type Encoding string
@@ -39,7 +50,7 @@ func ParseEncoding(contentEncoding string) (Encoding, error) {
 func NewCompressWriter(w io.Writer, enc Encoding) (io.WriteCloser, error) {
 	switch enc {
 	case EncZstd:
-		zw, err := zstd.NewWriter(w)
+		zw, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			return nil, fmt.Errorf("wire: zstd writer: %w", err)
 		}
@@ -60,16 +71,17 @@ func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 	case EncZstd:
 		zd, err := zstd.NewReader(r,
 			zstd.WithDecoderMaxMemory(uint64(MaxUncompressedBody)),
+			zstd.WithDecoderMaxWindow(64<<20),
 			zstd.WithDecoderConcurrency(1),
 		)
 		if err != nil {
-			return nil, fmt.Errorf("wire: zstd reader: %w", err)
+			return nil, compressionError(err)
 		}
 		return zstdReadCloser{zd}, nil
 	case EncGzip:
 		gr, err := gzip.NewReader(r)
 		if err != nil {
-			return nil, fmt.Errorf("wire: gzip reader: %w", err)
+			return nil, compressionError(err)
 		}
 		return gr, nil
 	case EncIdentity:

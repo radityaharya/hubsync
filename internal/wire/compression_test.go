@@ -3,9 +3,12 @@ package wire
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestWire_Compression_Zstd(t *testing.T)     { testCompressionRoundTrip(t, EncZstd) }
@@ -99,6 +102,122 @@ func TestWire_EncodingErrors(t *testing.T) {
 func newCompressErrorForTest(enc Encoding) error {
 	_, err := NewCompressWriter(io.Discard, enc)
 	return err
+}
+
+func TestWire_BadBatch_CorruptCompression(t *testing.T) {
+	valid := encodeBatch(t, testHeader(1), []*Row{testRow()})
+	compress := func(enc Encoding) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w, err := NewCompressWriter(&buf, enc)
+		if err != nil {
+			t.Fatalf("NewCompressWriter(%s): %v", enc, err)
+		}
+		if _, err := w.Write(valid); err != nil {
+			t.Fatalf("write %s: %v", enc, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("close %s: %v", enc, err)
+		}
+		return buf.Bytes()
+	}
+	gz := compress(EncGzip)
+	if len(gz) < 20 {
+		t.Fatalf("gzip body unexpectedly short: %d", len(gz))
+	}
+	tests := []struct {
+		name string
+		enc  Encoding
+		body []byte
+	}{
+		{name: "gzip garbage", enc: EncGzip, body: []byte("this is definitely not a gzip stream")},
+		{name: "gzip truncated", enc: EncGzip, body: gz[:len(gz)/2]},
+		{name: "zstd bad magic", enc: EncZstd, body: []byte("this is definitely not a zstd frame")},
+		{name: "zstd truncated", enc: EncZstd, body: compress(EncZstd)[:12]},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewDecompressReader(bytes.NewReader(tc.body), tc.enc)
+			if err == nil {
+				dec := NewDecoder(r)
+				_, err = dec.Header()
+				_ = r.Close()
+			}
+			if err == nil {
+				t.Fatal("expected error decoding corrupt compressed body")
+			}
+			if !errors.Is(err, ErrBadBatch) {
+				t.Fatalf("error %v does not wrap ErrBadBatch", err)
+			}
+			status, code := Status(err)
+			if status != 400 || code != "bad_batch" {
+				t.Fatalf("Status = (%d, %q), want (400, bad_batch)", status, code)
+			}
+		})
+	}
+}
+
+func TestWire_BadBatch_OversizeWindow(t *testing.T) {
+	// Build a zstd frame whose window descriptor advertises 128 MiB, above the
+	// 64 MiB decoder window limit.
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(128<<20))
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	if _, err := zw.Write([]byte("hello world, this is a frame with a large window")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Flush forces a streaming frame header that carries the 128 MiB window
+	// descriptor (a one-shot EncodeAll would use a single-segment header).
+	if err := zw.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	r, err := NewDecompressReader(bytes.NewReader(buf.Bytes()), EncZstd)
+	if err == nil {
+		dec := NewDecoder(r)
+		_, err = dec.Header()
+		_ = r.Close()
+	}
+	if err == nil {
+		t.Fatal("expected oversize window frame to be rejected")
+	}
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("error %v does not wrap ErrTooLarge", err)
+	}
+	if status, code := Status(err); status != 413 || code != "too_large" {
+		t.Fatalf("Status = (%d, %q), want (413, too_large)", status, code)
+	}
+}
+
+func TestWire_CompressionErrorMapping(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantKind   error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "decoder size exceeded", err: zstd.ErrDecoderSizeExceeded, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+		{name: "window exceeded", err: zstd.ErrWindowSizeExceeded, wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+		{name: "magic mismatch", err: zstd.ErrMagicMismatch, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "unexpected eof", err: io.ErrUnexpectedEOF, wantKind: ErrBadBatch, wantStatus: 400, wantCode: "bad_batch"},
+		{name: "wrapped size exceeded", err: fmt.Errorf("frame: %w", zstd.ErrDecoderSizeExceeded), wantKind: ErrTooLarge, wantStatus: 413, wantCode: "too_large"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := compressionError(tc.err)
+			if !errors.Is(err, tc.wantKind) {
+				t.Fatalf("error %v does not wrap %v", err, tc.wantKind)
+			}
+			if status, code := Status(err); status != tc.wantStatus || code != tc.wantCode {
+				t.Fatalf("Status = (%d, %q), want (%d, %q)", status, code, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
 }
 
 func TestWire_ParseEncoding(t *testing.T) {

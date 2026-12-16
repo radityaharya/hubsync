@@ -274,6 +274,26 @@ func TestWire_EncoderErrors(t *testing.T) {
 			t.Fatal("expected error writing row before header")
 		}
 	})
+	t.Run("Flush write error", func(t *testing.T) {
+		enc := NewEncoder(failWriter{})
+		if err := enc.WriteHeader(testHeader(0)); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		if err := enc.Flush(); err == nil {
+			t.Fatal("expected Flush error")
+		}
+	})
+	t.Run("WriteRow write error", func(t *testing.T) {
+		enc := NewEncoder(failWriter{})
+		if err := enc.WriteHeader(testHeader(1)); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		r := testRow()
+		r.Row = json.RawMessage(`{"big":"` + strings.Repeat("x", 70<<10) + `"}`)
+		if err := enc.WriteRow(r); err == nil {
+			t.Fatal("expected WriteRow error")
+		}
+	})
 	t.Run("WriteHeader twice", func(t *testing.T) {
 		var buf bytes.Buffer
 		enc := NewEncoder(&buf)
@@ -291,8 +311,12 @@ func TestWire_EncoderErrors(t *testing.T) {
 	}{
 		{name: "empty pk", pk: nil, row: json.RawMessage(`{}`)},
 		{name: "invalid pk", pk: json.RawMessage(`{`), row: json.RawMessage(`{}`)},
+		{name: "null pk", pk: json.RawMessage(`null`), row: json.RawMessage(`{}`)},
+		{name: "array pk", pk: json.RawMessage(`[]`), row: json.RawMessage(`{}`)},
 		{name: "empty row", pk: json.RawMessage(`{}`), row: nil},
 		{name: "invalid row", pk: json.RawMessage(`{}`), row: json.RawMessage(`not json`)},
+		{name: "null row", pk: json.RawMessage(`{}`), row: json.RawMessage(`null`)},
+		{name: "array row", pk: json.RawMessage(`{}`), row: json.RawMessage(`[]`)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -311,6 +335,221 @@ func TestWire_EncoderErrors(t *testing.T) {
 	}
 }
 
+func TestWire_Decoder_Unquote(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want string
+	}{
+		{name: "ascii escapes", json: `"\b\f\n\r\t\"\\\/"`, want: "\b\f\n\r\t\"\\/"},
+		{name: "unicode escapes", json: `"\u0041\u00e9\u2603"`, want: "Aé☃"},
+		{name: "surrogate pair", json: `"\ud83d\ude42"`, want: "🙂"},
+		{name: "lone high surrogate", json: `"\ud800"`, want: "\ufffd"},
+		{name: "lone low surrogate", json: `"\udc00"`, want: "\ufffd"},
+		{name: "high surrogate then ascii", json: `"\ud800A"`, want: "\ufffdA"},
+		{name: "high surrogate then non-low", json: `"\ud83d\u0041"`, want: "\ufffdA"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
+				`{"c":5,"seq":1,"origin":` + tc.json + `,"t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
+			_, rows, err := decodeAll(strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("decodeAll: %v", err)
+			}
+			if rows[0].Origin != tc.want {
+				t.Fatalf("origin = %q, want %q", rows[0].Origin, tc.want)
+			}
+		})
+	}
+}
+
+func TestWire_Decoder_JSONParsing(t *testing.T) {
+	t.Run("escaped strings and nested objects", func(t *testing.T) {
+		body := `{"batch_id":"` + testBatchID + `","node":"store\u002d017","channel":"trading","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
+			`{"c":5,"seq":1,"origin":"st\u006fre-017","t":"public.t","op":"I","pk":{"id":1},"row":{"nested":{"a":[1,2,{"b":"x"},true,false,null]},"s":"a\"b\\c\n\t\/\u00e9\ud83d\ude42"}}` + "\n"
+		h, rows, err := decodeAll(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("decodeAll: %v", err)
+		}
+		if h.Node != "store-017" {
+			t.Fatalf("node = %q", h.Node)
+		}
+		if rows[0].Origin != "store-017" {
+			t.Fatalf("origin = %q", rows[0].Origin)
+		}
+		wantRow := `{"nested":{"a":[1,2,{"b":"x"},true,false,null]},"s":"a\"b\\c\n\t\/\u00e9\ud83d\ude42"}`
+		if string(rows[0].Row) != wantRow {
+			t.Fatalf("row = %s\nwant %s", rows[0].Row, wantRow)
+		}
+	})
+
+	t.Run("case-insensitive keys and last duplicate wins", func(t *testing.T) {
+		body := `{"BATCH_ID":"` + testBatchID + `","Node":"store-017","CHANNEL":"trading","Schema_Version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
+			`{"c":5,"seq":1,"origin":"old","ORIGIN":"store-017","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
+		h, rows, err := decodeAll(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("decodeAll: %v", err)
+		}
+		if h.Node != "store-017" {
+			t.Fatalf("node = %q", h.Node)
+		}
+		if rows[0].Origin != "store-017" {
+			t.Fatalf("origin = %q, want last duplicate value", rows[0].Origin)
+		}
+	})
+
+	t.Run("escaped key matches field", func(t *testing.T) {
+		body := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n" +
+			`{"\u0063":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
+		if _, rows, err := decodeAll(strings.NewReader(body)); err != nil {
+			t.Fatalf("decodeAll: %v", err)
+		} else if rows[0].C != 5 {
+			t.Fatalf("c = %d", rows[0].C)
+		}
+	})
+
+	deep := strings.Repeat("[", 1001) + "0" + strings.Repeat("]", 1001)
+	malformed := []struct {
+		name string
+		line string
+	}{
+		{name: "fractional int", line: `{"c":5.5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "exponent int", line: `{"c":5e2,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "leading zero int", line: `{"c":05,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "int overflow", line: `{"c":999999999999999999999999,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "raw control in string", line: "{\"c\":5,\"seq\":1,\"origin\":\"n\",\"t\":\"public.t\",\"op\":\"I\",\"pk\":{\"id\":1},\"row\":{\"id\":1},\"x\":\"a\tb\"}"},
+		{name: "bad escape in string", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"s":"\q"}}`},
+		{name: "unclosed nested object", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":{"b":1}}`},
+		{name: "trailing comma", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1},}`},
+		{name: "missing colon", line: `{"c" 5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "string for int", line: `{"c":"5","seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "number for string", line: `{"c":5,"seq":1,"origin":17,"t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}`},
+		{name: "header fractional", line: `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1.5,"from_no":0,"to_no":10,"txn_count":1,"row_count":0}`},
+		{name: "nested array missing comma", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":[1 2]}}`},
+		{name: "nested array trailing comma", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":[1,]}}`},
+		{name: "nested object missing value", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":}}`},
+		{name: "bad true literal", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":tru}}`},
+		{name: "bad false literal", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":fals}}`},
+		{name: "bad null literal", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":nul}}`},
+		{name: "bad unicode escape", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":"\u00zz"}}`},
+		{name: "truncated number", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":-}}`},
+		{name: "exponent missing digits", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":1e}}`},
+		{name: "deep nesting", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"a":` + deep + `}}`},
+		{name: "unknown escaped key", line: `{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1},"\u0078":1}`},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":1}` + "\n"
+			if strings.HasPrefix(tc.line, `{"batch_id"`) {
+				body = tc.line + "\n"
+			} else {
+				body += tc.line + "\n"
+			}
+			_, _, err := decodeAll(strings.NewReader(body))
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !errors.Is(err, ErrBadBatch) {
+				t.Fatalf("error %v does not wrap ErrBadBatch", err)
+			}
+			if status, code := Status(err); status != 400 || code != "bad_batch" {
+				t.Fatalf("Status = (%d, %q), want (400, bad_batch)", status, code)
+			}
+		})
+	}
+}
+
+func TestWire_Encoder_CompactObjects(t *testing.T) {
+	t.Run("compacts whitespace and newlines", func(t *testing.T) {
+		row := &Row{
+			C:      88121,
+			Seq:    1,
+			Origin: "store-017",
+			T:      "public.sale",
+			Op:     "I",
+			PK:     json.RawMessage("{\n  \"id\": 1\n}"),
+			Row:    json.RawMessage("{\n  \"total\": 125000.00,\n  \"big\": 9007199254740993,\n  \"name\": \"café\"\n}"),
+		}
+		body := encodeBatch(t, testHeader(1), []*Row{row})
+		if n := bytes.Count(body, []byte("\n")); n != 2 {
+			t.Fatalf("body has %d newlines, want 2 (header + one row): %q", n, body)
+		}
+		gotH, gotRows, err := decodeAll(bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("decodeAll: %v", err)
+		}
+		if gotH.RowCount != 1 || len(gotRows) != 1 {
+			t.Fatalf("unexpected rows: %d", len(gotRows))
+		}
+		if got := string(gotRows[0].PK); got != `{"id":1}` {
+			t.Fatalf("pk = %s, want %s", got, `{"id":1}`)
+		}
+		wantRow := `{"total":125000.00,"big":9007199254740993,"name":"café"}`
+		if got := string(gotRows[0].Row); got != wantRow {
+			t.Fatalf("row = %s, want %s", got, wantRow)
+		}
+	})
+
+	t.Run("raw newline inside string is invalid", func(t *testing.T) {
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		if err := enc.WriteHeader(testHeader(1)); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		r := testRow()
+		r.Row = json.RawMessage("{\"name\":\"a\nb\"}")
+		if err := enc.WriteRow(r); err == nil {
+			t.Fatal("expected error for raw newline inside JSON string")
+		}
+	})
+}
+
+func TestWire_Decoder_StickyError(t *testing.T) {
+	t.Run("row verification error sticks", func(t *testing.T) {
+		body := `{"batch_id":"` + testBatchID + `","node":"n","channel":"c","schema_version":1,"from_no":0,"to_no":10,"txn_count":1,"row_count":3}` + "\n" +
+			`{"c":11,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n" +
+			`{"c":5,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n" +
+			`{"c":6,"seq":1,"origin":"n","t":"public.t","op":"I","pk":{"id":1},"row":{"id":1}}` + "\n"
+		dec := NewDecoder(strings.NewReader(body))
+		if _, err := dec.Header(); err != nil {
+			t.Fatalf("Header: %v", err)
+		}
+		_, err1 := dec.Next()
+		if !errors.Is(err1, ErrBadBatch) {
+			t.Fatalf("first Next error = %v, want ErrBadBatch", err1)
+		}
+		_, err2 := dec.Next()
+		if err2 == nil || err2 != err1 {
+			t.Fatalf("second Next error = %v, want sticky %v", err2, err1)
+		}
+		_, err3 := dec.Next()
+		if err3 != err1 {
+			t.Fatalf("third Next error = %v, want sticky %v", err3, err1)
+		}
+		_, err4 := dec.Header()
+		if err4 != err1 {
+			t.Fatalf("Header after error = %v, want sticky %v", err4, err1)
+		}
+	})
+
+	t.Run("header error sticks", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(""))
+		_, err1 := dec.Header()
+		if !errors.Is(err1, ErrBadBatch) {
+			t.Fatalf("Header error = %v, want ErrBadBatch", err1)
+		}
+		_, err2 := dec.Header()
+		if err2 != err1 {
+			t.Fatalf("second Header error = %v, want sticky %v", err2, err1)
+		}
+		_, err3 := dec.Next()
+		if err3 != err1 {
+			t.Fatalf("Next after Header error = %v, want sticky %v", err3, err1)
+		}
+	})
+}
+
 func TestWire_FlushDoesNotClose(t *testing.T) {
 	w := &closeTrackingWriter{}
 	enc := NewEncoder(w)
@@ -327,6 +566,10 @@ func TestWire_FlushDoesNotClose(t *testing.T) {
 		t.Fatal("Flush wrote nothing")
 	}
 }
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("boom") }
 
 type closeTrackingWriter struct {
 	buf    bytes.Buffer

@@ -22,6 +22,7 @@ type RowWriter interface {
 type Encoder struct {
 	bw            *bufio.Writer
 	buf           []byte
+	cbuf          bytes.Buffer
 	headerWritten bool
 }
 
@@ -62,11 +63,11 @@ func (e *Encoder) WriteRow(r *Row) error {
 	if r == nil {
 		return errors.New("wire: nil row")
 	}
-	if !json.Valid(r.PK) {
-		return errors.New("wire: row pk is empty or not valid JSON")
+	if !isJSONObject(r.PK) {
+		return errors.New("wire: row pk must be a JSON object")
 	}
-	if !json.Valid(r.Row) {
-		return errors.New("wire: row payload is empty or not valid JSON")
+	if !isJSONObject(r.Row) {
+		return errors.New("wire: row payload must be a JSON object")
 	}
 
 	buf := e.buf[:0]
@@ -89,9 +90,13 @@ func (e *Encoder) WriteRow(r *Row) error {
 		return fmt.Errorf("wire: marshal op: %w", err)
 	}
 	buf = append(buf, `,"pk":`...)
-	buf = append(buf, r.PK...)
+	if buf, err = e.appendCompact(buf, r.PK); err != nil {
+		return fmt.Errorf("wire: compact row pk: %w", err)
+	}
 	buf = append(buf, `,"row":`...)
-	buf = append(buf, r.Row...)
+	if buf, err = e.appendCompact(buf, r.Row); err != nil {
+		return fmt.Errorf("wire: compact row payload: %w", err)
+	}
 	buf = append(buf, "}\n"...)
 	e.buf = buf
 
@@ -107,6 +112,16 @@ func (e *Encoder) Flush() error {
 		return fmt.Errorf("wire: flush: %w", err)
 	}
 	return nil
+}
+
+// appendCompact compacts a JSON value into dst, removing insignificant
+// whitespace and raw newlines while preserving number and string text.
+func (e *Encoder) appendCompact(dst, src []byte) ([]byte, error) {
+	e.cbuf.Reset()
+	if err := json.Compact(&e.cbuf, src); err != nil {
+		return dst, err
+	}
+	return append(dst, e.cbuf.Bytes()...), nil
 }
 
 func appendJSONString(dst []byte, s string) ([]byte, error) {
@@ -125,14 +140,12 @@ type Decoder struct {
 
 	headerDone bool
 	header     *Header
-	headerErr  error
+	err        error
 
 	rowsRead int
 	havePrev bool
 	prevC    int64
 	prevSeq  int64
-
-	jr bytes.Reader
 }
 
 // NewDecoder wraps r (already decompressed) with a 1 GiB + 1 limit.
@@ -144,35 +157,46 @@ func NewDecoder(r io.Reader) *Decoder {
 	}
 }
 
+// fail stores the first fatal error so every later call returns it.
+func (d *Decoder) fail(err error) error {
+	if d.err == nil {
+		d.err = err
+	}
+	return d.err
+}
+
 // Header reads and validates the first line. It is idempotent.
 func (d *Decoder) Header() (*Header, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
 	if d.headerDone {
-		return d.header, d.headerErr
+		return d.header, nil
 	}
 	d.headerDone = true
 
 	line, err := d.readLine()
 	if err == io.EOF {
-		d.headerErr = badBatch("empty body")
-		return nil, d.headerErr
+		return nil, d.fail(badBatch("empty body"))
 	}
 	if err != nil {
-		d.headerErr = err
-		return nil, err
+		return nil, d.fail(err)
 	}
 	h, err := d.decodeHeader(line)
 	if err != nil {
-		d.headerErr = err
-		return nil, err
+		return nil, d.fail(err)
 	}
 	d.header = h
-	d.headerErr = nil
 	return h, nil
 }
 
 // Next returns the next row. After the last row, and only when verification
-// passed, it returns io.EOF.
+// passed, it returns io.EOF. Any verification failure is sticky: every later
+// Next and Header call returns the same error.
 func (d *Decoder) Next() (*Row, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
 	h, err := d.Header()
 	if err != nil {
 		return nil, err
@@ -183,36 +207,38 @@ func (d *Decoder) Next() (*Row, error) {
 			return nil, io.EOF
 		}
 		if err != nil {
-			return nil, err
+			return nil, d.fail(err)
 		}
 		_ = line
-		return nil, badBatch(fmt.Sprintf("more rows than row_count %d", h.RowCount))
+		return nil, d.fail(badBatch(fmt.Sprintf("more rows than row_count %d", h.RowCount)))
 	}
 
 	line, err := d.readLine()
 	if err == io.EOF {
-		return nil, badBatch(fmt.Sprintf("expected %d rows, got %d", h.RowCount, d.rowsRead))
+		return nil, d.fail(badBatch(fmt.Sprintf("expected %d rows, got %d", h.RowCount, d.rowsRead)))
 	}
 	if err != nil {
-		return nil, err
+		return nil, d.fail(err)
 	}
 	if len(bytes.TrimSpace(line)) == 0 {
-		return nil, badBatch("blank line")
+		return nil, d.fail(badBatch("blank line"))
 	}
 	if !isJSONObject(line) {
-		return nil, badBatch(fmt.Sprintf("row %d is not a JSON object", d.rowsRead+1))
+		return nil, d.fail(badBatch(fmt.Sprintf("row %d is not a JSON object", d.rowsRead+1)))
 	}
 
 	row := &Row{}
-	if err := d.decodeStrict(line, row); err != nil {
-		return nil, fmt.Errorf("%w: row %d: %v", ErrBadBatch, d.rowsRead+1, err)
+	if err := d.decodeStrict(line, func(key string, raw []byte) error {
+		return setRowField(row, key, raw)
+	}); err != nil {
+		return nil, d.fail(fmt.Errorf("%w: row %d: %v", ErrBadBatch, d.rowsRead+1, err))
 	}
 	if err := validateRow(row, h); err != nil {
-		return nil, fmt.Errorf("%w: row %d: %v", ErrBadBatch, d.rowsRead+1, err)
+		return nil, d.fail(fmt.Errorf("%w: row %d: %v", ErrBadBatch, d.rowsRead+1, err))
 	}
 	if d.havePrev {
 		if row.C < d.prevC || (row.C == d.prevC && row.Seq <= d.prevSeq) {
-			return nil, badBatch(fmt.Sprintf("row %d is out of order", d.rowsRead+1))
+			return nil, d.fail(badBatch(fmt.Sprintf("row %d is out of order", d.rowsRead+1)))
 		}
 	}
 	d.prevC, d.prevSeq = row.C, row.Seq
@@ -229,11 +255,10 @@ func (d *Decoder) decodeHeader(line []byte) (*Header, error) {
 	if !isJSONObject(line) {
 		return nil, badBatch("header is not a JSON object")
 	}
-	if len(bytes.TrimSpace(line)) == 0 {
-		return nil, badBatch("header is blank")
-	}
 	var h Header
-	if err := d.decodeStrict(line, &h); err != nil {
+	if err := d.decodeStrict(line, func(key string, raw []byte) error {
+		return setHeaderField(&h, key, raw)
+	}); err != nil {
 		return nil, fmt.Errorf("%w: header: %v", ErrBadBatch, err)
 	}
 	if err := validateHeader(&h); err != nil {
@@ -286,19 +311,127 @@ func validateRow(r *Row, h *Header) error {
 	return nil
 }
 
-func (d *Decoder) decodeStrict(line []byte, v any) error {
-	d.jr.Reset(line)
-	jd := json.NewDecoder(&d.jr)
-	jd.DisallowUnknownFields()
-	if err := jd.Decode(v); err != nil {
-		return err
-	}
-	var extra json.RawMessage
-	if err := jd.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return errors.New("trailing data after JSON value")
+// decodeStrict parses one JSON object line and calls handle for each top-level
+// field. Like encoding/json, keys match case-insensitively and the last
+// duplicate key wins. That is safe here: unknown keys are rejected, every
+// decoded field is validated after decoding (ranges, op, object shape,
+// ordering), and PK/Row stay raw JSON objects passed through as text. The
+// encoder emits exact lower-case keys and never duplicates them.
+func (d *Decoder) decodeStrict(line []byte, handle func(key string, raw []byte) error) error {
+	p := jsonParser{b: line}
+	return p.parseObject(handle)
+}
+
+func setHeaderField(h *Header, key string, raw []byte) error {
+	switch key {
+	case "batch_id":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
 		}
-		return err
+		id, err := uuid.Parse(s)
+		if err != nil {
+			return errors.New("invalid batch_id")
+		}
+		h.BatchID = id
+	case "node":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
+		}
+		h.Node = s
+	case "channel":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
+		}
+		h.Channel = s
+	case "schema_version":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		h.SchemaVersion = v
+	case "from_no":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		h.FromNo = v
+	case "to_no":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		h.ToNo = v
+	case "txn_count":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		if int64(int(v)) != v {
+			return errors.New("txn_count out of range")
+		}
+		h.TxnCount = int(v)
+	case "row_count":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		if int64(int(v)) != v {
+			return errors.New("row_count out of range")
+		}
+		h.RowCount = int(v)
+	default:
+		return errors.New("unknown field")
+	}
+	return nil
+}
+
+func setRowField(r *Row, key string, raw []byte) error {
+	switch key {
+	case "c":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		r.C = v
+	case "seq":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		r.Seq = v
+	case "origin":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
+		}
+		r.Origin = s
+	case "t":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
+		}
+		r.T = s
+	case "op":
+		s, err := parseJSONStringValue(raw)
+		if err != nil {
+			return err
+		}
+		r.Op = s
+	case "pk":
+		if !isJSONObject(raw) {
+			return errors.New("pk is not a JSON object")
+		}
+		r.PK = append([]byte(nil), raw...)
+	case "row":
+		if !isJSONObject(raw) {
+			return errors.New("row is not a JSON object")
+		}
+		r.Row = append([]byte(nil), raw...)
+	default:
+		return errors.New("unknown field")
 	}
 	return nil
 }
@@ -338,7 +471,7 @@ func (d *Decoder) readLine() ([]byte, error) {
 			return line, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("wire: read line: %w", err)
+			return nil, compressionError(err)
 		}
 		return line[:len(line)-1], nil
 	}

@@ -5,15 +5,18 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
 
 func TestWire_Stream1M(t *testing.T) {
-	if testing.Short() {
-		t.Skip("streaming test skipped in short mode")
+	const maxHeapGrowth = 32 << 20
+	bigField := strings.Repeat("x", 850)
+	payload := json.RawMessage(`{"site_id":17,"sale_id":9001,"total":"125000.00","detail":"` + bigField + `"}`)
+	if len(payload) < 900 {
+		t.Fatalf("stream row payload too small: %d bytes", len(payload))
 	}
-	const maxHeapGrowth = 64 << 20
 
 	pr, pw := io.Pipe()
 	var encErr error
@@ -30,7 +33,7 @@ func TestWire_Stream1M(t *testing.T) {
 			return
 		}
 		row := testRow()
-		row.Row = json.RawMessage(`{"site_id":17,"sale_id":9001,"total":"125000.00"}`)
+		row.Row = payload
 		for i := 0; i < streamRows; i++ {
 			row.C = int64(i + 1)
 			row.Seq = int64(i + 1)

@@ -81,6 +81,49 @@ func TestWire_Hello(t *testing.T) {
 		}
 	})
 
+	t.Run("nil collections encode as empty", func(t *testing.T) {
+		resp := HelloResponse{
+			ServerTime:    time.Date(2026, 12, 16, 2, 11, 10, 0, time.UTC),
+			ConfigVersion: 0,
+			NodeStatus:    "active",
+		}
+		b, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		want := `{"server_time":"2026-12-16T02:11:10Z","config_version":0,"node_status":"active","retry_after_s":{},"directives":[]}`
+		if string(b) != want {
+			t.Fatalf("json = %s\nwant %s", b, want)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal object: %v", err)
+		}
+		if string(got["retry_after_s"]) != "{}" {
+			t.Fatalf("retry_after_s = %s, want {}", got["retry_after_s"])
+		}
+		if string(got["directives"]) != "[]" {
+			t.Fatalf("directives = %s, want []", got["directives"])
+		}
+	})
+
+	t.Run("zero value response encodes empty collections", func(t *testing.T) {
+		b, err := json.Marshal(HelloResponse{})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal object: %v", err)
+		}
+		if string(got["retry_after_s"]) != "{}" {
+			t.Fatalf("retry_after_s = %s, want {}", got["retry_after_s"])
+		}
+		if string(got["directives"]) != "[]" {
+			t.Fatalf("directives = %s, want []", got["directives"])
+		}
+	})
+
 	t.Run("empty collections encode as empty", func(t *testing.T) {
 		resp := HelloResponse{
 			ServerTime:    time.Date(2026, 12, 16, 2, 11, 10, 0, time.UTC),

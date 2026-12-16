@@ -212,10 +212,12 @@ func errorKindFor(status int, code string) error {
 			}
 		}
 	}
-	if status >= 500 {
-		return ErrUnavailable
+	// A missing or unknown envelope code is not evidence that our batch was
+	// bad: proxied 4xx responses (408, 405, ...) must not fail a good batch.
+	if status == http.StatusRequestEntityTooLarge {
+		return ErrTooLarge
 	}
-	return ErrBadBatch
+	return ErrUnavailable
 }
 
 func codeForKind(kind error) string {
