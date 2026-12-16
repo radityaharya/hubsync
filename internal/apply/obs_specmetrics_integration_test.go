@@ -121,7 +121,7 @@ func TestObsSpecMetrics_RowsAppliedSequentialAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("mixed batch splits by table", func(t *testing.T) {
+	t.Run("mixed batch applies wholly sequential (D-028.1)", func(t *testing.T) {
 		pool := setupDB(t)
 		mustExec(t, pool, `CREATE TABLE app.mf (id int PRIMARY KEY, v text)`)
 		mustExec(t, pool, `CREATE TABLE app.ms (id int PRIMARY KEY, code text NOT NULL UNIQUE)`)
@@ -136,8 +136,13 @@ func TestObsSpecMetrics_RowsAppliedSequentialAndFallback(t *testing.T) {
 		if res, err := applyBatch(t, a, body); err != nil || res != apply.Applied {
 			t.Fatalf("apply = (%q, %v)", res, err)
 		}
-		if got := obsRows(t, reg, "app.mf", "fast"); got != 1 {
-			t.Errorf("rows_applied{app.mf,fast} = %v, want 1", got)
+		// D-028.1: one table needs the sequential path, so the whole batch is
+		// applied sequentially and app.mf's row counts as sequential too.
+		if got := obsRows(t, reg, "app.mf", "sequential"); got != 1 {
+			t.Errorf("rows_applied{app.mf,sequential} = %v, want 1", got)
+		}
+		if got := obsRows(t, reg, "app.mf", "fast"); got != 0 {
+			t.Errorf("rows_applied{app.mf,fast} = %v, want 0", got)
 		}
 		if got := obsRows(t, reg, "app.ms", "sequential"); got != 2 {
 			t.Errorf("rows_applied{app.ms,sequential} = %v, want 2", got)

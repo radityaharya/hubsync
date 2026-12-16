@@ -258,8 +258,9 @@ type tableMeta struct {
 	pkQuoted            []string
 	pkSet               map[string]struct{}
 	localSet            map[string]struct{}
-	writable            []string // attnum order, excluding generated and dropped
-	upsertBase          string   // everything before the conflict action
+	writable            []string            // attnum order, excluding generated and dropped
+	identityAlways      map[string]struct{} // GENERATED ALWAYS AS IDENTITY columns: inserted with OVERRIDING SYSTEM VALUE
+	upsertBase          string              // everything before the conflict action
 	deleteSQL           string
 	fastDeleteSQL       string
 	secondaryConstraint bool
@@ -651,16 +652,23 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 	}
 	localSet := make(map[string]struct{})
 	var writable []string
+	var identitySet map[string]struct{}
 	for colRows.Next() {
 		var name string
-		var generated bool
-		if err := colRows.Scan(&name, &generated); err != nil {
+		var generated, identityAlways bool
+		if err := colRows.Scan(&name, &generated, &identityAlways); err != nil {
 			colRows.Close()
 			return nil, fmt.Errorf("apply: scan %s columns: %w", tableName, err)
 		}
 		localSet[name] = struct{}{}
 		if !generated {
 			writable = append(writable, name)
+			if identityAlways {
+				if identitySet == nil {
+					identitySet = make(map[string]struct{})
+				}
+				identitySet[name] = struct{}{}
+			}
 		}
 	}
 	if err := colRows.Err(); err != nil {
@@ -701,6 +709,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		pkSet:               make(map[string]struct{}, len(pkCols)),
 		localSet:            localSet,
 		writable:            writable,
+		identityAlways:      identitySet,
 		secondaryConstraint: secondary,
 		LWW:                 lww,
 		Relay:               isRelay,
@@ -742,14 +751,15 @@ func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
 		selectExprs[i] = "r." + q
-		if _, isPK := m.pkSet[c]; !isPK {
+		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "INSERT INTO %s (%s) SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) ",
+	fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) ",
 		m.quoted,
 		strings.Join(quotedCols, ", "),
+		m.overridingClause(cols),
 		strings.Join(selectExprs, ", "),
 		m.quoted,
 		strings.Join(m.pkQuoted, ", "))
@@ -760,6 +770,31 @@ func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error
 		b.WriteString(strings.Join(setExprs, ", "))
 	}
 	return b.String(), nil
+}
+
+// updatable reports whether column c belongs in an ON CONFLICT DO UPDATE SET
+// list: not a primary key column (the conflict target) and not a GENERATED
+// ALWAYS AS IDENTITY column, which PostgreSQL only lets an UPDATE set to
+// DEFAULT. A new row takes the origin's identity value; an existing row keeps
+// its local one.
+func (m *tableMeta) updatable(c string) bool {
+	if _, isPK := m.pkSet[c]; isPK {
+		return false
+	}
+	_, identity := m.identityAlways[c]
+	return !identity
+}
+
+// overridingClause returns " OVERRIDING SYSTEM VALUE" when an inserted column
+// is GENERATED ALWAYS AS IDENTITY: the origin's value is data, not a local
+// default (D-028.3). Otherwise it returns "" and the statement is unchanged.
+func (m *tableMeta) overridingClause(cols []string) string {
+	for _, c := range cols {
+		if _, ok := m.identityAlways[c]; ok {
+			return " OVERRIDING SYSTEM VALUE"
+		}
+	}
+	return ""
 }
 
 func validateObjectKeys(m *tableMeta, tableName string, raw []byte) (map[string]json.RawMessage, error) {

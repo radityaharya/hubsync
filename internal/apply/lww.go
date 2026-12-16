@@ -177,6 +177,15 @@ func lwwDeleteError(tableName, pk string) error {
 	return fmt.Errorf("%w: LWW table %s: hard delete for pk %s", wire.ErrApplyFailed, tableName, pk)
 }
 
+// lwwWinnerOrder orders the staged rows of one LWW table so that, with
+// DISTINCT ON (pk), the first row per key is the one the sequential path
+// leaves behind: the greatest (updated_at, updated_by COLLATE "C"), and among
+// rows with an equal version the EARLIEST (commit_no, seq), because the
+// sequential upsert replaces a row only on a strictly greater version. This
+// keeps both paths identical when updated_at goes backwards inside one batch
+// (spec section 8 LWW rule over collapse "last change wins"; D-028.2).
+const lwwWinnerOrder = `pk, (row_data->>'updated_at')::timestamptz DESC, (row_data->>'updated_by') COLLATE "C" DESC, commit_no, seq`
+
 func (m *tableMeta) lwwCachedSQL(key string, build func() string) string {
 	m.fastMu.RLock()
 	q := m.fast[key]
@@ -242,23 +251,25 @@ func buildLWWUpsertSQL(m *tableMeta, cols []string, fast bool) string {
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
 		selectExprs[i] = "r." + q
-		if _, isPK := m.pkSet[c]; !isPK {
+		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}
 	}
 	var b strings.Builder
 	if fast {
-		b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (SELECT DISTINCT ON (pk) op, row_data, commit_no, seq FROM hs_stage WHERE table_name = $1 ORDER BY pk, commit_no DESC, seq DESC) l WHERE l.op <> 'D') ")
-		fmt.Fprintf(&b, "INSERT INTO %s AS t (%s) SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
+		b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (SELECT DISTINCT ON (pk) op, row_data, commit_no, seq FROM hs_stage WHERE table_name = $1 ORDER BY " + lwwWinnerOrder + ") l WHERE l.op <> 'D') ")
+		fmt.Fprintf(&b, "INSERT INTO %s AS t (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
 			m.quoted,
 			strings.Join(quotedCols, ", "),
+			m.overridingClause(cols),
 			strings.Join(selectExprs, ", "),
 			m.quoted,
 			strings.Join(m.pkQuoted, ", "))
 	} else {
-		fmt.Fprintf(&b, "INSERT INTO %s AS t (%s) SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) ",
+		fmt.Fprintf(&b, "INSERT INTO %s AS t (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) ",
 			m.quoted,
 			strings.Join(quotedCols, ", "),
+			m.overridingClause(cols),
 			strings.Join(selectExprs, ", "),
 			m.quoted,
 			strings.Join(m.pkQuoted, ", "))
@@ -307,7 +318,7 @@ func buildLWWConflictFastSQL(m *tableMeta) string {
 	return fmt.Sprintf(
 		"WITH last AS ("+
 			"SELECT DISTINCT ON (pk) pk, origin, row_data FROM hs_stage "+
-			"WHERE table_name = $1 ORDER BY pk, commit_no DESC, seq DESC"+
+			"WHERE table_name = $1 ORDER BY "+lwwWinnerOrder+
 			"), inc AS ("+
 			"SELECT l.pk, l.origin, l.row_data, r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s "+
 			"FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r"+

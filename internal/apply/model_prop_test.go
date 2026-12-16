@@ -3,12 +3,15 @@
 package apply_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,10 +41,12 @@ type propModel struct {
 	parents  map[int]bool
 	children map[[2]int]bool
 	kv       map[string]bool
-	// omitCols is drawn once per batch: every parent row of a batch has the same
-	// key set. Mixed key sets send the parent table to the sequential path while
-	// the child table stays on the fast path, which loses rows (QUESTIONS 1,
-	// TestAdvOrder_MixedFastAndSequentialTables); that case is a separate test.
+	cust     map[string]bool
+	// omitCols is drawn once per batch. When set, each parent row of the batch
+	// omits its nullable columns with probability 1/2, so the batch often has
+	// two key sets for app.par: that table goes sequential while app.kid, app.kv
+	// and app.cust would stay fast. Spec D-028.1: such a batch is applied
+	// sequentially as a whole (mixed-path batches).
 	omitCols bool
 }
 
@@ -51,6 +56,7 @@ func newPropModel(seed int64) *propModel {
 		parents:  map[int]bool{},
 		children: map[[2]int]bool{},
 		kv:       map[string]bool{},
+		cust:     map[string]bool{},
 	}
 }
 
@@ -87,7 +93,7 @@ func (m *propModel) parentRow(id int) (pk, row string) {
 	pk = fmt.Sprintf(`{"id":%d}`, id)
 	row = fmt.Sprintf(`{"id":%d,"name":"p%d","doc":%s,"bin":%s,"amt":%d.%02d}`,
 		id, m.rnd.Intn(50), m.docJSON(), m.binJSON(), m.rnd.Intn(1000), m.rnd.Intn(100))
-	if m.omitCols { // omit nullable columns
+	if m.omitCols && m.rnd.Intn(2) == 0 { // omit nullable columns
 		row = fmt.Sprintf(`{"id":%d,"name":"p%d"}`, id, m.rnd.Intn(50))
 	}
 	return
@@ -102,6 +108,17 @@ func (m *propModel) childRow(pid, n int) (pk, row string) {
 func (m *propModel) kvRow(k string) (pk, row string) {
 	pk = fmt.Sprintf(`{"k":%q}`, k)
 	row = fmt.Sprintf(`{"k":%q,"v":"v%d"}`, k, m.rnd.Intn(50))
+	return
+}
+
+// custRow is a last-write-wins row. updated_at is drawn from a small window
+// with no ordering, so within one batch the clock regularly steps backwards
+// and exact ties on updated_at (decided by updated_by) occur.
+func (m *propModel) custRow(id string) (pk, row string) {
+	pk = fmt.Sprintf(`{"id":%q}`, id)
+	at := time.Date(2026, 1, 1, 0, 0, m.rnd.Intn(12), 0, time.UTC).Format(time.RFC3339)
+	by := []string{"a", "b", "B"}[m.rnd.Intn(3)]
+	row = fmt.Sprintf(`{"id":%q,"name":"n%d","updated_at":%q,"updated_by":%q}`, id, m.rnd.Intn(50), at, by)
 	return
 }
 
@@ -211,6 +228,15 @@ func (m *propModel) txn() []batchRow {
 			out = append(out,
 				batchRow{table: "app.kid", op: "D", pk: opk, row: orow},
 				batchRow{table: "app.kid", op: "I", pk: npk, row: nrow})
+		case 8: // last-write-wins upsert (never deleted: LWW tables reject deletes)
+			id := string(rune('p' + m.rnd.Intn(4)))
+			op := "I"
+			if m.cust[id] {
+				op = "U"
+			}
+			m.cust[id] = true
+			pk, row := m.custRow(id)
+			out = append(out, batchRow{table: "app.cust", op: op, pk: pk, row: row})
 		default: // kv insert / update / delete
 			k := string(rune('a' + m.rnd.Intn(5)))
 			pk, row := m.kvRow(k)
@@ -241,6 +267,11 @@ func setupPropModelDB(t *testing.T) *pgxpool.Pool {
 	registerTable(t, pool, "app.par", "trading", "id")
 	registerTable(t, pool, "app.kid", "trading", "pid", "n")
 	registerTable(t, pool, "app.kv", "trading", "k")
+	mustExec(t, pool, `CREATE TABLE app.cust (id text PRIMARY KEY, name text NOT NULL,
+		updated_at timestamptz NOT NULL, updated_by text NOT NULL)`)
+	registerTable(t, pool, "app.cust", "trading", "id")
+	mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		VALUES ('app.cust', 'store', 'hub', true)`)
 	return pool
 }
 
@@ -268,15 +299,71 @@ func propSeeds(t *testing.T) []int64 {
 	return seeds
 }
 
+// propCoverage counts the batches that exercise the D-028 cases, so the
+// property cannot pass vacuously.
+type propCoverage struct {
+	mixed    int // a table has two key sets (sequential) next to tables that would stay fast
+	backward int // an LWW key's updated_at goes backwards inside the batch
+}
+
+// isMixedPathBatch reports whether app.par has two key sets in the batch
+// (rows with and without the nullable "doc" column) and another table is
+// staged too: the shape that used to lose rows (D-028.1).
+func isMixedPathBatch(rows []batchRow) bool {
+	withDoc, withoutDoc, other := false, false, false
+	for _, r := range rows {
+		switch {
+		case r.table == "app.par" && r.op != "D":
+			if strings.Contains(r.row, `"doc"`) {
+				withDoc = true
+			} else {
+				withoutDoc = true
+			}
+		case r.table != "app.par":
+			other = true
+		}
+	}
+	return withDoc && withoutDoc && other
+}
+
+// hasBackwardClock reports whether some app.cust key has a later (commit, seq)
+// row with a smaller updated_at than an earlier one (D-028.2).
+func hasBackwardClock(rows []batchRow) bool {
+	maxAt := map[string]string{}
+	for _, r := range rows {
+		if r.table != "app.cust" {
+			continue
+		}
+		var o struct {
+			At string `json:"updated_at"`
+		}
+		if err := json.Unmarshal([]byte(r.row), &o); err != nil {
+			continue
+		}
+		if prev, ok := maxAt[r.pk]; ok && o.At < prev { // RFC3339 UTC strings of equal width sort as times
+			return true
+		} else if !ok || o.At > prev {
+			maxAt[r.pk] = o.At
+		}
+	}
+	return false
+}
+
 func TestAdvProp_CollapseEqualsSequentialOnModelStreams(t *testing.T) {
-	for _, seed := range propSeeds(t) {
+	var cov propCoverage
+	seeds := propSeeds(t)
+	for _, seed := range seeds {
 		t.Run("seed_"+strconv.FormatInt(seed, 10), func(t *testing.T) {
-			runModelSeed(t, seed, 60)
+			runModelSeed(t, seed, 60, &cov)
 		})
+	}
+	t.Logf("coverage over %d seeds: mixed-path batches=%d, backward-clock batches=%d", len(seeds), cov.mixed, cov.backward)
+	if len(seeds) >= 8 && (cov.mixed == 0 || cov.backward == 0) {
+		t.Fatalf("generator never produced a mixed-path batch (%d) or a backward clock (%d): the property is vacuous for D-028", cov.mixed, cov.backward)
 	}
 }
 
-func runModelSeed(t *testing.T, seed int64, batches int) {
+func runModelSeed(t *testing.T, seed int64, batches int, cov *propCoverage) {
 	t.Helper()
 	failf := func(format string, args ...any) {
 		t.Helper()
@@ -334,6 +421,12 @@ func runModelSeed(t *testing.T, seed int64, batches int) {
 			}
 		}
 		paths[aFast.LastPath()]++
+		if isMixedPathBatch(rows) {
+			cov.mixed++
+		}
+		if hasBackwardClock(rows) {
+			cov.backward++
+		}
 
 		// Redeliver an old batch to both: both must answer duplicate and
 		// change nothing.
@@ -350,7 +443,7 @@ func runModelSeed(t *testing.T, seed int64, batches int) {
 			for _, tb := range []struct {
 				name string
 				pk   []string
-			}{{"app.par", []string{"id"}}, {"app.kid", []string{"pid", "n"}}, {"app.kv", []string{"k"}}} {
+			}{{"app.par", []string{"id"}}, {"app.kid", []string{"pid", "n"}}, {"app.kv", []string{"k"}}, {"app.cust", []string{"id"}}} {
 				fn, fd := tableDigest(t, fastPool, tb.name, tb.pk...)
 				sn, sd := tableDigest(t, seqPool, tb.name, tb.pk...)
 				if fn != sn || fd != sd {

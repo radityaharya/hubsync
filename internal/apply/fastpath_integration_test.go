@@ -551,8 +551,9 @@ func TestApply_MixedBatchFastAndSequentialTables(t *testing.T) {
 	if res != apply.Applied {
 		t.Fatalf("mixed result = %q", res)
 	}
-	if p := a.LastPath(); p != "fast" {
-		t.Fatalf("mixed LastPath = %q, want fast", p)
+	// D-028.1: one table needs the sequential path, so the whole batch does.
+	if p := a.LastPath(); p != "sequential" {
+		t.Fatalf("mixed LastPath = %q, want sequential", p)
 	}
 	var fv, sc string
 	if err := pool.QueryRow(context.Background(), `SELECT v FROM app.fast WHERE id = 1`).Scan(&fv); err != nil {

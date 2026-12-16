@@ -738,7 +738,7 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
 -- the delete step uses the same CTE with l.op = 'D' and DELETE ... USING
 ```
 
-The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
+The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. `GENERATED ALWAYS AS IDENTITY` columns are not excluded: the origin's value is data, so an `INSERT` that lists one uses `OVERRIDING SYSTEM VALUE` on both paths, and an existing row keeps its local identity value on conflict. `GENERATED ALWAYS AS (expr) STORED` columns stay excluded. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
 
 ### Sequential path
 
@@ -746,6 +746,8 @@ Rows are applied one statement per row, in commit-number and `seq` order, exactl
 
 - always for tables with a unique constraint or exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
 - for the whole batch, once, when the fast path raises `unique_violation` or `exclusion_violation`: roll back, then retry the batch on the sequential path in a new transaction.
+
+If any table in a batch needs the sequential path, the whole batch (all tables) is applied sequentially in commit order. Mixing the paths is not allowed: a sequential parent's replayed `DELETE` could cascade away rows that a fast child table wrote for a later transaction.
 
 T-APPLY-6 checks that both paths produce identical tables for random change sequences.
 
@@ -761,7 +763,7 @@ On the hub, after the data steps, the applier copies the collapsed rows of relay
 | HQ-owned | Hub only | None needed; spokes hold read-only privileges |
 | Shared (`lww = true`) | Anyone | Last-write-wins on `(updated_at, updated_by)` |
 
-Last-write-wins rule, for tables whose route has `lww = true`: the incoming row replaces the local row only if `(incoming.updated_at, incoming.updated_by) > (local.updated_at, local.updated_by)`, comparing `updated_by` as text to break ties. Every node applies the same rule, so all nodes converge.
+Last-write-wins rule, for tables whose route has `lww = true`: the incoming row replaces the local row only if `(incoming.updated_at, incoming.updated_by) > (local.updated_at, local.updated_by)`, comparing `updated_by` as text to break ties. Every node applies the same rule, so all nodes converge. On an `lww = true` table this rule overrides the collapse rule above: the fast path keeps, per primary key, the staged row with the greatest `(updated_at, updated_by)` (the earliest of equal versions), not the last row, so both paths agree even when `updated_at` goes backwards inside one batch.
 
 ```sql
 INSERT INTO public.customer (...) SELECT ... FROM last l, jsonb_populate_record(NULL::public.customer, l.row_data) r

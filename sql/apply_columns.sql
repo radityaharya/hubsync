@@ -1,4 +1,4 @@
-SELECT a.attname, a.attgenerated <> '' AS generated
+SELECT a.attname, a.attgenerated <> '' AS generated, a.attidentity = 'a' AS identity_always
   FROM pg_attribute a
   JOIN pg_class c ON c.oid = a.attrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace

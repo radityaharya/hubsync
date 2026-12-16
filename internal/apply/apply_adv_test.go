@@ -443,3 +443,40 @@ func TestAdvDecoderCopySource_BadRowIsSticky(t *testing.T) {
 		t.Fatal("Values after error must fail")
 	}
 }
+
+// TestAdvOverridingSystemValue_StatementShape (D-028.3): every INSERT shape
+// that lists a GENERATED ALWAYS AS IDENTITY column says OVERRIDING SYSTEM VALUE,
+// never lists it in DO UPDATE SET, and a table without such a column keeps the
+// unchanged statement.
+func TestAdvOverridingSystemValue_StatementShape(t *testing.T) {
+	m := &tableMeta{
+		quoted:         `"app"."t"`,
+		pkQuoted:       []string{`"id"`},
+		pkSet:          map[string]struct{}{"id": {}},
+		writable:       []string{"id", "n", "v"},
+		identityAlways: map[string]struct{}{"n": {}},
+		fast:           map[string]string{},
+	}
+	up, err := m.upsertSQL(map[string]json.RawMessage{"id": nil, "n": nil, "v": nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := map[string]string{
+		"sequential":     up,
+		"fast":           buildFastUpsertSQL(m, m.writable),
+		"lww fast":       buildLWWUpsertSQL(m, m.writable, true),
+		"lww sequential": buildLWWUpsertSQL(m, m.writable, false),
+	}
+	for name, s := range stmts {
+		if !strings.Contains(s, `("id", "n", "v") OVERRIDING SYSTEM VALUE SELECT`) {
+			t.Errorf("%s: missing OVERRIDING SYSTEM VALUE: %s", name, s)
+		}
+		if strings.Contains(s, `"n" = EXCLUDED."n"`) {
+			t.Errorf("%s: identity column in DO UPDATE SET: %s", name, s)
+		}
+	}
+	m.identityAlways = nil
+	if s := buildFastUpsertSQL(m, m.writable); strings.Contains(s, "OVERRIDING") {
+		t.Errorf("table without identity-always column must not use OVERRIDING: %s", s)
+	}
+}

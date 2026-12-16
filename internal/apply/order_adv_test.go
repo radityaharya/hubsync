@@ -70,7 +70,6 @@ func TestAdvOrder_ParentRecreatedAfterChildTableFirst(t *testing.T) {
 // more than one key set (for example one row carries a nullable column and
 // another omits it), which is common. Found by the model property test (seed 3).
 func TestAdvOrder_MixedFastAndSequentialTables(t *testing.T) {
-	t.Skip("QUESTION 1: mixed fast+sequential batches lose rows; fix changes which batches take the fast path, needs an advisor ruling")
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T) *pgxpool.Pool
