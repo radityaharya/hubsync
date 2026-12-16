@@ -155,6 +155,19 @@ CHANGELOG.md (the human can reverse the maintainer's
 - M4 full benchmarks (`docs/benchmarks/RESULTS.md`) were run on a shared,
   loaded host: hub apply measured 8554.1 rows/s at 100 spokes (MISS against
   the 10,000 rows/s target); re-measure on target hardware.
+- TLS (`docs/runbooks/tls.md`, `test/tlscheck`): certificate and key files
+  (hub) and `agent.tls_ca_file` are read once at start; there is no reload and
+  `SIGHUP` terminates the hub, so rotating a certificate means restarting the
+  hub (agents reconnect on their own when the CA is unchanged) and a CA change
+  means restarting each agent. If the hub's `tls_cert_file` holds only the leaf
+  of an intermediate-signed certificate, agents fail with `x509: certificate
+  signed by unknown authority`. `hubsync doctor` gained `tls_keypair`,
+  `tls_expiry` (warn under 14 days), `tls_san`, `tls_chain`, `tls_key_mode`
+  (hub) and `tls_ca_file`, `hub_url_scheme` (agent). The agent HTTP client now
+  refuses a redirect from `https://` to `http://` (found by `test/tlscheck`: Go
+  resent the request with the bearer token in plaintext). Known weak message,
+  not fixed: an agent configured with `insecure_plaintext` and an `http://` URL
+  against the TLS port reports a bare `unavailable` (`internal/wire`).
 - Security/operations limits (`docs/security.md`): mTLS is optional and not
   configured by Hubsync itself; tokens have no expiry and rotate only via
   `admin node token rotate`; there is no scheduled automatic rotation and no

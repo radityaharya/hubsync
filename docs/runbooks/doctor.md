@@ -52,6 +52,13 @@ Exit codes:
 | `clock_skew` | Local time minus the hub response `Date` header: `warn` above 5 s, `fail` above 60 s, `warn` if the header is missing. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
 | `token_file` | The token file is a non-empty regular file, owner-readable and not world-readable; group/other permission bits produce a `warn`, world-readable produces a `fail`. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
 | `token_auth` | For agents: the token is accepted using `GET /v1/config?since=0` (read-only in the hub handler) with `Authorization: Bearer` and `X-Node-Id`; `401` and `403` fail with a hint. | `ok` / `fail`; `ok` not applicable for hubs |
+| `tls_keypair` | Hubs: `hub.tls_cert_file` and `hub.tls_key_file` load and match (the same load `hubsync hub` does at start). With no TLS files (`insecure_plaintext`) it is `ok` with a fix hint. See [TLS](tls.md). | `ok` / `fail`; not reported for agents |
+| `tls_expiry` | Hubs: leaf certificate validity with the exact UTC date: `fail` when expired or not yet valid, `warn` under 14 days left. | `ok` / `warn` / `fail` |
+| `tls_san` | Hubs: SANs of the leaf; when `agent.hub_url` is set in the hub's config its hostname must be covered (`fail` otherwise). | `ok` / `warn` / `fail` |
+| `tls_chain` | Hubs: number of certificates in `hub.tls_cert_file`; a lone leaf issued by another CA gets a hint to append the intermediate. | `ok` (informational) |
+| `tls_key_mode` | Hubs: `hub.tls_key_file` mode; group-readable `warn`, world-readable `fail`. | `ok` / `warn` / `fail` |
+| `tls_ca_file` | Agents: `agent.tls_ca_file` holds at least one PEM certificate; `fail` when unreadable, not PEM or all expired, `warn` when some are expired or the last valid one expires within 14 days; `ok` when unset. | `ok` / `warn` / `fail`; not reported for hubs |
+| `hub_url_scheme` | Agents: `agent.hub_url` is `https://` (`fail` for `http://` or anything else; `http://` with the explicit `agent.insecure_plaintext: true` opt-in is `ok` with a note). Token file mode stays with `token_file`. | `ok` / `fail`; not reported for hubs |
 | `disk_free` | When `agent.data_dir` is set: free bytes on the filesystem. `fail` under 512 MiB free, `warn` under 2 GiB free or under 10% of the total. | `ok` / `warn` / `fail` |
 | `console` | For hubs: reports `hub.console.enabled`, environment and listen address; an unset `public_url` is informational with a hint when the hub is behind a reverse proxy. | `ok` (informational); `ok` not applicable for agents |
 
@@ -64,6 +71,7 @@ Exit codes:
 - **`capture` failed:** after migrations, run `hubsync admin capture install --all`; `capture_functions` is a reminder to rerun it after releases that change generated trigger functions.
 - **`max_connections` failed:** raise PostgreSQL `max_connections` to `apply_workers + 8` or more, or lower `hub.apply_workers`.
 - **`hub_reachability` failed:** check the URL, DNS, firewall and `agent.tls_ca_file`. `401`/`403` from `token_auth` mean the token or `hs_node` row does not match, not a network problem.
+- **A `tls_*` check or `hub_url_scheme` failed or warned:** follow its `fix:` line and see [TLS](tls.md); the files are read at process start, so restart the hub (certificate and key) or the agent (CA file) after changing them.
 - **`clock_skew` warned/failed:** point both hosts at the same NTP/chrony source; LWW tables alert when skew exceeds 2 s (spec section 10, alerts).
 - **`timeouts` warned:** unset `statement_timeout` for the hubsync role or database, and keep `idle_in_transaction_session_timeout` at the spec starting point of `60s`.
 - **`disk_free` warned/failed:** free space on the filesystem holding the PostgreSQL data directory before it fills; partition drops and vacuum need headroom.

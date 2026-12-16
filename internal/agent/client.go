@@ -3,6 +3,7 @@ package agent
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -49,5 +50,18 @@ func NewHTTPClient(caFile string) (*http.Client, error) {
 		ForceAttemptHTTP2:     true,
 	}
 	// No Client.Timeout: batch bodies are streamed with no overall limit.
-	return &http.Client{Transport: tr}, nil
+	return &http.Client{Transport: tr, CheckRedirect: refuseSchemeDowngrade}, nil
+}
+
+// refuseSchemeDowngrade stops the client from following a redirect from https
+// to http: Go would resend the request, bearer token included, in plaintext
+// when only the port differs. TLS is never disabled for the hub connection.
+func refuseSchemeDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("agent: stopped after 10 redirects")
+	}
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("agent: refusing redirect from https to %s://%s: TLS is never disabled for the hub connection", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
 }

@@ -40,6 +40,7 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 | [sync-config.md](runbooks/sync-config.md) | The `sync.yaml` git workflow: `admin plan -f`, `admin apply -f`, risk table, `--confirm`, backfill after enabling routes. |
 | [alerts.md](runbooks/alerts.md) | Every alert in spec section 10 with metric expression, threshold and first three checks. |
 | [console.md](runbooks/console.md) | Web console listener, first-run login, password change/reset, TLS proxy placement, "not collected" fields and SPA build. |
+| [tls.md](runbooks/tls.md) | Generate, install and rotate the hub certificate and the agent CA file (restart required, no reload), `doctor` TLS checks and the exact error string of every TLS failure. |
 | [soak.md](runbooks/soak.md) | Long-running soak driver against the shared Postgres, epochs, faults, invariants and result files. |
 
 ## Deployment and development

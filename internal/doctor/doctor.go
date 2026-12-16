@@ -1022,6 +1022,11 @@ func Run(ctx context.Context, cfg *config.Config, env Env) Report {
 			rep.Checks = append(rep.Checks, notApplicable(name, string(cfg.Role)))
 		}
 	}
+	if cfg.Role == config.RoleAgent {
+		rep.Checks = append(rep.Checks, agentTLSChecks(cfg, env.Clock.Now())...)
+	} else {
+		rep.Checks = append(rep.Checks, hubTLSChecks(cfg, env.Clock.Now())...)
+	}
 	rep.Checks = append(rep.Checks, CheckDiskFree(cfg.Agent.DataDir, env.StatFS))
 	rep.Checks = append(rep.Checks, CheckConsole(cfg))
 	return rep
