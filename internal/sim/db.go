@@ -472,19 +472,6 @@ func applySimConfig(ctx context.Context, hubPool *pgxpool.Pool) error {
 	if _, err := admin.Apply(ctx, hubPool, file, admin.ApplyOptions{Confirm: true}); err != nil {
 		return fmt.Errorf("apply sim sync config: %w", err)
 	}
-	for _, stmt := range []string{
-		`UPDATE hs_table SET pk_cols = ARRAY['product_id'] WHERE table_name = 'public.product'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['store_id','product_id'] WHERE table_name = 'public.price'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['site_id','sale_id'] WHERE table_name = 'public.sale'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['customer_id'] WHERE table_name = 'public.customer'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id'] WHERE table_name = 'public.stocktake'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id','line_no'] WHERE table_name = 'public.stocktake_line'`,
-		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id','adjustment_no'] WHERE table_name = 'public.stock_adjustment'`,
-	} {
-		if _, err := hubPool.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("set hs_table pk_cols: %w", err)
-		}
-	}
 	return nil
 }
 

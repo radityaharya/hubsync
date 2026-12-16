@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -20,6 +21,7 @@ var (
 	adminSyncReadChannelsSQL  = sqlfs.Must("admin_sync_read_channels.sql")
 	adminSyncReadTablesSQL    = sqlfs.Must("admin_sync_read_tables.sql")
 	adminSyncReadRoutesSQL    = sqlfs.Must("admin_sync_read_routes.sql")
+	adminSyncReadTablePKsSQL  = sqlfs.Must("admin_sync_read_table_pk_cols.sql")
 	adminSyncUpsertChannelSQL = sqlfs.Must("admin_sync_upsert_channel.sql")
 	adminSyncUpsertTableSQL   = sqlfs.Must("admin_sync_upsert_table.sql")
 	adminSyncDeleteRouteSQL   = sqlfs.Must("admin_sync_delete_route.sql")
@@ -146,6 +148,135 @@ func ReadCurrent(ctx context.Context, q pgxQuerier) (syncconf.Desired, error) {
 	return d, nil
 }
 
+// loadTablePKCols reads the stored pk_cols of every hs_table row keyed by
+// table_name.
+func loadTablePKCols(ctx context.Context, q pgxQuerier) (map[string][]string, error) {
+	rows, err := q.Query(ctx, adminSyncReadTablePKsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("read hs_table pk_cols: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string][]string)
+	for rows.Next() {
+		var table string
+		var cols []string
+		if err := rows.Scan(&table, &cols); err != nil {
+			return nil, fmt.Errorf("scan hs_table pk_cols: %w", err)
+		}
+		if cols == nil {
+			cols = []string{}
+		}
+		out[table] = cols
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read hs_table pk_cols: %w", err)
+	}
+	return out, nil
+}
+
+// catalogPKCols reads the primary key columns of table from the database
+// catalog in index order, using the same query as capture install and verify.
+// A missing table or a table without a primary key returns an empty slice.
+func catalogPKCols(ctx context.Context, q pgxQuerier, table string) ([]string, error) {
+	schema, name, err := parseTableName(table)
+	if err != nil {
+		return nil, fmt.Errorf("table %q: %w", table, err)
+	}
+	rows, err := q.Query(ctx, adminCapturePKColsSQL, schema, name)
+	if err != nil {
+		return nil, fmt.Errorf("read primary key columns for %s: %w", table, err)
+	}
+	defer rows.Close()
+	cols := []string{}
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return nil, fmt.Errorf("scan primary key column for %s: %w", table, err)
+		}
+		cols = append(cols, col)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read primary key columns for %s: %w", table, err)
+	}
+	return cols, nil
+}
+
+func pkColsDisplay(cols []string) string {
+	return "{" + strings.Join(cols, ",") + "}"
+}
+
+// planChanges returns syncconf.Diff plus one informational (no-risk) change
+// for each existing table whose stored pk_cols differs from the database
+// catalog.
+func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.Desired, problems []Problem) ([]syncconf.Change, error) {
+	changes := syncconf.Diff(current, desired)
+	currentTables := make(map[string]bool, len(current.Tables))
+	for _, t := range current.Tables {
+		currentTables[t.Table] = true
+	}
+	skip := make(map[string]bool)
+	for _, p := range problems {
+		if p.Severity == SeverityError && (p.Code == "table_missing" || p.Code == "pk_missing") {
+			skip[p.Table] = true
+		}
+	}
+	storedPK, err := loadTablePKCols(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range desired.Tables {
+		if !currentTables[t.Table] || skip[t.Table] {
+			continue
+		}
+		catalogPK, err := catalogPKCols(ctx, q, t.Table)
+		if err != nil {
+			return nil, err
+		}
+		oldPK := storedPK[t.Table]
+		if oldPK == nil {
+			oldPK = []string{}
+		}
+		if slices.Equal(oldPK, catalogPK) {
+			continue
+		}
+		changes = append(changes, syncconf.Change{
+			Kind:   syncconf.Modify,
+			Object: "table",
+			Key:    t.Table,
+			Field:  "pk_cols",
+			Old:    pkColsDisplay(oldPK),
+			New:    pkColsDisplay(catalogPK),
+		})
+	}
+	sortChanges(changes)
+	return changes, nil
+}
+
+func changeObjectRank(o string) int {
+	switch o {
+	case "channel":
+		return 0
+	case "table":
+		return 1
+	case "route":
+		return 2
+	}
+	return 3
+}
+
+func sortChanges(changes []syncconf.Change) {
+	sort.SliceStable(changes, func(i, j int) bool {
+		a, b := changes[i], changes[j]
+		if changeObjectRank(a.Object) != changeObjectRank(b.Object) {
+			return changeObjectRank(a.Object) < changeObjectRank(b.Object)
+		}
+		if a.Key != b.Key {
+			return a.Key < b.Key
+		}
+		return a.Field < b.Field
+	})
+}
+
 // Plan validates file, reads the current state, runs the catalog checks and
 // diffs the normalised file against the database.
 func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanResult, error) {
@@ -165,7 +296,10 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanRes
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
-	changes := syncconf.Diff(current, desired)
+	changes, err := planChanges(ctx, pool, current, desired, problems)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
 
 	res := PlanResult{
 		Changes:   changes,
@@ -259,7 +393,10 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 		if err != nil {
 			return err
 		}
-		changes := syncconf.Diff(current, desired)
+		changes, err := planChanges(ctx, tx, current, desired, problems)
+		if err != nil {
+			return err
+		}
 		if hasRisk(changes, syncconf.RiskBlocked) {
 			return blockedError(changes)
 		}
@@ -310,8 +447,12 @@ func applyChanges(ctx context.Context, tx pgx.Tx, desired syncconf.Desired, chan
 		}
 	}
 	for _, t := range desired.Tables {
+		pkCols, err := catalogPKCols(ctx, tx, t.Table)
+		if err != nil {
+			return fmt.Errorf("read primary key columns for %s: %w", t.Table, err)
+		}
 		if _, err := tx.Exec(ctx, adminSyncUpsertTableSQL,
-			t.Table, t.Channel, t.Capture); err != nil {
+			t.Table, t.Channel, t.Capture, pkCols); err != nil {
 			return fmt.Errorf("upsert table %s: %w", t.Table, err)
 		}
 	}
