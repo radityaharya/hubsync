@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,9 +30,18 @@ type BatchApplier interface {
 	Apply(ctx context.Context, peer string, dec *wire.Decoder) (apply.Result, error)
 }
 
+const (
+	pullBlockedWait      = 5 * time.Minute
+	pullBlockedJitterMax = 30 * time.Second
+	maxPullErrorRunes    = 500
+)
+
 type pullState struct {
 	applier BatchApplier
 	batches *prometheus.CounterVec
+
+	mu           sync.Mutex
+	blockedUntil map[string]time.Time
 }
 
 func buildPullState(o Options, log *slog.Logger, clk clock.Clock, reg *prometheus.Registry) (*pullState, error) {
@@ -49,7 +64,11 @@ func buildPullState(o Options, log *slog.Logger, clk clock.Clock, reg *prometheu
 	if err != nil {
 		return nil, err
 	}
-	return &pullState{applier: ap, batches: batches}, nil
+	return &pullState{
+		applier:      ap,
+		batches:      batches,
+		blockedUntil: make(map[string]time.Time),
+	}, nil
 }
 
 func (a *Agent) countPullResult(channel, result string) {
@@ -61,6 +80,7 @@ func (a *Agent) countPullResult(channel, result string) {
 type pullAckRequest struct {
 	BatchID string `json:"batch_id"`
 	Result  string `json:"result"`
+	Error   string `json:"error,omitempty"`
 }
 
 // PullChannel pulls and applies batches for one channel until the hub answers
@@ -72,6 +92,9 @@ func (a *Agent) PullChannel(ctx context.Context, channel string) (applied int, e
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return applied, fmt.Errorf("agent: pull %s: %w", channel, ctxErr)
+		}
+		if a.pullBlocked(channel) {
+			return applied, nil
 		}
 		n, more, err := a.pullOne(ctx, channel)
 		applied += n
@@ -138,6 +161,9 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 
 	res, err := a.pull.applier.Apply(ctx, hubPeer, dec)
 	if err != nil {
+		if shouldSendFailedAck(ctx, err) {
+			return a.pullApplyFailed(ctx, channel, hdr.BatchID, err)
+		}
 		a.countPullResult(channel, "error")
 		return 0, false, fmt.Errorf("agent: pull %s: apply batch %s: %w", channel, hdr.BatchID, err)
 	}
@@ -152,9 +178,14 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 		return 0, false, fmt.Errorf("agent: pull %s: batch %s: unknown apply result %q", channel, hdr.BatchID, res)
 	}
 
-	if err := a.sendAck(ctx, channel, hdr.BatchID, result); err != nil {
+	ackResult, err := a.sendAck(ctx, channel, hdr.BatchID, result, "")
+	if err != nil {
 		a.countPullResult(channel, "error")
 		return 0, false, err
+	}
+	if ackResult != "ok" {
+		a.countPullResult(channel, "error")
+		return 0, false, fmt.Errorf("agent: pull %s: ack %s: unexpected result %q", channel, hdr.BatchID, ackResult)
 	}
 	a.countPullResult(channel, result)
 	a.logger.Debug("batch pulled",
@@ -167,14 +198,109 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 	return 1, true, nil
 }
 
-func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, result string) error {
-	payload, err := json.Marshal(pullAckRequest{BatchID: batchID.String(), Result: result})
+// shouldSendFailedAck reports whether an applier error must be reported to
+// the hub with a failed ack. Only apply_failed-class errors do; schema
+// mismatch, bad batch, transient and cancellation errors stay as they were
+// (hold/backoff, no ack).
+func shouldSendFailedAck(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, wire.ErrApplyFailed)
+}
+
+func (a *Agent) pullApplyFailed(ctx context.Context, channel string, batchID uuid.UUID, applyErr error) (int, bool, error) {
+	msg := sanitizePullError(applyErr.Error())
+	ackResult, ackErr := a.sendAck(ctx, channel, batchID, "failed", msg)
+	if ackErr != nil {
+		a.countPullResult(channel, "error")
+		return 0, false, fmt.Errorf("agent: pull %s: failed ack %s: %w", channel, batchID, ackErr)
+	}
+	switch ackResult {
+	case "failed":
+		a.countPullResult(channel, "failed")
+		return 0, false, fmt.Errorf("agent: pull %s: batch %s: apply failed: %w", channel, batchID, applyErr)
+	case "blocked":
+		a.countPullResult(channel, "blocked")
+		wait := a.blockPullChannel(channel)
+		a.logger.Error("channel blocked",
+			logging.KeyNodeID, a.nodeID,
+			logging.KeyPeer, hubPeer,
+			logging.KeyBatchID, batchID.String(),
+			logging.KeyChannel, channel,
+			"wait", wait,
+		)
+		return 0, false, fmt.Errorf("agent: pull %s: batch %s blocked: %w", channel, batchID, applyErr)
+	case "ok":
+		// The hub already acked this batch (for example an operator skipped
+		// it); do not fail, let the loop pull the next batch.
+		a.countPullResult(channel, "ok")
+		return 0, true, nil
+	default:
+		a.countPullResult(channel, "error")
+		return 0, false, fmt.Errorf("agent: pull %s: failed ack %s: unknown result %q", channel, batchID, ackResult)
+	}
+}
+
+// sanitizePullError strips control characters and truncates to 500 runes.
+func sanitizePullError(msg string) string {
+	var b strings.Builder
+	b.Grow(len(msg))
+	for _, r := range msg {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if utf8.RuneCountInString(out) > maxPullErrorRunes {
+		out = string([]rune(out)[:maxPullErrorRunes])
+	}
+	return out
+}
+
+func (a *Agent) pullBlocked(channel string) bool {
+	if a.pull == nil {
+		return false
+	}
+	a.pull.mu.Lock()
+	defer a.pull.mu.Unlock()
+	until, ok := a.pull.blockedUntil[channel]
+	if !ok {
+		return false
+	}
+	if !a.clock.Now().Before(until) {
+		delete(a.pull.blockedUntil, channel)
+		return false
+	}
+	return true
+}
+
+func (a *Agent) blockPullChannel(channel string) time.Duration {
+	wait := pullBlockedWait
+	if a.push != nil && a.push.rand != nil && pullBlockedJitterMax > 0 {
+		wait += time.Duration(a.push.rand.Int64N(int64(pullBlockedJitterMax) + 1))
+	}
+	a.pull.mu.Lock()
+	if a.pull.blockedUntil == nil {
+		a.pull.blockedUntil = make(map[string]time.Time)
+	}
+	a.pull.blockedUntil[channel] = a.clock.Now().Add(wait)
+	a.pull.mu.Unlock()
+	return wait
+}
+
+func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, result, errText string) (string, error) {
+	payload, err := json.Marshal(pullAckRequest{BatchID: batchID.String(), Result: result, Error: errText})
 	if err != nil {
-		return fmt.Errorf("agent: pull %s: encode ack %s: %w", channel, batchID, err)
+		return "", fmt.Errorf("agent: pull %s: encode ack %s: %w", channel, batchID, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/ack", bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("agent: pull %s: build ack request: %w", channel, err)
+		return "", fmt.Errorf("agent: pull %s: build ack request: %w", channel, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	req.Header.Set("X-Node-Id", a.nodeID)
@@ -183,7 +309,7 @@ func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, 
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("agent: pull %s: ack %s: post: %w", channel, batchID, err)
+		return "", fmt.Errorf("agent: pull %s: ack %s: post: %w", channel, batchID, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -191,8 +317,16 @@ func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, 
 		if perr == nil {
 			perr = wire.Errorf(wire.ErrUnavailable, 0, "unexpected status %d", resp.StatusCode)
 		}
-		return fmt.Errorf("agent: pull %s: ack %s: %w", channel, batchID, perr)
+		return "", fmt.Errorf("agent: pull %s: ack %s: %w", channel, batchID, perr)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return nil
+	var out struct {
+		Result string `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&out); err != nil {
+		return "", fmt.Errorf("agent: pull %s: decode ack %s response: %w", channel, batchID, err)
+	}
+	if out.Result == "" {
+		return "", fmt.Errorf("agent: pull %s: ack %s: empty result", channel, batchID)
+	}
+	return out.Result, nil
 }

@@ -83,6 +83,11 @@ type fakePullOutbox struct {
 	nextErr     error
 	markSentErr error
 	ackErr      error
+	failCalls   int
+	failIDs     []uuid.UUID
+	failCauses  []string
+	failErr     error
+	maxAttempts int
 }
 
 func newFakePullOutbox() *fakePullOutbox {
@@ -109,6 +114,9 @@ func (f *fakePullOutbox) add(fb *fakePullBatch) *outbox.Batch {
 			RowCount: len(fb.rows),
 			Status:   "ready",
 		}
+	}
+	if fb.batch.Status == "" {
+		fb.batch.Status = "ready"
 	}
 	if !fb.countSet {
 		fb.count = len(fb.rows)
@@ -198,6 +206,7 @@ func (f *fakePullOutbox) Ack(ctx context.Context, id uuid.UUID) error {
 	if fb == nil {
 		return fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
 	}
+	fb.batch.Status = "acked"
 	f.acked = append(f.acked, id)
 	key := pullKeyOf(fb.batch.Peer, fb.batch.Channel)
 	if open := f.open[key]; open != nil && open.batch.ID == id {
@@ -207,18 +216,48 @@ func (f *fakePullOutbox) Ack(ctx context.Context, id uuid.UUID) error {
 }
 
 func (f *fakePullOutbox) Fail(ctx context.Context, id uuid.UUID, cause error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCalls++
+	f.failIDs = append(f.failIDs, id)
+	if cause != nil {
+		f.failCauses = append(f.failCauses, cause.Error())
+	} else {
+		f.failCauses = append(f.failCauses, "")
+	}
+	if f.failErr != nil {
+		if fb := f.byID[id]; fb != nil && errors.Is(f.failErr, outbox.ErrBatchBlocked) {
+			fb.batch.Attempts++
+			fb.batch.Status = "failed"
+		}
+		return f.failErr
+	}
+	fb := f.byID[id]
+	if fb == nil {
+		return fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
+	}
+	fb.batch.Attempts++
+	fb.batch.Status = "failed"
+	if f.maxAttempts > 0 && fb.batch.Attempts > f.maxAttempts {
+		return fmt.Errorf("fake: blocked: %w", outbox.ErrBatchBlocked)
+	}
 	return nil
 }
 
-// BatchPeer implements ackOwnerLookup for unit tests.
-func (f *fakePullOutbox) BatchPeer(ctx context.Context, id uuid.UUID) (string, error) {
+// BatchInfo implements ackOwnerLookup for unit tests.
+func (f *fakePullOutbox) BatchInfo(ctx context.Context, id uuid.UUID) (ackBatchInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fb := f.byID[id]
 	if fb == nil {
-		return "", fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
+		return ackBatchInfo{}, fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
 	}
-	return fb.batch.Peer, nil
+	return ackBatchInfo{
+		Peer:     fb.batch.Peer,
+		Channel:  fb.batch.Channel,
+		Status:   fb.batch.Status,
+		Attempts: fb.batch.Attempts,
+	}, nil
 }
 
 func (f *fakePullOutbox) ackedIDs() []uuid.UUID {
@@ -800,4 +839,331 @@ func TestPull_DBErrorBeforeHeadersIsEnvelope(t *testing.T) {
 			assertPullError(t, rec, tc.wantStatus, tc.wantCode)
 		})
 	}
+}
+
+func hubMetricValue(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			match := true
+			for k, v := range labels {
+				found := false
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == k && lp.GetValue() == v {
+						found = true
+						break
+					}
+				}
+				if !found {
+					match = false
+					break
+				}
+			}
+			if match {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func ackResponseResult(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var resp struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode ack response %q: %v", rec.Body.String(), err)
+	}
+	return resp.Result
+}
+
+// D-023: a failed ack calls outbox.Fail and reports failed, or blocked once
+// attempts exceed max_attempts; an already acked batch is not resurrected.
+func TestTAPPLY5_HubAckFailedResult(t *testing.T) {
+	cases := []struct {
+		name       string
+		batch      *outbox.Batch
+		node       string
+		token      string
+		failErr    error
+		setup      func(*fakePullOutbox)
+		wantStatus int
+		wantResult string
+		wantFail   int
+		wantMetric string
+	}{
+		{
+			name: "failed result calls Fail",
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: "sent",
+			},
+			node: pullTestNode, token: pullTestToken,
+			wantStatus: http.StatusOK, wantResult: "failed", wantFail: 1, wantMetric: "failed",
+		},
+		{
+			name: "typed failed result without error",
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: "sent",
+			},
+			node: pullTestNode, token: pullTestToken,
+			wantStatus: http.StatusOK, wantResult: "failed", wantFail: 1, wantMetric: "failed",
+		},
+		{
+			name: "blocked once attempts exceed max",
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: "failed", Attempts: 3,
+			},
+			node: pullTestNode, token: pullTestToken,
+			failErr:    fmt.Errorf("attempts limit: %w", outbox.ErrBatchBlocked),
+			wantStatus: http.StatusOK, wantResult: "blocked", wantFail: 1, wantMetric: "blocked",
+		},
+		{
+			name: "already acked is idempotent ok",
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: "acked",
+			},
+			node: pullTestNode, token: pullTestToken,
+			wantStatus: http.StatusOK, wantResult: "ok", wantFail: 0, wantMetric: "ok",
+		},
+		{
+			name: "other node gets 404",
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: "store2", Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: "sent",
+			},
+			node: pullTestNode, token: pullTestToken,
+			wantStatus: http.StatusNotFound, wantFail: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			cutter.failErr = tc.failErr
+			b := cutter.add(&fakePullBatch{batch: tc.batch, rows: []wire.Row{pullTestRow(1)}})
+			s, _ := newPullTestServer(t, cutter, "active")
+			rec := doAck(s.Handler(), tc.node, tc.token,
+				fmt.Sprintf(`{"batch_id":%q,"result":"failed","error":"apply failed on public.sale"}`, b.ID))
+			if tc.wantStatus != http.StatusOK {
+				assertPullError(t, rec, tc.wantStatus, "not_found")
+			} else if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusOK {
+				if got := ackResponseResult(t, rec); got != tc.wantResult {
+					t.Errorf("result = %q, want %q", got, tc.wantResult)
+				}
+			}
+			cutter.mu.Lock()
+			failCalls := cutter.failCalls
+			failCause := ""
+			if len(cutter.failCauses) > 0 {
+				failCause = cutter.failCauses[0]
+			}
+			cutter.mu.Unlock()
+			if failCalls != tc.wantFail {
+				t.Errorf("Fail calls = %d, want %d", failCalls, tc.wantFail)
+			}
+			if tc.wantFail > 0 && !strings.Contains(failCause, "apply failed on public.sale") {
+				t.Errorf("Fail cause = %q, want error text passed", failCause)
+			}
+			if tc.wantMetric != "" {
+				got := hubMetricValue(t, s.registry, "hubsync_pull_batches_total",
+					map[string]string{"channel": pullTestChan, "result": tc.wantMetric})
+				if got != 1 {
+					t.Errorf("metric %s = %v, want 1", tc.wantMetric, got)
+				}
+			}
+		})
+	}
+}
+
+func TestTAPPLY5_HubAckErrorFieldValidationAndSanitising(t *testing.T) {
+	long := strings.Repeat("é", 600)
+	cases := []struct {
+		name        string
+		body        func(id uuid.UUID) string
+		wantStatus  int
+		wantResult  string
+		wantFail    int
+		wantCause   string
+		wantNoCause bool
+	}{
+		{
+			name: "error with applied is 400",
+			body: func(id uuid.UUID) string {
+				return fmt.Sprintf(`{"batch_id":%q,"result":"applied","error":"boom"}`, id)
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "error with duplicate is 400",
+			body: func(id uuid.UUID) string {
+				return fmt.Sprintf(`{"batch_id":%q,"result":"duplicate","error":"boom"}`, id)
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "failed without error is allowed",
+			body: func(id uuid.UUID) string {
+				return fmt.Sprintf(`{"batch_id":%q,"result":"failed"}`, id)
+			},
+			wantStatus: http.StatusOK, wantResult: "failed", wantFail: 1, wantCause: "",
+		},
+		{
+			name: "failed strips control chars and truncates to 500 runes",
+			body: func(id uuid.UUID) string {
+				msg := "bad\x00\x01\n\t\r\x7f " + long
+				b, _ := json.Marshal(msg)
+				return fmt.Sprintf(`{"batch_id":%q,"result":"failed","error":%s}`, id, b)
+			},
+			wantStatus: http.StatusOK, wantResult: "failed", wantFail: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			b := cutter.add(&fakePullBatch{
+				batch: &outbox.Batch{
+					ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+					TxnCount: 1, RowCount: 1, Status: "sent",
+				},
+				rows: []wire.Row{pullTestRow(1)},
+			})
+			s, _ := newPullTestServer(t, cutter, "active")
+			rec := doAck(s.Handler(), pullTestNode, pullTestToken, tc.body(b.ID))
+			if tc.wantStatus == http.StatusBadRequest {
+				assertPullError(t, rec, tc.wantStatus, "bad_batch")
+			} else if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			cutter.mu.Lock()
+			failCalls := cutter.failCalls
+			var causes []string
+			causes = append(causes, cutter.failCauses...)
+			cutter.mu.Unlock()
+			if failCalls != tc.wantFail {
+				t.Fatalf("Fail calls = %d, want %d", failCalls, tc.wantFail)
+			}
+			if tc.wantFail == 0 {
+				return
+			}
+			cause := causes[0]
+			for _, r := range cause {
+				if r == '\n' || r == '\r' || r == '\t' || r == 0 || r == 1 || r == 0x7f {
+					t.Errorf("cause contains control rune %U: %q", r, cause)
+				}
+			}
+			if n := len([]rune(cause)); n > 500 {
+				t.Errorf("cause runes = %d, want <= 500", n)
+			}
+			if tc.wantCause != "" && cause != tc.wantCause {
+				t.Errorf("cause = %q, want %q", cause, tc.wantCause)
+			}
+			if strings.Contains(cause, "é") && len([]rune(cause)) != 500 {
+				t.Errorf("truncated cause runes = %d, want 500", len([]rune(cause)))
+			}
+		})
+	}
+}
+
+func TestTAPPLY5_HubPullBlockedBatchReturns204AndWarnsOncePerMinute(t *testing.T) {
+	batchWith := func(status string, attempts int) *fakePullBatch {
+		return &fakePullBatch{
+			batch: &outbox.Batch{
+				ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+				TxnCount: 1, RowCount: 1, Status: status, Attempts: attempts,
+			},
+			rows: []wire.Row{pullTestRow(1)},
+		}
+	}
+
+	t.Run("attempts over max returns 204 and warns at most once per minute", func(t *testing.T) {
+		cutter := newFakePullOutbox()
+		cutter.add(batchWith("failed", 11))
+		s, _ := newPullTestServer(t, cutter, "active")
+		// maxAttempts defaults to 10 on a Hub built with New.
+		if s.maxAttempts != 10 {
+			t.Fatalf("default maxAttempts = %d, want 10", s.maxAttempts)
+		}
+		var logBuf bytes.Buffer
+		s.log = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		fakeClock := s.clock.(*clock.Fake)
+
+		for i := 0; i < 2; i++ {
+			rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("pull %d status = %d, want 204 (body: %s)", i, rec.Code, rec.Body.String())
+			}
+			if rec.Body.Len() != 0 {
+				t.Fatalf("pull %d 204 body = %q, want empty", i, rec.Body.String())
+			}
+		}
+		if got := len(cutter.markSentIDsCopy()); got != 0 {
+			t.Fatalf("MarkSent called %d times for blocked batch", got)
+		}
+		if got := strings.Count(logBuf.String(), `"level":"WARN"`); got != 1 {
+			t.Fatalf("WARN logs = %d, want 1: %s", got, logBuf.String())
+		}
+		if !strings.Contains(logBuf.String(), "batch_id") || !strings.Contains(logBuf.String(), "channel") {
+			t.Fatalf("WARN log lacks batch_id/channel: %s", logBuf.String())
+		}
+		fakeClock.Advance(61 * time.Second)
+		rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("pull after minute status = %d, want 204", rec.Code)
+		}
+		if got := strings.Count(logBuf.String(), `"level":"WARN"`); got != 2 {
+			t.Fatalf("WARN logs after a minute = %d, want 2: %s", got, logBuf.String())
+		}
+	})
+
+	t.Run("failed batch within max attempts is re-served", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			attempts int
+		}{
+			{name: "attempts below max", attempts: 2},
+			{name: "attempts equal max", attempts: 10},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cutter := newFakePullOutbox()
+				b := cutter.add(batchWith("failed", tc.attempts))
+				s, _ := newPullTestServer(t, cutter, "active")
+				rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+				}
+				hdr, rows := decodePullResponse(t, rec)
+				if hdr.BatchID != b.ID || len(rows) != 1 {
+					t.Fatalf("batch/rows = %s/%d, want %s/1", hdr.BatchID, len(rows), b.ID)
+				}
+				if got := cutter.markSentIDsCopy(); len(got) != 1 || got[0] != b.ID {
+					t.Fatalf("MarkSent = %v, want [%s]", got, b.ID)
+				}
+			})
+		}
+	})
+
+	t.Run("custom maxAttempts threshold", func(t *testing.T) {
+		cutter := newFakePullOutbox()
+		cutter.add(batchWith("failed", 4))
+		s, _ := newPullTestServer(t, cutter, "active")
+		s.maxAttempts = 3
+		rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", rec.Code)
+		}
+	})
 }

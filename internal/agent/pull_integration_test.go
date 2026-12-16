@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -19,11 +20,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"hubsync/internal/admin"
 	"hubsync/internal/agent"
+	"hubsync/internal/clock"
+	"hubsync/internal/hub"
 	"hubsync/internal/syncconf"
 	"hubsync/internal/testutil"
 	"hubsync/internal/wire"
@@ -488,5 +492,364 @@ func TestPull_OrderPreservedAcrossBatches(t *testing.T) {
 	}
 	if got := pullCount(t, a.Pool, `SELECT count(*) FROM hs_outbox`); got != 0 {
 		t.Errorf("spoke hs_outbox rows = %d, want 0", got)
+	}
+}
+
+type zeroRand struct{}
+
+func (zeroRand) Int64N(n int64) int64 { return 0 }
+
+type pullChannelCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (c *pullChannelCounter) inc(channel string) {
+	c.mu.Lock()
+	if c.counts == nil {
+		c.counts = make(map[string]int)
+	}
+	c.counts[channel]++
+	c.mu.Unlock()
+}
+
+func (c *pullChannelCounter) get(channel string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[channel]
+}
+
+// startHubWithMaxAttempts starts an in-process hub whose outbox uses the
+// given max_attempts. testutil.StartHub does not expose hub.Options.
+func startHubWithMaxAttempts(t *testing.T, maxAttempts int) *testutil.Hub {
+	t.Helper()
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	if err := admin.RegisterNodeWithToken(ctx, pool, "hub", "hub", "hub-never-auth-token-0123456789"); err != nil && !errors.Is(err, admin.ErrNodeExists) {
+		t.Fatalf("register hub node: %v", err)
+	}
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("hub public listen: %v", err)
+	}
+	admLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatalf("hub admin listen: %v", err)
+	}
+	srv, err := hub.New(hub.Options{
+		NodeID:      "hub",
+		Pool:        pool,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Version:     "test",
+		Registry:    prometheus.NewRegistry(),
+		MaxAttempts: maxAttempts,
+	})
+	if err != nil {
+		_ = pubLn.Close()
+		_ = admLn.Close()
+		t.Fatalf("hub.New: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(runCtx, pubLn, admLn, nil) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("hub.Run: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Errorf("hub did not stop within 15s")
+		}
+		_ = pubLn.Close()
+		_ = admLn.Close()
+	})
+	return &testutil.Hub{
+		URL:      "http://" + pubLn.Addr().String(),
+		AdminURL: "http://" + admLn.Addr().String(),
+		Pool:     pool,
+		Server:   srv,
+	}
+}
+
+func startPullCountProxy(t *testing.T, hubURL string) (string, *pullChannelCounter) {
+	t.Helper()
+	target, err := url.Parse(hubURL)
+	if err != nil {
+		t.Fatalf("parse hub url: %v", err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	counter := &pullChannelCounter{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/pull" {
+			counter.inc(r.URL.Query().Get("channel"))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, counter
+}
+
+const poisonConfig = `version: 1
+channels:
+  trading:
+    priority: 10
+  catalog:
+    priority: 20
+tables:
+  public.sale:
+    channel: trading
+    capture: row
+  public.product:
+    channel: catalog
+    capture: row
+routes:
+  - tables: [public.sale]
+    flows: [hub->store]
+  - tables: [public.product]
+    flows: [hub->store]
+`
+
+const (
+	poisonSaleDDL    = `CREATE TABLE public.sale (id int PRIMARY KEY, name text NOT NULL)`
+	poisonProductDDL = `CREATE TABLE public.product (id int PRIMARY KEY, name text NOT NULL)`
+)
+
+// startPoisonEnv starts a hub (max_attempts 3), one spoke agent with a fake
+// clock (zero jitter) behind a pull-counting proxy, syncs the two-channel
+// config and installs hub capture. The returned counter counts /v1/pull
+// requests per channel.
+func startPoisonEnv(t *testing.T) (*testutil.Hub, *testutil.Agent, *clock.Fake, *pullChannelCounter) {
+	t.Helper()
+	ctx := context.Background()
+	h := startHubWithMaxAttempts(t, 3)
+	proxyURL, counter := startPullCountProxy(t, h.URL)
+	agentHub := &testutil.Hub{URL: proxyURL, AdminURL: h.AdminURL, Pool: h.Pool, Server: h.Server}
+	fake := &clock.Fake{T: time.Now().UTC()}
+	agents := testutil.StartAgents(t, agentHub, 1,
+		testutil.WithAgentClock(fake),
+		testutil.WithAgentRand(zeroRand{}),
+		testutil.WithAgentPollInterval(100*time.Millisecond),
+	)
+	a := agents[0]
+
+	f, err := syncconf.Parse([]byte(poisonConfig))
+	if err != nil {
+		t.Fatalf("parse sync config: %v", err)
+	}
+	desired := f.Normalize()
+	tables := make([]string, 0, len(desired.Tables))
+	short := make([]string, 0, len(desired.Tables))
+	for _, tbl := range desired.Tables {
+		tables = append(tables, tbl.Table)
+		parts := strings.Split(tbl.Table, ".")
+		short = append(short, parts[len(parts)-1])
+	}
+
+	for _, ddl := range []string{poisonSaleDDL, poisonProductDDL} {
+		iExec(t, ctx, h.Pool, ddl)
+		iExec(t, ctx, a.Pool, ddl)
+	}
+	res, err := admin.Apply(ctx, h.Pool, f, admin.ApplyOptions{Confirm: true})
+	if err != nil {
+		t.Fatalf("admin.Apply: %v", err)
+	}
+	iExec(t, ctx, h.Pool, `UPDATE hs_table SET pk_cols = ARRAY['id']`)
+	pullWaitAgentConfigAndTriggers(t, a.Pool, short, res.ConfigVersion)
+	pullRemoveAgentTriggers(t, a.Pool, short)
+	iExec(t, ctx, h.Pool, `UPDATE hs_node SET status = 'active' WHERE node_id = $1`, a.NodeID)
+	pullWaitFor(t, 10*time.Second, "agent active hello", func() bool {
+		resp, _, ok := a.Agent.LastHello()
+		return ok && resp.NodeStatus == "active"
+	})
+	hubInst := admin.NewCaptureInstaller(h.Pool)
+	for _, table := range tables {
+		if err := hubInst.Install(ctx, table); err != nil {
+			t.Fatalf("install hub capture on %s: %v", table, err)
+		}
+	}
+	return h, a, fake, counter
+}
+
+func poisonBatchState(t *testing.T, pool *pgxpool.Pool, peer, channel string) (uuid.UUID, string, int, int64) {
+	t.Helper()
+	var id uuid.UUID
+	var status string
+	var attempts int
+	var toNo int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT batch_id, status, attempts, to_no FROM hs_batch
+		 WHERE peer = $1 AND channel = $2 ORDER BY created_at DESC LIMIT 1`,
+		peer, channel).Scan(&id, &status, &attempts, &toNo); err != nil {
+		t.Fatalf("query poison batch: %v", err)
+	}
+	return id, status, attempts, toNo
+}
+
+func waitPoisonBlocked(t *testing.T, pool *pgxpool.Pool, peer, channel string) (uuid.UUID, int64) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var id uuid.UUID
+		var status string
+		var attempts int
+		var toNo int64
+		err := pool.QueryRow(context.Background(),
+			`SELECT batch_id, status, attempts, to_no FROM hs_batch
+			 WHERE peer = $1 AND channel = $2 AND status = 'failed' AND attempts > 3
+			 ORDER BY created_at DESC LIMIT 1`,
+			peer, channel).Scan(&id, &status, &attempts, &toNo)
+		if err == nil {
+			return id, toNo
+		}
+		if time.Now().After(deadline) {
+			_, st, at, _ := poisonBatchState(t, pool, peer, channel)
+			t.Fatalf("batch not blocked after max attempts within 20s (status=%q attempts=%d)", st, at)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestTAPPLY5_PullPoisonBlocksChannelAfterMaxAttempts(t *testing.T) {
+	ctx := context.Background()
+	h, a, _, counter := startPoisonEnv(t)
+	iExec(t, ctx, a.Pool, `ALTER TABLE public.product ADD CONSTRAINT poison_check CHECK (id <> 666)`)
+
+	// A transaction that violates the spoke's CHECK is poison for catalog.
+	iExec(t, ctx, h.Pool, `INSERT INTO public.product (id, name) VALUES (666, 'poison')`)
+	batchID, _ := waitPoisonBlocked(t, h.Pool, a.NodeID, "catalog")
+
+	id, status, attempts, _ := poisonBatchState(t, h.Pool, a.NodeID, "catalog")
+	if id != batchID || status != "failed" || attempts != 4 {
+		t.Fatalf("poison batch = %s/%q/attempts %d, want %s/failed/4", id, status, attempts, batchID)
+	}
+	if n := pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 666`); n != 0 {
+		t.Fatalf("poison row present on spoke: %d", n)
+	}
+	// The spoke blocked the catalog channel: no more pulls once the blocked
+	// ack has been processed.
+	time.Sleep(150 * time.Millisecond)
+	before := counter.get("catalog")
+	time.Sleep(500 * time.Millisecond)
+	if after := counter.get("catalog"); after != before {
+		t.Fatalf("blocked catalog kept pulling: pulls %d -> %d", before, after)
+	}
+
+	// T-CHAN-1: another channel keeps flowing while catalog is blocked.
+	iExec(t, ctx, h.Pool, `INSERT INTO public.sale (id, name) VALUES (1, 's1'), (2, 's2')`)
+	pullWaitFor(t, 10*time.Second, "trading flows while catalog blocked", func() bool {
+		return pullCount(t, a.Pool, `SELECT count(*) FROM public.sale`) == 2
+	})
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.sale WHERE id = 1 AND name = 's1'`); got != 1 {
+		t.Fatalf("spoke sale row id=1 name=s1 = %d, want 1", got)
+	}
+	// catalog is still blocked and untouched by trading.
+	if got := pullCount(t, h.Pool, `SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status = 'failed'`, a.NodeID); got != 1 {
+		t.Fatalf("failed catalog batches = %d, want 1", got)
+	}
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product`); got != 0 {
+		t.Fatalf("spoke product rows = %d, want 0", got)
+	}
+}
+
+func TestTAPPLY5_AdminRetryUnblocks(t *testing.T) {
+	ctx := context.Background()
+	h, a, fake, _ := startPoisonEnv(t)
+	iExec(t, ctx, a.Pool, `ALTER TABLE public.product ADD CONSTRAINT poison_check CHECK (id <> 666)`)
+
+	// Poison transaction: two rows, the whole transaction fails.
+	iExec(t, ctx, h.Pool,
+		`INSERT INTO public.product (id, name) VALUES (666, 'poison'), (670, 'same_txn')`)
+	batchID, _ := waitPoisonBlocked(t, h.Pool, a.NodeID, "catalog")
+
+	// Later catalog transactions wait behind the open failed batch.
+	iExec(t, ctx, h.Pool, `INSERT INTO public.product (id, name) VALUES (700, 'a')`)
+	iExec(t, ctx, h.Pool, `UPDATE public.product SET name = 'b' WHERE id = 700`)
+	iExec(t, ctx, h.Pool, `UPDATE public.product SET name = 'c' WHERE id = 700`)
+
+	// Operator drops the constraint and retries the failed batch.
+	iExec(t, ctx, a.Pool, `ALTER TABLE public.product DROP CONSTRAINT poison_check`)
+	if err := admin.RetryBatch(ctx, h.Pool, batchID, "tester"); err != nil {
+		t.Fatalf("RetryBatch: %v", err)
+	}
+	id, status, attempts, _ := poisonBatchState(t, h.Pool, a.NodeID, "catalog")
+	if id != batchID || status != "ready" || attempts != 0 {
+		t.Fatalf("batch after retry = %s/%q/attempts %d, want ready/0", id, status, attempts)
+	}
+
+	// The agent re-checks 5 minutes after the blocked response.
+	fake.Advance(5*time.Minute + time.Second)
+	pullWaitFor(t, 15*time.Second, "catalog flows after retry", func() bool {
+		return pullCount(t, a.Pool, `SELECT count(*) FROM public.product`) == 3
+	})
+	var name string
+	if err := a.Pool.QueryRow(ctx, `SELECT name FROM public.product WHERE id = 700`).Scan(&name); err != nil {
+		t.Fatalf("read product 700: %v", err)
+	}
+	if name != "c" {
+		t.Fatalf("product 700 name = %q, want c (arrived in commit order)", name)
+	}
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 666 AND name = 'poison'`); got != 1 {
+		t.Fatalf("poison row not applied after retry")
+	}
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 670 AND name = 'same_txn'`); got != 1 {
+		t.Fatalf("other row of poison transaction not applied after retry")
+	}
+	// Cursor advanced and no open batch remains.
+	if got := pullCount(t, h.Pool, `SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, a.NodeID); got != 0 {
+		t.Fatalf("unacked catalog batches after retry = %d, want 0", got)
+	}
+	maxCommit := iQueryInt(t, ctx, h.Pool,
+		`SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
+	acked := iQueryInt(t, ctx, h.Pool,
+		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
+	if acked < maxCommit {
+		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
+	}
+}
+
+func TestTAPPLY5_AdminSkipUnblocks(t *testing.T) {
+	ctx := context.Background()
+	h, a, fake, _ := startPoisonEnv(t)
+	iExec(t, ctx, a.Pool, `ALTER TABLE public.product ADD CONSTRAINT poison_check CHECK (id <> 666)`)
+
+	iExec(t, ctx, h.Pool, `INSERT INTO public.product (id, name) VALUES (666, 'poison')`)
+	batchID, poisonToNo := waitPoisonBlocked(t, h.Pool, a.NodeID, "catalog")
+	iExec(t, ctx, h.Pool, `INSERT INTO public.product (id, name) VALUES (800, 'kept')`)
+
+	if err := admin.SkipBatch(ctx, h.Pool, batchID, "tester"); err != nil {
+		t.Fatalf("SkipBatch: %v", err)
+	}
+	id, status, _, _ := poisonBatchState(t, h.Pool, a.NodeID, "catalog")
+	if id == batchID && status == "failed" {
+		t.Fatalf("skipped batch still failed")
+	}
+	if got := pullCount(t, h.Pool,
+		`SELECT count(*) FROM hs_batch WHERE batch_id = $1 AND status = 'acked'`, batchID); got != 1 {
+		t.Fatalf("skipped batch not acked")
+	}
+	if got := pullCount(t, h.Pool,
+		`SELECT count(*) FROM hs_cursor WHERE peer = $1 AND channel = 'catalog' AND acked_no >= $2`, a.NodeID, poisonToNo); got != 1 {
+		t.Fatalf("cursor did not advance past skipped batch to_no %d", poisonToNo)
+	}
+
+	fake.Advance(5*time.Minute + time.Second)
+	pullWaitFor(t, 15*time.Second, "next catalog batch flows after skip", func() bool {
+		return pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 800 AND name = 'kept'`) == 1
+	})
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product WHERE id = 666`); got != 0 {
+		t.Fatalf("skipped poison row present on spoke: %d", got)
+	}
+	if got := pullCount(t, a.Pool, `SELECT count(*) FROM public.product`); got != 1 {
+		t.Fatalf("spoke product rows = %d, want 1 (skipped data absent)", got)
+	}
+	maxCommit := iQueryInt(t, ctx, h.Pool,
+		`SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
+	acked := iQueryInt(t, ctx, h.Pool,
+		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
+	if acked < maxCommit {
+		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
 	}
 }

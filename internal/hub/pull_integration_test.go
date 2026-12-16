@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -358,5 +359,138 @@ func TestPull_EmptyAfterRoutingAckedIntegration(t *testing.T) {
 	hdr, rows := pullITDecode(t, resp)
 	if len(rows) != 1 || hdr.RowCount != 1 {
 		t.Fatalf("store2 rows = %d row_count=%d, want 1", len(rows), hdr.RowCount)
+	}
+}
+
+func pullITAckWithError(t *testing.T, env *pullITEnv, node, token string, id uuid.UUID, result, errText string) (int, []byte) {
+	t.Helper()
+	payload, err := json.Marshal(struct {
+		BatchID string `json:"batch_id"`
+		Result  string `json:"result"`
+		Error   string `json:"error,omitempty"`
+	}{BatchID: id.String(), Result: result, Error: errText})
+	if err != nil {
+		t.Fatalf("marshal ack: %v", err)
+	}
+	resp := pullITDo(t, http.MethodPost, env.hub.URL+"/v1/ack", node, token, "", payload)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read ack response: %v", err)
+	}
+	return resp.StatusCode, body
+}
+
+func pullITAckResult(t *testing.T, body []byte) string {
+	t.Helper()
+	var ackResp struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(body, &ackResp); err != nil {
+		t.Fatalf("decode ack response %q: %v", body, err)
+	}
+	return ackResp.Result
+}
+
+func TestTAPPLY5_HubAckFailedBlocksThenRetryAndIdempotent(t *testing.T) {
+	env := newPullITEnv(t)
+	ctx := context.Background()
+	if _, err := env.hub.Pool.Exec(ctx,
+		`INSERT INTO public.product (id, name) VALUES (1, 'p1')`); err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	pullURL := env.hub.URL + "/v1/pull?channel=catalog"
+	resp := pullITDo(t, http.MethodGet, pullURL, pullITNode1, pullITToken1, "zstd", nil)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("pull status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	hdr, _ := pullITDecode(t, resp)
+
+	// Default max_attempts is 10: the 10th failure is still 'failed', the
+	// 11th exceeds max_attempts and answers 'blocked'.
+	long := "constraint failed\x00\x01\n\t" + strings.Repeat("é", 600)
+	for i := 1; i <= 11; i++ {
+		errText := "check constraint public.product failed"
+		if i == 11 {
+			errText = long
+		}
+		status, body := pullITAckWithError(t, env, pullITNode1, pullITToken1, hdr.BatchID, "failed", errText)
+		if status != http.StatusOK {
+			t.Fatalf("failed ack %d status = %d, want 200: %s", i, status, body)
+		}
+		want := "failed"
+		if i == 11 {
+			want = "blocked"
+		}
+		if got := pullITAckResult(t, body); got != want {
+			t.Fatalf("failed ack %d result = %q, want %q", i, got, want)
+		}
+	}
+	var attempts int
+	var status string
+	var lastErr *string
+	if err := env.hub.Pool.QueryRow(ctx,
+		`SELECT status, attempts, last_error FROM hs_batch WHERE batch_id = $1`, hdr.BatchID).
+		Scan(&status, &attempts, &lastErr); err != nil {
+		t.Fatalf("read batch: %v", err)
+	}
+	if status != "failed" || attempts != 11 {
+		t.Fatalf("batch = status %q attempts %d, want failed/11", status, attempts)
+	}
+	if lastErr == nil {
+		t.Fatal("last_error is NULL, want sanitised error text")
+	}
+	if n := len([]rune(*lastErr)); n > 500 {
+		t.Fatalf("last_error runes = %d, want <= 500", n)
+	}
+	for _, r := range *lastErr {
+		if r == '\x00' || r == '\x01' || r == '\n' || r == '\t' {
+			t.Fatalf("last_error contains control rune %U: %q", r, *lastErr)
+		}
+	}
+
+	// Blocked batch is not served until an operator acts.
+	for i := 0; i < 2; i++ {
+		resp := pullITDo(t, http.MethodGet, pullURL, pullITNode1, pullITToken1, "zstd", nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("blocked pull %d status = %d, want 204", i, resp.StatusCode)
+		}
+	}
+
+	// Admin retry resets attempts and the batch is served again.
+	if err := admin.RetryBatch(ctx, env.hub.Pool, hdr.BatchID, "tester"); err != nil {
+		t.Fatalf("RetryBatch: %v", err)
+	}
+	resp = pullITDo(t, http.MethodGet, pullURL, pullITNode1, pullITToken1, "zstd", nil)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("pull after retry status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	hdr2, rows := pullITDecode(t, resp)
+	if hdr2.BatchID != hdr.BatchID || len(rows) != 1 {
+		t.Fatalf("after retry batch=%s rows=%d, want %s/1", hdr2.BatchID, len(rows), hdr.BatchID)
+	}
+	if status, body := pullITAck(t, env, pullITNode1, pullITToken1, hdr.BatchID, "applied"); status != http.StatusOK {
+		t.Fatalf("applied ack status = %d, want 200: %s", status, body)
+	}
+
+	// A failed ack for an already acked batch is idempotent ok and does not
+	// resurrect it.
+	lateStatus, lateBody := pullITAckWithError(t, env, pullITNode1, pullITToken1, hdr.BatchID, "failed", "late failure")
+	if lateStatus != http.StatusOK {
+		t.Fatalf("failed ack for acked batch status = %d, want 200: %s", lateStatus, lateBody)
+	}
+	if got := pullITAckResult(t, lateBody); got != "ok" {
+		t.Fatalf("failed ack for acked batch result = %q, want ok", got)
+	}
+	if got := pushCount(t, env.hub, `SELECT count(*) FROM hs_batch WHERE batch_id = $1 AND status = 'acked' AND acked_at IS NOT NULL`, hdr.BatchID); got != 1 {
+		t.Fatalf("acked batch was resurrected")
+	}
+	if got := pushCount(t, env.hub, `SELECT count(*) FROM hs_cursor WHERE peer = $1 AND channel = 'catalog' AND acked_no = $2`, pullITNode1, hdr.ToNo); got != 1 {
+		t.Fatalf("cursor not advanced after applied ack")
 	}
 }

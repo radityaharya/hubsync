@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +49,7 @@ func (e *pullEvents) snapshot() []string {
 type pullAckAttempt struct {
 	BatchID string `json:"batch_id"`
 	Result  string `json:"result"`
+	Error   string `json:"error,omitempty"`
 }
 
 type pullTestBatch struct {
@@ -66,6 +69,7 @@ type pullTestHub struct {
 	pushCalls    int
 	pullCalls    int
 	ackCalls     int
+	ackResult    string
 	queues       map[string][]*pullTestBatch
 	open         map[string]*pullTestBatch
 	byID         map[uuid.UUID]string
@@ -202,11 +206,15 @@ func (h *pullTestHub) handle(n int, w http.ResponseWriter, r *http.Request, rec 
 				delete(h.open, ch)
 			}
 		}
+		result := h.ackResult
+		if result == "" || (attempt.Result != "failed" && result != "ok") {
+			result = "ok"
+		}
 		h.acked = append(h.acked, attempt)
 		h.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"result":"ok"}`)
+		_, _ = io.WriteString(w, `{"result":`+strconv.Quote(result)+`}`)
 	}
 }
 
@@ -810,5 +818,243 @@ func TestAgentPull_WorkerRunsAfterPushAndStopsWhenInactive(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func drainPullDecoder(dec *wire.Decoder) error {
+	for {
+		_, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func newPullLoggedAgent(t *testing.T, hubURL string, ap BatchApplier, logBuf *bytes.Buffer, fc *clock.Fake) *Agent {
+	t.Helper()
+	o := testOptions(hubURL)
+	o.Applier = ap
+	o.Clock = fc
+	o.Sleeper = clock.FakeSleeper{C: fc}
+	if logBuf != nil {
+		o.Logger = slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	a, err := New(o)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a
+}
+
+func TestTAPPLY5_PullApplyFailedSendsFailedAckSanitised(t *testing.T) {
+	hub := newPullTestHub(t, wire.EncZstd)
+	hdr := pullHeader("trading", 0, 1)
+	hub.addBatch(t, hdr, pullRowsFor(0, 1))
+	hub.mu.Lock()
+	hub.ackResult = "failed"
+	hub.mu.Unlock()
+	ap := newFakePullApplier(&pullEvents{})
+	ap.setErr(fmt.Errorf("%w: table public.sale: unknown\x00\x01\n\t\r\x7f %s",
+		wire.ErrApplyFailed, strings.Repeat("x", 600)))
+	a := newPullUnitAgent(t, hub.URL(), ap)
+
+	applied, err := a.PullChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("PullChannel error = nil, want failed ack error")
+	}
+	if applied != 0 {
+		t.Errorf("applied = %d, want 0", applied)
+	}
+	attempts := hub.attempts()
+	if len(attempts) != 1 {
+		t.Fatalf("ack attempts = %d, want 1: %+v", len(attempts), attempts)
+	}
+	att := attempts[0]
+	if att.BatchID != hdr.BatchID.String() {
+		t.Errorf("ack batch_id = %q, want %q", att.BatchID, hdr.BatchID)
+	}
+	if att.Result != "failed" {
+		t.Errorf("ack result = %q, want failed", att.Result)
+	}
+	if !strings.HasPrefix(att.Error, "apply_failed") {
+		t.Errorf("ack error = %q, want it to start with apply_failed", att.Error)
+	}
+	for _, r := range att.Error {
+		if r == '\n' || r == '\r' || r == '\t' || r == 0 || r == 1 || r == 0x7f {
+			t.Errorf("ack error contains control rune %U: %q", r, att.Error)
+		}
+	}
+	if n := len([]rune(att.Error)); n > 500 {
+		t.Errorf("ack error runes = %d, want <= 500", n)
+	}
+	if got := counterValue(t, a.registry, "hubsync_pull_batches_total",
+		map[string]string{"channel": "trading", "result": "failed"}); got != 1 {
+		t.Errorf("failed metric = %v, want 1", got)
+	}
+}
+
+func TestTAPPLY5_PullNoFailedAckForOtherErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "schema mismatch", err: fmt.Errorf("%w: unknown column", wire.ErrSchemaMismatch)},
+		{name: "bad batch", err: fmt.Errorf("%w: malformed", wire.ErrBadBatch)},
+		{name: "transient", err: errors.New("connection reset")},
+		{name: "ctx canceled", err: context.Canceled},
+		{name: "ctx deadline", err: context.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := newPullTestHub(t, wire.EncZstd)
+			hub.addBatch(t, pullHeader("trading", 0, 1), pullRowsFor(0, 1))
+			ap := newFakePullApplier(nil)
+			ap.setErr(tc.err)
+			a := newPullUnitAgent(t, hub.URL(), ap)
+			applied, err := a.PullChannel(context.Background(), "trading")
+			if err == nil {
+				t.Fatal("PullChannel error = nil")
+			}
+			if !errors.Is(err, tc.err) {
+				t.Errorf("error %v does not wrap %v", err, tc.err)
+			}
+			if applied != 0 {
+				t.Errorf("applied = %d, want 0", applied)
+			}
+			if got := len(hub.attempts()); got != 0 {
+				t.Fatalf("ack attempts = %d, want 0: %+v", got, hub.attempts())
+			}
+		})
+	}
+}
+
+func TestTAPPLY5_PullBlockedResponseBlocksChannelAndOtherChannelFlows(t *testing.T) {
+	fc := &clock.Fake{T: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)}
+	hub := newPullTestHub(t, wire.EncZstd)
+	poisonHdr := pullHeader("trading", 0, 1)
+	hub.addBatch(t, poisonHdr, pullRowsFor(0, 1))
+	otherHdr := pullHeader("catalog", 0, 1)
+	hub.addBatch(t, otherHdr, pullRowsFor(0, 1))
+	hub.mu.Lock()
+	hub.ackResult = "blocked"
+	hub.mu.Unlock()
+	ap := newFakePullApplier(nil)
+	ap.hook = func(ctx context.Context, peer string, dec *wire.Decoder) (apply.Result, error) {
+		h, err := dec.Header()
+		if err != nil {
+			return "", err
+		}
+		if err := drainPullDecoder(dec); err != nil {
+			return "", err
+		}
+		if h.Channel == "trading" {
+			return "", fmt.Errorf("%w: check constraint on public.sale", wire.ErrApplyFailed)
+		}
+		return apply.Applied, nil
+	}
+	var logBuf bytes.Buffer
+	a := newPullLoggedAgent(t, hub.URL(), ap, &logBuf, fc)
+
+	applied, err := a.PullChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("poison PullChannel error = nil, want blocked error")
+	}
+	if applied != 0 {
+		t.Errorf("poison applied = %d, want 0", applied)
+	}
+	if attempts := hub.attempts(); len(attempts) != 1 || attempts[0].Result != "failed" {
+		t.Fatalf("ack attempts = %+v, want one failed", attempts)
+	}
+	pullsAfterPoison, _, _ := hub.counts()
+	if !strings.Contains(logBuf.String(), `"level":"ERROR"`) ||
+		!strings.Contains(logBuf.String(), "channel blocked") ||
+		!strings.Contains(logBuf.String(), poisonHdr.BatchID.String()) ||
+		!strings.Contains(logBuf.String(), `"channel":"trading"`) {
+		t.Fatalf("blocked error log missing fields: %s", logBuf.String())
+	}
+
+	// Blocked channel does not pull again within the five-minute window.
+	applied, err = a.PullChannel(context.Background(), "trading")
+	if err != nil || applied != 0 {
+		t.Fatalf("blocked PullChannel = (%d, %v), want (0, nil) without pulling", applied, err)
+	}
+	pullsNow, _, _ := hub.counts()
+	if pullsNow != pullsAfterPoison {
+		t.Fatalf("blocked channel pulled again: pulls %d -> %d", pullsAfterPoison, pullsNow)
+	}
+
+	// Another channel keeps flowing while trading is blocked.
+	applied, err = a.PullChannel(context.Background(), "catalog")
+	if err != nil {
+		t.Fatalf("other channel PullChannel: %v", err)
+	}
+	if applied != 1 {
+		t.Errorf("other channel applied = %d, want 1", applied)
+	}
+
+	// Five minutes is not enough when jitter is max (5m + 30s).
+	fc.Advance(5 * time.Minute)
+	applied, err = a.PullChannel(context.Background(), "trading")
+	if err != nil || applied != 0 {
+		t.Fatalf("blocked PullChannel at 5m = (%d, %v), want still blocked", applied, err)
+	}
+	// catalog used two pulls (batch then 204); trading made none.
+	pullsNow, _, _ = hub.counts()
+	if pullsNow != pullsAfterPoison+2 {
+		t.Fatalf("pull count while still blocked = %d, want %d", pullsNow, pullsAfterPoison+2)
+	}
+	fc.Advance(31 * time.Second)
+	_, _ = a.PullChannel(context.Background(), "trading")
+	pullsAfterWindow, _, _ := hub.counts()
+	if pullsAfterWindow <= pullsNow {
+		t.Fatalf("channel still blocked after 5m+30s: pulls %d -> %d", pullsNow, pullsAfterWindow)
+	}
+}
+
+func TestTAPPLY5_PullFailedAckUndeliverableIsTransportError(t *testing.T) {
+	hub := newPullTestHub(t, wire.EncZstd)
+	hdr := pullHeader("trading", 0, 1)
+	hub.addBatch(t, hdr, pullRowsFor(0, 1))
+	hub.mu.Lock()
+	hub.ackFailFirst = 1
+	hub.ackResult = "failed"
+	hub.mu.Unlock()
+	ap := newFakePullApplier(nil)
+	ap.setErr(fmt.Errorf("%w: constraint violated", wire.ErrApplyFailed))
+	a := newPullUnitAgent(t, hub.URL(), ap)
+
+	applied, err := a.PullChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("first PullChannel error = nil, want ack transport error")
+	}
+	if !errors.Is(err, wire.ErrUnavailable) {
+		t.Errorf("first error = %v, want ErrUnavailable", err)
+	}
+	if applied != 0 {
+		t.Errorf("first applied = %d, want 0", applied)
+	}
+	if got := len(hub.ackedAttempts()); got != 0 {
+		t.Fatalf("acked attempts = %d, want 0", got)
+	}
+	if got := len(hub.attempts()); got != 1 {
+		t.Fatalf("ack attempts = %d, want 1", got)
+	}
+	// Not blocked: the next pull re-serves the batch and retries the failed ack.
+	_, err = a.PullChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("second PullChannel error = nil, want failed result error")
+	}
+	pulls, _, _ := hub.counts()
+	if pulls < 2 {
+		t.Fatalf("pull calls = %d, want >= 2 (retry after undelivered failed ack)", pulls)
+	}
+	if got := len(hub.attempts()); got != 2 {
+		t.Fatalf("ack attempts = %d, want 2", got)
+	}
+	if attempts := hub.attempts(); attempts[0].Error == "" || attempts[1].Error == "" {
+		t.Fatalf("failed ack attempts missing error text: %+v", attempts)
 	}
 }

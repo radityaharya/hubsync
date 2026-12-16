@@ -44,6 +44,7 @@ type Options struct {
 	MaxConcurrentLoads int                        // default 2
 	LoadTTL            time.Duration              // default 30 min
 	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
+	MaxAttempts        int                        // max failed attempts before a batch blocks; default 10
 }
 
 // Server is the hub HTTP server.
@@ -72,6 +73,10 @@ type Server struct {
 	schemaVersionFunc func(context.Context) (int64, error)
 	pullMu            sync.Mutex
 	pullActive        map[pullKey]struct{}
+	maxAttempts       int
+	pullBatches       *prometheus.CounterVec
+	pullWarnMu        sync.Mutex
+	pullWarnAt        map[pullKey]time.Time
 
 	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
 	shutdownGrace time.Duration
@@ -138,6 +143,10 @@ func New(o Options) (*Server, error) {
 	s.admission = admission
 	s.maxPushBody = wire.MaxUncompressedBody
 
+	s.maxAttempts = o.MaxAttempts
+	if s.maxAttempts <= 0 {
+		s.maxAttempts = defaultMaxAttempts
+	}
 	router := o.Router
 	if router == nil {
 		router = route.NewRouter(o.Pool)
@@ -146,14 +155,16 @@ func New(o Options) (*Server, error) {
 	oc := o.Outbox
 	if oc == nil {
 		oc = outbox.New(outbox.Options{
-			Pool:    o.Pool,
-			Clock:   clk,
-			Routing: router.Predicate,
+			Pool:        o.Pool,
+			Clock:       clk,
+			Routing:     router.Predicate,
+			MaxAttempts: s.maxAttempts,
 		})
 	}
 	s.pullOutbox = oc
 	s.ackOwner = sqlAckOwner{pool: o.Pool}
 	s.pullActive = make(map[pullKey]struct{})
+	s.pullWarnAt = make(map[pullKey]time.Time)
 	s.loads = load.NewRegistry(load.RegistryOptions{
 		Clock:         clk,
 		TTL:           o.LoadTTL,
@@ -229,6 +240,24 @@ func (s *Server) registerMetrics() error {
 		}
 	}
 	s.pushDuration = duration
+
+	pullBatches := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "hubsync_pull_batches_total",
+		Help: "Pulled batches handled by the hub, by channel and result.",
+	}, []string{"channel", "result"})
+	if err := s.registry.Register(pullBatches); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+			if !ok {
+				return fmt.Errorf("hub: register pull_batches metric: %w", err)
+			}
+			pullBatches = existing
+		} else {
+			return fmt.Errorf("hub: register pull_batches metric: %w", err)
+		}
+	}
+	s.pullBatches = pullBatches
 
 	for _, c := range []prometheus.Collector{
 		collectors.NewGoCollector(),
