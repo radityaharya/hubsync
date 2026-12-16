@@ -59,18 +59,6 @@ func TestSim_Flags(t *testing.T) {
 			wantOut:  []string{"seed=7\n"},
 		},
 		{
-			name:     "soak exits 2",
-			args:     []string{"-soak"},
-			wantCode: 2,
-			wantOut:  []string{"soak: not implemented until M4"},
-		},
-		{
-			name:     "soak accepts hours",
-			args:     []string{"-soak", "-hours", "1"},
-			wantCode: 2,
-			wantOut:  []string{"soak: not implemented until M4"},
-		},
-		{
 			name:     "bad flag",
 			args:     []string{"-nope"},
 			wantCode: 2,
@@ -185,5 +173,130 @@ func TestSim_DBFlagsMinFiredAndOps(t *testing.T) {
 	}
 	if got.MinFiredRatio != 0.5 || got.WorkloadOps != 37 {
 		t.Fatalf("DBConfig = %+v, want MinFiredRatio 0.5 WorkloadOps 37", got)
+	}
+}
+
+func TestSim_SoakFlags(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		result   func(sim.SoakConfig) sim.SoakResult
+		wantCode int
+		wantOut  []string
+		wantErr  string
+		checkCfg func(t *testing.T, cfg sim.SoakConfig)
+	}{
+		{
+			name:     "soak parses duration, spokes, seed and schedule flags",
+			args:     []string{"-soak", "-hours", "0.25", "-spokes", "8", "-seed", "7", "-night-interval", "3m", "-epoch", "60s", "-dsn", "postgres://sim"},
+			wantCode: 0,
+			checkCfg: func(t *testing.T, cfg sim.SoakConfig) {
+				t.Helper()
+				if cfg.Seed != 7 || cfg.Spokes != 8 || cfg.Duration != 15*time.Minute ||
+					cfg.NightInterval != 3*time.Minute || cfg.Epoch != time.Minute ||
+					cfg.DSN != "postgres://sim" || cfg.Out == nil {
+					t.Fatalf("SoakConfig = %+v", cfg)
+				}
+			},
+		},
+		{
+			name:     "soak default hours is 72 and default seed is 1",
+			args:     []string{"-soak", "-dsn", "postgres://sim"},
+			wantCode: 0,
+			checkCfg: func(t *testing.T, cfg sim.SoakConfig) {
+				t.Helper()
+				if cfg.Duration != 72*time.Hour || cfg.Seed != 1 {
+					t.Fatalf("SoakConfig = %+v, want 72h seed 1", cfg)
+				}
+				if cfg.NightInterval != 24*time.Hour || cfg.Epoch != time.Hour {
+					t.Fatalf("SoakConfig schedule = %+v, want 24h night / 1h epoch", cfg)
+				}
+			},
+		},
+		{
+			name:     "soak duration overrides hours",
+			args:     []string{"-soak", "-hours", "72", "-duration", "45s", "-dsn", "postgres://sim"},
+			wantCode: 0,
+			checkCfg: func(t *testing.T, cfg sim.SoakConfig) {
+				t.Helper()
+				if cfg.Duration != 45*time.Second {
+					t.Fatalf("Duration = %s, want 45s", cfg.Duration)
+				}
+			},
+		},
+		{
+			name:     "violation exits non-zero",
+			args:     []string{"-soak", "-seed", "9", "-dsn", "postgres://sim"},
+			wantCode: 1,
+			result: func(cfg sim.SoakConfig) sim.SoakResult {
+				fmt.Fprintf(cfg.Out, "FAIL seed=%d epoch=2 invariant=I1_spoke_rows_on_hub: boom\n", cfg.Seed)
+				return sim.SoakResult{
+					Seed:       cfg.Seed,
+					Violations: []sim.Violation{{Invariant: "I1_spoke_rows_on_hub", Detail: "boom"}},
+				}
+			},
+			wantOut: []string{"FAIL seed=9 epoch=2 invariant=I1_spoke_rows_on_hub: boom"},
+		},
+		{
+			name:     "error exits non-zero",
+			args:     []string{"-soak", "-seed", "4", "-dsn", "postgres://sim"},
+			wantCode: 1,
+			result: func(cfg sim.SoakConfig) sim.SoakResult {
+				return sim.SoakResult{Seed: cfg.Seed, Err: fmt.Errorf("connect refused")}
+			},
+			wantOut: []string{"ERROR soak seed=4: connect refused"},
+		},
+		{
+			name:     "non-positive hours is rejected",
+			args:     []string{"-soak", "-hours", "0", "-dsn", "postgres://sim"},
+			wantCode: 2,
+			wantErr:  "-hours must be > 0",
+		},
+		{
+			name:     "negative duration is rejected",
+			args:     []string{"-soak", "-duration", "-1s", "-dsn", "postgres://sim"},
+			wantCode: 2,
+			wantErr:  "-duration must be > 0",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotCfg sim.SoakConfig
+			called := false
+			var stdout, stderr bytes.Buffer
+			runner := func(ctx context.Context, cfg sim.SoakConfig) sim.SoakResult {
+				called = true
+				gotCfg = cfg
+				if tc.result != nil {
+					return tc.result(cfg)
+				}
+				return sim.SoakResult{Seed: cfg.Seed}
+			}
+			code := runWithAll(context.Background(), tc.args, &stdout, &stderr,
+				sim.Run, sim.RunDB, runner)
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, stdout.String(), stderr.String())
+			}
+			if tc.wantCode == 2 {
+				if called {
+					t.Error("soak runner was called for invalid flags")
+				}
+				if tc.wantErr != "" && !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr %q does not contain %q", stderr.String(), tc.wantErr)
+				}
+				return
+			}
+			if !called {
+				t.Fatal("soak runner was not called")
+			}
+			if tc.checkCfg != nil {
+				tc.checkCfg(t, gotCfg)
+			}
+			for _, want := range tc.wantOut {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("stdout %q does not contain %q", stdout.String(), want)
+				}
+			}
+		})
 	}
 }

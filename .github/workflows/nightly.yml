@@ -25,3 +25,33 @@ jobs:
         run: make bench | tee bench.out
       - name: Compare benchmarks against baseline
         run: bash scripts/bench-compare.sh bench.out
+
+  sim-db:
+    name: Real-Postgres simulation (20 seeds, 6 spokes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Real-Postgres simulator (make sim-db)
+        env:
+          HS_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+          HS_SIM_STOCKTAKE_LINES: "2500"
+        run: make sim-db SEEDS=20 SPOKES=6

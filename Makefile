@@ -55,8 +55,14 @@ sim-db:
 bench:
 	go test -run '^$$' -bench . -benchmem -tags integration ./...
 
+# Soak driver: runs for HOURS of real time (fractional allowed, e.g. 0.25)
+# against the Postgres server named by HS_PG_DSN (or DSN=...). Defaults from
+# internal/sim/soak.go: 20 spokes, 1h epochs, 24h nights, at most 15m between
+# faults. Overrides: DURATION (real duration, overrides HOURS), SPOKES, SEED,
+# NIGHT_INTERVAL, EPOCH, FAULT_INTERVAL, OPS, MIN_FIRED, DSN.
+# See docs/runbooks/soak.md.
 soak:
-	go run ./internal/sim/cmd/sim -soak -hours $(HOURS)
+	go run ./internal/sim/cmd/sim -soak -hours $(HOURS) $(if $(DURATION),-duration $(DURATION),) $(if $(SPOKES),-spokes $(SPOKES),) $(if $(SEED),-seed $(SEED),) $(if $(NIGHT_INTERVAL),-night-interval $(NIGHT_INTERVAL),) $(if $(EPOCH),-epoch $(EPOCH),) $(if $(FAULT_INTERVAL),-fault-interval $(FAULT_INTERVAL),) $(if $(OPS),-ops $(OPS),) $(if $(MIN_FIRED),-min-fired $(MIN_FIRED),) $(if $(DSN),-dsn $(DSN),)
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/hubsync ./cmd/hubsync
