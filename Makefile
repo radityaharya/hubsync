@@ -75,7 +75,7 @@ web-if-present:
 build: web-if-present
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/hubsync ./cmd/hubsync
 
-release: web-if-present
+release:
 	VERSION="$(VERSION)" scripts/release.sh
 
 version:

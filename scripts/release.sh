@@ -17,6 +17,13 @@ date="${DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
 mkdir -p "$out_dir"
 
+# Embed the web console when the web app is in the tree. SKIP_WEB=1 skips it
+# (the binary then serves the built-in "not built" console page).
+if [ -d web ] && [ "${SKIP_WEB:-0}" != "1" ]; then
+  echo "building the web console"
+  scripts/build-web.sh
+fi
+
 for arch in amd64 arm64; do
   echo "building linux/$arch version=$version commit=$commit date=$date"
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build \
