@@ -837,6 +837,13 @@ func (e *dbEnv) runWorkload(ctx context.Context) error {
 	if faults == nil {
 		faults = generateFaultPlan(e.world, ops)
 	}
+	return e.runWorkloadOps(ctx, ops, faults)
+}
+
+// runWorkloadOps executes a pre-generated operation list and fault plan on a
+// prepared env. RunDB generates one list per run; the soak driver calls it once
+// per epoch on the same long-lived env with disjoint keys.
+func (e *dbEnv) runWorkloadOps(ctx context.Context, ops []WorkloadOp, faults []faultPlan) error {
 	type scheduledFault struct {
 		plan  faultPlan
 		index int
