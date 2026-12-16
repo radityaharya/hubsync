@@ -92,6 +92,10 @@ type Agent struct {
 	config       *configState
 	telemetry    *telemetryState
 
+	// causeLogged is the time of the last WARN per distinct hello failure
+	// cause; touched only by the Run goroutine.
+	causeLogged map[string]time.Time
+
 	mu       sync.RWMutex
 	lastResp wire.HelloResponse
 	lastAt   time.Time
@@ -256,7 +260,7 @@ func (a *Agent) Hello(ctx context.Context) (*wire.HelloResponse, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		derr := wire.DecodeError(resp)
+		derr := helloRejectedErrorFor(wire.DecodeError(resp))
 		a.recordHubFailure(derr)
 		return nil, derr
 	}
@@ -371,6 +375,14 @@ func (a *Agent) errorWait(err error) time.Duration {
 		return we.RetryAfter
 	}
 	wait := a.backoff.Next()
+	if errors.Is(err, ErrHubRejectedHello) && !a.allowCauseLog("hello_body_rejected") {
+		a.logger.Debug("hello failed, same cause as the last warning",
+			logging.KeyNodeID, a.nodeID,
+			"wait", wait,
+			"error", err,
+		)
+		return wait
+	}
 	a.logger.Warn("hello failed",
 		logging.KeyNodeID, a.nodeID,
 		"wait", wait,

@@ -118,6 +118,18 @@ CHANGELOG.md (the human can reverse the maintainer's
 - D-029: `hub.on_row_error` now takes effect: the hub upserts `hs_meta`
   `on_row_error` from its config at start (INFO `hub: on_row_error set` when it
   changes). Spokes keep `block` unless the optional `agent.on_row_error` is set.
+- Schema version in `hs_meta` (spec section 10 step 6): `db.Migrate` (so `admin
+  migrate up|down`, `hubsync hub` and `hubsync agent` start) now sets
+  `hs_meta.schema_version` to the goose version after each `up` or `down`, so
+  `/hello` and the console report the real schema; before, only `admin init`
+  wrote it and it stayed at the value from init. No new migration. A database
+  initialised by an older release is corrected by the first `migrate up` or
+  start of the new binary.
+- Agent log for an old hub: a new agent whose hello is refused with 400
+  `invalid hello body` (a hub from before D-027 rejects the telemetry field) now
+  logs `hub rejected hello: ... the hub is probably older than this agent,
+  upgrade the hub first (docs/runbooks/upgrade.md)`, at most one WARN per minute
+  for that cause; the retry backoff is unchanged. See `docs/runbooks/upgrade.md`.
 - D-024: rotated-out node token hashes and expiry live in `hs_meta` key
   `token_prev:<node_id>` because `hs_node` has a single `token_hash` column;
   accepted.

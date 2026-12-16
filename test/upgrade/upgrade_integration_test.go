@@ -234,7 +234,7 @@ func TestUPG2_RollbackOfTheBinaryAfterMigration(t *testing.T) {
 // new agent must not sync, must keep its data intact in its outbox, must not
 // disturb the other (old) agents, and must recover by itself once the hub is
 // upgraded. The wording of the error is asserted in
-// TestUPG3b_AgentFirstErrorNamesTheCause (currently skipped, see its reason).
+// TestUPG3b_AgentFirstErrorNamesTheCause.
 func TestUPG3_AgentFirstMistake(t *testing.T) {
 	f := newOldFleet(t, 2)
 	f.startTraffic()
@@ -248,7 +248,7 @@ func TestUPG3_AgentFirstMistake(t *testing.T) {
 
 	// The new agent gets a 400 from the old hub on every hello.
 	waitFor(t, 60*time.Second, "the new agent to report the hello failure", func() (bool, string) {
-		return len(logGrep(mistaken.proc.log, "hello failed")) >= 2, tail(mistaken.proc.logText(), 5)
+		return len(logGrep(mistaken.proc.log, "hello failed")) >= 1, tail(mistaken.proc.logText(), 5)
 	})
 	lines := logGrep(mistaken.proc.log, "hello failed")
 	t.Logf("new agent against old hub, first hello failure line:\n%s", lines[0])
@@ -301,14 +301,11 @@ func (f *fleet) assertNoHelloTrouble(s *node) {
 	}
 }
 
-// TestUPG3b_AgentFirstErrorNamesTheCause is the reproduction for the
-// unhelpful failure found by TestUPG3: a new agent talking to an old hub logs
-// only `hello failed ... error="invalid hello body"`. It does not say that the
-// hub is older than the agent, nor that the hub must be upgraded first. The
-// fix belongs in internal/agent (outside the scope of the upgrade task); see
-// QUESTIONS in the task report. Remove the Skip when it is fixed.
+// TestUPG3b_AgentFirstErrorNamesTheCause: a new agent talking to an old hub
+// gets 400 "invalid hello body" (the old hub rejects the telemetry field). The
+// agent log must say that the hub is older than the agent and must be upgraded
+// first, not just repeat the hub's message.
 func TestUPG3b_AgentFirstErrorNamesTheCause(t *testing.T) {
-	t.Skip("BUG (reproduction): new agent vs old hub logs only error=\"invalid hello body\"; the error must say the hub is too old and must be upgraded first (D-027). Fix is in internal/agent, out of scope for imp-upgrade")
 	f := newOldFleet(t, 1)
 	s := f.spokes[0]
 	f.stopAgent(s)
@@ -323,13 +320,11 @@ func TestUPG3b_AgentFirstErrorNamesTheCause(t *testing.T) {
 	}
 }
 
-// TestUPG4b_MigrateUpBumpsSchemaVersionMeta is the reproduction for a spec
-// deviation: spec section 10 step 6 says hs_meta.schema_version is bumped by
-// each migration and reported in /hello, but `admin migrate up` (and the hub or
-// agent start, which run the same migrator) leaves hs_meta.schema_version at
-// the value written by `admin init`. Only re-running `admin init` updates it.
+// TestUPG4b_MigrateUpBumpsSchemaVersionMeta: spec section 10 step 6.
+// `admin migrate up` (and the hub or agent start, which run the same migrator)
+// sets hs_meta.schema_version to the goose version, replacing the older value
+// written by `admin init` on the previous release.
 func TestUPG4b_MigrateUpBumpsSchemaVersionMeta(t *testing.T) {
-	t.Skip("BUG (reproduction): hs_meta.schema_version stays at 4 after migrate up to goose version 5 (spec section 10 step 6); fix is in internal/db or cmd (out of scope for imp-upgrade)")
 	f := newOldFleet(t, 1)
 	f.stopHub()
 	mustCLI(t, f.newBin, "admin", "migrate", "up", "--config", f.hub.cfgPath)
