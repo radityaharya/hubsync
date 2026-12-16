@@ -26,16 +26,7 @@ var _ batchApplier = (*apply.Applier)(nil)
 
 var pushChannelPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
 
-const (
-	defaultApplyWorkers = 4
-	pushKeyBusyRetry    = time.Second
-	pushWorkerBusyRetry = 2 * time.Second
-)
-
-type pushKey struct {
-	node    string
-	channel string
-}
+const defaultApplyWorkers = 16
 
 type pushResponse struct {
 	Result string `json:"result"`
@@ -59,12 +50,12 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := pushKey{node: nodeID, channel: channel}
-	if ok, retryAfter := s.enterPush(key); !ok {
+	release, ok, retryAfter := s.admission.TryAcquire(nodeID, channel)
+	if !ok {
 		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
 		return
 	}
-	defer s.leavePush(key)
+	defer release()
 
 	enc, err := wire.ParseEncoding(r.Header.Get("Content-Encoding"))
 	if err != nil {
@@ -168,43 +159,6 @@ func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
 		return wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
 	default:
 		return fmt.Errorf("hub: push: unknown node status")
-	}
-}
-
-// enterPush admits one push per (node, channel) and one apply slot per
-// configured worker without queueing.
-func (s *Server) enterPush(key pushKey) (bool, time.Duration) {
-	s.pushMu.Lock()
-	defer s.pushMu.Unlock()
-	if s.pushActive == nil {
-		s.pushActive = make(map[pushKey]struct{})
-	}
-	if s.applySem == nil {
-		workers := s.applyWorkers
-		if workers <= 0 {
-			workers = defaultApplyWorkers
-		}
-		s.applySem = make(chan struct{}, workers)
-	}
-	if _, busy := s.pushActive[key]; busy {
-		return false, pushKeyBusyRetry
-	}
-	select {
-	case s.applySem <- struct{}{}:
-		s.pushActive[key] = struct{}{}
-		return true, 0
-	default:
-		return false, pushWorkerBusyRetry
-	}
-}
-
-func (s *Server) leavePush(key pushKey) {
-	s.pushMu.Lock()
-	defer s.pushMu.Unlock()
-	delete(s.pushActive, key)
-	select {
-	case <-s.applySem:
-	default:
 	}
 }
 

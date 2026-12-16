@@ -31,9 +31,10 @@ type Options struct {
 	Clock        clock.Clock
 	Logger       *slog.Logger
 	Version      string
-	Registry     *prometheus.Registry // non-nil; caller creates; never the global default
-	ApplyWorkers int                  // max concurrent applies; default 4
-	Applier      *apply.Applier       // optional; built from Pool/Clock/Logger when nil
+	Registry     *prometheus.Registry       // non-nil; caller creates; never the global default
+	ApplyWorkers int                        // max concurrent applies; default 16
+	Channels     map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
+	Applier      *apply.Applier             // optional; built from Pool/Clock/Logger when nil
 }
 
 // Server is the hub HTTP server.
@@ -50,10 +51,7 @@ type Server struct {
 	admin        http.Handler
 
 	applier      batchApplier
-	applyWorkers int
-	applySem     chan struct{}
-	pushMu       sync.Mutex
-	pushActive   map[pushKey]struct{}
+	admission    *Admission
 	maxPushBody  int64
 	pushBatches  *prometheus.CounterVec
 	pushDuration *prometheus.HistogramVec
@@ -104,9 +102,23 @@ func New(o Options) (*Server, error) {
 		ap = built
 	}
 	s.applier = ap
-	s.applyWorkers = workers
-	s.applySem = make(chan struct{}, workers)
-	s.pushActive = make(map[pushKey]struct{})
+	var loader ChannelSettingsLoader
+	if o.Channels != nil {
+		loader = staticChannelSettingsLoader{settings: o.Channels}
+	} else {
+		loader = pgChannelSettingsLoader{pool: o.Pool}
+	}
+	admission, err := NewAdmission(AdmissionOptions{
+		Workers:  workers,
+		Clock:    clk,
+		Logger:   log,
+		Loader:   loader,
+		Registry: o.Registry,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.admission = admission
 	s.maxPushBody = wire.MaxUncompressedBody
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
