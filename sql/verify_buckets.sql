@@ -1,4 +1,4 @@
-SELECT (abs(hashtextextended(pk::text, 0)) % $1::bigint)::bigint AS bucket,
+SELECT abs(hashtextextended(pk::text, 0) % $1::bigint)::bigint AS bucket,
        count(*)::bigint AS row_count,
        min(pk::text) AS key_low,
        max(pk::text) AS key_high,

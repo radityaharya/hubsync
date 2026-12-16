@@ -9,7 +9,7 @@ SELECT pk_text, row_md5
           /*where*/
       ) s
   ) k
- WHERE abs(hashtextextended(pk_text, 0)) % $1::bigint = $2::bigint
+ WHERE abs(hashtextextended(pk_text, 0) % $1::bigint) = $2::bigint
    AND ($3::text IS NULL OR pk_text COLLATE "C" > $3)
  ORDER BY pk_text COLLATE "C"
  LIMIT $4

@@ -6,16 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"strings"
 	"testing"
+
+	sqlfs "hubsync/sql"
 )
 
+// badAbsHash matches abs() applied directly to the raw hash: abs(hashtextextended(...)).
+var badAbsHash = regexp.MustCompile(`abs\(\s*hashtextextended\([^()]*\)\s*\)`)
+
 func TestM4Verify_BucketSQLAbsMinInt64(t *testing.T) {
-	// sql/verify_buckets.sql:1 and sql/verify_bucket_keys.sql:12 both call
-	// abs(hashtextextended(...)); PostgreSQL raises "bigint out of range" for
-	// the single hash value -2^63 (math.MinInt64). BucketIndex now handles
-	// MinInt64 in Go, but the SQL files are outside this task's scope.
-	t.Skip("sql/verify_buckets.sql:1 and sql/verify_bucket_keys.sql:12 abs(MinInt64) overflows; fix SQL outside verify package scope")
+	// Regression: abs(hashtextextended(...)) raises "bigint out of range" for
+	// the single hash value -2^63. abs(h % n) is the same mapping as
+	// abs(h) % n (|h % n| == |h| % n) and cannot overflow because |h % n| < n.
+	for _, name := range []string{"verify_buckets.sql", "verify_bucket_keys.sql"} {
+		raw, err := sqlfs.FS.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if badAbsHash.MatchString(string(raw)) {
+			t.Errorf("%s still applies abs() to the raw 64-bit hash, which overflows for MinInt64", name)
+		}
+	}
 }
 
 func TestM4Verify_BucketIndexExtremeValues(t *testing.T) {
