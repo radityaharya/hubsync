@@ -33,7 +33,9 @@ case "${1:-}" in
         -c shared_buffers=256MB >/dev/null
     fi
     deadline=$((SECONDS + 60))
-    until docker exec "$name" pg_isready -U postgres -d postgres >/dev/null 2>&1; do
+    # TCP check: the image runs a temporary init server that listens only on the
+    # unix socket, so a socket check can succeed before the real server is up.
+    until docker exec "$name" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres >/dev/null 2>&1; do
       if [ "$SECONDS" -ge "$deadline" ]; then
         echo "itest-shared: postgres not ready after 60s" >&2
         exit 1

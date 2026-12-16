@@ -3,9 +3,18 @@
 # on internal/outbox, internal/apply, internal/wire, internal/route, internal/capture.
 # Packages with no non-test Go files yet are skipped with a printed note.
 #
+# Most of outbox, apply and route is only exercised by integration tests, so the
+# gate runs with -tags integration (needs Docker, or HS_PG_DSN for a shared
+# server: see `make itest-shared`). `-coverpkg` attributes coverage from other
+# packages' tests (for example the hub and agent tests drive apply and outbox).
+#
 # Usage: coverage-gate.sh [package-dir ...]
-# Env:   COVERAGE_MIN (default 85)
+# Env:   COVERAGE_MIN (default 85), HS_PG_DSN (optional shared Postgres)
 set -euo pipefail
+
+# go.mod needs a newer toolchain than the system go; pin it so `go tool cover`
+# is built with the same version as the compiler.
+export GOTOOLCHAIN="${GOTOOLCHAIN:-$(awk '/^go /{print "go" $2}' go.mod)}"
 
 COVERAGE_MIN="${COVERAGE_MIN:-85}"
 if [ "$#" -gt 0 ]; then
@@ -27,8 +36,8 @@ for pkg in "${packages[@]}"; do
   fi
 
   profile="$tmpdir/$(printf '%s' "$dir" | tr '/.' '__').cover"
-  if ! go test -count=1 -coverprofile="$profile" "./$dir" >/dev/null; then
-    echo "FAIL $pkg: go test failed" >&2
+  if ! go test -count=1 -tags integration -coverprofile="$profile" -coverpkg="./$dir" "./$dir/..." >"$tmpdir/test.out" 2>&1; then
+    echo "FAIL $pkg: go test failed" >&2; tail -15 "$tmpdir/test.out" >&2
     status=1
     continue
   fi
