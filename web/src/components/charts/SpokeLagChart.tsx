@@ -6,7 +6,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart"
 import type { Point } from "@/api/schema"
-import { axisTicks, niceCeil } from "@/lib/charts"
+import { niceTimeAxis } from "@/lib/charts"
 import { fmtAxisDuration, fmtClock, fmtDuration } from "@/lib/format"
 
 const config: ChartConfig = {
@@ -30,8 +30,7 @@ function merge(send: Point[], receive: Point[]): Row[] {
 export function SpokeLagChart({ send, receive }: { send: Point[]; receive: Point[] }) {
   const data = merge(send, receive)
   const maxValue = Math.max(1, ...send.map((p) => p.v), ...receive.map((p) => p.v))
-  const yMax = maxValue >= 60 ? Math.ceil(maxValue / 300) * 300 : niceCeil([maxValue], maxValue)
-  const ticks = axisTicks(yMax, 3)
+  const { max: yMax, ticks } = niceTimeAxis(maxValue, 3)
   const allT = data.map((d) => d.t)
   const minT = allT.length ? Math.min(...allT) : 0
   const maxT = allT.length ? Math.max(...allT) : 1

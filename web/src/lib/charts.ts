@@ -18,6 +18,22 @@ export function axisTicks(max: number, count = 4): number[] {
   return ticks
 }
 
+const TIME_STEPS = [
+  1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800,
+]
+
+// niceTimeAxis picks y-axis ticks for a duration in seconds on round human
+// steps (10m, 20m, 30m), not equal quarters (8.3m, 16.7m). The axis never
+// ends below 60 s so a quiet fleet still gets a readable scale.
+export function niceTimeAxis(maxSeconds: number, maxIntervals = 4): { max: number; ticks: number[] } {
+  const value = Number.isFinite(maxSeconds) ? Math.max(maxSeconds, 60) : 60
+  const step = TIME_STEPS.find((st) => Math.ceil(value / st) <= maxIntervals) ?? TIME_STEPS[TIME_STEPS.length - 1]
+  const n = Math.ceil(value / step)
+  const ticks: number[] = []
+  for (let i = 0; i <= n; i++) ticks.push(i * step)
+  return { max: n * step, ticks }
+}
+
 export function scaleY(value: number, max: number, height: number, pad = 0): number {
   if (max <= 0) return height - pad
   const clamped = Math.max(0, Math.min(value, max))

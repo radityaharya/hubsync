@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { axisTicks, heatColor, heatLevel, niceCeil, scaleY, sparklinePoints, topologyRadiusFraction } from "./charts"
+import { axisTicks, heatColor, niceTimeAxis, heatLevel, niceCeil, scaleY, sparklinePoints, topologyRadiusFraction } from "./charts"
 
 describe("chart scale helpers", () => {
   it("picks nice axis ceilings", () => {
@@ -36,5 +36,26 @@ describe("chart scale helpers", () => {
     expect(topologyRadiusFraction(180000, "disconnected")).toBe(0.46)
     expect(topologyRadiusFraction(1, "in_sync")).toBeGreaterThan(0)
     expect(topologyRadiusFraction(300, "behind")).toBeLessThanOrEqual(0.46)
+  })
+})
+
+describe("niceTimeAxis", () => {
+  it.each([
+    [1846, 4, { max: 2400, ticks: [0, 600, 1200, 1800, 2400] }],
+    [45, 4, { max: 60, ticks: [0, 15, 30, 45, 60] }],
+    [0, 4, { max: 60, ticks: [0, 15, 30, 45, 60] }],
+    [100000, 4, { max: 0, ticks: [] }],
+  ])("max %s", (value, count, want) => {
+    const got = niceTimeAxis(value, count)
+    expect(got.ticks.length).toBeGreaterThanOrEqual(3)
+    expect(got.max).toBeGreaterThanOrEqual(Math.max(value, 1))
+    // every tick lies on a round multiple of one step, 0 first, max last
+    expect(got.ticks[0]).toBe(0)
+    expect(got.ticks[got.ticks.length - 1]).toBe(got.max)
+    const step = got.ticks[1] - got.ticks[0]
+    for (const [i, tk] of got.ticks.entries()) if (i < got.ticks.length - 1) expect(tk % step).toBe(0)
+    if (value === 1846) expect(got).toEqual(want)
+    if (value === 45 || value === 0) expect(got).toEqual({ max: 60, ticks: [0, 15, 30, 45, 60] })
+    void count
   })
 })

@@ -13,7 +13,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart"
 import type { Annotation, Point } from "@/api/schema"
-import { axisTicks, niceCeil } from "@/lib/charts"
+import { niceTimeAxis } from "@/lib/charts"
 import { fmtAxisDuration, fmtClock, fmtDuration } from "@/lib/format"
 
 type Row = { t: number; median: number | null; p99: number | null }
@@ -49,8 +49,7 @@ export function OverviewLagChart({
 }) {
   const data = mergeSeries(median, p99)
   const maxValue = Math.max(target * 2, ...p99.map((p) => p.v), ...median.map((p) => p.v), 1)
-  const yMax = niceCeil([maxValue], maxValue)
-  const ticks = axisTicks(yMax, 4)
+  const { max: yMax, ticks } = niceTimeAxis(maxValue, 4)
   const allT = data.map((d) => d.t)
   const minT = allT.length ? Math.min(...allT) : 0
   const maxT = allT.length ? Math.max(...allT) : 1
@@ -111,6 +110,7 @@ export function OverviewLagChart({
                 label={{
                   value: a.label,
                   position: "insideTop",
+                  dy: 14,
                   fill: color,
                   fontSize: 10.5,
                   fontFamily: "Geist Mono, monospace",
