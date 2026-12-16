@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"hubsync/internal/sim"
 )
@@ -133,5 +134,35 @@ func TestSim_FlagsSeedsCount(t *testing.T) {
 	got := strings.Split(strings.TrimSpace(stdout.String()), "\n")
 	if len(got) != 3 {
 		t.Fatalf("seed lines = %q, want 3 lines", stdout.String())
+	}
+}
+
+func TestSim_DBFlags(t *testing.T) {
+	var got sim.DBConfig
+	var stdout, stderr bytes.Buffer
+	code := runWithBoth(context.Background(),
+		[]string{"-db", "-seed", "9", "-spokes", "4", "-duration", "30s", "-dsn", "postgres://sim"},
+		&stdout, &stderr, sim.Run,
+		func(ctx context.Context, cfg sim.DBConfig) sim.Result {
+			got = cfg
+			fmt.Fprintf(cfg.Out, "FAIL seed=%d invariant=I2_hub_rows_on_spokes: boom\n", cfg.Seed)
+			return sim.Result{
+				Seed:       cfg.Seed,
+				Violations: []sim.Violation{{Invariant: "I2_hub_rows_on_spokes", Detail: "boom"}},
+			}
+		})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if got.Seed != 9 || got.Spokes != 4 || got.DSN != "postgres://sim" || got.SimDuration != 30*time.Second || got.Out == nil {
+		t.Fatalf("DBConfig = %+v", got)
+	}
+	for _, want := range []string{
+		"FAIL seed=9 invariant=I2_hub_rows_on_spokes: boom",
+		"make sim-db SEEDS=1 SEED=9",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout %q does not contain %q", stdout.String(), want)
+		}
 	}
 }
