@@ -1,0 +1,108 @@
+# Schema migration (expand and contract)
+
+## Purpose
+
+Roll out an application schema change across the hub and all spokes without losing batches: expand first (backward compatible), roll out the hub then spokes, regenerate statement-mode capture triggers, verify capture, and contract only when every node and live outbox partition is clear.
+
+## Preconditions
+
+- Read spec section 10 "Schema migrations (expand and contract)" and section 3 "Rules for application tables".
+- The migration follows expand/contract: new columns are nullable or have a `DEFAULT`; never rename or drop a column in the release that stops using it; synced tables keep primary keys; statement-mode tables have immutable primary keys.
+- You have access to each hub and spoke database with the `hubsync` role and can restart hub/agent processes as needed.
+- You know which tables are in statement capture mode (`hs_table.capture_mode = 'statement'`).
+
+## Status
+
+Status: `hubsync admin migrate up|down|status` — implemented (CLI command in code today; migration procedure is spec section 10); `hubsync admin capture install --table T` — planned (needs M1); `hubsync admin capture verify` — planned (needs M1).
+
+## Steps
+
+1. Apply the **expand** DDL on the hub first using your schema migration tooling: add nullable columns or columns with a `DEFAULT`; do not rename or drop the replaced column yet (spec section 10, step 1). For Hubsync's own embedded migrations, run the binary's migration command on the hub database and record the version:
+
+   ```sh
+   hubsync admin migrate status
+   hubsync admin migrate up
+   ```
+
+2. Roll out the new **hub** binaries (`hubsync hub`), then confirm hub readiness. The hub reports its `schema_version` in `/v1/hello`; `hs_meta.schema_version` is bumped by each migration (spec section 10, step 6):
+
+   ```sql
+   SELECT key, value FROM hs_meta WHERE key = 'schema_version';
+   ```
+
+3. Roll out to spokes, one or more at a time: apply the same **expand** DDL on each spoke database, then roll the new `hubsync agent` process. Until a spoke has the new column, a hub batch containing it is held by that spoke with `schema_mismatch` and retried; nothing is lost (spec sections 7, 10, step 2). Spoke batches without the new column apply to the newer hub schema and the column takes its default (step 3). Watch held batches on the sending side:
+
+   ```sql
+   SELECT batch_id, peer, channel, from_no, to_no, status, attempts, last_error, created_at
+   FROM hs_batch
+   WHERE status <> 'acked' AND last_error IS NOT NULL
+   ORDER BY created_at;
+   ```
+
+4. After the migration, on **every node** that has statement-mode tables, regenerate the generated capture functions and triggers, because they name columns. Run once per statement-mode table (spec sections 4, 10, step 5):
+
+   ```sh
+   hubsync admin capture install --table public.stocktake_line
+   hubsync admin capture install --table public.stock_adjustment
+   ```
+
+   `admin capture install` reads the table's `hs_table` row, checks that the primary key in `pg_index` matches `pk_cols`, and is idempotent.
+
+5. On **every node**, verify installed triggers, capture mode and key columns against `hs_table` and the catalog. `capture verify` exits non-zero on drift; it fails until statement-mode triggers have been regenerated (spec sections 4, 10, step 5):
+
+   ```sh
+   hubsync admin capture verify
+   ```
+
+6. Wait for rollout to finish before contracting. Drop the old column only after **every node** runs the new code and **no live outbox partition mentions the column** (spec section 10, step 4). Check live outbox rows across partitions:
+
+   ```sql
+   SELECT DISTINCT tableoid::regclass AS partition
+   FROM hs_outbox
+   WHERE row_data ? 'old_column_name';
+   ```
+
+   Also confirm there are no unacked or failed batches referencing the old layout:
+
+   ```sql
+   SELECT batch_id, peer, channel, status, attempts, last_error
+   FROM hs_batch
+   WHERE status IN ('ready', 'sent', 'failed')
+   ORDER BY created_at;
+   ```
+
+7. Apply the **contract** DDL (drop the old column) on the hub first, then on each spoke after its rollout, and re-run `hubsync admin capture install --table T` and `hubsync admin capture verify` on any statement-mode table affected by the drop.
+
+## Verification
+
+- `hubsync admin capture verify` exits 0 on the hub and every spoke (spec section 4).
+- Schema versions agree across nodes (hub reports its version in `/v1/hello`; check each node):
+
+  ```sql
+  SELECT key, value FROM hs_meta WHERE key = 'schema_version';
+  SELECT node_id, node_group, status, schema_version, last_seen
+  FROM hs_node ORDER BY node_id;
+  ```
+
+- Held batches clear and no new `schema_mismatch` persists:
+
+  ```sql
+  SELECT batch_id, peer, channel, status, attempts, last_error
+  FROM hs_batch WHERE status IN ('sent', 'failed') ORDER BY created_at;
+  ```
+
+- Metrics (spec section 10): `hubsync_peer_lag_seconds{peer,channel}` returns to expected levels; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows no sustained `failed`; `hubsync_apply_duration_seconds{channel}` stays normal; `hubsync_default_partition_rows` remains 0.
+
+- Confirm statement-mode tables are still in `statement` mode with the expected channel:
+
+  ```sql
+  SELECT table_name, channel, capture_mode, pk_cols FROM hs_table ORDER BY table_name;
+  ```
+
+## Rollback and failure modes
+
+- **`capture verify` non-zero after a migration:** regenerate triggers with `hubsync admin capture install --table T` on that node; a statement-mode migration that changed columns without regenerating leaves the generated functions stale until re-run (spec section 10, step 5).
+- **Spoke holds batches with `schema_mismatch`:** the batch is held and retried, never dropped or partially applied. Roll the spoke to the new schema/code; do not skip the batch (spec sections 7, 10).
+- **Bad expand migration:** fix forward with another backward-compatible expand migration; do not drop or rename a column in the same release (spec section 10, step 1).
+- **Premature contract:** if an old column was dropped while a live outbox partition still mentions it, stop contract rollout, restore the column as nullable/default in an expand migration, and escalate rather than editing outbox partitions or batches.
+- **Do not** delete `hs_batch`, `hs_applied_batch` or partition rows by hand; use Hubsync commands and the janitor (spec sections 8, 10).
