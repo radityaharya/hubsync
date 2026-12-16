@@ -834,6 +834,7 @@ agent:
   poll_interval: 5s
   max_parallel_channels: 2
   max_attempts: 10
+  on_row_error: block            # optional, block | dead_letter; for hub-to-spoke batches (default block)
 hub:                             # used when role: hub
   listen: :8443
   admin_listen: 127.0.0.1:9090   # /metrics, never public
@@ -853,7 +854,7 @@ hub:                             # used when role: hub
     public_url: ""               # install snippet base URL; empty uses the request host
 ```
 
-`--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub.
+`--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub. At start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error` (D-029), which apply reads; `agent.on_row_error` (optional, default `block`, same values) is the spoke's own setting for the hub-to-spoke batches it applies and is never read from `hs_meta`.
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 

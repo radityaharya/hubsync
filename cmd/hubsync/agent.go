@@ -11,11 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 
 	"hubsync/internal/agent"
+	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/config"
 	"hubsync/internal/db"
@@ -74,6 +76,37 @@ func agentOptions(
 	}
 }
 
+// agentRowErrorHook returns the apply OnRowError hook for a spoke. Spokes never
+// read hs_meta on_row_error (D-029): the mode comes only from the agent's own
+// config, block by default.
+func agentRowErrorHook(mode string) func(context.Context, pgx.Tx) (string, error) {
+	if mode == "" {
+		mode = config.Default().Agent.OnRowError
+	}
+	return func(context.Context, pgx.Tx) (string, error) { return mode, nil }
+}
+
+// agentApplier builds the spoke applier for hub-to-spoke batches with the
+// agent's own on_row_error mode.
+func agentApplier(
+	cfg *config.Config,
+	pool *pgxpool.Pool,
+	logger *slog.Logger,
+	reg *prometheus.Registry,
+) (*apply.Applier, error) {
+	ap, err := apply.New(apply.Options{
+		Pool:       pool,
+		Logger:     logger,
+		Clock:      clock.Real{},
+		Registry:   reg,
+		OnRowError: agentRowErrorHook(cfg.Agent.OnRowError),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("agent: applier: %w", err)
+	}
+	return ap, nil
+}
+
 // runAgent opens the database, ensures the agent's own hs_node row, starts the
 // admin listener, and runs the hello loop until ctx is done. When ls is nil
 // the admin listener is bound from cfg.Agent.AdminListen.
@@ -106,7 +139,11 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		return err
 	}
 	reg := prometheus.NewRegistry()
-	a, err := agent.New(agentOptions(cfg, client, pool, logger, reg))
+	opts := agentOptions(cfg, client, pool, logger, reg)
+	if opts.Applier, err = agentApplier(cfg, pool, logger, reg); err != nil {
+		return err
+	}
+	a, err := agent.New(opts)
 	if err != nil {
 		return err
 	}

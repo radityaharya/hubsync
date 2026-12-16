@@ -35,8 +35,9 @@ Implemented on this branch:
 - **Apply, load and resync**: staging with `COPY`, collapse-and-apply fast path
   with sequential fallback, dead-letter storage/model and `admin deadletter`
   commands (transaction bisection is implemented in `internal/apply`;
-  `hub.on_row_error` remains documented in spec §10 and the blocked-channel
-  runbook), snapshot initial load, `admin backfill`, `admin node reload`,
+  `hub.on_row_error` is written to `hs_meta` when the hub starts and
+  `agent.on_row_error` applies on spokes, see the blocked-channel runbook),
+  snapshot initial load, `admin backfill`, `admin node reload`,
   `admin rewind` and `admin verify` (spec §8, §9).
 - **Operations**: janitor partition creation/DEFAULT repair/purge, per-node lag,
   backlog and batch metrics, admission control and `429 channel_busy`,

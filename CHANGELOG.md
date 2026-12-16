@@ -115,6 +115,9 @@ CHANGELOG.md (the human can reverse the maintainer's
 - D-023: `POST /v1/ack` accepts `result: "failed"` with an optional truncated
   `error` so a poison hub-to-spoke batch can become `failed` and block that
   channel (approved; part of spec §7, §8). Implemented in `internal/hub/pull.go`.
+- D-029: `hub.on_row_error` now takes effect: the hub upserts `hs_meta`
+  `on_row_error` from its config at start (INFO `hub: on_row_error set` when it
+  changes). Spokes keep `block` unless the optional `agent.on_row_error` is set.
 - D-024: rotated-out node token hashes and expiry live in `hs_meta` key
   `token_prev:<node_id>` because `hs_node` has a single `token_hash` column;
   accepted.
