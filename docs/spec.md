@@ -82,7 +82,7 @@ Each agent initiates every connection to the hub. The hub runs as stateless work
 | Applier | every node | Stage, collapse and apply a batch in one transaction, record `batch_id`, write relay rows, then ack |
 | Loader | hub and agent | Initial load and resync using `COPY` and backfill |
 | Janitor | every node | Create outbox partitions ahead of time, drop fully acked ones, clean batch records |
-| Admin CLI | operator | Register nodes, define channels and routes, install triggers, inspect lag, retry or skip batches |
+| Admin CLI | operator | Register nodes, plan and apply the sync config (channels, tables, routes), install triggers, inspect lag, retry or skip batches |
 
 ### Data flow for one change, spoke to spoke
 
@@ -234,7 +234,7 @@ CREATE TABLE hs_dead_letter (        -- only used when on_row_error = dead_lette
 ### Rules for application tables
 
 - Every synced table has a primary key and is registered in `hs_table` with one channel. Multi-writer keys are never serial: use `(site_id, local_id)`, UUIDv7, or another globally unique value.
-- Foreign keys between synced tables stay inside one channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer them per batch. `hubsync admin channel check` rejects a layout that breaks this.
+- Foreign keys between synced tables stay inside one channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer them per batch. `hubsync admin plan` rejects a sync config that breaks this.
 - Tables in statement capture mode have immutable primary keys; the capture trigger raises if a statement changes one.
 - One transaction captures at most `hubsync.max_txn_rows` rows (default 500,000). Bulk jobs commit in chunks; a stocktake posting of 30,000 rows fits easily.
 - Tables on a last-write-wins route carry `updated_at timestamptz NOT NULL` and `updated_by text NOT NULL`, maintained by `hs_touch()` (section 8), and use soft delete (`deleted_at`) instead of `DELETE`.
@@ -378,7 +378,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode needs three triggers per table and an immutable primary key. Transition tables are not allowed on individual partitions or with column lists, so partitioned application tables are out of scope (section 1).
-- `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
+- `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. Capture fails closed: until `admin init` has set them, every capturing statement raises. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
 - `hs_outbox_seq` may cache values because `seq` orders rows only inside one transaction; order between transactions comes from commit numbers.
 - Deletes store the full old row in `row_data`, so route filters can evaluate them. Generated columns appear in `row_data`; the applier skips them.
 - Never use `session_replication_role = replica` on synced tables outside the loader; it silences capture.
@@ -388,7 +388,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 | Command | Behaviour |
 | --- | --- |
 | `hubsync admin init` | Create control tables and functions, set database-level settings, register the node |
-| `hubsync admin capture install --table T [--mode row,statement]` | Read the primary key from `pg_index` (fail if none), register in `hs_table`, generate and create the triggers; idempotent |
+| `hubsync admin capture install --table T` | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, generate and create the triggers for its `capture_mode`; idempotent |
 | `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog; non-zero exit on drift |
 | `hubsync admin capture remove --table T` | Drop the triggers and the generated functions |
 
@@ -491,16 +491,17 @@ The janitor drops whole daily partitions of `hs_outbox` and `hs_txn`, never dele
 - No open transaction started before the end of D (`min(xact_start)` in `pg_stat_activity`), because such a transaction still writes into D.
 - Every `hs_txn` row in D has `commit_no` at or below the minimum `acked_no` of active peers for its channel.
 
-It detaches the partitions with `DETACH PARTITION ... CONCURRENTLY`, then drops them. A peer offline longer than `max_outbox_age` (default 7 days) is set to `needs_load` and excluded from the minimum, so one dead spoke cannot grow the outbox without bound; it must run an initial load when it returns (section 9).
+It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURRENTLY`, which PostgreSQL forbids while a DEFAULT partition exists) under `SET LOCAL lock_timeout = '2s'`, retrying on the next run, then drops it. A peer offline longer than `max_outbox_age` (default 7 days) is set to `needs_load` and excluded from the minimum, so one dead spoke cannot grow the outbox without bound; it must run an initial load when it returns (section 9).
 
 ### Operational caveats
 
 - Long or idle transactions no longer delay sync, but they block partition drops. Keep `idle_in_transaction_session_timeout` (suggested 60 s) on application roles.
+- Applications must not run `SET CONSTRAINTS ALL IMMEDIATE` in capturing transactions; it fires the commit ticket early and holds the ticket lock for the rest of the transaction.
 - Prepared (two-phase) transactions are not supported on synced databases: the commit ticket would hold the lock from `PREPARE` until `COMMIT PREPARED` and stall every capturing commit.
 
 ## 6. Channels and routing
 
-Channels decide order and priority; routes decide destinations. Every synced table belongs to exactly one channel, and order is guaranteed only inside a channel. A row is sent to target node `T` when an enabled route matches its table, the row's `origin` differs from `T`, and the route's filter passes. Channels and routes are defined only on the hub and distributed to agents.
+Channels decide order and priority; routes decide destinations. Every synced table belongs to exactly one channel, and order is guaranteed only inside a channel. A row is sent to target node `T` when an enabled route matches its table, the row's `origin` differs from `T`, and the route's filter passes. Channels, tables and routes are declared in one sync config file (`sync.yaml`, kept in git) and written to the hub database with `hubsync admin apply`; the hub database is the runtime source of truth and distributes them to agents.
 
 ### Channels
 
@@ -511,7 +512,7 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 | `shared` | `customer` | 30 | both ways, last-write-wins | 1 |
 | `stocktake` | `stocktake`, `stocktake_line`, `stock_adjustment` | 90 | store to hub | 0 |
 
-- Foreign keys between synced tables stay inside one channel (`hubsync admin channel check`).
+- Foreign keys between synced tables stay inside one channel (checked by `hubsync admin plan`).
 - By default one transaction may write only one channel (`hubsync.cross_channel = reject`), so the receiver applies each business transaction whole. With `split`, each channel's part of a transaction is delivered separately and cross-channel atomicity is lost; use it only for channels with no business link.
 - Agents push channels in priority order every cycle and run up to `max_parallel_channels` (default 2) channel streams at once. The hub serves `/pull` in priority order and keeps `reserved_workers` apply workers for each channel, so a stocktake backlog can never take the workers that `trading` needs.
 
@@ -522,7 +523,8 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 - Filter columns must be immutable after insert (section 3), because an update that moves a row between targets is not detected.
 - The hub is the only node that evaluates filters for hub to store traffic. A spoke pushes every row of a table that has a route from its group to `hub`.
 - A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store.
-- Filters are written by trusted administrators. `hubsync admin route set` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
+- Filters are written by trusted administrators. `hubsync admin plan` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
+- In the sync config a route lists `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); each table x flow becomes one `hs_route` row. `store->store` means hub relay and requires `store->hub`. Filters are allowed only on flows into stores.
 
 ### Example routes
 
@@ -555,13 +557,51 @@ ORDER BY t.commit_no, o.seq;
 
 On an agent the predicate is simpler: every row of the channel whose table has a route from the agent's group to `hub`.
 
+### Sync config
+
+The sync config is one YAML file, kept in git and applied to the hub with `hubsync admin plan -f sync.yaml` (validate and show the diff) and `hubsync admin apply -f sync.yaml` (write everything in one transaction). Unknown fields are rejected. A route lists `tables` and explicit `flows`; the `from`/`to` list shorthand is not accepted because it is ambiguous.
+
+```yaml
+version: 1
+channels:
+  catalog:   { priority: 10, reserved_workers: 2 }
+  trading:   { priority: 20, reserved_workers: 8 }
+  shared:    { priority: 30, reserved_workers: 1 }
+  stocktake: { priority: 90, max_rows: 50000 }
+tables:
+  public.product:        { channel: catalog }
+  public.sale:           { channel: trading }
+  public.customer:       { channel: shared }
+  public.stocktake_line: { channel: stocktake, capture: statement }
+routes:
+  - tables: [public.product]
+    flows: [hub->store]
+  - tables: [public.sale]
+    flows: [store->hub]
+  - tables: [public.customer]
+    flows: [store->hub, hub->store, store->store]
+    lww: true
+```
+
+Apply is declarative: an object absent from the file is removed. `plan` classifies each change:
+
+| Change | Risk |
+| --- | --- |
+| Channel add, table add, route add with flows into the hub only, channel priority and size changes | none |
+| Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
+| Table capture mode change; table remove; channel disable | confirm |
+| Table channel change | blocked until the drain procedure below is available, then confirm |
+| Channel remove | blocked while a table uses it or an undelivered backlog exists; otherwise confirm |
+
+`apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one.
+
 ### Configuration distribution
 
-- The hub keeps channels, tables, routes and nodes in `hs_channel`, `hs_table`, `hs_route` and `hs_node`. Any change through the admin CLI bumps `hs_meta.config_version`.
+- The hub keeps channels, tables, routes and nodes in `hs_channel`, `hs_table`, `hs_route` and `hs_node`. `hubsync admin apply` writes all of them in one transaction and bumps `hs_meta.config_version` by one; node registration does not bump it.
 - Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when it is behind. Agents apply `hs_table` changes by installing or removing triggers through the same code as `admin capture install`.
-- A route added or enabled applies to transactions that commit from then on. Existing rows are not sent unless an operator runs `hubsync admin backfill --table T --node N` (section 9).
+- A route added or enabled applies to transactions that commit from then on. Existing rows are not sent unless an operator runs `hubsync admin backfill --table T --node N` (section 9). `admin plan` flags it and `admin apply` requires `--confirm`.
 - A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued.
-- Moving a table to another channel requires a drained channel: the CLI pauses capture for the table, waits until both channels are fully acked by every active peer, then switches.
+- Moving a table to another channel requires a drained channel: `admin apply --confirm` pauses capture for the table, waits until both channels are fully acked by every active peer, then switches.
 
 ### Ownership enforcement
 
@@ -601,7 +641,7 @@ The first line is the header. Each following line is one outbox row, ordered by 
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
 
-- The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
+- `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
 - Batch ids are UUIDv7 generated by the sender.
 
@@ -768,7 +808,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 
 ### Configuration
 
-One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, not in this file.
+One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, written from the sync config (section 6), not in this file.
 
 ```yaml
 node_id: store-017
@@ -779,6 +819,7 @@ compression: zstd                # zstd | gzip
 agent:
   hub_url: https://hub.example.com
   token_file: /etc/hubsync/token
+  tls_ca_file: /etc/hubsync/ca.pem   # optional
   poll_interval: 5s
   max_parallel_channels: 2
   max_attempts: 10
@@ -787,12 +828,17 @@ hub:                             # used when role: hub
   admin_listen: 127.0.0.1:9090   # /metrics, never public
   tls_cert_file: /etc/hubsync/tls.crt
   tls_key_file: /etc/hubsync/tls.key
+  token_grace: 24h
   apply_workers: 16
   channel_backlog_limit: 2000000 # rows waiting per channel before 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2
   on_row_error: block            # block | dead_letter
 ```
+
+`--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub.
+
+The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
 Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`).
 
@@ -835,7 +881,7 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 
 ### Janitor
 
-Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000.
+Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000. If a DEFAULT partition holds rows, the janitor alerts and, for each such day, detaches the DEFAULT partition, creates the day partition, moves the rows with `INSERT ... SELECT` and `DELETE` in one transaction, and reattaches the DEFAULT partition. The janitor creates partitions one day at a time so one blocked day does not stop the others.
 
 ### High availability and backup
 
@@ -881,6 +927,7 @@ hubsync/
     janitor/                 # purge jobs
     metrics/                 # Prometheus collectors
     admin/                   # CLI command implementations
+    syncconf/                # sync config parse, validate, expand, diff (pure)
     sim/                     # deterministic simulator and chaos harness
   migrations/                # hs_* DDL (goose, embedded)
   sql/                       # all non-trivial SQL as .sql files, embedded
@@ -958,7 +1005,7 @@ Rules:
 
 - `Dockerfile`: multi-stage build, static binary, distroless base, non-root user. `make image` builds `hubsync:dev`.
 - `deploy/docker-compose.yml` services: `pg-hub` (postgres:18), `pg-store1` (postgres:18), `pg-store2` (postgres:16, to cover mixed versions), `hub-1` and `hub-2` behind `lb` (HAProxy), `agent-store1`, `agent-store2`, and `toxiproxy` between the agents and `lb` for link faults. An optional `observability` profile adds Prometheus and Grafana with the section 10 metrics.
-- `deploy/seed/` holds a demo POS schema (`product`, `price`, `sale`, `sale_line`, `customer`, `stocktake`, `stocktake_line`, `stock_adjustment`) and the `hubsync admin` commands that register channels, tables and routes.
+- `deploy/seed/` holds a demo POS schema (`product`, `price`, `sale`, `sale_line`, `customer`, `stocktake`, `stocktake_line`, `stock_adjustment`) and `deploy/sync.yaml`, applied with `hubsync admin apply`.
 - Make targets: `make up`, `make down`, `make logs`, `make psql NODE=store1`, `make reset` (drop volumes and reseed).
 - Integration tests use testcontainers (one throwaway database per test); smoke, soak and manual checks use the Compose stack.
 
@@ -1060,7 +1107,7 @@ Done when: `make ci` is green on an empty hub and two agents that complete `/hel
 
 ### M1. Capture, ordering and spoke-to-hub push (4 to 5 days)
 
-- [ ] `hs_register`, `hs_commit_ticket`, row-mode `hs_capture_row`, `hs_block_truncate`, `admin init`, `admin capture install|verify|remove` for row mode.
+- [ ] `hs_register`, `hs_commit_ticket`, row-mode `hs_capture_row`, `hs_block_truncate`, `admin init`, `admin apply -f` for channels and tables, `admin capture install|verify|remove` for row mode.
 - [ ] Statement-mode code generator and install for one bulk table.
 - [ ] Janitor partition creation (drop comes in M3).
 - [ ] `outbox` package: cursor, `Next`, streaming content query, `Ack`, resend, single default channel.
@@ -1075,7 +1122,7 @@ Done when: T-ORD-1 to T-ORD-5, T-CAP-1 to T-CAP-9, T-BATCH-1 to T-BATCH-3, T-APP
 ### M2. Channels, hub-to-spoke, routing and load (3 to 4 days)
 
 - [ ] `hs_channel`, `hs_table` distribution; per-channel cursors and batches; `max_parallel_channels`; `cross_channel` policy (T-CAP-10).
-- [ ] `route` package: `hs_route`, predicate builder, `config_version`, `/v1/config`, admin `route set|list`, `channel check`.
+- [ ] `route` package: `hs_route`, predicate builder, `config_version`, `/v1/config`; `admin plan` with database checks; `admin apply` for routes with `--confirm` handling.
 - [ ] Hub `Next(node, channel)`; `/pull` and `/ack`; agent pull loop.
 - [ ] Snapshot load with per-channel `K` (section 9); `admin backfill`; `admin node reload`.
 - [ ] Fast-path apply (collapse plus set-based) with sequential fallback (T-APPLY-6, T-APPLY-7).
@@ -1157,7 +1204,7 @@ A stocktake is the peak load: each store scans about 100,000 count lines on hand
 | Commit ticket ceiling reached | Capturing commits queue up | Batch HHT writes; one hub commit per batch; benchmark in M1; alert on waiters |
 | Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints; automatic fallback; T-APPLY-6 property test |
 | Stocktake burst delays sales | Late sales data at HQ | Channels, reserved workers, `429 channel_busy` (section 14) |
-| Cross-channel transactions rejected | Application errors after rollout | Review channel layout with the POS team before M2; `channel check`; `split` only for unrelated channels |
+| Cross-channel transactions rejected | Application errors after rollout | Review channel layout with the POS team before M2; `admin plan`; `split` only for unrelated channels |
 | Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; benchmark in M1 |
 | Offline spoke blocks outbox purge | Disk growth | `max_outbox_age` then forced reload (sections 5, 9) |
 | LWW with clock skew picks a surprising winner | Lost edits on shared tables | NTP, skew alert, `hs_conflict_log`, keep shared tables few |
