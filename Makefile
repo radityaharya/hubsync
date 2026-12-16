@@ -94,3 +94,6 @@ cover:
 
 ci: lint test itest image smoke
 	$(MAKE) sim SEEDS=20
+
+bench-full:
+	scripts/bench-full.sh
