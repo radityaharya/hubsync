@@ -3,14 +3,17 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"hubsync/internal/clock"
 	"hubsync/internal/wire"
 )
 
@@ -21,7 +24,13 @@ type fakeNode struct {
 
 type fakeLookup struct {
 	nodes map[string]fakeNode
+	prev  map[string]previousEntry
 	err   error
+}
+
+type previousEntry struct {
+	hash    []byte
+	expires time.Time
 }
 
 func (f fakeLookup) TokenHash(_ context.Context, nodeID string) ([]byte, string, error) {
@@ -33,6 +42,17 @@ func (f fakeLookup) TokenHash(_ context.Context, nodeID string) ([]byte, string,
 		return nil, "", pgx.ErrNoRows
 	}
 	return n.hash, n.status, nil
+}
+
+func (f fakeLookup) PreviousTokenHash(_ context.Context, nodeID string) ([]byte, time.Time, bool, error) {
+	if f.err != nil {
+		return nil, time.Time{}, false, f.err
+	}
+	p, ok := f.prev[nodeID]
+	if !ok {
+		return nil, time.Time{}, false, nil
+	}
+	return p.hash, p.expires, true, nil
 }
 
 func TestAuth_Table(t *testing.T) {
@@ -327,4 +347,124 @@ func TestAuth_TokenNeverLogged(t *testing.T) {
 		t.Fatal("expected a log line for auth failures")
 	}
 	_ = wire.ErrUnauthorized
+}
+
+func TestAuth_PreviousTokenGrace_Table(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	const (
+		current    = "current-token-aaaa"
+		previous   = "previous-token-bbbb"
+		otherCur   = "other-current-token-ccc"
+		otherPrev  = "other-previous-token-ddd"
+		oldest     = "oldest-token-eeee"
+		unauthBody = `{"error":{"code":"unauthorized","message":"unauthorized"}}`
+	)
+	prevHash := HashToken(previous)
+	prevExpiry := t0.Add(24 * time.Hour)
+
+	cases := []struct {
+		name       string
+		advance    time.Duration
+		node       string
+		token      string
+		wantStatus int
+		wantBody   string
+	}{
+		{"current token", 0, "store1", current, http.StatusOK, "store1"},
+		{"previous token within grace", time.Hour, "store1", previous, http.StatusOK, "store1"},
+		{"previous token just before expiry", 24*time.Hour - time.Nanosecond, "store1", previous, http.StatusOK, "store1"},
+		{"previous token at expiry", 24 * time.Hour, "store1", previous, http.StatusUnauthorized, unauthBody},
+		{"previous token after expiry", 48 * time.Hour, "store1", previous, http.StatusUnauthorized, unauthBody},
+		{"expired previous ignored, current still accepted", 72 * time.Hour, "store1", current, http.StatusOK, "store1"},
+		{"previous token used with another node", 0, "store2", previous, http.StatusUnauthorized, unauthBody},
+		{"current token used with another node", 0, "store2", current, http.StatusUnauthorized, unauthBody},
+		{"other previous token with store1", 0, "store1", otherPrev, http.StatusUnauthorized, unauthBody},
+		{"oldest token after two rotations", 0, "store1", oldest, http.StatusUnauthorized, unauthBody},
+		{"hub row never authenticates even with a grace entry", 0, "hub", current, http.StatusUnauthorized, unauthBody},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &clock.Fake{T: t0}
+			lookup := fakeLookup{
+				nodes: map[string]fakeNode{
+					"store1": {hash: HashToken(current), status: "active"},
+					"store2": {hash: HashToken(otherCur), status: "active"},
+					"hub":    {hash: nil, status: "active"},
+				},
+				prev: map[string]previousEntry{
+					"store1": {hash: prevHash, expires: prevExpiry},
+					"store2": {hash: HashToken(otherPrev), expires: prevExpiry},
+					"hub":    {hash: HashToken(current), expires: prevExpiry},
+				},
+			}
+			clk.Advance(tc.advance)
+			logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			h := AuthWithClock(lookup, logger, clk)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nodeID, ok := NodeFromContext(r.Context())
+				if !ok {
+					http.Error(w, "no node in context", http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(nodeID))
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("X-Node-Id", tc.node)
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Fatalf("body = %q, want %q", got, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestAuth_FailedLogsOnlyNodeIDAndReason(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	const (
+		token = "super-secret-canary-token-xyz"
+		prev  = "super-secret-previous-canary-abc"
+	)
+	lookup := fakeLookup{
+		nodes: map[string]fakeNode{"store1": {hash: HashToken("current"), status: "active"}},
+		prev:  map[string]previousEntry{"store1": {hash: HashToken(prev), expires: t0.Add(-time.Minute)}},
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	clk := &clock.Fake{T: t0}
+	h := AuthWithClock(lookup, logger, clk)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, tok := range []string{token, prev} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Node-Id", "store1")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	}
+	logged := buf.String()
+	for _, secret := range []string{
+		token,
+		prev,
+		hex.EncodeToString(HashToken(token)),
+		hex.EncodeToString(HashToken(prev)),
+		hex.EncodeToString(HashToken("current")),
+	} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("secret %q leaked into logs: %s", secret, logged)
+		}
+	}
+	if !strings.Contains(logged, `"node_id":"store1"`) || !strings.Contains(logged, `"reason":"token mismatch"`) {
+		t.Fatalf("expected node_id and reason class in logs: %s", logged)
+	}
+	if strings.Contains(strings.ToLower(logged), "hash") {
+		t.Fatalf("logs mention hash: %s", logged)
+	}
 }
