@@ -29,5 +29,6 @@ func newRootCmd() *cobra.Command {
 		newAdminCmd(),
 		newDoctorCmd(),
 	)
+	registerDX(root)
 	return root
 }

@@ -17,6 +17,8 @@ Available Commands:
   doctor      Preflight checks for a hub or agent configuration
   help        Help about any command
   hub         Run the hub HTTP server
+  init        Write a commented starter config for a hub or an agent
+  status      One-screen fleet status read from the hub database
 
 Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
@@ -48,6 +50,7 @@ Available Commands:
   plan        Show the diff between sync.yaml and the database
   rewind      Move a cursor back so recent transactions are re-sent
   security    Security checks
+  tables      Inspect the application tables of the connected database
   verify      Compare row counts and per-key-range checksums between hub and node
 
 Flags:
@@ -597,6 +600,59 @@ Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 ```
 
+## `hubsync admin tables --help`
+
+```text
+Inspect the application tables of the connected database
+
+Usage:
+  hubsync admin tables [command]
+
+Available Commands:
+  discover    Propose a sync.yaml skeleton from the database catalog
+
+Flags:
+  -h, --help   help for tables
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin tables [command] --help" for more information about a command.
+```
+
+## `hubsync admin tables discover --help`
+
+```text
+Read the catalog of the database named by the config (read-only) and propose
+a sync.yaml skeleton for one schema.
+
+Tables with a primary key become entries. Tables connected by foreign keys
+share one channel, because a foreign key may not cross channels; unconnected
+tables go to the channel "general". Capture is "row" everywhere; a table whose
+statistics (pg_stat_user_tables inserts plus updates per day) suggest bulk
+writes gets a "statement candidate" comment only, never the mode itself.
+
+Tables hubsync cannot replicate are listed with the reason: no primary key,
+partitioned parent, unlogged, inherited or inheritance parent, GENERATED ALWAYS
+AS IDENTITY columns, or a name that is not a lower-case identifier.
+
+Routes are left as a commented TODO block: only you know which side owns each
+table. Without --yaml a review table is printed; with --yaml only the skeleton
+is written, ready for "> sync.yaml". Fill in the routes, then check the file
+with "hubsync admin plan -f sync.yaml".
+
+Usage:
+  hubsync admin tables discover [flags]
+
+Flags:
+  -h, --help            help for discover
+      --schema string   schema to scan (default "public")
+      --yaml            print the sync.yaml skeleton instead of the review table
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
 ## `hubsync admin verify --help`
 
 ```text
@@ -692,6 +748,119 @@ Usage:
 
 Flags:
   -h, --help   help for hub
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync init --help`
+
+```text
+Write a commented starter config for a hub or an agent
+
+Usage:
+  hubsync init [command]
+
+Available Commands:
+  agent       Write a starter agent config.yaml
+  hub         Write a starter hub config.yaml
+
+Flags:
+  -h, --help   help for init
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync init [command] --help" for more information about a command.
+```
+
+## `hubsync init agent --help`
+
+```text
+Write DIR/config.yaml with every key at its default and a one-line comment
+for each, then print the next three commands. It never overwrites an existing
+file unless --force is given; a refused run writes nothing.
+
+Also creates DIR/token, an empty file with mode 0600, for the token printed by
+"hubsync admin node register". An existing token file is never replaced, even
+with --force. Once the token is in, restrict the file with: chmod 0400 DIR/token
+
+Usage:
+  hubsync init agent [flags]
+
+Flags:
+      --database-url string   PostgreSQL connection URL (default: a placeholder to edit)
+      --dir string            directory to write into (created when missing) (default ".")
+      --force                 replace an existing config.yaml
+  -h, --help                  help for agent
+      --hub-url string        https URL of the hub (default: a placeholder to edit)
+      --node-id string        node id of this spoke, the one you register on the hub (required)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync init hub --help`
+
+```text
+Write DIR/config.yaml with every key at its default and a one-line comment
+for each, then print the next three commands. It never overwrites an existing
+file unless --force is given; a refused run writes nothing.
+
+The hub needs TLS: put tls.crt and tls.key in DIR (the config names them
+relative to itself), or change hub.tls_cert_file and hub.tls_key_file.
+
+Usage:
+  hubsync init hub [flags]
+
+Flags:
+      --database-url string   PostgreSQL connection URL (default: a placeholder to edit)
+      --dir string            directory to write into (created when missing) (default ".")
+      --force                 replace an existing config.yaml
+  -h, --help                  help for hub
+      --node-id string        must be "hub" when given
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync status --help`
+
+```text
+Show the hub and every spoke on one screen without the web console: hub
+schema and config version, a table of spokes (state, lag, rows waiting in each
+direction, last seen, agent version, last error) and totals. It reads the hub
+database named by the hub config, so it works while the hub process is down.
+
+Spoke states are the ones the web console shows (failing, schema behind,
+blocked, disabled, needs load, loading, disconnected, slow link, behind,
+in sync); both use the same code. The hub binary version is not stored in the
+database, so the version printed is that of this hubsync binary.
+
+--watch DURATION redraws the screen on that interval until interrupted. When
+standard output is not a terminal, --watch prints one snapshot and exits.
+
+--json writes one JSON object on one line; its keys are stable. format_version
+is 1 and changes only when a key is removed or changes meaning; new keys may be
+added. Keys: format_version, generated_at (RFC 3339 UTC), hub {cli_version,
+schema_version, config_version}, spokes [ {id, zone, state, state_detail,
+lag_seconds, waiting_to_spoke, waiting_to_hub (null: not reported), last_seen
+(null: never), last_seen_seconds, agent_version, schema_version, last_error} ]
+sorted worst state first, totals {spokes, by_state, waiting_to_spoke,
+waiting_to_hub, max_lag_seconds}, health (healthy, degraded or critical) and
+exit_code. Row values never appear; last_error has key values replaced by (?).
+
+Exit codes: 0 healthy, 1 any spoke behind or disconnected, 2 any spoke failing or blocked.
+Disabled spokes are deliberate and count as healthy. Needs load, loading, slow
+link and schema behind count as behind.
+
+Usage:
+  hubsync status [flags]
+
+Flags:
+  -h, --help             help for status
+      --json             write the report as one JSON object (stable keys, see --help)
+      --watch duration   redraw every DURATION (for example 2s) until interrupted; one snapshot without a terminal
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
