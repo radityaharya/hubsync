@@ -43,3 +43,24 @@ func TestAgentCmd_OptionsPassDataDir(t *testing.T) {
 		t.Errorf("agent.Options fields not mapped from config: %+v", opts)
 	}
 }
+
+func TestAgentRowErrorHook(t *testing.T) {
+	tests := []struct {
+		name string
+		mode string
+		want string
+	}{
+		{name: "unset means block", mode: "", want: "block"},
+		{name: "block", mode: "block", want: "block"},
+		{name: "dead_letter", mode: "dead_letter", want: "dead_letter"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The hook must not touch the database: a nil tx would panic.
+			got, err := agentRowErrorHook(tc.mode)(context.Background(), nil)
+			if err != nil || got != tc.want {
+				t.Fatalf("hook = (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+		})
+	}
+}

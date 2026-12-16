@@ -47,7 +47,8 @@ func TestConfig_Defaults(t *testing.T) {
 	}
 	a := c.Agent
 	if a.TLSCAFile != "" || a.PollInterval != 5*time.Second || a.MaxParallelChannels != 2 ||
-		a.MaxAttempts != 10 || a.AdminListen != "127.0.0.1:9091" || a.InsecurePlaintext {
+		a.MaxAttempts != 10 || a.AdminListen != "127.0.0.1:9091" || a.InsecurePlaintext ||
+		a.OnRowError != "block" {
 		t.Errorf("agent defaults = %+v", a)
 	}
 	h := c.Hub
@@ -125,6 +126,7 @@ agent:
   max_parallel_channels: 4
   max_attempts: 7
   admin_listen: 127.0.0.1:9999
+  on_row_error: dead_letter
 `,
 			want: func(t *testing.T, c *Config) {
 				if c.NodeID != "store-9" || c.Role != RoleAgent {
@@ -139,7 +141,8 @@ agent:
 				a := c.Agent
 				if a.HubURL != "https://hub.example.com:8443" || a.Token != "tok-yaml" ||
 					a.PollInterval != 2*time.Second || a.MaxParallelChannels != 4 ||
-					a.MaxAttempts != 7 || a.AdminListen != "127.0.0.1:9999" {
+					a.MaxAttempts != 7 || a.AdminListen != "127.0.0.1:9999" ||
+					a.OnRowError != "dead_letter" {
 					t.Errorf("agent = %+v", a)
 				}
 			},
@@ -515,6 +518,10 @@ func TestConfig_Validate_Rules(t *testing.T) {
 		{name: "agent poll too short", base: validAgentConfig, mutate: func(c *Config) { c.Agent.PollInterval = 99 * time.Millisecond }, wantErr: true},
 		{name: "agent max_parallel_channels 0", base: validAgentConfig, mutate: func(c *Config) { c.Agent.MaxParallelChannels = 0 }, wantErr: true},
 		{name: "agent max_attempts 0", base: validAgentConfig, mutate: func(c *Config) { c.Agent.MaxAttempts = 0 }, wantErr: true},
+		{name: "agent on_row_error invalid", base: validAgentConfig, mutate: func(c *Config) { c.Agent.OnRowError = "skip" }, wantErr: true},
+		{name: "agent on_row_error empty", base: validAgentConfig, mutate: func(c *Config) { c.Agent.OnRowError = "" }, wantErr: true},
+		{name: "agent on_row_error dead_letter", base: validAgentConfig, mutate: func(c *Config) { c.Agent.OnRowError = "dead_letter" }},
+		{name: "hub ignores invalid agent on_row_error", base: validHubConfig, mutate: func(c *Config) { c.Agent.OnRowError = "nope" }},
 		{name: "agent admin_listen empty", base: validAgentConfig, mutate: func(c *Config) { c.Agent.AdminListen = "" }, wantErr: true},
 		{name: "agent tls_ca_file missing", base: validAgentConfig, mutate: func(c *Config) { c.Agent.TLSCAFile = missing }, wantErr: true},
 		{name: "hub listen empty", base: validHubConfig, mutate: func(c *Config) { c.Hub.Listen = "" }, wantErr: true},

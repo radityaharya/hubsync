@@ -9,11 +9,11 @@ Diagnose a channel that has stopped on a failed batch: find the batch in `hs_bat
 - An alert or operator reports a failed batch or a blocked peer channel (spec sections 8, 10).
 - You can query the sending side's database: a spoke for store-to-hub batches, the hub for hub-to-store and relayed batches. `hs_batch` and `hs_cursor` live on the sending side (spec section 3).
 - You can read hub/agent structured logs (fields `node_id`, `peer`, `batch_id`, `table`; never row contents; spec section 11).
-- You know the hub's `on_row_error` setting (`block` default, or `dead_letter`; spec section 10).
+- You know the hub's `on_row_error` setting (`block` default, or `dead_letter`; spec section 10). The hub copies it from its config file into `hs_meta` at every start (logged at INFO as `hub: on_row_error set` with `old` and `new` when the stored value changes); changing the config takes effect after a hub restart, and apply re-reads it with a cache of up to 10 s.
 
 ## Status
 
-Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented. `NOT YET`: the apply-side `hub.on_row_error: dead_letter` path (the config key, dead-letter storage model and admin commands exist, but apply does not yet bisect and dead-letter failing transactions); `NOT YET`: reporting a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023, docs-only on this branch).
+Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented; the hub-side `hub.on_row_error: dead_letter` path — implemented (D-029): at hub start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error`, and apply then bisects a failing spoke-to-hub batch by transaction (tested end to end over `/v1/push`, `cmd/hubsync/onrowerror_integration_test.go`); spokes stay on `block` unless their own config sets `agent.on_row_error`; `NOT YET`: reporting a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023, docs-only on this branch).
 
 ## Steps
 
@@ -66,7 +66,7 @@ Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--cha
      hubsync admin batch skip ID --confirm
      ```
 
-   - **Dead-letter instead of blocking** is NOT YET implemented end-to-end: the config key `hub.on_row_error: dead_letter` and the `hs_dead_letter` model/admin commands exist, but the apply path does not yet bisect a batch by transaction, write failing transactions whole to `hs_dead_letter`, and apply the rest. Do not rely on this alternative until that worker lands.
+   - **Dead-letter instead of blocking** (`hub.on_row_error: dead_letter` in the hub config, restart the hub). For a batch the hub receives from a spoke, a failing transaction (an `apply_failed` error such as a constraint violation) is written whole to `hs_dead_letter`, the other transactions of the batch are applied in order, and the batch is acknowledged `applied`; a transaction that depends on a dead-lettered one can fail too and is dead-lettered whole as well. The batch still blocks as in `block` mode when more than 64 transactions fail, or for `schema_mismatch`, `bad_batch` and transient database errors. Dead-lettered data is not applied: review each dead letter (step 4) and repair or re-enter the data by hand. Verify the mode with `SELECT value FROM hs_meta WHERE key = 'on_row_error';`. Spokes applying hub-to-spoke batches use `block` unless the agent config sets the optional `agent.on_row_error: dead_letter`. This runbook does not claim more than that: the tests cover a spoke-to-hub batch received on `/v1/push`, not a hub-to-spoke batch applied by an agent with `agent.on_row_error`.
 
 4. Inspect stored dead letters with the admin CLI (whole transactions, never single rows; do not paste `rows` contents into logs or tickets):
 
@@ -119,7 +119,7 @@ Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--cha
 - **`skip` is irreversible data loss:** the batch is acked and the cursor advances past it. Record why, who and when; confirm business acceptance. Skipping requires `--confirm` and is logged at `WARN` (spec section 8).
 - **Skipping without `--confirm`:** exits 2 after printing a preview; no rows change and no batch is acked. Re-run with `--confirm` only after accepting the data loss.
 - **`retry` without a fix:** the batch fails again, counts another attempt and can return to `failed`; fix the cause or choose dead-letter/skip.
-- **`dead_letter`:** NOT YET wired into apply on this branch; the dead-letter storage model and `admin deadletter` inspection commands are implemented, but failing transactions are not yet bisected into `hs_dead_letter` automatically.
+- **`dead_letter`:** failing transactions are removed from the data flow and stored in `hs_dead_letter`; the channel keeps moving but that data is missing on the receiver until an operator deals with it. Switching back to `block` needs a config change and a hub restart; existing dead letters stay in `hs_dead_letter`.
 - **`schema_mismatch` cannot be skipped away:** the receiver holds the batch and retries; never drop columns from the payload (spec sections 7, 10).
 - **Blocked node:** `403 node_blocked` stops syncing for that node and retries `/hello` every 5 minutes; check `hs_node.status` and escalate rather than editing `hs_node` by hand (spec sections 7, 10).
 - **Config flag ambiguity:** the spec names `admin batch retry ID` and `admin batch skip ID` without extra flags; do not add flags not in the spec (see spec section 8).

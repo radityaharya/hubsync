@@ -143,7 +143,7 @@ Status: metric names and thresholds are the spec section 10 contract; the export
 **First check:**
 1. Find failed batches on the sending side: `SELECT batch_id, peer, channel, from_no, to_no, status, attempts, last_error, created_at FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
 2. Read `last_error` and check the blocked node/channel status: `SELECT node_id, node_group, status, last_seen FROM hs_node WHERE status = 'blocked' ORDER BY node_id;`. Use runbook `blocked-channel.md` for `admin batch retry|skip` and `dead_letter`.
-3. Check dead letters and recent apply errors: `SELECT id, at, batch_id, commit_no, error FROM hs_dead_letter ORDER BY id DESC LIMIT 20;`; logs carry `peer`, `batch_id`, `table`. `max_attempts` defaults to 10; `on_row_error` defaults to `block`.
+3. Check dead letters and recent apply errors: `SELECT id, at, batch_id, commit_no, error FROM hs_dead_letter ORDER BY id DESC LIMIT 20;`; logs carry `peer`, `batch_id`, `table`. `max_attempts` defaults to 10; `on_row_error` defaults to `block` (the hub writes `hub.on_row_error` to `hs_meta` at start; check `SELECT value FROM hs_meta WHERE key = 'on_row_error';`).
 
 **Fix:** Fix the root cause from `last_error` (schema, constraint, receiver failure), then `hubsync admin batch retry ID`; if the batch is poison and data loss is accepted, `hubsync admin batch skip ID --confirm`. Follow runbook `blocked-channel.md`; do not retry blindly.
 

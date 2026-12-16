@@ -83,6 +83,25 @@ func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool) (*tls.Conf
 	}, nil
 }
 
+// applyOnRowError writes hub.on_row_error to hs_meta on_row_error (D-029), the
+// key apply and the admin commands read. It logs at INFO only when the stored
+// value changed. A programmatic config with the value unset means block (a
+// loaded config is always validated and defaulted).
+func applyOnRowError(ctx context.Context, q hub.RowQuerier, cfg *config.Config, logger *slog.Logger) error {
+	mode := cfg.Hub.OnRowError
+	if mode == "" {
+		mode = config.Default().Hub.OnRowError
+	}
+	old, changed, err := hub.SetOnRowError(ctx, q, mode)
+	if err != nil {
+		return err
+	}
+	if changed {
+		logger.Info("hub: on_row_error set", "node_id", cfg.NodeID, "old", old, "new", mode)
+	}
+	return nil
+}
+
 // runHub opens the database, ensures the hub's own hs_node row, and serves the
 // public and admin listeners until ctx is done. When ls is nil the listeners
 // are bound from cfg.Hub.Listen and cfg.Hub.AdminListen.
@@ -119,6 +138,9 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	}
 	if _, err := pool.Exec(ctx, insertNodeSQL, "hub", "hub", nil, "active"); err != nil {
 		return fmt.Errorf("hub: ensure self node row: %w", err)
+	}
+	if err := applyOnRowError(ctx, pool, cfg, logger); err != nil {
+		return err
 	}
 
 	reg := prometheus.NewRegistry()

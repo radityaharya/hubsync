@@ -56,7 +56,8 @@ type AgentConfig struct {
 	PollInterval        time.Duration `yaml:"poll_interval"`
 	MaxParallelChannels int           `yaml:"max_parallel_channels"`
 	MaxAttempts         int           `yaml:"max_attempts"`
-	DataDir             string        `yaml:"data_dir"` // optional Postgres data dir for free-disk telemetry
+	DataDir             string        `yaml:"data_dir"`     // optional Postgres data dir for free-disk telemetry
+	OnRowError          string        `yaml:"on_row_error"` // optional, block | dead_letter; applies to hub-to-spoke batches (default block)
 }
 
 type HubConfig struct {
@@ -98,6 +99,7 @@ func Default() *Config {
 			MaxParallelChannels: 2,
 			MaxAttempts:         10,
 			AdminListen:         "127.0.0.1:9091",
+			OnRowError:          "block",
 		},
 		Hub: HubConfig{
 			Listen:              ":8443",
@@ -371,6 +373,9 @@ func (c *Config) validateAgent(add func(path, format string, args ...any)) {
 	}
 	if a.MaxAttempts < 1 {
 		add("agent.max_attempts", "must be at least 1")
+	}
+	if !oneOf(a.OnRowError, "block", "dead_letter") {
+		add("agent.on_row_error", "must be block or dead_letter (got %q)", a.OnRowError)
 	}
 	if a.AdminListen == "" {
 		add("agent.admin_listen", "required")
