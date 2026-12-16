@@ -641,15 +641,30 @@ func TestAdvGeneratedColumns(t *testing.T) {
 	for _, p := range advPaths {
 		t.Run(p.name, func(t *testing.T) {
 			pool := setupDB(t)
-			mustExec(t, pool, `CREATE TABLE app.gen (id int PRIMARY KEY, a int NOT NULL DEFAULT 1,
-				g int GENERATED ALWAYS AS (a * 2) STORED, v int GENERATED ALWAYS AS (a * 3) VIRTUAL)`)
+			// VIRTUAL generated columns exist from PostgreSQL 18; older servers
+			// only get the STORED column.
+			virtual := advScalar(t, pool, `SELECT (current_setting('server_version_num')::int >= 180000)::text`) == "true"
+			ddl := `CREATE TABLE app.gen (id int PRIMARY KEY, a int NOT NULL DEFAULT 1,
+				g int GENERATED ALWAYS AS (a * 2) STORED`
+			if virtual {
+				ddl += `, v int GENERATED ALWAYS AS (a * 3) VIRTUAL`
+			}
+			mustExec(t, pool, ddl+`)`)
 			registerTable(t, pool, "app.gen", "trading", "id")
 			a := advApplier(t, pool, p.force)
+			row1 := `{"id":1,"a":4,"g":999}`
+			if virtual {
+				row1 = `{"id":1,"a":4,"g":999,"v":999}`
+			}
 			advMustApply(t, a,
-				advI("app.gen", `{"id":1}`, `{"id":1,"a":4,"g":999,"v":999}`),
+				advI("app.gen", `{"id":1}`, row1),
 				advI("app.gen", `{"id":2}`, `{"id":2,"g":777}`))
-			if got := advScalar(t, pool, `SELECT g||':'||v FROM app.gen WHERE id=1`); got != "8:12" {
-				t.Fatalf("id1 generated = %s", got)
+			wantGen, genExpr := "8", `g::text`
+			if virtual {
+				wantGen, genExpr = "8:12", `g||':'||v`
+			}
+			if got := advScalar(t, pool, `SELECT `+genExpr+` FROM app.gen WHERE id=1`); got != wantGen {
+				t.Fatalf("id1 generated = %s, want %s", got, wantGen)
 			}
 			if got := advScalar(t, pool, `SELECT a||':'||g FROM app.gen WHERE id=2`); got != "1:2" {
 				t.Fatalf("id2 = %s (generated value from the wire must be ignored)", got)

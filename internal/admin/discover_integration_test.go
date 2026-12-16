@@ -137,9 +137,19 @@ func TestDX2_Discover_StatementCandidateFromStats_Integration(t *testing.T) {
 		UPDATE busy SET v = 1;`); err != nil {
 		t.Fatalf("schema: %v", err)
 	}
-	// stats are flushed lazily; make sure the counters are visible
+	// stats are flushed lazily; make sure the counters are visible.
+	// pg_stat_force_next_flush() exists from PostgreSQL 15; before that the
+	// statistics collector makes the counters visible on its own schedule, so
+	// the test cannot be made deterministic and is skipped.
+	var haveFlush bool
+	if err := pool.QueryRow(ctx, `SELECT to_regproc('pg_stat_force_next_flush') IS NOT NULL`).Scan(&haveFlush); err != nil {
+		t.Fatalf("probe pg_stat_force_next_flush: %v", err)
+	}
+	if !haveFlush {
+		t.Skip("pg_stat_force_next_flush needs PostgreSQL 15 or newer")
+	}
 	if _, err := pool.Exec(ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
-		t.Logf("pg_stat_force_next_flush: %v", err)
+		t.Fatalf("pg_stat_force_next_flush: %v", err)
 	}
 	res, err := admin.Discover(ctx, pool, admin.DiscoverOptions{Schema: "public", BulkRowsPerDay: 5000})
 	if err != nil {
