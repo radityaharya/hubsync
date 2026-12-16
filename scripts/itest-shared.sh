@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Shared Postgres container for integration tests.
+#
+# The server runs with fsync=off, synchronous_commit=off, full_page_writes=off
+# for test speed only. Never use these settings in production.
+#
+# Usage: itest-shared.sh up|down
+# Env:   HS_PG_VERSION (default 18), HS_PG_PORT (default 55442)
+set -euo pipefail
+
+name="hubsync-itest-pg"
+version="${HS_PG_VERSION:-18}"
+port="${HS_PG_PORT:-55442}"
+dsn="postgres://postgres:postgres@127.0.0.1:${port}/postgres?sslmode=disable"
+
+case "${1:-}" in
+  up)
+    if docker inspect "$name" >/dev/null 2>&1; then
+      if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != "true" ]; then
+        docker start "$name" >/dev/null
+      fi
+    else
+      docker run -d --name "$name" \
+        -p "127.0.0.1:${port}:5432" \
+        -e POSTGRES_USER=postgres \
+        -e POSTGRES_PASSWORD=postgres \
+        -e POSTGRES_DB=postgres \
+        "postgres:${version}-alpine" \
+        -c fsync=off \
+        -c synchronous_commit=off \
+        -c full_page_writes=off \
+        -c max_connections=500 \
+        -c shared_buffers=256MB >/dev/null
+    fi
+    deadline=$((SECONDS + 60))
+    until docker exec "$name" pg_isready -U postgres -d postgres >/dev/null 2>&1; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo "itest-shared: postgres not ready after 60s" >&2
+        exit 1
+      fi
+      sleep 0.2
+    done
+    echo "$dsn"
+    ;;
+  down)
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    ;;
+  *)
+    echo "usage: $0 up|down" >&2
+    exit 2
+    ;;
+esac

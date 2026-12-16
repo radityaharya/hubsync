@@ -3,7 +3,7 @@ PKG ?= ./...
 NODE ?= store1
 HOURS ?= 72
 
-.PHONY: lint test itest smoke sim bench soak build image migrate-up up down logs psql reset ci cover
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build image migrate-up up down logs psql reset ci cover
 
 lint:
 	golangci-lint run ./...
@@ -13,6 +13,20 @@ test:
 
 itest:
 	go test -race -count=1 -tags integration $(PKG)
+
+itest-pg-up:
+	scripts/itest-shared.sh up
+
+itest-pg-down:
+	scripts/itest-shared.sh down
+
+# One shared Postgres for all packages instead of one container per package.
+# -p 4 limits parallel test binaries. KEEP=1 leaves the container running.
+itest-shared:
+	@set -e; \
+	trap 'if [ "$${KEEP:-}" != 1 ]; then scripts/itest-shared.sh down; fi' EXIT; \
+	dsn=$$(scripts/itest-shared.sh up); \
+	HS_PG_DSN="$$dsn" go test -race -count=1 -tags integration -p 4 $(PKG)
 
 smoke:
 	go test -count=1 -tags smoke ./test/smoke/...

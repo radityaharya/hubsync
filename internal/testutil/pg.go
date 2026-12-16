@@ -32,7 +32,8 @@ func PGVersion() string {
 }
 
 var (
-	once    sync.Once
+	initMu  sync.Mutex
+	inited  bool
 	baseDSN string
 	baseErr error
 )
@@ -54,6 +55,33 @@ func startContainer() {
 	baseDSN, baseErr = c.ConnectionString(ctx, "sslmode=disable")
 }
 
+// serverDSN returns the DSN of the server used to create per-test databases.
+// It uses HS_PG_DSN when set (skipping testcontainers entirely) and otherwise
+// starts one container per test binary.
+func serverDSN() (string, error) {
+	initMu.Lock()
+	defer initMu.Unlock()
+	if !inited {
+		if dsn := os.Getenv("HS_PG_DSN"); dsn != "" {
+			baseDSN = dsn
+		} else {
+			startContainer()
+		}
+		inited = true
+	}
+	return baseDSN, baseErr
+}
+
+// resetForTest clears the cached server DSN so a test can exercise a different
+// HS_PG_DSN or restart initialization. Tests only.
+func resetForTest() {
+	initMu.Lock()
+	defer initMu.Unlock()
+	inited = false
+	baseDSN = ""
+	baseErr = nil
+}
+
 func withDB(dsn, name string) string {
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -63,19 +91,20 @@ func withDB(dsn, name string) string {
 	return u.String()
 }
 
-// NewDB returns a pool on a fresh database inside one container shared per test binary.
+// NewDB returns a pool on a fresh database inside one server shared per test
+// binary: HS_PG_DSN if set, otherwise one testcontainers Postgres.
 func NewDB(t testing.TB) *pgxpool.Pool {
 	t.Helper()
-	once.Do(startContainer)
-	if baseErr != nil {
-		t.Fatalf("testutil: %v", baseErr)
+	dsn, err := serverDSN()
+	if err != nil {
+		t.Fatalf("testutil: %v", err)
 	}
 	ctx := context.Background()
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	name := "hs_" + hex.EncodeToString(b[:])
 
-	admin, err := pgx.Connect(ctx, baseDSN)
+	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("testutil: admin connect: %v", err)
 	}
@@ -84,13 +113,13 @@ func NewDB(t testing.TB) *pgxpool.Pool {
 		t.Fatalf("testutil: create database: %v", err)
 	}
 
-	pool, err := db.NewPool(ctx, withDB(baseDSN, name), db.PoolOptions{})
+	pool, err := db.NewPool(ctx, withDB(dsn, name), db.PoolOptions{})
 	if err != nil {
 		t.Fatalf("testutil: pool: %v", err)
 	}
 	t.Cleanup(func() {
 		pool.Close()
-		a, err := pgx.Connect(context.Background(), baseDSN)
+		a, err := pgx.Connect(context.Background(), dsn)
 		if err != nil {
 			return
 		}
