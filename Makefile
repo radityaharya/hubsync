@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
 
 lint:
 	golangci-lint run ./...
@@ -64,10 +64,18 @@ bench:
 soak:
 	go run ./internal/sim/cmd/sim -soak -hours $(HOURS) $(if $(DURATION),-duration $(DURATION),) $(if $(SPOKES),-spokes $(SPOKES),) $(if $(SEED),-seed $(SEED),) $(if $(NIGHT_INTERVAL),-night-interval $(NIGHT_INTERVAL),) $(if $(EPOCH),-epoch $(EPOCH),) $(if $(FAULT_INTERVAL),-fault-interval $(FAULT_INTERVAL),) $(if $(OPS),-ops $(OPS),) $(if $(MIN_FIRED),-min-fired $(MIN_FIRED),) $(if $(DSN),-dsn $(DSN),)
 
-build:
+web:
+	scripts/build-web.sh
+
+# Only rebuild the embedded web app when web/ exists; a checkout without the
+# web app still builds with the built-in "not built" console page.
+web-if-present:
+	@if [ -d web ]; then $(MAKE) web; fi
+
+build: web-if-present
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/hubsync ./cmd/hubsync
 
-release:
+release: web-if-present
 	VERSION="$(VERSION)" scripts/release.sh
 
 version:

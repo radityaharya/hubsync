@@ -1,5 +1,16 @@
 # syntax=docker/dockerfile:1
 
+# Build the embedded web console when web/ exists; when it is absent the Go
+# build still works and the console serves the built-in "not built" page.
+FROM node:22-alpine AS web
+WORKDIR /src
+COPY . .
+RUN if [ -f web/package.json ]; then \
+      cd web && npm ci && npm run build; \
+    else \
+      mkdir -p web/dist && touch web/dist/.keep; \
+    fi
+
 FROM golang:1.26 AS build
 
 WORKDIR /src
@@ -8,6 +19,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+COPY --from=web /src/web/dist/ /src/internal/console/webui/dist/
 
 ARG VERSION=dev
 ARG COMMIT=

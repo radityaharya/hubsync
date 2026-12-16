@@ -709,3 +709,100 @@ func TestConfig_Parse_BaseDir(t *testing.T) {
 		t.Errorf("token = %q, want tok", c.Agent.Token)
 	}
 }
+
+func TestConfig_HubConsole_Defaults(t *testing.T) {
+	c := Default()
+	h := c.Hub.Console
+	if !h.Enabled {
+		t.Errorf("hub.console.enabled default = false, want true")
+	}
+	if h.Listen != "" {
+		t.Errorf("hub.console.listen default = %q, want empty", h.Listen)
+	}
+	if h.Environment != "prod" {
+		t.Errorf("hub.console.environment default = %q, want prod", h.Environment)
+	}
+	if h.LagTarget != 30*time.Second {
+		t.Errorf("hub.console.lag_target default = %s, want 30s", h.LagTarget)
+	}
+	if h.PublicURL != "" {
+		t.Errorf("hub.console.public_url default = %q, want empty", h.PublicURL)
+	}
+}
+
+func TestConfig_HubConsole_LoadAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	doc := `node_id: hub
+role: hub
+database_url: postgres://u:p@127.0.0.1:5432/db
+hub:
+  insecure_plaintext: true
+  console:
+    enabled: false
+    listen: 127.0.0.1:9190
+    environment: staging
+    lag_target: 45s
+    public_url: https://hub.example.com
+`
+	cfgPath := writeFile(t, dir, "hub-console.yaml", doc)
+	c, err := Load(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got := c.Hub.Console
+	if got.Enabled || got.Listen != "127.0.0.1:9190" || got.Environment != "staging" ||
+		got.LagTarget != 45*time.Second || got.PublicURL != "https://hub.example.com" {
+		t.Errorf("hub.console = %+v", got)
+	}
+
+	c2, err := Load(cfgPath, []string{
+		"HUBSYNC_HUB__CONSOLE__ENABLED=true",
+		"HUBSYNC_HUB__CONSOLE__LISTEN=:9290",
+		"HUBSYNC_HUB__CONSOLE__ENVIRONMENT=dev",
+		"HUBSYNC_HUB__CONSOLE__LAG_TARGET=2m",
+		"HUBSYNC_HUB__CONSOLE__PUBLIC_URL=https://env.example.com",
+	})
+	if err != nil {
+		t.Fatalf("Load env: %v", err)
+	}
+	got = c2.Hub.Console
+	if !got.Enabled || got.Listen != ":9290" || got.Environment != "dev" ||
+		got.LagTarget != 2*time.Minute || got.PublicURL != "https://env.example.com" {
+		t.Errorf("hub.console env = %+v", got)
+	}
+}
+
+func TestConfig_HubConsole_Validation(t *testing.T) {
+	tests := []struct {
+		name    string
+		lag     time.Duration
+		wantErr bool
+	}{
+		{name: "30s valid", lag: 30 * time.Second, wantErr: false},
+		{name: "1ms valid", lag: time.Millisecond, wantErr: false},
+		{name: "zero invalid", lag: 0, wantErr: true},
+		{name: "negative invalid", lag: -time.Second, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validHubConfig()
+			c.Hub.Console.LagTarget = tc.lag
+			err := c.Validate()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("Validate = nil, want error")
+				}
+				if !errors.Is(err, ErrInvalid) {
+					t.Errorf("error %v does not wrap ErrInvalid", err)
+				}
+				if !strings.Contains(err.Error(), "hub.console.lag_target") {
+					t.Errorf("error %q does not mention hub.console.lag_target", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+		})
+	}
+}

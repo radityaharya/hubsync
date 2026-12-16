@@ -45,20 +45,22 @@ type Options struct {
 	LoadTTL            time.Duration              // default 30 min
 	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
 	MaxAttempts        int                        // max failed attempts before a batch blocks; default 10
+	AdminExtra         http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
 }
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID    string
-	pool      *pgxpool.Pool
-	clock     clock.Clock
-	log       *slog.Logger
-	version   string
-	registry  *prometheus.Registry
-	lookup    NodeLookup
-	clockSkew *prometheus.GaugeVec
-	handler   http.Handler
-	admin     http.Handler
+	nodeID     string
+	pool       *pgxpool.Pool
+	clock      clock.Clock
+	log        *slog.Logger
+	version    string
+	registry   *prometheus.Registry
+	lookup     NodeLookup
+	clockSkew  *prometheus.GaugeVec
+	handler    http.Handler
+	admin      http.Handler
+	adminExtra http.Handler
 
 	applier      batchApplier
 	admission    *Admission
@@ -103,12 +105,13 @@ func New(o Options) (*Server, error) {
 		log = slog.Default()
 	}
 	s := &Server{
-		nodeID:   o.NodeID,
-		pool:     o.Pool,
-		clock:    clk,
-		log:      log,
-		version:  o.Version,
-		registry: o.Registry,
+		nodeID:     o.NodeID,
+		pool:       o.Pool,
+		clock:      clk,
+		log:        log,
+		version:    o.Version,
+		registry:   o.Registry,
+		adminExtra: o.AdminExtra,
 	}
 	s.lookup = NewPoolNodeLookup(o.Pool)
 	workers := o.ApplyWorkers
@@ -302,6 +305,7 @@ func (s *Server) buildAdminHandler() http.Handler {
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Method(http.MethodGet, "/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}))
+	mountAdminExtra(r, s.adminExtra)
 	return r
 }
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -121,16 +122,31 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	}
 
 	reg := prometheus.NewRegistry()
+	clk := clock.Real{}
+	tlsEnabled := tlsConf != nil
+	var adminExtra http.Handler
+	var consoleRT *consoleRuntime
+	if cfg.Hub.Console.Enabled {
+		consoleRT, err = buildConsole(ctx, cfg, pool, reg, logger, clk, tlsEnabled)
+		if err != nil {
+			return err
+		}
+		defer consoleRT.stop()
+		if cfg.Hub.Console.Listen == "" {
+			adminExtra = consoleRT.handler
+		}
+	}
 	srv, err := hub.New(hub.Options{
 		NodeID:             cfg.NodeID,
 		Pool:               pool,
-		Clock:              clock.Real{},
+		Clock:              clk,
 		Logger:             logger,
 		Version:            version,
 		Registry:           reg,
 		ApplyWorkers:       cfg.Hub.ApplyWorkers,
 		MaxConcurrentLoads: cfg.Hub.MaxConcurrentLoads,
 		LoadTTL:            cfg.Hub.LoadTTL,
+		AdminExtra:         adminExtra,
 	})
 	if err != nil {
 		return err
@@ -160,5 +176,19 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	}
 	defer janStop()
 
-	return srv.Run(ctx, ls.public, ls.admin, tlsConf)
+	var consoleStop func() error
+	if consoleRT != nil && cfg.Hub.Console.Listen != "" {
+		stop, err := startConsoleListener(ctx, cfg.Hub.Console.Listen, consoleRT.handler, tlsConf, logger)
+		if err != nil {
+			return fmt.Errorf("hub: console: %w", err)
+		}
+		consoleStop = stop
+	}
+	runErr := srv.Run(ctx, ls.public, ls.admin, tlsConf)
+	if consoleStop != nil {
+		if err := consoleStop(); err != nil && runErr == nil {
+			runErr = fmt.Errorf("hub: console: %w", err)
+		}
+	}
+	return runErr
 }

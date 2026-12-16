@@ -43,6 +43,10 @@ Out of scope for v1 are databases other than PostgreSQL, automatic DDL replicati
 
 Every node runs the same `hubsync` binary as either `hub` or `agent`, with its own PostgreSQL database. On each node, capture triggers write changes into `hs_outbox` and register the transaction in `hs_txn`; the commit ticket assigns the commit number at commit. The outbox reader cuts whole-transaction batches per peer and channel in commit order; the hub decides targets with route predicates, excludes the origin, and relays `store->store` rows into the hub outbox with the original origin. The sender streams batches to the hub (`/v1/push`) or the agent pulls and acknowledges hub batches (`/v1/pull`, `/v1/ack`); the applier stages, collapses and applies each batch in one transaction and records `hs_applied_batch`. The janitor creates future daily partitions, repairs DEFAULT-partition rows, drops fully acked partitions and cleans old batch rows; the administration CLI manages nodes, sync configuration, capture triggers, batches, dead letters, verification and rewinds. See [docs/spec.md](docs/spec.md) for the normative design.
 
+## Web console
+
+The hub process also serves the Hubsync web console on its admin listener under `/console/` (`GET /` redirects to `/console/`), and on `hub.console.listen` when that key is set. It shows overview, performance, spoke list and detail, errors, conflicts, config plan/apply and settings, backed by the same hub database and admin code path as the CLI. On first start the hub generates a random `admin` password, logs it once and requires a change at first login; `hubsync admin console reset-password` recovers a forgotten password. The SPA is built from `web/` by `make web` (`scripts/build-web.sh`) and embedded in the binary; without `web/` the Go build still works and `/console/` serves a built-in "not built" page. See the [console runbook](docs/runbooks/console.md) and [security model](docs/security.md).
+
 ## Quick start (Docker Compose)
 
 Prerequisites: Docker Engine with Compose v2, `make`, and Go 1.26+ for local builds. The Compose stack in [deploy/docker-compose.yml](deploy/docker-compose.yml) runs two hub processes behind HAProxy, a hub Postgres 18, spoke Postgres 18 and 16, a toxiproxy link-fault proxy and two agents, with the demo POS schema from `deploy/seed/` and development-only tokens/TLS material from `deploy/secrets/README.md`.
@@ -62,7 +66,7 @@ curl -fsS http://127.0.0.1:19091/readyz
 curl -fsS http://127.0.0.1:19092/readyz
 ```
 
-The agents start after their node rows are registered because an early `/hello` gets `401 unauthorized` and the agent then waits 5 minutes. The hub admin listener is not published to the host; metrics are scraped inside the Compose network (`deploy/observability/prometheus.yml`). Stop and remove the stack with:
+The agents start after their node rows are registered because an early `/hello` gets `401 unauthorized` and the agent then waits 5 minutes. The hub admin listener is published on loopback only (`127.0.0.1:19090` for hub-1 and `127.0.0.1:19093` for hub-2) so the web console is reachable at `http://127.0.0.1:19090/console/`; metrics are scraped inside the Compose network (`deploy/observability/prometheus.yml`). Stop and remove the stack with:
 
 ```sh
 docker compose -f deploy/docker-compose.yml down -v
@@ -129,6 +133,11 @@ Each process reads one YAML file. Path resolution is `--config`, then `HUBSYNC_C
 | `hub.load_ttl` | `30m` | must be positive; abandoned load snapshots release after this |
 | `hub.on_row_error` | `block` | `block` or `dead_letter` (accepted by config validation; see runbooks for current dead-letter status) |
 | `hub.token_grace` | `24h` | must not be negative |
+| `hub.console.enabled` | `true` | serve the web console; `false` skips building it entirely |
+| `hub.console.listen` | `""` | empty serves the console on `hub.admin_listen` under `/console/`; set to serve on its own address (uses `hub.tls_*` when set, else plain HTTP with a WARN) |
+| `hub.console.environment` | `prod` | environment label shown in the console sidebar |
+| `hub.console.lag_target` | `30s` | must be positive; lag target used by console views |
+| `hub.console.public_url` | `""` | base URL in spoke install snippets; empty uses the request host |
 
 Channels, tables and routes are not in the process YAML: they live in the hub database, written declaratively from `sync.yaml` with `hubsync admin plan -f` / `admin apply -f` (see the [configuration runbook](docs/runbooks/sync-config.md)). Database-level settings (`hubsync.node_id`, `hubsync.max_txn_rows` default 500,000, `hubsync.cross_channel` default `reject`) are set once per database by `hubsync admin init`. PostgreSQL tuning starting points are in spec section 10.
 
@@ -165,6 +174,6 @@ Spec section 10 also names metrics such as `hubsync_batches_total`, `hubsync_row
 
 - [Engineering spec](docs/spec.md) — normative DDL (section 3), wire format (section 7), operations (section 10) and milestones.
 - [Documentation index](docs/README.md) and [CLI reference](docs/cli.md).
-- Runbooks: [add a spoke](docs/runbooks/add-a-spoke.md), [schema migration](docs/runbooks/schema-migration.md), [blocked channel](docs/runbooks/blocked-channel.md), [stocktake night](docs/runbooks/stocktake-night.md), [hub restore](docs/runbooks/hub-restore.md), [spoke replacement](docs/runbooks/spoke-replacement.md), [sync configuration](docs/runbooks/sync-config.md), [alerts](docs/runbooks/alerts.md).
+- Runbooks: [add a spoke](docs/runbooks/add-a-spoke.md), [schema migration](docs/runbooks/schema-migration.md), [blocked channel](docs/runbooks/blocked-channel.md), [stocktake night](docs/runbooks/stocktake-night.md), [hub restore](docs/runbooks/hub-restore.md), [spoke replacement](docs/runbooks/spoke-replacement.md), [sync configuration](docs/runbooks/sync-config.md), [alerts](docs/runbooks/alerts.md), [web console](docs/runbooks/console.md).
 - [CHANGELOG.md](CHANGELOG.md) — unreleased milestone history and known limitations; CHANGELOG.md, CHANGELOG.md, [AGENTS.md](AGENTS.md).
 - Development commands: `make lint`, `make test`, `make itest PKG=./internal/...` (or `make itest-shared PKG=...` for one shared Postgres), `make smoke`, `make sim SEEDS=20`, `make sim-db SEEDS=10`, `make bench`, `make soak HOURS=72`, `make ci`. Deployment assets live in `deploy/` (`deploy/config/`, `deploy/seed/`, `deploy/observability/`, `deploy/haproxy/`, `deploy/toxiproxy/`), and release automation is in [.github/workflows/release.yml](.github/workflows/release.yml).

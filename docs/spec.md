@@ -845,6 +845,12 @@ hub:                             # used when role: hub
   max_outbox_age: 168h
   max_concurrent_loads: 2
   on_row_error: block            # block | dead_letter
+  console:                       # web console (D-026)
+    enabled: true
+    listen: ""                   # empty: served on admin_listen under /console/
+    environment: prod            # sidebar label
+    lag_target: 30s              # must be greater than 0
+    public_url: ""               # install snippet base URL; empty uses the request host
 ```
 
 `--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub.

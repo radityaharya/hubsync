@@ -38,6 +38,7 @@ Available Commands:
   backfill    Re-emit every current row of a table as I rows from this node
   batch       Inspect and resolve failed batches
   capture     Install, verify and remove capture triggers
+  console     Manage the web console credentials
   deadletter  Inspect dead-lettered transactions
   init        Create control objects, set database settings and register this node
   migrate     Run the embedded database migrations
@@ -231,6 +232,44 @@ Usage:
 
 Flags:
   -h, --help   help for verify
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin console --help`
+
+```text
+Manage the web console credentials
+
+Usage:
+  hubsync admin console [command]
+
+Available Commands:
+  reset-password Generate a new console login password and print it once to stdout
+
+Flags:
+  -h, --help   help for console
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin console [command] --help" for more information about a command.
+```
+
+## `hubsync admin console reset-password --help`
+
+```text
+Generate a new password for the web console login (the stored username,
+default "admin"), store its hash in the hub database and print the username and
+new password once to stdout. Every existing console session is invalidated and
+the generated password must be changed at the next login. Nothing is logged.
+
+Usage:
+  hubsync admin console reset-password [flags]
+
+Flags:
+  -h, --help   help for reset-password
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

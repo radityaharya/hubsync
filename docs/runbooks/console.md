@@ -1,0 +1,79 @@
+# Web console
+
+## Purpose
+
+Operate the Hubsync web console served by the hub process: sign in with the generated first-run credentials, change or reset the password, expose it only on a trusted listener or behind a TLS proxy, and know which panels show "not collected" and why.
+
+## Preconditions
+
+- The hub is running (`hubsync hub --config /etc/hubsync/config.yaml`) and its database is migrated (spec section 10).
+- You can reach the hub admin listener (`hub.admin_listen`, default `127.0.0.1:9090`) from a loopback or private interface, or you have configured `hub.console.listen` on a private network or behind a TLS proxy.
+- `hub.console.enabled` is true (the default).
+
+## Status
+
+Status: `hubsync hub` (console mount, first-run credentials, insight sampler) — implemented; `hubsync admin console reset-password` — implemented; `make web` — implemented.
+
+## Where it listens
+
+- By default the console is mounted on the hub admin listener at `/console/`: `hub.listen` (default `:8443`) is the public API and never serves `/console`; `hub.admin_listen` (default `127.0.0.1:9090`) serves `/healthz`, `/readyz`, `/metrics`, `/console/` and redirects `GET /` to `/console/`. Keep the admin listener bound to localhost or a private interface (spec section 10).
+- `hub.console.listen` (default empty) serves the console on its own address instead (for an operator network). TLS follows `hub.tls_cert_file` / `hub.tls_key_file` when set; without them the console listener serves plain HTTP and the hub logs a WARN that credentials travel in clear unless behind a TLS proxy. When `hub.console.listen` is set, the admin listener no longer mounts `/console/` or the `/` redirect.
+- Configuration keys (all under `hub.console`, with `HUBSYNC_HUB__CONSOLE__*` environment overrides in the usual `__` form):
+
+  | Key | Default | Meaning |
+  | --- | --- | --- |
+  | `enabled` | `true` | Build and mount the console; `false` skips it with no credentials or sampler. |
+  | `listen` | `""` | Empty: serve on `hub.admin_listen`. Set: serve on this address instead, using `hub.tls_*` when set. |
+  | `environment` | `prod` | Label shown in the sidebar and build identity. |
+  | `lag_target` | `30s` | Lag target shown and used by console views; must be positive. |
+  | `public_url` | `""` | Base URL for new-spoke install snippets; empty falls back to the request host. |
+
+- The Compose development stack publishes `hub-1` on `127.0.0.1:19090` and `hub-2` on `127.0.0.1:19093` (both map container port 9090; see `deploy/docker-compose.yml` and `deploy/config/hub-1.yaml`). Open `http://127.0.0.1:19090/console/` there. Never publish the hub public listener's `/console` path (it does not exist) or a plaintext console listener on an untrusted network.
+
+## First login
+
+1. On the first start against a database with no `console_admin` row, the hub creates console user `admin` with a random 20-character password. Only the hub whose insert won logs the WARN message `console: initial credentials generated` once, and writes one plain line to stderr: `hubsync console: initial login <user> / <password> (change it after first login)`. Restarts and the other hub in an HA pair read the stored hash and do not log it again. The hash lives in the hub database `hs_meta` key `console_admin`, so `hub-1` and `hub-2` share it.
+2. Open `http://<admin-host>:<admin-port>/console/` and sign in with the printed username and password. The console and API keep `Me.must_change: true` and answer `403 forbidden` "change the initial password" on every other endpoint until you change it; only `GET /console/api/me`, `POST /console/api/credentials` and `POST /console/api/logout` work.
+3. Change the password on the first-login screen (or `POST /console/api/credentials` with `current_password` and a `new_password` of at least 12 characters, not equal to the username, and the header `X-Hubsync-Console: 1`). The change stores the new PBKDF2 hash, bumps the session epoch so other sessions die, clears the must-change flag and sets a fresh 12-hour `hubsync_console` cookie. The new password is never logged.
+4. On the first login the console asks for a new password; after that all panels (Overview, Performance, Spokes, Spoke detail, Errors, Conflicts, Config, Settings) work. A spoke created in the console receives its API token once; the token then works against the public hub `/v1/hello` endpoint like a CLI-registered token.
+
+If you lose the password, run on the hub host (using the hub config and database, like the other admin commands):
+
+```sh
+umask 077
+hubsync admin console reset-password > /tmp/console-password.txt
+```
+
+The command prints `<username> <password>` once to stdout (and nothing to logs), stores the new hash, sets the must-change flag and invalidates every existing session. Read the line, sign in, change the password at first login, and remove the temporary file. The username stays whatever was stored (default `admin`).
+
+## Putting it behind a TLS proxy
+
+- Preferred: keep `hub.admin_listen` on `127.0.0.1` and use an SSH tunnel or a TLS-terminating reverse proxy (for example nginx or HAProxy in HTTP mode) that forwards to `127.0.0.1:9090` and sends `X-Forwarded-Proto: https`. The session cookie then carries `Secure`. Restrict the proxy path and source addresses to operators.
+- Alternatively set `hub.console.listen` on a private interface together with `hub.tls_cert_file` and `hub.tls_key_file`; the console listener then serves HTTPS with TLS 1.2 or newer like the public listener. Without those TLS files the console listener is plain HTTP and the hub logs a WARN: credentials travel in clear unless behind a TLS proxy.
+- Never bind either listener to the public internet without TLS; the cookie `Secure` flag follows the request being TLS or `X-Forwarded-Proto: https`, and the login throttle is in memory per hub process.
+
+## What is "not collected" and why
+
+The hub only shows data it actually has. Agents report `agent_version`, `schema_version`, clock skew and per-channel lag in `/v1/hello`; the hub database stores nodes, cursor ack positions, outbox/batch rows, conflicts and dead letters. The following fields are `null` in the DTO and displayed as "not collected" instead of invented:
+
+- Agent disk free/total/used, agent memory and outbox rows, capture cost per table, agent uptime, compression ratio per spoke, RTT, retry/timeout rates and per-stage latency (capture, batching, network, hub queue, apply, delivery beyond what the hub measures), standby replication lag and hub database disk usage/growth.
+- `WaitingToHub` is null because the hub does not store the spoke-to-hub backlog yet; `WaitingToSpoke` comes from the hub outbox.
+
+A later protocol extension can add those gauges to `/v1/hello`; until then they stay null.
+
+## History retention
+
+Chart history (lag series, rates, failing/behind counts, config-version annotations) is kept in memory by the hub's insight sampler: every 15 seconds, 15-second resolution for the last 6 hours and 1-minute resolution for the last 7 days. It restarts empty with the hub process and is not written to PostgreSQL, so after a restart the UI marks `history_since` as the first sample it holds. Durable per-node and batch state comes from the hub database and is not affected by a restart.
+
+## SPA build
+
+The web app source lives in `web/`; `make web` runs `scripts/build-web.sh` (`npm ci && npm run build`) and copies `web/dist` into `internal/console/webui/dist`, which the Go binary embeds. `make build` runs the web build only when `web/` exists, so a checkout without the web app still compiles and `/console/` answers 200 with the built-in "Hubsync console is not built. Run scripts/build-web.sh" page; the Dockerfile builds the web stage when `web/package.json` exists and otherwise keeps the fallback page. Use `make docs-check` after changing CLI commands or docs.
+
+## Verification
+
+- `curl -fsS http://127.0.0.1:9090/healthz` and `/readyz` answer `ok`; `/metrics` is unchanged.
+- `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/console/` prints `200`; `curl -sS -I http://127.0.0.1:9090/` shows a redirect to `/console/`; the public listener returns `404` for `/console/`.
+- `hubsync admin console reset-password` exits 0 and prints one line to stdout with the username and new password; rerunning it generates a different password and invalidates old sessions.
+- After a hub restart the stderr log does not contain a second `console: initial credentials generated` or `hubsync console: initial login` line, and the changed password still signs in.
+- Six wrong logins in 5 minutes answer `429` with `Retry-After` (first five `401`).
+- `SELECT key FROM hs_meta WHERE key IN ('console_admin', 'console_session_key', 'console_session_epoch');` lists the stored credential metadata; never print the values.
