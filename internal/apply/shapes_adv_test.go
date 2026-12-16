@@ -688,13 +688,63 @@ func TestAdvKnown_TimestampPKTextDiffersIsNotCollapsed(t *testing.T) {
 // not attgenerated, so the applier writes it and PostgreSQL rejects the
 // insert (428C9) as a permanent apply_failed.
 func TestAdvKnown_IdentityAlwaysColumn(t *testing.T) {
-	t.Skip("QUESTION: GENERATED ALWAYS AS IDENTITY columns are not excluded like generated columns; the batch poisons the channel (428C9). Spec section 8 says generated columns are excluded; identity-always is unspecified")
 	pool := setupDB(t)
 	mustExec(t, pool, `CREATE TABLE app.idt (id uuid PRIMARY KEY, seq int GENERATED ALWAYS AS IDENTITY, v text)`)
 	registerTable(t, pool, "app.idt", "trading", "id")
 	a := newApplier(t, pool)
 	advMustApply(t, a, advI("app.idt", `{"id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"}`,
 		`{"id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","seq":5,"v":"x"}`))
+}
+
+// TestAdvIdentityAlways_BothPaths (D-028.3): the origin's value of a GENERATED
+// ALWAYS AS IDENTITY column is data. A new row takes it (OVERRIDING SYSTEM
+// VALUE) on the fast and the sequential path; a second batch updating the same
+// row succeeds and keeps the local identity value (PostgreSQL only lets an
+// UPDATE set such a column to DEFAULT); a STORED generated column next to it
+// stays excluded.
+func TestAdvIdentityAlways_BothPaths(t *testing.T) {
+	for _, p := range advPaths {
+		t.Run(p.name, func(t *testing.T) {
+			pool := setupDB(t)
+			mustExec(t, pool, `CREATE TABLE app.idt2 (id int PRIMARY KEY, seq int GENERATED ALWAYS AS IDENTITY,
+				v text, g int GENERATED ALWAYS AS (id * 2) STORED)`)
+			registerTable(t, pool, "app.idt2", "trading", "id")
+			a := advApplier(t, pool, p.force)
+			advMustApply(t, a,
+				advI("app.idt2", `{"id":1}`, `{"id":1,"seq":5,"v":"x","g":999}`),
+				advI("app.idt2", `{"id":2}`, `{"id":2,"seq":9,"v":"y"}`))
+			if got := advScalar(t, pool, `SELECT string_agg(id||':'||seq||':'||v||':'||g, ',' ORDER BY id) FROM app.idt2`); got != "1:5:x:2,2:9:y:4" {
+				t.Fatalf("rows = %s", got)
+			}
+			advMustApply(t, a, advU("app.idt2", `{"id":1}`, `{"id":1,"seq":77,"v":"x2"}`))
+			if got := advScalar(t, pool, `SELECT seq||':'||v FROM app.idt2 WHERE id = 1`); got != "5:x2" {
+				t.Fatalf("after update = %s, want the existing identity value kept", got)
+			}
+		})
+	}
+}
+
+// TestAdvIdentityAlways_LWWTable: the same rule on a last-write-wins table, so
+// both LWW statement shapes carry OVERRIDING SYSTEM VALUE.
+func TestAdvIdentityAlways_LWWTable(t *testing.T) {
+	for _, p := range advPaths {
+		t.Run(p.name, func(t *testing.T) {
+			pool := setupDB(t)
+			mustExec(t, pool, `CREATE TABLE app.idl (id text PRIMARY KEY, seq int GENERATED ALWAYS AS IDENTITY,
+				updated_at timestamptz NOT NULL, updated_by text NOT NULL)`)
+			registerTable(t, pool, "app.idl", "trading", "id")
+			mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww) VALUES ('app.idl','store','hub',true)`)
+			a := advApplier(t, pool, p.force)
+			advMustApply(t, a, advI("app.idl", `{"id":"a"}`, `{"id":"a","seq":42,"updated_at":"2026-01-01T00:00:00Z","updated_by":"s1"}`))
+			if got := advScalar(t, pool, `SELECT seq::text FROM app.idl WHERE id = 'a'`); got != "42" {
+				t.Fatalf("seq = %s, want 42", got)
+			}
+			advMustApply(t, a, advU("app.idl", `{"id":"a"}`, `{"id":"a","seq":43,"updated_at":"2026-01-02T00:00:00Z","updated_by":"s1"}`))
+			if got := advScalar(t, pool, `SELECT seq||':'||updated_at::date FROM app.idl WHERE id = 'a'`); got != "42:2026-01-02" {
+				t.Fatalf("after newer update = %s", got)
+			}
+		})
+	}
 }
 
 // TestAdvKnown_ReservedWordTableNameCaptureMismatch: capture writes

@@ -71,7 +71,7 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 		`INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)`,
 		`SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq`,
 		`WHERE table_name = $1`,
-		`ORDER BY pk, commit_no DESC, seq DESC`,
+		`ORDER BY ` + lwwWinnerOrder, // greatest version per key, not the last row (D-028.2)
 		`LATERAL jsonb_populate_record(NULL::"app"."odd table", l.row_data) r`,
 		`r."odd id" AS k0, r."site" AS k1`,
 		`SELECT $2, i.origin, i.table_name, i.op, i.pk, to_jsonb(t)`,

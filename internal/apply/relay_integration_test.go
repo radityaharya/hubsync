@@ -391,3 +391,34 @@ func TestApply_RelayCaptureTriggerDoesNotDuplicate(t *testing.T) {
 		t.Fatalf("hs_txn row_count=2 rows = %d, want 1", got)
 	}
 }
+
+// TestApply_RelayLWWBackwardClockRelaysWinner (D-028.2): when updated_at goes
+// backwards inside one batch the greatest version wins locally, and that same
+// winning row (with its own origin) is what gets relayed. Picking the last row
+// by position relayed nothing, because the last row is not the local winner.
+func TestApply_RelayLWWBackwardClockRelaysWinner(t *testing.T) {
+	pool := setupLWWDB(t)
+	mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		VALUES ($1, 'store', 'store', true)`, lwwTable)
+	seedLWWRow(t, pool, "c1", "local", "2026-01-01T00:00:01Z", "hub")
+	a := newApplier(t, pool, func(o *apply.Options) { o.Relay = true })
+
+	body := encodeBatch(t, header(batchID1, 0, 2, 2, 2),
+		batchRow{c: 1, seq: 1, origin: "store1", table: lwwTable, op: "U", pk: lwwPKJSON("c1"),
+			row: lwwRowJSON("c1", "ten", "2026-01-01T00:00:10Z", "store1")},
+		batchRow{c: 2, seq: 1, origin: "store2", table: lwwTable, op: "U", pk: lwwPKJSON("c1"),
+			row: lwwRowJSON("c1", "five", "2026-01-01T00:00:05Z", "store2")})
+	if res, err := applyBatch(t, a, body); err != nil || res != apply.Applied {
+		t.Fatalf("apply = (%q, %v)", res, err)
+	}
+	if row := getLWWRow(t, pool, "c1"); row.name != "ten" {
+		t.Fatalf("local row = %q, want the greatest version 'ten'", row.name)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox
+		WHERE origin = 'store1' AND row_data->>'name' = 'ten'`); got != 1 {
+		t.Fatalf("relayed winning rows = %d, want 1 (origin store1, name ten)", got)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 1 {
+		t.Fatalf("hs_outbox rows = %d, want exactly 1", got)
+	}
+}

@@ -192,7 +192,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
   SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq
     FROM hs_stage
    WHERE table_name = $1
-   ORDER BY pk, commit_no DESC, seq DESC
+   ORDER BY %s
 ), inc AS (
   SELECT l.origin, l.table_name, l.op, l.pk, l.commit_no, l.seq,
          r.updated_at, r.updated_by, %s
@@ -206,6 +206,7 @@ SELECT $2, i.origin, i.table_name, i.op, i.pk, to_jsonb(t)
    AND t.updated_at = i.updated_at
    AND t.updated_by COLLATE "C" = i.updated_by COLLATE "C"
  ORDER BY i.commit_no, i.seq`,
+		lwwWinnerOrder,
 		strings.Join(keySelects, ", "),
 		m.quoted,
 		m.quoted,

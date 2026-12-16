@@ -26,8 +26,10 @@ var (
 // applyStagedBatch chooses the fast path per table (set-based collapse) and
 // falls back to the sequential path for tables with a secondary unique or
 // exclusion constraint, or when key sets differ between rows of a table in
-// the same batch. Mixed batches apply the fast tables first and then the
-// sequential tables in the same transaction.
+// the same batch. If any table needs the sequential path the WHOLE batch is
+// applied sequentially, all tables in commit order: a sequential parent's
+// replayed DELETE would otherwise cascade away rows that a fast child table
+// wrote for a later transaction (D-028.1).
 func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *conflictTally, error) {
 	tally := newConflictTally()
 	tables, err := stagedTables(ctx, tx)
@@ -56,7 +58,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 		lwwConflictSQL string
 	}
 	var fastPlans []fastPlan
-	var seqTables []string
+	needSequential := false
 	for _, name := range tables {
 		meta, err := a.metaFor(ctx, tx, name)
 		if err != nil {
@@ -86,7 +88,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 			}
 		}
 		if meta.secondaryConstraint || keySets > 1 {
-			seqTables = append(seqTables, name)
+			needSequential = true
 			continue
 		}
 		var upsertSQL string
@@ -111,6 +113,13 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 			lww:            meta.LWW,
 			lwwConflictSQL: lwwConflictSQL,
 		})
+	}
+
+	if needSequential {
+		if err := a.applySequentialWithTally(ctx, tx, tables, tally); err != nil {
+			return "", tally, err
+		}
+		return "sequential", tally, nil
 	}
 
 	// Spec section 8, "Apply transaction": step 1 runs the deletes of every
@@ -155,15 +164,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 			}
 		}
 	}
-	if len(seqTables) > 0 {
-		if err := a.applySequentialWithTally(ctx, tx, seqTables, tally); err != nil {
-			return "", tally, err
-		}
-	}
-	if len(fastPlans) > 0 {
-		return "fast", tally, nil
-	}
-	return "sequential", tally, nil
+	return "fast", tally, nil
 }
 
 func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string) (string, *conflictTally, error) {
@@ -332,15 +333,16 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
 		selectExprs[i] = "r." + q
-		if _, isPK := m.pkSet[c]; !isPK {
+		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}
 	}
 	var b strings.Builder
 	b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (SELECT DISTINCT ON (pk) op, row_data, commit_no, seq FROM hs_stage WHERE table_name = $1 ORDER BY pk, commit_no DESC, seq DESC) l WHERE l.op <> 'D') ")
-	fmt.Fprintf(&b, "INSERT INTO %s (%s) SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
+	fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
 		m.quoted,
 		strings.Join(quotedCols, ", "),
+		m.overridingClause(cols),
 		strings.Join(selectExprs, ", "),
 		m.quoted,
 		strings.Join(m.pkQuoted, ", "))

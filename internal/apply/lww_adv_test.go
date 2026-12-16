@@ -125,7 +125,6 @@ func TestAdvLWW_ConvergesForEveryOrderOfThreeWriters(t *testing.T) {
 // one batch (updated_at 10 s, then 5 s for the same key). The collapse keeps
 // the LAST change (5 s), the sequential path keeps the GREATEST version (10 s).
 func TestAdvLWW_IntraBatchBackwardClockDiverges(t *testing.T) {
-	t.Skip("QUESTION: spec section 8 collapse ('only the last change per primary key matters') vs LWW rule (greater version wins) disagree when updated_at goes backwards inside one batch; T-APPLY-6 requires identical paths. Needs an advisor ruling (collapse LWW rows by max version, or accept)")
 	var states []string
 	for _, p := range advPaths {
 		pool := setupLWWDB(t)
