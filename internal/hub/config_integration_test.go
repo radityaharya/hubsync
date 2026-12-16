@@ -54,7 +54,9 @@ func applyDeploySync(t *testing.T, env *testEnv) (syncconf.Desired, int64) {
 	return f.Normalize(), res.ConfigVersion
 }
 
-func wantConfigFromDesired(d syncconf.Desired, version int64) *wire.ConfigResponse {
+// wantConfigFromDesired builds the expected /v1/config answer. pk maps a table
+// to the primary key columns that admin apply fills from the hub catalog.
+func wantConfigFromDesired(d syncconf.Desired, version int64, pk map[string][]string) *wire.ConfigResponse {
 	channels := make([]wire.ChannelConfig, 0, len(d.Channels))
 	for _, c := range d.Channels {
 		channels = append(channels, wire.ChannelConfig{
@@ -72,7 +74,7 @@ func wantConfigFromDesired(d syncconf.Desired, version int64) *wire.ConfigRespon
 			Table:       t.Table,
 			Channel:     t.Channel,
 			CaptureMode: t.Capture,
-			PKCols:      []string{},
+			PKCols:      pk[t.Table],
 		})
 	}
 	routes := make([]wire.RouteConfig, 0, len(d.Routes))
@@ -115,7 +117,29 @@ func TestHubConfig_ReturnsAppliedSyncConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeConfig: %v", err)
 	}
-	want := wantConfigFromDesired(desired, version)
+	// pk_cols come from the catalog of the seeded hub schema (admin apply fills
+	// them, see M2-pkcols): read them back instead of hard-coding them.
+	pk := map[string][]string{}
+	rows, err := env.pool.Query(context.Background(),
+		`SELECT table_name, pk_cols FROM hs_table`)
+	if err != nil {
+		t.Fatalf("read hs_table pk_cols: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		var cols []string
+		if err := rows.Scan(&name, &cols); err != nil {
+			t.Fatalf("scan hs_table pk_cols: %v", err)
+		}
+		pk[name] = cols
+	}
+	rows.Close()
+	for name, cols := range pk {
+		if len(cols) == 0 {
+			t.Fatalf("hs_table.pk_cols for %s is empty after admin apply", name)
+		}
+	}
+	want := wantConfigFromDesired(desired, version, pk)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("config mismatch\ngot  %+v\nwant %+v", got, want)
 	}
