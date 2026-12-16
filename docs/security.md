@@ -165,7 +165,7 @@ The first-run line `console: initial credentials generated` and the plain stderr
   passwords.
 - Authentication failures log only the node id and a reason class, never the
   bearer token or hash.
-- `hubsync admin token rotate` and `token show` never log the new token or hash
+- `hubsync admin node token rotate` and `token show` never log the new token or hash
   material; `--token-file` prints only the path.
 - `internal/logaudit.AssertNoRowData` drives integration tests that run real
   push, pull, load, apply-failure, admin plan/apply, janitor purge and

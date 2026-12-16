@@ -13,9 +13,9 @@ Replace a store host or restore a spoke from backup: ensure the restored spoke r
 
 ## Status
 
-Status: `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — planned (M4-security); `hubsync agent` — implemented.
+Status: `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — implemented (`--node`, `--grace`, `--token-file`; `admin node token show` reports the previous token's grace window); `hubsync agent` — implemented.
 
-The spec names `admin node token rotate --node N` but does not define an output or destination flag; see spec section 7. The spec does not define a decommission/remove/disable command for a node; see spec sections 7, 9 and 13.
+The spec names `admin node token rotate --node N` but does not define its flags; the current binary adds `--grace` (default `hub.token_grace`, 24 h; `0` revokes the previous token immediately) and `--token-file` (write the new token to a mode `0400` file and print only the path; otherwise the token is printed once to stdout), plus `admin node token show --node N` (see `hubsync admin node token --help`). The spec does not define a decommission/remove/disable command for a node; see spec sections 7, 9 and 13.
 
 ## Steps
 
@@ -45,13 +45,15 @@ The spec names `admin node token rotate --node N` but does not define an output 
 
    The `--node`, `--group` and `--token-file` flags are not defined in the spec beyond the CLI description (see spec section 13). Then run the first `/hello` snapshot load; this is also the path if you choose a new node id instead of reloading a restored node.
 
-4. **Rotate the token** for a node whose token may have been exposed or whose old host is being retired. On the hub (spec section 7; `hubsync admin node token rotate` is planned (M4-security) and is NOT on this branch):
+4. **Rotate the token** for a node whose token may have been exposed or whose old host is being retired. On the hub (spec section 7; `hubsync admin node token rotate` is implemented with `--node`, `--grace` and `--token-file`):
 
    ```sh
    hubsync admin node token rotate --node store-017
+   # or write the new token straight to a mode 0400 file:
+   hubsync admin node token rotate --node store-017 --token-file /tmp/store-017.token
    ```
 
-   The old token stays valid for `token_grace` (default 24 h; spec sections 7, 10). Deliver the new token to `/etc/hubsync/token` on the spoke host with mode `0400`, then restart the agent so it reads `agent.token_file`. The spec names the command but not an output file flag; capture/handling of the new token is see spec section 7 (confirm against the implemented CLI when available).
+   The old token stays valid for `token_grace` (default 24 h; spec sections 7, 10); use `--grace 0` to revoke it immediately, for example after a leak. Without `--token-file` the new token is printed once to stdout; with `--token-file PATH` it is written to that path with mode `0400` and only the path is printed. The token is never logged. Deliver the new token to `/etc/hubsync/token` on the spoke host with mode `0400`, then restart the agent so it reads `agent.token_file`.
 
    Verify file permissions: `stat -c '%a' /etc/hubsync/token` must print `400`.
 
@@ -74,7 +76,7 @@ The spec names `admin node token rotate --node N` but does not define an output 
 
   The restored node should progress `needs_load` → `loading` → `active` with `last_seen` advancing; no batch should stay `failed` without explanation.
 
-- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_lag_seconds{peer,channel}` and `hubsync_peer_backlog_rows{peer,channel}` drain after the load; `hubsync_batches_total{channel,direction,result}` shows applied/duplicate traffic; `hubsync_clock_skew_seconds{peer="store-017"}` within 2 s on LWW traffic; `hubsync_default_partition_rows` stays 0.
+- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_lag_seconds{peer,channel}` and `hubsync_peer_backlog_rows{peer,channel}` drain after the load; `hubsync_batches_total{channel,direction,result}` shows applied/duplicate traffic (spec section 10; label meanings in `docs/runbooks/alerts.md`); `hubsync_clock_skew_seconds{peer="store-017"}` within 2 s on LWW traffic; `hubsync_default_partition_rows` stays 0.
 
 - Token checks: `stat -c '%a' /etc/hubsync/token` is `400` on the spoke; hub `hs_node.token_hash` is non-null for the node (the hub stores only the SHA-256; spec sections 7, 10). Do not print the token into logs or tickets.
 
@@ -87,7 +89,7 @@ The spec names `admin node token rotate --node N` but does not define an output 
 - **Forgot `node reload` after restoring a spoke from backup:** the restored spoke has stale data relative to the hub; run `hubsync admin node reload --node N` and let the snapshot load complete (spec section 10).
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step (spec section 9). Do not delete control rows to force a reload.
 - **Token rotated on the hub before the spoke has the new file:** the old token remains valid for `token_grace` (default 24 h), so the agent keeps working during the window. Update the spoke token file and restart the agent before grace expires (spec sections 7, 10).
-- **Old token leaked:** rotate immediately with `hubsync admin node token rotate --node N` (planned (M4-security)); do not wait for grace to expire (spec sections 7, 10).
+- **Old token leaked:** rotate immediately with `hubsync admin node token rotate --node N --grace 0` (implemented; `--grace 0` revokes the old token immediately); do not wait for grace to expire (spec sections 7, 10).
 - **Old node decommission gap:** the spec defines no node delete/disable command; keep the token file removed and the agent stopped, do not edit `hs_node` by hand, and escalate the requirement as a spec question.
 - **Agent `401 unauthorized`:** token or node id mismatch; check the mode `0400` file, `agent.token_file`, and the hub `hs_node` row; the agent backs off 5 minutes (spec section 7).
 - **No extra flags:** use only flags shown in spec sections 7 and 9/10 or the current CLI help (`admin node register` flags are not spelled out in the spec; see spec section 13).

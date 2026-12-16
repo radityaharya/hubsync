@@ -14,7 +14,7 @@ Register a new store node on the hub, deliver its API token as a mode `0400` fil
 
 ## Status
 
-Status: `hubsync admin init` — implemented; `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin backfill` — implemented; `hubsync admin plan -f` / `admin apply -f` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — planned (M4-security); `hubsync agent` — implemented.
+Status: `hubsync admin init` — implemented; `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin backfill` — implemented; `hubsync admin plan -f` / `admin apply -f` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — implemented (`--node`, `--grace`, `--token-file`; `admin node token show` reports the previous token's grace window); `hubsync agent` — implemented.
 
 The spec names `admin node register` at the CLI level but does not define its flags; `--node`, `--group` and `--token-file` are the flags exposed by the current binary (see spec section 13 and `hubsync admin node register --help`).
 
@@ -78,7 +78,7 @@ The spec names `admin node register` at the CLI level but does not define its fl
 
 - Check the token file mode on the spoke: `stat -c '%a' /etc/hubsync/token` must print `400`.
 
-- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_backlog_rows{peer="store-017",channel}` drains to 0; `hubsync_peer_lag_seconds{peer="store-017",channel}` stays low; `hubsync_outbox_partitions` is populated; watch `hubsync_batches_total{channel,direction,result}` for applied batches.
+- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_backlog_rows{peer="store-017",channel}` drains to 0; `hubsync_peer_lag_seconds{peer="store-017",channel}` stays low; `hubsync_outbox_partitions` is populated; watch `hubsync_batches_total{channel,direction,result}` (spec section 10; see `docs/runbooks/alerts.md` for the `direction` values) for applied batches.
 
 - Compare nodes with `hubsync admin verify --table T --node store-017 --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` and `HUBSYNC_VERIFY_NODE_DSN`). Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error.
 
@@ -87,6 +87,6 @@ The spec names `admin node register` at the CLI level but does not define its fl
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step (spec section 9). Force another attempt with `hubsync admin node reload --node store-017`.
 - **`401 unauthorized`:** token or `node_id` mismatch. Check the token file contents, file mode `0400`, `agent.token_file`, and that the hub's `hs_node` row matches. The agent backs off 5 minutes (spec section 7).
 - **`403 node_blocked`:** the node is disabled or blocked. The agent stops syncing and retries `/hello` every 5 minutes; inspect `hs_node.status` on the hub (spec sections 7, 10).
-- **Token leaked:** rotate it on the hub with `hubsync admin node token rotate --node store-017` (planned (M4-security); old token remains valid for `token_grace`, default 24 h; spec sections 7, 10), then replace the spoke token file with mode `0400`.
+- **Token leaked:** rotate it on the hub with `hubsync admin node token rotate --node store-017` (implemented; `--grace` defaults to `hub.token_grace`, 24 h, `--grace 0` revokes the old token immediately, and `--token-file PATH` writes the new token with mode `0400` and prints only the path; the old token remains valid for the grace window; spec sections 7, 10), then replace the spoke token file with mode `0400`.
 - **Wrong config or sync.yaml:** do not edit `hs_*` tables by hand. Fix `sync.yaml`, plan and apply it on the hub (spec section 6; runbook `sync-config.md`).
 - **Spoke data is incomplete or wrong:** do not delete hub control rows to force a reload; use `admin node reload` / `admin rewind` per spec section 9 and escalate.
