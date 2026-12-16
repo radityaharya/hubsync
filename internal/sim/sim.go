@@ -65,9 +65,13 @@ func NewWorld(cfg Config) *World {
 }
 
 type Result struct {
-	Seed       Seed
-	Violations []Violation
-	Err        error
+	Seed          Seed
+	Violations    []Violation
+	Err           error
+	FaultsFired   int
+	FaultsPlanned int
+	FaultsMissed  []string
+	Faults        []FaultRecord
 }
 
 // Run builds the world for cfg and checks every invariant. M0 has no workload

@@ -38,12 +38,14 @@ sim:
 # Real-Postgres simulator: runs RunDB for seeds 1..N against the Postgres server
 # named by HS_PG_DSN (a server DSN; each seed creates and drops its own hub and
 # spoke databases on that server). HS_SIM_STOCKTAKE_LINES scales the stocktake
-# burst (default 5000 lines). Example with the shared test container:
+# burst (default 5000 lines). Each seed prints its fired/planned fault ratio
+# and fails with F0_fault_coverage when below MIN_FIRED (CLI default 0.75).
+# Example with the shared test container:
 #   HS_PG_PORT=55815 scripts/itest-shared.sh up
 #   HS_PG_DSN=postgres://postgres:postgres@127.0.0.1:55815/postgres?sslmode=disable make sim-db SEEDS=10
 # Not part of `make ci` yet.
 sim-db:
-	go run ./internal/sim/cmd/sim -db -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),) $(if $(SPOKES),-spokes $(SPOKES),)
+	go run ./internal/sim/cmd/sim -db -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),) $(if $(SPOKES),-spokes $(SPOKES),) $(if $(MIN_FIRED),-min-fired $(MIN_FIRED),)
 
 bench:
 	go test -run '^$$' -bench . -benchmem -tags integration ./...
