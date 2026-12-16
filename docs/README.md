@@ -44,11 +44,8 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 | [console.md](runbooks/console.md) | Web console listener, first-run login, password change/reset, TLS proxy placement, "not collected" fields and SPA build. |
 | [tls.md](runbooks/tls.md) | Generate, install and rotate the hub certificate and the agent CA file (restart required, no reload), `doctor` TLS checks and the exact error string of every TLS failure. |
 | [soak.md](runbooks/soak.md) | Long-running soak driver against the shared Postgres, epochs, faults, invariants and result files. |
-<<<<<<< HEAD
 | [postgres-versions.md](runbooks/postgres-versions.md) | Integration suite results against PostgreSQL 14, 16 and 17: commands, exact `SELECT version()`, per-package results, failure classification and the evidence for the minimum supported version. |
-=======
 | [limits.md](runbooks/limits.md) | Measured limits (rows per transaction, row size, names, channels, spokes), what happens when exceeded, error text, knobs and open bugs. |
->>>>>>> this branch
 
 ## Deployment and development
 
