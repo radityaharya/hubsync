@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -146,5 +150,184 @@ func TestTLOAD_AgentLoadWithoutDatabase(t *testing.T) {
 	}
 	if err := a.Load(context.Background()); err == nil {
 		t.Fatal("Load without pool succeeded")
+	}
+}
+
+func compressLoadTestFrames(t *testing.T, enc wire.Encoding, parts ...string) [][]byte {
+	t.Helper()
+	frames := make([][]byte, 0, len(parts))
+	for _, part := range parts {
+		var buf bytes.Buffer
+		w, err := wire.NewCompressWriter(&buf, enc)
+		if err != nil {
+			t.Fatalf("NewCompressWriter(%s): %v", enc, err)
+		}
+		if _, err := io.WriteString(w, part); err != nil {
+			t.Fatalf("compress write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("compress close: %v", err)
+		}
+		frames = append(frames, buf.Bytes())
+	}
+	return frames
+}
+
+func compressLoadTestBody(t *testing.T, enc wire.Encoding, data string) []byte {
+	t.Helper()
+	return compressLoadTestFrames(t, enc, data)[0]
+}
+
+func serveLoadTableStream(t *testing.T, body []byte, enc wire.Encoding, trailers map[string]string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("X-Columns", "product_id,sku,name")
+		if enc != wire.EncIdentity {
+			w.Header().Set("Content-Encoding", string(enc))
+		}
+		if len(trailers) > 0 {
+			keys := make([]string, 0, len(trailers))
+			for k := range trailers {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			w.Header().Set("Trailer", strings.Join(keys, ", "))
+		}
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if _, err := w.Write(body); err != nil {
+			return
+		}
+		for k, v := range trailers {
+			w.Header().Set(k, v)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestTLOAD_LoadTableIntegrityTrailers(t *testing.T) {
+	const data = "1,a,b\n2,c,d\n"
+	dataBytes := strconv.Itoa(len(data))
+	zstdBody := compressLoadTestBody(t, wire.EncZstd, data)
+	gzipBody := compressLoadTestBody(t, wire.EncGzip, data)
+	frames := compressLoadTestFrames(t, wire.EncZstd, "1,a,b\n", "2,c,d\n")
+
+	cases := []struct {
+		name           string
+		body           []byte
+		enc            wire.Encoding
+		rows           int64
+		trailers       map[string]string
+		wantErr        bool
+		wantNoLength   bool
+		wantCleanRead  bool
+		wantTrailerLen int
+	}{
+		{
+			name:           "good stream zstd",
+			body:           zstdBody,
+			enc:            wire.EncZstd,
+			rows:           2,
+			trailers:       map[string]string{loadTrailerRows: "2", loadTrailerBytes: dataBytes},
+			wantCleanRead:  true,
+			wantTrailerLen: 2,
+		},
+		{
+			name:           "good stream gzip",
+			body:           gzipBody,
+			enc:            wire.EncGzip,
+			rows:           2,
+			trailers:       map[string]string{loadTrailerRows: "2", loadTrailerBytes: dataBytes},
+			wantCleanRead:  true,
+			wantTrailerLen: 2,
+		},
+		{
+			name:           "missing trailers rejected",
+			body:           zstdBody,
+			enc:            wire.EncZstd,
+			rows:           2,
+			trailers:       nil,
+			wantErr:        true,
+			wantNoLength:   true,
+			wantCleanRead:  true,
+			wantTrailerLen: 0,
+		},
+		{
+			name:           "row count mismatch rejected",
+			body:           zstdBody,
+			enc:            wire.EncZstd,
+			rows:           2,
+			trailers:       map[string]string{loadTrailerRows: "3", loadTrailerBytes: dataBytes},
+			wantErr:        true,
+			wantCleanRead:  true,
+			wantTrailerLen: 2,
+		},
+		{
+			name:           "byte count mismatch rejected",
+			body:           zstdBody,
+			enc:            wire.EncZstd,
+			rows:           2,
+			trailers:       map[string]string{loadTrailerRows: "2", loadTrailerBytes: strconv.Itoa(len(data) + 1)},
+			wantErr:        true,
+			wantCleanRead:  true,
+			wantTrailerLen: 2,
+		},
+		{
+			name:           "truncated at frame boundary rejected",
+			body:           frames[0],
+			enc:            wire.EncZstd,
+			rows:           1,
+			trailers:       map[string]string{loadTrailerRows: "2", loadTrailerBytes: dataBytes},
+			wantErr:        true,
+			wantCleanRead:  true,
+			wantTrailerLen: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := serveLoadTableStream(t, tc.body, tc.enc, tc.trailers)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Accept-Encoding", string(tc.enc))
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			stream, err := openLoadTableStream(resp)
+			if err != nil {
+				_ = resp.Body.Close()
+				t.Fatalf("openLoadTableStream: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+
+			_, readErr := io.Copy(io.Discard, stream)
+			if tc.wantCleanRead && readErr != nil {
+				t.Fatalf("io.Copy read error = %v, want clean decode", readErr)
+			}
+			verr := stream.Verify(tc.rows)
+			if tc.wantErr {
+				if verr == nil {
+					t.Fatal("Verify accepted an incomplete or mismatched table stream")
+				}
+				if !errors.Is(verr, wire.ErrUnavailable) {
+					t.Fatalf("Verify error = %v, want transport-class unavailable", verr)
+				}
+			} else if verr != nil {
+				t.Fatalf("Verify: %v", verr)
+			}
+			if len(resp.Trailer) != tc.wantTrailerLen {
+				t.Errorf("len(resp.Trailer) = %d, want %d", len(resp.Trailer), tc.wantTrailerLen)
+			}
+			if tc.wantNoLength && resp.ContentLength != -1 {
+				t.Errorf("ContentLength = %d, want -1 (chunked without trailers)", resp.ContentLength)
+			}
+		})
 	}
 }

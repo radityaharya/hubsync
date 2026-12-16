@@ -4,11 +4,13 @@ package m2_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"hubsync/internal/agent"
 	"hubsync/internal/db"
 	"hubsync/internal/testutil"
+	"hubsync/internal/wire"
 )
 
 const (
@@ -587,54 +590,105 @@ type m2ZeroCutBody struct{ rc io.ReadCloser }
 func (b *m2ZeroCutBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func (b *m2ZeroCutBody) Close() error             { return b.rc.Close() }
 
-// Known bug outside the M2-e2e scope: a load stream cut before the first
-// compressed byte makes the zstd decoder treat io.ErrUnexpectedEOF as a clean
-// EOF; the agent commits empty tables, calls load/finish and the hub marks the
-// node active. Left skipped and reported under QUESTIONS.
+// T-LOAD-1 integrity variant: a load stream cut before the first compressed
+// byte must fail the load, keep the spoke's old rows and status, and a later
+// load must restart cleanly and succeed.
 func TestM2_LoadCutBeforeFirstByte(t *testing.T) {
-	t.Skip("known bug outside scope: a load stream cut before the first byte is treated as a clean empty stream; agent commits empty tables and marks node active")
+	ctx := context.Background()
 	rows := 1000
 	h, spokePool, token := m2SetupRestartEnv(t, rows)
 	const nodeID = "store1"
+	m2Exec(t, spokePool, `INSERT INTO public.product (product_id, sku, name) VALUES (999999, 'old', 'old')`)
+
 	first := m2NewAgent(t, h.URL, nodeID, token, spokePool, func(o *agent.Options) {
 		o.PollInterval = 5 * time.Second
 		o.HTTPClient.Transport = &m2ZeroCutTransport{base: o.HTTPClient.Transport}
 	})
-	first.start(t)
-	time.Sleep(2 * time.Second)
+	t.Cleanup(func() { first.stop(t) })
+
+	if err := first.Agent.Load(ctx); err == nil {
+		t.Fatal("Load succeeded on a load stream cut before the first compressed byte")
+	} else if !errors.Is(err, wire.ErrUnavailable) {
+		t.Errorf("Load error = %v, want transport-class unavailable", err)
+	}
 	if status := m2NodeStatus(t, h.Pool, nodeID); status == "active" {
-		t.Fatalf("hub node status = active after zero-byte load stream (spoke rows=%d), want loading",
+		t.Fatalf("hub node status = active after zero-byte load stream (spoke rows=%d), want not active",
 			m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`))
 	}
-	if n := m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`); n != 0 {
-		t.Fatalf("spoke product rows = %d, want 0", n)
+	if status := m2NodeStatus(t, spokePool, nodeID); status != "needs_load" {
+		t.Fatalf("spoke node status = %q, want needs_load", status)
+	}
+	if n := m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`); n != 1 {
+		t.Fatalf("spoke product rows = %d, want old row preserved (1)", n)
+	}
+	if name := m2QueryString(t, spokePool, `SELECT name FROM public.product WHERE product_id = 999999`); name != "old" {
+		t.Fatalf("spoke old row name = %q, want old", name)
+	}
+
+	second := m2NewAgent(t, h.URL, nodeID, token, spokePool, nil)
+	t.Cleanup(func() { second.stop(t) })
+	if err := second.Agent.Load(ctx); err != nil {
+		t.Fatalf("second Load: %v", err)
+	}
+	m2WaitNodeStatus(t, h.Pool, nodeID, "active", 10*time.Second)
+	m2WaitNodeStatus(t, spokePool, nodeID, "active", 10*time.Second)
+	m2WaitDigestEqual(t, 30*time.Second, "spoke product == hub after retry",
+		spokePool, h.Pool, "public.product", "", "", "product_id")
+	if got := m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`); got != int64(rows) {
+		t.Fatalf("spoke product rows = %d, want %d", got, rows)
 	}
 }
 
-// Known bug outside the M2-e2e scope: cancelling the agent context while
-// loadCopyTable's pgx CopyFrom goroutine is still reading from the zstd decoder
-// makes agent.Load's deferred dr.Close race with zstd.Decoder.Read. Left
-// skipped and reported under QUESTIONS.
+// T-LOAD-1 cancel variant: cancelling the load context while pgx CopyFrom's
+// reader goroutine is reading from the zstd decoder must not race with the
+// decoder Close and must not leak the reader goroutine.
 func TestM2_AgentCancelMidLoadRace(t *testing.T) {
-	t.Skip("known bug outside scope: agent.Load closes zstd decoder while pgx CopyFrom reader goroutine may still be reading (data race); owner internal/agent/load.go")
+	ctx := context.Background()
 	rows := 1000
 	h, spokePool, token := m2SetupRestartEnv(t, rows)
 	const nodeID = "store1"
-	entered := make(chan struct{})
-	first := m2NewAgent(t, h.URL, nodeID, token, spokePool, func(o *agent.Options) {
-		o.HTTPClient.Transport = &m2BlockingLoadTransport{
-			base:    o.HTTPClient.Transport,
-			entered: entered,
+	const iterations = 20
+	baseline := runtime.NumGoroutine()
+	for i := 0; i < iterations; i++ {
+		entered := make(chan struct{})
+		a := m2NewAgent(t, h.URL, nodeID, token, spokePool, func(o *agent.Options) {
+			o.HTTPClient.Transport = &m2BlockingLoadTransport{
+				base:    o.HTTPClient.Transport,
+				entered: entered,
+			}
+		})
+		loadCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- a.Agent.Load(loadCtx) }()
+		select {
+		case <-entered:
+		case <-time.After(60 * time.Second):
+			cancel()
+			a.stop(t)
+			t.Fatalf("iteration %d: load did not start streaming the load table", i)
 		}
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				a.stop(t)
+				t.Fatalf("iteration %d: Load succeeded after cancel", i)
+			}
+		case <-time.After(20 * time.Second):
+			a.stop(t)
+			t.Fatalf("iteration %d: Load did not return after cancel", i)
+		}
+		a.stop(t)
+		if n := m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`); n != 0 {
+			t.Fatalf("iteration %d: spoke product rows after canceled load = %d, want 0", i, n)
+		}
+		if status := m2NodeStatus(t, h.Pool, nodeID); status == "active" {
+			t.Fatalf("iteration %d: hub node status = active after canceled load", i)
+		}
+	}
+	// A leaked pgx CopyFrom reader goroutine per iteration would be far above
+	// this small allowance.
+	m2WaitFor(t, 10*time.Second, "canceled load goroutines to exit", func() (bool, error) {
+		return runtime.NumGoroutine() <= baseline+4, nil
 	})
-	first.start(t)
-	select {
-	case <-entered:
-	case <-time.After(60 * time.Second):
-		t.Fatal("first agent did not start streaming the load table")
-	}
-	first.stop(t)
-	if n := m2QueryInt(t, spokePool, `SELECT count(*) FROM public.product`); n != 0 {
-		t.Fatalf("spoke product rows after canceled load = %d, want 0", n)
-	}
 }
