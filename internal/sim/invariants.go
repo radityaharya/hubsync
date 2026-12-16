@@ -1,7 +1,9 @@
 package sim
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,6 +15,7 @@ import (
 
 	"hubsync/internal/db"
 	"hubsync/internal/load"
+	"hubsync/internal/route"
 )
 
 type Violation struct {
@@ -25,18 +28,15 @@ type Invariant interface {
 	Check(ctx context.Context, w *World) ([]Violation, error)
 }
 
-// Invariants returns the 7 invariants of spec §12 in fixed order. I4 and I6
-// remain M3 stubs until relay and last-write-wins land.
+// Invariants returns the 7 invariants of spec §12 in fixed order.
 func Invariants() []Invariant {
 	return []Invariant{
 		namedInvariant{name: "I1_spoke_rows_on_hub", check: checkI1},
 		namedInvariant{name: "I2_hub_rows_on_spokes", check: checkI2},
 		namedInvariant{name: "I3_shared_tables_identical", check: checkI3},
-		// TODO(M3): each receiver applied each channel's transactions in the origin's commit order, each transaction whole.
-		stubInvariant{name: "I4_commit_order_whole_txn"},
+		namedInvariant{name: "I4_commit_order_whole_txn", check: checkI4},
 		namedInvariant{name: "I5_no_stuck_batch", check: checkI5},
-		// TODO(M3): hs_conflict_log explains every LWW decision.
-		stubInvariant{name: "I6_conflict_log_explains_lww"},
+		namedInvariant{name: "I6_conflict_log_explains_lww", check: checkI6},
 		namedInvariant{name: "I7_old_partitions_droppable", check: checkI7},
 	}
 }
@@ -50,16 +50,6 @@ func (n namedInvariant) Name() string { return n.name }
 
 func (n namedInvariant) Check(ctx context.Context, w *World) ([]Violation, error) {
 	return n.check(ctx, w)
-}
-
-type stubInvariant struct {
-	name string
-}
-
-func (s stubInvariant) Name() string { return s.name }
-
-func (s stubInvariant) Check(ctx context.Context, w *World) ([]Violation, error) {
-	return nil, nil
 }
 
 var rrReadOnly = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
@@ -975,6 +965,658 @@ func checkI7(ctx context.Context, w *World) ([]Violation, error) {
 				Detail: fmt.Sprintf("node=%s table=%s key=%s day=%s reason=%s",
 					node.ID, p.parent, p.child, day.Format("2006-01-02"), reason),
 			})
+		}
+	}
+	return vs, nil
+}
+
+type appliedBatch struct {
+	peer      string
+	batchID   string
+	appliedAt time.Time
+	channel   string
+	fromNo    int64
+	toNo      int64
+	senderID  string
+}
+
+type senderBatchRange struct {
+	batchID string
+	fromNo  int64
+	toNo    int64
+	status  string
+}
+
+type i4GroupKey struct {
+	receiver string
+	sender   string
+	channel  string
+}
+
+func i4Violation(receiver, peer, channel, batchID, prevBatchID string) Violation {
+	detail := fmt.Sprintf("node=%s peer=%s channel=%s batch=%s", receiver, peer, channel, batchID)
+	if prevBatchID != "" {
+		detail += " prev_batch=" + prevBatchID
+	}
+	return Violation{Invariant: "I4_commit_order_whole_txn", Detail: detail}
+}
+
+func loadAppliedBatches(ctx context.Context, pool *pgxpool.Pool) ([]appliedBatch, error) {
+	var out []appliedBatch
+	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, invAppliedBatchesSQL)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a appliedBatch
+			if err := rows.Scan(&a.peer, &a.batchID, &a.appliedAt); err != nil {
+				return err
+			}
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func loadSenderBatch(ctx context.Context, pool *pgxpool.Pool, batchID string) (appliedBatch, string, string, error) {
+	var b appliedBatch
+	var txnCount int
+	var status string
+	var createdAt time.Time
+	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, invSenderBatchSQL, batchID).Scan(
+			&b.channel, &b.peer, &b.fromNo, &b.toNo, &txnCount, &status, &createdAt)
+	})
+	if err != nil {
+		return appliedBatch{}, "", "", err
+	}
+	return b, status, b.channel, nil
+}
+
+func loadSenderTxnNos(ctx context.Context, pool *pgxpool.Pool, channel string) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, invSenderTxnNosSQL, channel)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var no int64
+			if err := rows.Scan(&no); err != nil {
+				return err
+			}
+			out[no] = true
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func loadSenderBatches(ctx context.Context, pool *pgxpool.Pool, peer, channel string) ([]senderBatchRange, error) {
+	var out []senderBatchRange
+	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, invSenderBatchesSQL, peer, channel)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b senderBatchRange
+			if err := rows.Scan(&b.batchID, &b.fromNo, &b.toNo, &b.status); err != nil {
+				return err
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type senderCursor struct {
+	channel string
+	ackedNo int64
+}
+
+func loadSenderCursors(ctx context.Context, pool *pgxpool.Pool, peer string) ([]senderCursor, error) {
+	var out []senderCursor
+	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, invSenderCursorsSQL, peer)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c senderCursor
+			if err := rows.Scan(&c.channel, &c.ackedNo); err != nil {
+				return err
+			}
+			out = append(out, c)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func firstNonEmptyBatch(ctx context.Context, sender nodeRef, receiverID, channel string, router *route.Router, batches []senderBatchRange, fromNo, toNo int64) (string, error) {
+	for _, b := range batches {
+		if b.fromNo < fromNo || b.toNo > toNo || b.toNo <= b.fromNo {
+			continue
+		}
+		n, err := routedRowsForBatch(ctx, sender, receiverID, channel, router, b)
+		if err != nil {
+			return "", err
+		}
+		if n > 0 {
+			return b.batchID, nil
+		}
+	}
+	return "", nil
+}
+
+// rangesCover reports whether the sender's acked, empty-routed batches bridge
+// start..end with no hole. A batch that routed zero rows to this receiver is
+// acked by the sender without a receiver hs_applied_batch row; a batch that
+// routed rows and is missing from the receiver is a violation.
+func rangesCover(batches []senderBatchRange, start, end int64, isEmpty func(senderBatchRange) (bool, error)) (bool, error) {
+	if start == end {
+		return true, nil
+	}
+	if start > end {
+		return false, nil
+	}
+	cur := start
+	for steps := 0; cur < end && steps <= len(batches); steps++ {
+		advanced := false
+		for _, b := range batches {
+			if b.fromNo != cur || b.status != "acked" {
+				continue
+			}
+			if b.toNo > end || b.toNo <= cur {
+				continue
+			}
+			empty, err := isEmpty(b)
+			if err != nil {
+				return false, err
+			}
+			if !empty {
+				return false, nil
+			}
+			cur = b.toNo
+			advanced = true
+			break
+		}
+		if !advanced {
+			return false, nil
+		}
+	}
+	return cur == end, nil
+}
+
+func routedRowsForBatch(ctx context.Context, sender nodeRef, receiverID, channel string, router *route.Router, b senderBatchRange) (int64, error) {
+	query := invBatchRoutedSQL
+	args := []any{channel, b.fromNo, b.toNo}
+	if sender.IsHub {
+		if router == nil {
+			return 0, errors.New("missing router for hub sender")
+		}
+		pred, predArgs, err := router.Predicate(receiverID, channel)
+		if err != nil {
+			return 0, err
+		}
+		query = strings.Replace(invBatchRoutedSQL, "/* routing_predicate */", pred, 1)
+		args = append(args, predArgs...)
+	}
+	var n int64
+	err := withReadTx(ctx, sender.Pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, args...).Scan(&n)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func checkI4(ctx context.Context, w *World) ([]Violation, error) {
+	nodes := worldNodes(w)
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+	byID := make(map[string]nodeRef, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	var vs []Violation
+	groups := make(map[i4GroupKey][]appliedBatch)
+	for _, receiver := range nodes {
+		applied, err := loadAppliedBatches(ctx, receiver.Pool)
+		if err != nil {
+			return nil, fmt.Errorf("sim: I4 applied batches on %s: %w", receiver.ID, err)
+		}
+		for _, a := range applied {
+			sender, ok := byID[a.peer]
+			if !ok {
+				vs = append(vs, i4Violation(receiver.ID, a.peer, "?", a.batchID, ""))
+				continue
+			}
+			info, _, channel, err := loadSenderBatch(ctx, sender.Pool, a.batchID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				vs = append(vs, i4Violation(receiver.ID, a.peer, "?", a.batchID, ""))
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("sim: I4 sender batch %s on %s: %w", a.batchID, sender.ID, err)
+			}
+			if info.peer != receiver.ID {
+				vs = append(vs, i4Violation(receiver.ID, a.peer, channel, a.batchID, ""))
+				continue
+			}
+			a.channel = channel
+			a.fromNo = info.fromNo
+			a.toNo = info.toNo
+			a.senderID = sender.ID
+			key := i4GroupKey{receiver: receiver.ID, sender: sender.ID, channel: channel}
+			groups[key] = append(groups[key], a)
+		}
+	}
+
+	keys := make([]i4GroupKey, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].receiver != keys[j].receiver {
+			return keys[i].receiver < keys[j].receiver
+		}
+		if keys[i].sender != keys[j].sender {
+			return keys[i].sender < keys[j].sender
+		}
+		return keys[i].channel < keys[j].channel
+	})
+	txnCache := make(map[string]map[int64]bool)
+	senderBatchesCache := make(map[string][]senderBatchRange)
+	routers := make(map[string]*route.Router)
+	for _, key := range keys {
+		entries := groups[key]
+		sort.SliceStable(entries, func(i, j int) bool {
+			if !entries[i].appliedAt.Equal(entries[j].appliedAt) {
+				return entries[i].appliedAt.Before(entries[j].appliedAt)
+			}
+			if entries[i].fromNo != entries[j].fromNo {
+				return entries[i].fromNo < entries[j].fromNo
+			}
+			return entries[i].batchID < entries[j].batchID
+		})
+		sender := byID[key.sender]
+		txKey := key.sender + "\x00" + key.channel
+		nos, ok := txnCache[txKey]
+		if !ok {
+			var err error
+			nos, err = loadSenderTxnNos(ctx, sender.Pool, key.channel)
+			if err != nil {
+				return nil, fmt.Errorf("sim: I4 commit numbers on %s/%s: %w", sender.ID, key.channel, err)
+			}
+			txnCache[txKey] = nos
+		}
+		bKey := key.sender + "\x00" + key.receiver + "\x00" + key.channel
+		allBatches, ok := senderBatchesCache[bKey]
+		if !ok {
+			var err error
+			allBatches, err = loadSenderBatches(ctx, sender.Pool, key.receiver, key.channel)
+			if err != nil {
+				return nil, fmt.Errorf("sim: I4 sender batches on %s/%s/%s: %w", sender.ID, key.receiver, key.channel, err)
+			}
+			senderBatchesCache[bKey] = allBatches
+		}
+
+		router := routers[key.sender]
+		if sender.IsHub && router == nil {
+			router = route.NewRouter(sender.Pool)
+			if err := router.Refresh(ctx); err != nil {
+				return nil, fmt.Errorf("sim: I4 router refresh on %s: %w", sender.ID, err)
+			}
+			routers[key.sender] = router
+		}
+		emptyCache := make(map[string]bool)
+		emptyLookup := func(b senderBatchRange) (bool, error) {
+			cacheKey := fmt.Sprintf("%s|%d|%d", b.batchID, b.fromNo, b.toNo)
+			if v, ok := emptyCache[cacheKey]; ok {
+				return v, nil
+			}
+			n, err := routedRowsForBatch(ctx, sender, key.receiver, key.channel, router, b)
+			if err != nil {
+				return false, err
+			}
+			emptyCache[cacheKey] = n == 0
+			return n == 0, nil
+		}
+		var prev *appliedBatch
+		for i := range entries {
+			cur := &entries[i]
+			if cur.fromNo < 0 || cur.toNo <= cur.fromNo {
+				vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, ""))
+				prev = cur
+				continue
+			}
+			if !nos[cur.toNo] {
+				vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, ""))
+			}
+			if cur.fromNo != 0 && !nos[cur.fromNo] {
+				prevID := ""
+				if prev != nil {
+					prevID = prev.batchID
+				}
+				vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, prevID))
+			}
+			if prev == nil {
+				covered, err := rangesCover(allBatches, 0, cur.fromNo, emptyLookup)
+				if err != nil {
+					return nil, fmt.Errorf("sim: I4 routed rows on %s/%s: %w", sender.ID, key.channel, err)
+				}
+				if !covered {
+					vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, ""))
+				}
+			} else {
+				switch {
+				case cur.fromNo <= prev.fromNo:
+					vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, prev.batchID))
+				case cur.fromNo < prev.toNo:
+					vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, prev.batchID))
+				case cur.fromNo > prev.toNo:
+					covered, err := rangesCover(allBatches, prev.toNo, cur.fromNo, emptyLookup)
+					if err != nil {
+						return nil, fmt.Errorf("sim: I4 routed rows on %s/%s: %w", sender.ID, key.channel, err)
+					}
+					if !covered {
+						vs = append(vs, i4Violation(key.receiver, cur.peer, key.channel, cur.batchID, prev.batchID))
+					}
+				}
+			}
+			prev = cur
+		}
+		acked, err := cursorAcked(ctx, sender.Pool, key.receiver, key.channel)
+		if err != nil {
+			return nil, fmt.Errorf("sim: I4 cursor on %s/%s: %w", sender.ID, key.channel, err)
+		}
+		if len(entries) > 0 && acked > entries[len(entries)-1].toNo {
+			last := entries[len(entries)-1]
+			covered, err := rangesCover(allBatches, last.toNo, acked, emptyLookup)
+			if err != nil {
+				return nil, fmt.Errorf("sim: I4 routed rows on %s/%s: %w", sender.ID, key.channel, err)
+			}
+			if !covered {
+				vs = append(vs, i4Violation(key.receiver, last.peer, key.channel, last.batchID, ""))
+			}
+		}
+	}
+
+	// Channels with an acked prefix but no applied batches at all must consist
+	// only of empty-routed sender batches.
+	for _, receiver := range nodes {
+		for _, sender := range nodes {
+			if sender.ID == receiver.ID {
+				continue
+			}
+			cursors, err := loadSenderCursors(ctx, sender.Pool, receiver.ID)
+			if err != nil {
+				return nil, fmt.Errorf("sim: I4 cursors on %s for %s: %w", sender.ID, receiver.ID, err)
+			}
+			for _, c := range cursors {
+				key := i4GroupKey{receiver: receiver.ID, sender: sender.ID, channel: c.channel}
+				if _, ok := groups[key]; ok {
+					continue
+				}
+				router := routers[sender.ID]
+				if sender.IsHub && router == nil {
+					router = route.NewRouter(sender.Pool)
+					if err := router.Refresh(ctx); err != nil {
+						return nil, fmt.Errorf("sim: I4 router refresh on %s: %w", sender.ID, err)
+					}
+					routers[sender.ID] = router
+				}
+				allBatches, err := loadSenderBatches(ctx, sender.Pool, receiver.ID, c.channel)
+				if err != nil {
+					return nil, fmt.Errorf("sim: I4 sender batches on %s/%s/%s: %w", sender.ID, receiver.ID, c.channel, err)
+				}
+				emptyCache := make(map[string]bool)
+				emptyLookup := func(b senderBatchRange) (bool, error) {
+					cacheKey := fmt.Sprintf("%s|%d|%d", b.batchID, b.fromNo, b.toNo)
+					if v, ok := emptyCache[cacheKey]; ok {
+						return v, nil
+					}
+					n, err := routedRowsForBatch(ctx, sender, receiver.ID, c.channel, router, b)
+					if err != nil {
+						return false, err
+					}
+					emptyCache[cacheKey] = n == 0
+					return n == 0, nil
+				}
+				covered, err := rangesCover(allBatches, 0, c.ackedNo, emptyLookup)
+				if err != nil {
+					return nil, fmt.Errorf("sim: I4 routed rows on %s/%s: %w", sender.ID, c.channel, err)
+				}
+				if !covered {
+					batchID, err := firstNonEmptyBatch(ctx, sender, receiver.ID, c.channel, router, allBatches, 0, c.ackedNo)
+					if err != nil {
+						return nil, fmt.Errorf("sim: I4 routed rows on %s/%s: %w", sender.ID, c.channel, err)
+					}
+					peer := sender.ID
+					if sender.IsHub {
+						peer = "hub"
+					}
+					vs = append(vs, i4Violation(receiver.ID, peer, c.channel, batchID, ""))
+				}
+			}
+		}
+	}
+	return vs, nil
+}
+
+type lwwVersion struct {
+	updatedAt time.Time
+	updatedBy string
+}
+
+type lwwVersionJSON struct {
+	UpdatedAt json.RawMessage `json:"updated_at"`
+	UpdatedBy json.RawMessage `json:"updated_by"`
+}
+
+func parseLWWVersion(raw []byte) (lwwVersion, error) {
+	var obj lwwVersionJSON
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return lwwVersion{}, fmt.Errorf("parse lww row json: %w", err)
+	}
+	if len(obj.UpdatedAt) == 0 || bytes.Equal(bytes.TrimSpace(obj.UpdatedAt), []byte("null")) {
+		return lwwVersion{}, errors.New("missing updated_at")
+	}
+	var atStr string
+	if err := json.Unmarshal(obj.UpdatedAt, &atStr); err != nil {
+		return lwwVersion{}, fmt.Errorf("parse updated_at: %w", err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, atStr)
+	if err != nil {
+		return lwwVersion{}, fmt.Errorf("parse updated_at time: %w", err)
+	}
+	if len(obj.UpdatedBy) == 0 || bytes.Equal(bytes.TrimSpace(obj.UpdatedBy), []byte("null")) {
+		return lwwVersion{}, errors.New("missing updated_by")
+	}
+	var by string
+	if err := json.Unmarshal(obj.UpdatedBy, &by); err != nil {
+		return lwwVersion{}, fmt.Errorf("parse updated_by: %w", err)
+	}
+	return lwwVersion{updatedAt: at, updatedBy: by}, nil
+}
+
+// lwwDecision is an independent implementation of the spec §8 last-write-wins
+// rule: timestamp first, then updated_by in unsigned byte order (COLLATE "C").
+func lwwDecision(local, incoming lwwVersion) string {
+	switch {
+	case incoming.updatedAt.After(local.updatedAt):
+		return "incoming_won"
+	case incoming.updatedAt.Before(local.updatedAt):
+		return "local_won"
+	case bytes.Compare([]byte(incoming.updatedBy), []byte(local.updatedBy)) > 0:
+		return "incoming_won"
+	default:
+		return "local_won"
+	}
+}
+
+func lwwVersionAtLeast(final, incoming lwwVersion) bool {
+	if final.updatedAt.After(incoming.updatedAt) {
+		return true
+	}
+	if final.updatedAt.Before(incoming.updatedAt) {
+		return false
+	}
+	return bytes.Compare([]byte(final.updatedBy), []byte(incoming.updatedBy)) >= 0
+}
+
+type conflictLogRow struct {
+	id       int64
+	table    string
+	pk       string
+	origin   string
+	decision string
+	localRow []byte
+	incoming []byte
+}
+
+func i6Violation(nodeID, table, pk, decision string) Violation {
+	return Violation{
+		Invariant: "I6_conflict_log_explains_lww",
+		Detail: fmt.Sprintf("node=%s table=%s key=%s decision=%s",
+			nodeID, table, pk, decision),
+	}
+}
+
+func buildRowByPKSQL(table string, pkCols []string) (string, error) {
+	from, err := tableFromClause(table)
+	if err != nil {
+		return "", err
+	}
+	tableIdent := strings.TrimSuffix(from, " AS t")
+	if tableIdent == from {
+		return "", fmt.Errorf("unexpected table clause %q", from)
+	}
+	left := make([]string, len(pkCols))
+	right := make([]string, len(pkCols))
+	for i, col := range pkCols {
+		q := pgx.Identifier{col}.Sanitize()
+		left[i] = "t." + q
+		right[i] = "r." + q
+	}
+	return fmt.Sprintf(
+		"SELECT to_jsonb(t)::text FROM %s WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
+		from, strings.Join(left, ", "), strings.Join(right, ", "), tableIdent), nil
+}
+
+func checkI6(ctx context.Context, w *World) ([]Violation, error) {
+	nodes := worldNodes(w)
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+	ctl, err := loadControl(ctx, nodes[0].Pool)
+	if err != nil {
+		return nil, err
+	}
+	lwwTables := make(map[string]bool)
+	for _, r := range ctl.Routes {
+		if r.LWW {
+			lwwTables[r.Table] = true
+		}
+	}
+	var vs []Violation
+	for _, node := range nodes {
+		node := node
+		err := withReadTx(ctx, node.Pool, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, invConflictLogSQL)
+			if err != nil {
+				return fmt.Errorf("read hs_conflict_log: %w", err)
+			}
+			var conflicts []conflictLogRow
+			for rows.Next() {
+				var c conflictLogRow
+				var localRaw, incomingRaw string
+				if err := rows.Scan(&c.id, &c.table, &c.pk, &c.origin, &c.decision, &localRaw, &incomingRaw); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan hs_conflict_log: %w", err)
+				}
+				c.localRow = []byte(localRaw)
+				c.incoming = []byte(incomingRaw)
+				conflicts = append(conflicts, c)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("read hs_conflict_log: %w", err)
+			}
+			rows.Close()
+
+			for _, c := range conflicts {
+				if !lwwTables[c.table] {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+					continue
+				}
+				local, lerr := parseLWWVersion(c.localRow)
+				incoming, ierr := parseLWWVersion(c.incoming)
+				if lerr != nil || ierr != nil {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+					continue
+				}
+				if got := lwwDecision(local, incoming); got != c.decision {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+					continue
+				}
+				if c.decision != "incoming_won" {
+					continue
+				}
+				pkCols, err := ctl.pkFor(c.table)
+				if err != nil {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+					continue
+				}
+				query, err := buildRowByPKSQL(c.table, pkCols)
+				if err != nil {
+					return fmt.Errorf("build final row query for %s: %w", c.table, err)
+				}
+				var finalRaw string
+				found := true
+				if err := tx.QueryRow(ctx, query, c.pk).Scan(&finalRaw); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						found = false
+					} else {
+						return fmt.Errorf("read final row for %s: %w", c.table, err)
+					}
+				}
+				if !found {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+					continue
+				}
+				final, ferr := parseLWWVersion([]byte(finalRaw))
+				if ferr != nil || !lwwVersionAtLeast(final, incoming) {
+					vs = append(vs, i6Violation(node.ID, c.table, c.pk, c.decision))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sim: I6 on %s: %w", node.ID, err)
 		}
 	}
 	return vs, nil

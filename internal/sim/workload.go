@@ -1,7 +1,10 @@
 package sim
 
 import (
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,26 +18,56 @@ const (
 	OpProduct OpKind = "product"
 	// OpPrice writes a per-store price on the hub (hub -> store, catalog filter).
 	OpPrice OpKind = "price"
+	// OpCustomer edits the shared customer table on the hub or a spoke
+	// (last-write-wins, relayed store to store).
+	OpCustomer OpKind = "customer"
+	// OpStocktake writes a stocktake burst on a random spoke: count lines in
+	// statement-mode chunks on the stocktake channel, then one posting
+	// transaction with the header update and the adjustments.
+	OpStocktake OpKind = "stocktake"
 )
+
+const defaultStocktakeLines = 5000
+
+// stocktakeLineCount returns the number of stocktake_line rows per burst.
+// HS_SIM_STOCKTAKE_LINES scales it upward (or downward for small tests).
+func stocktakeLineCount() int {
+	raw := strings.TrimSpace(os.Getenv("HS_SIM_STOCKTAKE_LINES"))
+	if raw == "" {
+		return defaultStocktakeLines
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return defaultStocktakeLines
+	}
+	return n
+}
 
 // WorkloadOp is one generated operation. All choices and timestamps are made
 // when the plan is generated from World.Rand and the fake clock, so equal seeds
 // produce identical operation lists. Spoke is an index into World.Spokes (-1
-// for hub catalog product writes). KeyID is the sale_id, product_id or
-// price product_id; Value and Qty are deterministic payload values.
+// for hub writes). KeyID is the sale_id, product_id, price product_id,
+// customer_id or stocktake_id; Value and Qty are deterministic payload values.
+// For OpCustomer, Deleted soft-deletes (deleted_at is set) instead of clearing
+// it. For OpStocktake, Lines is the number of stocktake_line rows and Chunks
+// are the statement-mode insert chunk sizes (summing to Lines).
 type WorkloadOp struct {
-	At     time.Time
-	Kind   OpKind
-	Spoke  int
-	KeyID  int64
-	Value  int64
-	Qty    int64
-	Update bool
+	At      time.Time
+	Kind    OpKind
+	Spoke   int
+	KeyID   int64
+	Value   int64
+	Qty     int64
+	Update  bool
+	Deleted bool
+	Lines   int
+	Chunks  []int
 }
 
 // GenerateWorkload builds a deterministic workload of count operations for w.
 // The first three operations seed a product, a price and a sale so that a
-// small run still exercises every table; the rest are drawn from w.Rand. The
+// small run still exercises every table; the next operations seed a shared
+// customer and a stocktake burst, then the rest are drawn from w.Rand. The
 // fake clock is advanced by each operation's simulated offset.
 func GenerateWorkload(w *World, count int) []WorkloadOp {
 	if w == nil || count <= 0 {
@@ -43,6 +76,7 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 	spokes := len(w.Spokes)
 	t := w.Clock.Now().UTC()
 	start := t
+	linesPerStocktake := stocktakeLineCount()
 
 	nextSale := make([]int64, spokes)
 	saleIDs := make([][]int64, spokes)
@@ -54,6 +88,13 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 	productVersion := make(map[int64]int64)
 	nextPrice := int64(1)
 	priceIDs := make([][]int64, spokes)
+	nextCustomer := int64(1)
+	var customerIDs []int64
+	customerVersion := make(map[int64]int64)
+	nextStocktake := make([]int64, spokes)
+	for i := range nextStocktake {
+		nextStocktake[i] = 1
+	}
 
 	ops := make([]WorkloadOp, 0, count)
 	for i := 0; i < count; i++ {
@@ -89,6 +130,75 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 				priceIDs[spoke] = append(priceIDs[spoke], id)
 				op = WorkloadOp{Kind: OpPrice, Spoke: spoke, KeyID: id, Value: amount}
 			}
+		case OpCustomer:
+			spoke := -1
+			update := false
+			deleted := false
+			switch i {
+			case 3:
+				// Seeded row on the hub, replicated to every spoke.
+				spoke = -1
+			case 5:
+				if spokes > 0 {
+					spoke = 0
+				}
+				update = true
+			case 6:
+				if spokes > 0 {
+					spoke = 1 % spokes
+				}
+				update = true
+				deleted = true
+			default:
+				if spokes > 0 {
+					if r := w.Rand.IntN(spokes + 1); r < spokes {
+						spoke = r
+					}
+				}
+				update = len(customerIDs) > 0 && w.Rand.IntN(4) != 0
+				deleted = w.Rand.IntN(6) == 0
+			}
+			var id int64
+			if update && len(customerIDs) > 0 {
+				if i == 5 || i == 6 {
+					id = customerIDs[0]
+				} else {
+					id = customerIDs[w.Rand.IntN(len(customerIDs))]
+				}
+				customerVersion[id]++
+			} else {
+				id = nextCustomer
+				nextCustomer++
+				customerIDs = append(customerIDs, id)
+				customerVersion[id] = 1
+			}
+			op = WorkloadOp{
+				Kind:    OpCustomer,
+				Spoke:   spoke,
+				KeyID:   id,
+				Value:   customerVersion[id],
+				Update:  update,
+				Deleted: deleted,
+			}
+		case OpStocktake:
+			if spokes == 0 {
+				id := nextProduct
+				nextProduct++
+				productIDs = append(productIDs, id)
+				productVersion[id] = 1
+				op = WorkloadOp{Kind: OpProduct, Spoke: -1, KeyID: id, Value: 1}
+				break
+			}
+			spoke := w.Rand.IntN(spokes)
+			id := nextStocktake[spoke]
+			nextStocktake[spoke]++
+			op = WorkloadOp{
+				Kind:   OpStocktake,
+				Spoke:  spoke,
+				KeyID:  id,
+				Lines:  linesPerStocktake,
+				Chunks: stocktakeChunks(w, linesPerStocktake),
+			}
 		default: // OpSale
 			if spokes == 0 {
 				// No spokes: fall back to a hub product write so the plan still
@@ -120,6 +230,27 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 	return ops
 }
 
+// stocktakeChunks splits lines into deterministic statement-mode insert chunks
+// of 500 to 2000 rows, driven by w.Rand.
+func stocktakeChunks(w *World, lines int) []int {
+	if lines <= 0 {
+		return nil
+	}
+	var chunks []int
+	remaining := lines
+	for remaining > 0 {
+		size := 500 + w.Rand.IntN(1501)
+		if size >= remaining {
+			size = remaining
+		} else if remaining-size < 500 {
+			size = remaining
+		}
+		chunks = append(chunks, size)
+		remaining -= size
+	}
+	return chunks
+}
+
 func chooseKind(w *World, i int) OpKind {
 	switch i {
 	case 0:
@@ -128,30 +259,47 @@ func chooseKind(w *World, i int) OpKind {
 		return OpPrice
 	case 2:
 		return OpSale
+	case 3, 5, 6:
+		return OpCustomer
+	case 4:
+		return OpStocktake
 	}
 	r := w.Rand.IntN(100)
 	switch {
-	case r < 45:
+	case r < 40:
 		return OpSale
-	case r < 70:
+	case r < 60:
 		return OpProduct
-	default:
+	case r < 78:
 		return OpPrice
+	case r < 95:
+		return OpCustomer
+	default:
+		return OpStocktake
 	}
 }
 
 type faultKind string
 
 const (
-	faultDropResponse     faultKind = "drop_response"
-	faultDuplicateRequest faultKind = "duplicate_request"
-	faultCutResponse      faultKind = "cut_response"
-	faultKillRestart      faultKind = "kill_restart"
-	faultPartition        faultKind = "partition"
+	faultDropResponse      faultKind = "drop_response"
+	faultDuplicateRequest  faultKind = "duplicate_request"
+	faultCutResponse       faultKind = "cut_response"
+	faultKillRestart       faultKind = "kill_restart"
+	faultPartition         faultKind = "partition"
+	faultRestartHub        faultKind = "restart_hub"
+	faultHoldTx            faultKind = "hold_tx"
+	faultAbortAfterCapture faultKind = "abort_after_capture"
 )
 
 // faultPlan schedules one fault relative to the operation list. AtOp is the
-// index of the operation about to run when the fault is applied.
+// index of the operation about to run when the fault is applied. For
+// faultHoldTx, HoldOps is the number of operations the transaction stays open
+// and KeyID is the payload key for faultAbortAfterCapture.
+//
+// A poison hub->spoke transaction is deliberately NOT part of the default
+// fault plan: it blocks a hub-to-spoke channel by design and must be injected
+// only by tests that ask for it.
 type faultPlan struct {
 	AtOp              int
 	Kind              faultKind
@@ -161,6 +309,8 @@ type faultPlan struct {
 	CutBytes          int64
 	PartitionOps      int
 	PartitionDuration time.Duration
+	HoldOps           int
+	KeyID             int64
 }
 
 func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
@@ -169,13 +319,13 @@ func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
 	}
 	n := len(ops)
 	spokes := len(w.Spokes)
-	plans := make([]faultPlan, 0, 5)
+	plans := make([]faultPlan, 0, 8)
 	reserved := make([]bool, n+1)
 	usedIndex := make(map[int]bool)
 
 	// Partition one spoke while the hub keeps changing: pick a window where
 	// one of the two operations executed while the agent is stopped is a hub
-	// catalog write.
+	// write.
 	partitionCandidates := make([]int, 0, n)
 	for p := 1; p <= n-3; p++ {
 		if isHubOp(ops[p]) || isHubOp(ops[p+1]) {
@@ -198,13 +348,13 @@ func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
 	}
 	usedIndex[p] = true
 
-	nextIndex := func(requireSalePrev bool) (int, bool) {
+	nextIndex := func(match func(int) bool) (int, bool) {
 		candidates := make([]int, 0, n)
 		for j := 1; j < n; j++ {
 			if reserved[j] || usedIndex[j] {
 				continue
 			}
-			if requireSalePrev && ops[j-1].Kind != OpSale {
+			if match != nil && !match(j) {
 				continue
 			}
 			candidates = append(candidates, j)
@@ -219,9 +369,15 @@ func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
 	errorTargets := make(map[int]bool)
 	for _, kind := range kinds {
 		requireSale := kind != faultCutResponse
-		j, ok := nextIndex(requireSale)
+		var j int
+		var ok bool
+		if requireSale {
+			j, ok = nextIndex(func(idx int) bool { return ops[idx-1].Kind == OpSale })
+		} else {
+			j, ok = nextIndex(nil)
+		}
 		if !ok {
-			j, ok = nextIndex(false)
+			j, ok = nextIndex(nil)
 		}
 		if !ok {
 			break
@@ -255,6 +411,36 @@ func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
 		}
 		plans = append(plans, fp)
 	}
+
+	// Restart the hub at a random point, preferring right after a stocktake
+	// starts so the restart can happen while the hub is applying its batches.
+	if j, ok := nextIndex(func(idx int) bool { return ops[idx-1].Kind == OpStocktake }); ok {
+		usedIndex[j] = true
+		plans = append(plans, faultPlan{AtOp: j, Kind: faultRestartHub})
+	} else if j, ok := nextIndex(nil); ok {
+		usedIndex[j] = true
+		plans = append(plans, faultPlan{AtOp: j, Kind: faultRestartHub})
+	}
+
+	// Hold an open transaction on a spoke across a few operations. It delays
+	// partition purge but must not stop sync.
+	if j, ok := nextIndex(nil); ok {
+		usedIndex[j] = true
+		plans = append(plans, faultPlan{AtOp: j, Kind: faultHoldTx, Target: w.Rand.IntN(spokes), HoldOps: 3})
+	}
+
+	// Capture a transaction on a spoke and roll it back: aborted writes must
+	// never reach the outbox or another node.
+	if j, ok := nextIndex(nil); ok {
+		usedIndex[j] = true
+		plans = append(plans, faultPlan{
+			AtOp:   j,
+			Kind:   faultAbortAfterCapture,
+			Target: w.Rand.IntN(spokes),
+			KeyID:  900000000 + int64(j),
+		})
+	}
+
 	sort.SliceStable(plans, func(i, j int) bool {
 		if plans[i].AtOp != plans[j].AtOp {
 			return plans[i].AtOp < plans[j].AtOp
@@ -265,5 +451,5 @@ func generateFaultPlan(w *World, ops []WorkloadOp) []faultPlan {
 }
 
 func isHubOp(op WorkloadOp) bool {
-	return op.Kind == OpProduct || op.Kind == OpPrice
+	return op.Kind == OpProduct || op.Kind == OpPrice || (op.Kind == OpCustomer && op.Spoke == -1)
 }

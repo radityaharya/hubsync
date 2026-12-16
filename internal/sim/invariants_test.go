@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSim_InvariantNilPools(t *testing.T) {
@@ -167,4 +168,103 @@ func TestSim_SubsetViolationDetailRedaction(t *testing.T) {
 			t.Fatalf("unexpected violation: %+v", *v)
 		}
 	})
+}
+
+func TestSim_LWWDecisionIndependent(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	parse := func(t *testing.T, raw string) lwwVersion {
+		t.Helper()
+		v, err := parseLWWVersion([]byte(raw))
+		if err != nil {
+			t.Fatalf("parseLWWVersion(%s): %v", raw, err)
+		}
+		return v
+	}
+	cases := []struct {
+		name     string
+		localRow string
+		incoming string
+		want     string
+	}{
+		{
+			name:     "incoming newer timestamp wins",
+			localRow: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"z"}`,
+			incoming: `{"updated_at":"2026-01-01T00:00:01Z","updated_by":"a"}`,
+			want:     "incoming_won",
+		},
+		{
+			name:     "local newer timestamp wins",
+			localRow: `{"updated_at":"2026-01-01T00:00:02.000001+00:00","updated_by":"a"}`,
+			incoming: `{"updated_at":"2026-01-01T00:00:02+00:00","updated_by":"z"}`,
+			want:     "local_won",
+		},
+		{
+			name:     "uppercase B loses to lowercase a in C collation",
+			localRow: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"a"}`,
+			incoming: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"B"}`,
+			want:     "local_won",
+		},
+		{
+			name:     "non-ASCII sorts by unsigned bytes",
+			localRow: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"z"}`,
+			incoming: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"é"}`,
+			want:     "incoming_won",
+		},
+		{
+			name:     "exact tie keeps local",
+			localRow: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"x"}`,
+			incoming: `{"updated_at":"2026-01-01T00:00:00Z","updated_by":"x"}`,
+			want:     "local_won",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			local := parse(t, tc.localRow)
+			incoming := parse(t, tc.incoming)
+			if got := lwwDecision(local, incoming); got != tc.want {
+				t.Fatalf("lwwDecision = %q, want %q", got, tc.want)
+			}
+			// Also check the timestamp parser handles the base value.
+			if local.updatedAt.IsZero() {
+				t.Fatal("parsed timestamp is zero")
+			}
+		})
+	}
+	if _, err := time.Parse(time.RFC3339Nano, base.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if !lwwVersionAtLeast(lwwVersion{updatedAt: base.Add(time.Second), updatedBy: "a"},
+		lwwVersion{updatedAt: base, updatedBy: "z"}) {
+		t.Fatal("a newer timestamp must carry the incoming version")
+	}
+	if lwwVersionAtLeast(lwwVersion{updatedAt: base, updatedBy: "a"},
+		lwwVersion{updatedAt: base, updatedBy: "z"}) {
+		t.Fatal("an older pair must not carry the incoming version")
+	}
+}
+
+func TestSim_I4I6ViolationRedaction(t *testing.T) {
+	const secret = "secret-row-content-value-123"
+	i4 := i4Violation("store-001", "hub", "trading", "batch-1", "batch-0")
+	for _, want := range []string{
+		"node=store-001", "peer=hub", "channel=trading", "batch=batch-1", "prev_batch=batch-0",
+	} {
+		if !strings.Contains(i4.Detail, want) {
+			t.Errorf("I4 detail %q missing %q", i4.Detail, want)
+		}
+	}
+	if strings.Contains(i4.Detail, secret) {
+		t.Errorf("I4 detail leaked row content: %s", i4.Detail)
+	}
+	i6 := i6Violation("store-001", "public.customer", `{"customer_id": 7}`, "local_won")
+	for _, want := range []string{
+		"node=store-001", "table=public.customer", `key={"customer_id": 7}`, "decision=local_won",
+	} {
+		if !strings.Contains(i6.Detail, want) {
+			t.Errorf("I6 detail %q missing %q", i6.Detail, want)
+		}
+	}
+	if strings.Contains(i6.Detail, secret) {
+		t.Errorf("I6 detail leaked row content: %s", i6.Detail)
+	}
 }
