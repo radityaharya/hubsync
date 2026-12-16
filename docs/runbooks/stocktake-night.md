@@ -21,11 +21,11 @@ Operate a store stocktake burst without delaying sales: keep `stocktake` at prio
 
 ## Status
 
-Status: no `hubsync` admin commands are required for this runbook; verify the applied channels and routes with `hubsync admin plan -f sync.yaml` — planned (needs M2).
+Status: no `hubsync` admin commands are required for the stocktake itself; verify the applied channels and routes with `hubsync admin plan -f sync.yaml` — implemented; compare nodes after the drain with `hubsync admin verify` — implemented.
 
 ## Steps
 
-1. Before the stocktake window, confirm the applied channel layout on the hub matches `deploy/sync.yaml` (priority 10/20/30/90, `trading` reserved workers, `stocktake` reserved workers absent/0). Use `hubsync admin plan -f sync.yaml` (planned, needs M2) or the `hs_channel` query in Preconditions.
+1. Before the stocktake window, confirm the applied channel layout on the hub matches `deploy/sync.yaml` (priority 10/20/30/90, `trading` reserved workers, `stocktake` reserved workers absent/0). Use `hubsync admin plan -f sync.yaml` or the `hs_channel` query in Preconditions.
 
 2. Confirm the hub processes are healthy and running with the intended `apply_workers`, `channel_backlog_limit` and `on_row_error` settings from the hub config (spec section 10). The hub admin listener `/metrics` is bound to localhost or a private interface, never public.
 
@@ -48,7 +48,7 @@ Status: no `hubsync` admin commands are required for this runbook; verify the ap
 
 6. Watch that sales are protected: `trading` keeps its reserved workers and priority; if `trading` lag approaches its alert threshold, inspect the hub apply backlog and `hubsync_apply_duration_seconds{channel="trading"}` rather than changing channel priorities mid-run.
 
-7. After posting drains, check the bulk tables on the hub and confirm per-node lag and backlog return to normal. Compare with `hubsync admin verify --table T --node N` when available (planned, needs M4).
+7. After posting drains, check the bulk tables on the hub and confirm per-node lag and backlog return to normal. Compare with `hubsync admin verify --table T --node N --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`); exit codes are 0 equal, 3 differences found, 1 error, and optional flags are `--ranges`, `--where` and `--json`.
 
 ## Verification
 

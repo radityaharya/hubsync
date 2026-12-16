@@ -13,7 +13,7 @@ Replace a store host or restore a spoke from backup: ensure the restored spoke r
 
 ## Status
 
-Status: `hubsync admin node register` — implemented; `hubsync admin node reload` — planned (needs M2); `hubsync admin node token rotate` — planned (needs M4); `hubsync agent` — implemented.
+Status: `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — planned (M4-security); `hubsync agent` — implemented.
 
 The spec names `admin node token rotate --node N` but does not define an output or destination flag; see spec section 7. The spec does not define a decommission/remove/disable command for a node; see spec sections 7, 9 and 13.
 
@@ -45,7 +45,7 @@ The spec names `admin node token rotate --node N` but does not define an output 
 
    The `--node`, `--group` and `--token-file` flags are not defined in the spec beyond the CLI description (see spec section 13). Then run the first `/hello` snapshot load; this is also the path if you choose a new node id instead of reloading a restored node.
 
-4. **Rotate the token** for a node whose token may have been exposed or whose old host is being retired. On the hub (spec section 7):
+4. **Rotate the token** for a node whose token may have been exposed or whose old host is being retired. On the hub (spec section 7; `hubsync admin node token rotate` is planned (M4-security) and is NOT on this branch):
 
    ```sh
    hubsync admin node token rotate --node store-017
@@ -78,7 +78,7 @@ The spec names `admin node token rotate --node N` but does not define an output 
 
 - Token checks: `stat -c '%a' /etc/hubsync/token` is `400` on the spoke; hub `hs_node.token_hash` is non-null for the node (the hub stores only the SHA-256; spec sections 7, 10). Do not print the token into logs or tickets.
 
-- Compare nodes with `hubsync admin verify --table T --node store-017` (planned, needs M4).
+- Compare nodes with `hubsync admin verify --table T --node store-017 --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`). Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error.
 
 - Check materialised/dead-lettered results if the replacement used retries: inspect `hs_dead_letter` and `hs_conflict_log` via SQL as needed (spec sections 3, 8).
 
@@ -87,7 +87,7 @@ The spec names `admin node token rotate --node N` but does not define an output 
 - **Forgot `node reload` after restoring a spoke from backup:** the restored spoke has stale data relative to the hub; run `hubsync admin node reload --node N` and let the snapshot load complete (spec section 10).
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step (spec section 9). Do not delete control rows to force a reload.
 - **Token rotated on the hub before the spoke has the new file:** the old token remains valid for `token_grace` (default 24 h), so the agent keeps working during the window. Update the spoke token file and restart the agent before grace expires (spec sections 7, 10).
-- **Old token leaked:** rotate immediately with `hubsync admin node token rotate --node N`; do not wait for grace to expire (spec sections 7, 10).
+- **Old token leaked:** rotate immediately with `hubsync admin node token rotate --node N` (planned (M4-security)); do not wait for grace to expire (spec sections 7, 10).
 - **Old node decommission gap:** the spec defines no node delete/disable command; keep the token file removed and the agent stopped, do not edit `hs_node` by hand, and escalate the requirement as a spec question.
 - **Agent `401 unauthorized`:** token or node id mismatch; check the mode `0400` file, `agent.token_file`, and the hub `hs_node` row; the agent backs off 5 minutes (spec section 7).
 - **No extra flags:** use only flags shown in spec sections 7 and 9/10 or the current CLI help (`admin node register` flags are not spelled out in the spec; see spec section 13).

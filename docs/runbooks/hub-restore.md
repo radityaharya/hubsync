@@ -14,9 +14,9 @@ Restore the hub after data loss using PostgreSQL PITR, bring the stateless hub p
 
 ## Status
 
-Status: `hubsync hub` — implemented; `hubsync admin rewind` — planned (needs M3); `hubsync admin node reload` — planned (needs M2); `hubsync admin verify` — planned (needs M4).
+Status: `hubsync hub` — implemented; `hubsync admin rewind --node N --to TS` — implemented; `hubsync admin node reload --node N` — implemented; `hubsync admin verify` — implemented.
 
-The spec names `hubsync admin rewind --node N --to TS` and `hubsync admin node reload --node N`; it does not define `--to` timestamp format details beyond a timestamp `TS` (see spec sections 9 and 10).
+The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:00Z`) and rejects future timestamps (exit 2). Because `hs_txn` has no timestamp column (F-002 still open), `rewind` uses `hs_batch.created_at` as the rewind point (spec sections 9 and 10).
 
 ## Steps
 
@@ -30,7 +30,7 @@ The spec names `hubsync admin rewind --node N --to TS` and `hubsync admin node r
 
    Run two or more hub processes as normal behind the load balancer (spec sections 2, 10). The hub ensures its own `hub` node row at startup.
 
-3. For each spoke that may have acked data the hub no longer holds, move its cursor back so it re-pushes recent changes, using the PITR restore target time as `TS` (spec sections 9, 10):
+3. For each spoke that may have acked data the hub no longer holds, move its cursor back so it re-pushes recent changes, using the PITR restore target time as `TS` in RFC3339 (for example `--to 2026-12-16T02:00:00Z`; future times and unknown/non-store nodes exit 2) (spec sections 9, 10):
 
    ```sh
    hubsync admin rewind --node store-017 --to TS
@@ -80,7 +80,7 @@ The spec names `hubsync admin rewind --node N --to TS` and `hubsync admin node r
 
 - Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer}` advances for every active spoke; `hubsync_peer_lag_seconds{peer,channel}` drains; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows `duplicate` results without sustained `failed`; `hubsync_clock_skew_seconds{peer}` stays within 2 s on nodes using LWW tables; `hubsync_commit_ticket_waiters` stays low; `hubsync_default_partition_rows` is 0.
 
-- Compare hub and spoke rows/checksums with `hubsync admin verify --table T --node N` (planned, needs M4). A freshly restored hub may have gaps until rewound spokes re-push and loads complete; verify after the reconnects settle.
+- Compare hub and spoke rows/checksums with `hubsync admin verify --table T --node N --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`). Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error. A freshly restored hub may have gaps until rewound spokes re-push and loads complete; verify after the reconnects settle.
 
 - Check outbox partition health after the restore; the janitor runs every 5 minutes and creates partitions up to 3 days ahead, dropping days only under the purge rule (spec sections 5, 10):
 
@@ -97,4 +97,4 @@ The spec names `hubsync admin rewind --node N --to TS` and `hubsync admin node r
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step. During a load the hub holds a snapshot transaction open, which holds back vacuum and partition drops but not sync; `max_concurrent_loads` defaults to 2 (spec section 9).
 - **Commit-number gap after promotion:** possible and harmless; gaps from aborted/rolled-back transactions are harmless by design (spec sections 5, 10).
 - **Restore to a much older point:** plan for re-pushed data and duplicates; do not delete batches, `hs_applied_batch` rows or partitions to "clean up" (spec sections 8, 10).
-- **Do not invent flags:** `rewind` and `node reload` flags are exactly those named in spec sections 9 and 10; any extra flag is not defined there.
+- **Do not invent flags:** `rewind` takes `--node N --to RFC3339`; `node reload` takes `--node N`. Any other flag is not defined by the CLI help or the spec sections 9 and 10.

@@ -10,11 +10,11 @@ Manage channels, tables and routes safely from the single `sync.yaml` file kept 
 - You can run the hub's `hubsync admin` CLI against the hub database and read its `hs_channel`, `hs_table`, `hs_route`, `hs_meta` rows.
 - The YAML follows the schema rules: unknown fields are rejected; routes list `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); the `from`/`to` list shorthand is not accepted; `store->store` means hub relay and requires `store->hub`; filters are allowed only on flows into stores (spec section 6).
 - Tables follow the rules of spec section 3: primary key present, one channel per table, foreign keys between synced tables stay inside one channel, statement-mode keys immutable, filter columns immutable after insert; LWW routes use `updated_at`/`updated_by` and soft delete.
-- Apply runs on the hub. `admin plan` performs DB-backed checks (PK, FK inside one channel, statement-mode key immutability, filter `EXPLAIN`, ownership privileges) and diffs against `hs_channel`, `hs_table`, `hs_route` (spec sections 6, 13; TASKS M2).
+- Apply runs on the hub. `admin plan` performs DB-backed checks (PK, FK inside one channel, statement-mode key immutability, filter `EXPLAIN`, LWW columns) and diffs against `hs_channel`, `hs_table`, `hs_route` (spec sections 6, 13; TASKS M2). Ownership privileges are checked with the separate `hubsync admin ownership check` command — implemented; ownership checks are NOT YET part of `admin plan` on this branch.
 
 ## Status
 
-Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f` — planned (needs M2; channels/tables portion lands in M1 per spec section 13); `hubsync admin backfill` — planned (needs M2); `hubsync admin capture verify` — planned (needs M1).
+Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with `--confirm` for confirm-risk changes) — implemented; `hubsync admin backfill` — implemented; `hubsync admin capture install` — implemented; `hubsync admin capture verify` — implemented; `hubsync admin verify` — implemented. `NOT YET`: `admin apply` seeds `hs_table.pk_cols = '{}'` and nothing fills it from the catalog yet, so capture install/reconcile and `admin backfill` fail `pk_cols` checks after a fresh apply (tests/sim patch `hs_table.pk_cols` manually); the drained table-channel move procedure (the risk table still marks a table channel change as blocked and `apply` refuses it even with `--confirm`); the channel-remove undelivered-backlog check; ownership checks inside `admin plan` (use `admin ownership check` separately).
 
 ## Steps
 
@@ -26,7 +26,7 @@ Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f`
    hubsync admin plan -f sync.yaml
    ```
 
-   `plan` rejects unknown fields, invalid FK/channel layouts, non-immutable statement-mode keys and bad filter expressions (it rejects `;`, `--`, `/*` and expressions failing `EXPLAIN` against the generated query; it is not a sandbox). It prints the `hubsync admin backfill --table T --node N` command for every route that needs one (spec section 6).
+   `plan` rejects unknown fields, invalid FK/channel layouts, statement-mode key-changing `ON UPDATE CASCADE` foreign keys and bad filter expressions (it rejects `;`, `--`, `/*` and expressions failing `EXPLAIN` against the generated query; it is not a sandbox), and warns on statement-mode primary-key immutability, secondary unique constraints, missing indexes and missing routes. It prints the `hubsync admin backfill --table T --node N` command for every route that needs one (spec section 6).
 
 3. Classify every change against the risk table (spec section 6). `apply` refuses to run while any `blocked` change is present, even with `--confirm`:
 
@@ -35,8 +35,8 @@ Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f`
    | Channel add, table add, route add with flows into the hub only, channel priority and size changes | none |
    | Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
    | Table capture mode change; table remove; channel disable | confirm (`--confirm`) |
-   | Table channel change | blocked until the drain procedure is available, then confirm |
-   | Channel remove | blocked while a table uses it or an undelivered backlog exists; otherwise confirm |
+   | Table channel change | blocked; the drained channel-move procedure is NOT YET implemented, and `apply` refuses this even with `--confirm` |
+   | Channel remove | blocked while a table in the desired file still uses it; otherwise confirm (the undelivered-backlog check is NOT YET implemented) |
 
 4. Apply on the hub. `apply` is declarative: an object absent from the file is removed; it writes everything in one transaction and bumps `hs_meta.config_version` by one (node registration does not bump it). For any `confirm`-risk change, pass `--confirm` explicitly:
 
@@ -61,7 +61,7 @@ Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f`
    hubsync admin capture verify
    ```
 
-7. For a table channel change, note that the spec currently marks it **blocked until the drain procedure is available, then confirm**; do not force it with `--confirm`. The intended confirm path pauses capture for the table, waits until both channels are fully acked by every active peer, then switches (spec section 6).
+7. For a table channel change, note that the spec currently marks it **blocked until the drain procedure is available, then confirm**; that procedure is NOT YET implemented on this branch, so `apply` refuses a table channel change even with `--confirm`. The intended behavior pauses capture for the table, waits until both channels are fully acked by every active peer, then switches (spec section 6).
 
 ## Verification
 
@@ -81,7 +81,7 @@ Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f`
 
 - Watch backfill and configuration rollout through metrics (spec section 10): `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_lag_seconds{peer,channel}` may rise during backfill and then drain; `hubsync_outbox_rows{channel}` reflects the emitted rows; `hubsync_batches_total{channel,direction,result}` shows applied batches; `hubsync_rows_applied_total{channel,table,path}` advances on the receiver; `hubsync_default_partition_rows` stays 0.
 
-- Compare hub and spoke rows with `hubsync admin verify --table T --node N` after backfill completes (planned, needs M4).
+- Compare hub and spoke rows with `hubsync admin verify --table T --node N --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`) after backfill completes. Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error.
 
 - Agents report the new `config_version` in `/v1/hello`; check node last seen:
 

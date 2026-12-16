@@ -1,7 +1,7 @@
 # Demo POS seed
 
-`deploy/seed/` contains the demo POS application schema and the intended
-registration steps for the Compose stack.
+`deploy/seed/` contains the demo POS application schema and the registration
+workflow for the Compose stack.
 
 - `schema_hub.sql`: full application schema plus a few demo `product` rows; loaded into `pg-hub`.
 - `schema_store.sql`: full application schema without seed rows; loaded into `pg-store1` and `pg-store2`.
@@ -11,14 +11,14 @@ is seeded automatically by `docker compose -f deploy/docker-compose.yml up -d --
 
 ## Channels, tables and routes
 
-The intended layout is:
+`deploy/sync.yaml` is the declarative source for the demo layout:
 
-| Channel | Priority | Reserved workers | Tables | Capture mode |
-| --- | --- | --- | --- | --- |
-| `catalog` | 10 | 2 | `public.product`, `public.price` | row (product), statement (price) |
-| `trading` | 20 | 8 | `public.sale`, `public.sale_line`, `public.payment`, `public.stock_movement` | row |
-| `shared` | 30 | 1 | `public.customer` | row |
-| `stocktake` | 90 | 0 | `public.stocktake`, `public.stocktake_line`, `public.stock_adjustment` | row (stocktake), statement (lines, adjustments) |
+| Channel | Priority | Reserved workers | Max rows | Tables | Capture mode |
+| --- | --- | --- | --- | --- | --- |
+| `catalog` | 10 | 2 | default (20,000) | `public.product`, `public.price` | row (both) |
+| `trading` | 20 | 8 | default (20,000) | `public.sale`, `public.sale_line`, `public.payment`, `public.stock_movement` | row (all) |
+| `shared` | 30 | 1 | default (20,000) | `public.customer` | row |
+| `stocktake` | 90 | 0 | 50,000 | `public.stocktake`, `public.stocktake_line`, `public.stock_adjustment` | row (`stocktake`), statement (`stocktake_line`, `stock_adjustment`) |
 
 Routes:
 
@@ -32,85 +32,63 @@ Routes:
 | `public.customer` | `store` | `store` | none | yes |
 | `public.customer` | `hub` | `store` | none | yes |
 
-## TODO: registration commands
+## Registration workflow
 
-The `hubsync admin` commands below do not exist yet (they land in M1/M2).
-This section documents the intended order; there is deliberately no shell
-script that runs it yet.
+Run the commands inside the Compose containers (for example
+`docker compose -f deploy/docker-compose.yml exec -T hub-1 /hubsync admin ...`);
+the container config already points at the right database and secret files.
+The Compose file and `deploy/sync.yaml` are not applied automatically on startup.
 
-1. Initialise every node (sets `hubsync.node_id`, `hubsync.max_txn_rows`,
-   `hubsync.cross_channel` and installs the `hs_*` schema):
+1. Initialise every node database once. `admin init` sets the database-level
+   `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and
+   `hubsync.cross_channel` (default `reject`) settings, writes `hs_meta` and
+   inserts the node's own `hs_node` row:
 
    ```sh
-   # on pg-hub
-   hubsync admin init --node hub --group hub
-   # on pg-store1
-   hubsync admin init --node store1 --group store
-   # on pg-store2
-   hubsync admin init --node store2 --group store
+   # hub (config role hub, node_id hub)
+   hubsync admin init
+   # each store agent container (config role agent, node_id store1 / store2)
+   hubsync admin init
    ```
 
-2. Register the spokes and their tokens on the hub:
+2. Register the spokes and their file-mounted tokens on the hub:
 
    ```sh
    hubsync admin node register --node store1 --group store --token-file /etc/hubsync/secrets/store1.token
    hubsync admin node register --node store2 --group store --token-file /etc/hubsync/secrets/store2.token
    ```
 
-3. Define channels on the hub:
+3. Validate and apply the declarative sync config on the hub. Channels,
+   tables and routes are written in one transaction; applying the demo file
+   adds store-targeting routes, which requires `--confirm`:
 
    ```sh
-   hubsync admin channel set catalog   --priority 10 --reserved-workers 2
-   hubsync admin channel set trading   --priority 20 --reserved-workers 8
-   hubsync admin channel set shared    --priority 30 --reserved-workers 1
-   hubsync admin channel set stocktake --priority 90 --reserved-workers 0
+   hubsync admin plan -f deploy/sync.yaml
+   hubsync admin apply -f deploy/sync.yaml --confirm
    ```
 
-4. Register tables and install capture triggers on every node that captures
-   the table:
+   `admin channel set`, `admin route set` and `admin channel check` are not
+   commands in this binary; `sync.yaml` replaces them.
 
-   ```sh
-   # hub (catalog and shared routes originate on the hub)
-   hubsync admin capture install --table public.product --mode row
-   hubsync admin capture install --table public.price --mode statement
-   hubsync admin capture install --table public.customer --mode row
-   # each store
-   hubsync admin capture install --table public.product --mode row
-   hubsync admin capture install --table public.price --mode statement
-   hubsync admin capture install --table public.sale --mode row
-   hubsync admin capture install --table public.sale_line --mode row
-   hubsync admin capture install --table public.payment --mode row
-   hubsync admin capture install --table public.stock_movement --mode row
-   hubsync admin capture install --table public.customer --mode row
-   hubsync admin capture install --table public.stocktake --mode row
-   hubsync admin capture install --table public.stocktake_line --mode statement
-   hubsync admin capture install --table public.stock_adjustment --mode statement
-   ```
+4. Let agents converge capture triggers. After `apply` bumps
+   `config_version`, each agent fetches `/v1/config` and installs or removes
+   triggers through the same code as `admin capture install`. To install or
+   regenerate manually on a node, use `hubsync admin capture install --all` or
+   `hubsync admin capture install --table T`; verify drift with
+   `hubsync admin capture verify`.
 
-5. Define routes on the hub, then validate the layout:
+5. Existing store rows reach the hub through `hubsync admin backfill --table T`;
+   `admin plan` prints the exact `hubsync admin backfill --table T --node N`
+   commands required for new store-targeting routes. A freshly registered
+   spoke loads hub-owned tables through the snapshot load started by its
+   first `/hello`.
 
-   ```sh
-   hubsync admin route set --table public.product --from hub --to store
-   hubsync admin route set --table public.price --from hub --to store \
-     --filter "o.row_data->>'store_id' = :target"
-   hubsync admin route set --table public.sale --from store --to hub
-   hubsync admin route set --table public.sale_line --from store --to hub
-   hubsync admin route set --table public.payment --from store --to hub
-   hubsync admin route set --table public.stock_movement --from store --to hub
-   hubsync admin route set --table public.stocktake --from store --to hub
-   hubsync admin route set --table public.stocktake_line --from store --to hub
-   hubsync admin route set --table public.stock_adjustment --from store --to hub
-   hubsync admin route set --table public.customer --from store --to hub --lww
-   hubsync admin route set --table public.customer --from store --to store --lww
-   hubsync admin route set --table public.customer --from hub --to store --lww
-   hubsync admin channel check
-   hubsync admin capture verify
-   ```
-
-6. Existing store rows, if any, reach the hub through
-   `hubsync admin backfill --table T`; a freshly registered spoke loads
-   hub-owned tables through the snapshot load started by its first `/hello`.
-
-The per-object `channel set`, `capture install` and `route set` invocations
-above are expected to be replaced by a single declarative `sync.yaml` file
-(design pending). Until that lands, follow the command order above.
+Current branch note: `admin apply` seeds `hs_table.pk_cols` as an empty array
+and no admin command populates it yet, while `capture install`, agent capture
+reconciliation and `admin backfill` require `hs_table.pk_cols` to equal the
+catalog primary key. Until that gap is closed, those commands report a
+`pk_cols` mismatch or `hs_table has no pk_cols` on a freshly applied config;
+this is an open item on this branch (see CHANGELOG.md and
+`docs/runbooks/sync-config.md`). The `admin init`, `admin plan` and
+`admin apply --confirm` steps above were run successfully on a fresh Compose
+stack; capture installation and backfill after `apply` were not.

@@ -2,8 +2,9 @@ SEEDS ?= 20
 PKG ?= ./...
 NODE ?= store1
 HOURS ?= 72
+VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build image migrate-up up down logs psql reset ci cover
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover
 
 lint:
 	golangci-lint run ./...
@@ -51,7 +52,17 @@ soak:
 	go run ./internal/sim/cmd/sim -soak -hours $(HOURS)
 
 build:
-	CGO_ENABLED=0 go build -o bin/hubsync ./cmd/hubsync
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/hubsync ./cmd/hubsync
+
+release:
+	VERSION="$(VERSION)" scripts/release.sh
+
+version:
+	@go run -ldflags "-X main.version=$(VERSION)" ./cmd/hubsync --version
+
+docs-check:
+	scripts/gen-cli-docs.sh --check
+	scripts/docs-links-check.sh
 
 image:
 	docker build -t hubsync:dev .
