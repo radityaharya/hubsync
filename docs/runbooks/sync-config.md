@@ -1,0 +1,101 @@
+# Sync configuration workflow
+
+## Purpose
+
+Manage channels, tables and routes safely from the single `sync.yaml` file kept in git: edit in git, validate and diff with `hubsync admin plan -f sync.yaml`, apply in one transaction with `hubsync admin apply -f sync.yaml`, review the risk table and `--confirm`, and run the backfill commands that new store-targeting routes require.
+
+## Preconditions
+
+- `sync.yaml` version 1 lives in git; `deploy/sync.yaml` is the Compose example to copy from. The hub database is the runtime source of truth and distributes configuration to agents (spec section 6).
+- You can run the hub's `hubsync admin` CLI against the hub database and read its `hs_channel`, `hs_table`, `hs_route`, `hs_meta` rows.
+- The YAML follows the schema rules: unknown fields are rejected; routes list `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); the `from`/`to` list shorthand is not accepted; `store->store` means hub relay and requires `store->hub`; filters are allowed only on flows into stores (spec section 6).
+- Tables follow the rules of spec section 3: primary key present, one channel per table, foreign keys between synced tables stay inside one channel, statement-mode keys immutable, filter columns immutable after insert; LWW routes use `updated_at`/`updated_by` and soft delete.
+- Apply runs on the hub. `admin plan` performs DB-backed checks (PK, FK inside one channel, statement-mode key immutability, filter `EXPLAIN`, ownership privileges) and diffs against `hs_channel`, `hs_table`, `hs_route` (spec sections 6, 13; TASKS M2).
+
+## Status
+
+Status: `hubsync admin plan -f` — planned (needs M2); `hubsync admin apply -f` — planned (needs M2; channels/tables portion lands in M1 per spec section 13); `hubsync admin backfill` — planned (needs M2); `hubsync admin capture verify` — planned (needs M1).
+
+## Steps
+
+1. Edit `sync.yaml` in git on a branch. Keep `version: 1`; declare `channels` (priority, optional `reserved_workers`, `max_rows`, `max_bytes`), `tables` (`channel`, `capture`), and `routes` (`tables`, `flows`, optional `filter`, `lww`). The example in `deploy/sync.yaml` uses priorities 10/20/30/90 and statement capture for `public.stocktake_line` and `public.stock_adjustment` (spec sections 6, 14).
+
+2. Validate, check database constraints and review the diff on the hub:
+
+   ```sh
+   hubsync admin plan -f sync.yaml
+   ```
+
+   `plan` rejects unknown fields, invalid FK/channel layouts, non-immutable statement-mode keys and bad filter expressions (it rejects `;`, `--`, `/*` and expressions failing `EXPLAIN` against the generated query; it is not a sandbox). It prints the `hubsync admin backfill --table T --node N` command for every route that needs one (spec section 6).
+
+3. Classify every change against the risk table (spec section 6). `apply` refuses to run while any `blocked` change is present, even with `--confirm`:
+
+   | Change | Risk |
+   | --- | --- |
+   | Channel add, table add, route add with flows into the hub only, channel priority and size changes | none |
+   | Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
+   | Table capture mode change; table remove; channel disable | confirm (`--confirm`) |
+   | Table channel change | blocked until the drain procedure is available, then confirm |
+   | Channel remove | blocked while a table uses it or an undelivered backlog exists; otherwise confirm |
+
+4. Apply on the hub. `apply` is declarative: an object absent from the file is removed; it writes everything in one transaction and bumps `hs_meta.config_version` by one (node registration does not bump it). For any `confirm`-risk change, pass `--confirm` explicitly:
+
+   ```sh
+   hubsync admin apply -f sync.yaml
+   hubsync admin apply -f sync.yaml --confirm
+   ```
+
+   Use the plain command when the plan shows only `none`-risk changes; use `--confirm` only after reviewing confirm-risk changes (spec section 6).
+
+5. Run the backfill commands that `plan` printed for routes added or enabled that target stores. Existing rows are not sent by an apply alone; `admin plan` flags the need and `apply` requires `--confirm` (spec section 6). For example:
+
+   ```sh
+   hubsync admin backfill --table public.product --node store-017
+   ```
+
+   `admin backfill` re-emits every current row of `T` from the local node as `I` rows, 5,000 rows per transaction, each registered with `hs_register`, at the table's channel priority (spec section 9). Use the exact table/node arguments printed by `plan`.
+
+6. Let agents converge configuration. Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when behind; they apply `hs_table` changes by installing or removing triggers through the same code as `hubsync admin capture install` (spec section 6). A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued. Verify capture on every node after changes:
+
+   ```sh
+   hubsync admin capture verify
+   ```
+
+7. For a table channel change, note that the spec currently marks it **blocked until the drain procedure is available, then confirm**; do not force it with `--confirm`. The intended confirm path pauses capture for the table, waits until both channels are fully acked by every active peer, then switches (spec section 6).
+
+## Verification
+
+- On the hub, confirm the applied configuration and config version:
+
+  ```sql
+  SELECT key, value FROM hs_meta WHERE key = 'config_version';
+  SELECT channel, priority, max_rows, max_bytes, reserved_workers, enabled
+  FROM hs_channel ORDER BY priority;
+  SELECT table_name, channel, capture_mode, pk_cols
+  FROM hs_table ORDER BY table_name;
+  SELECT route_id, table_name, from_group, to_group, filter_expr, lww, enabled
+  FROM hs_route ORDER BY route_id;
+  ```
+
+- On every node, `hubsync admin capture verify` exits 0 (triggers, capture mode and key columns match `hs_table` and the catalog; non-zero on drift; spec section 4).
+
+- Watch backfill and configuration rollout through metrics (spec section 10): `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_lag_seconds{peer,channel}` may rise during backfill and then drain; `hubsync_outbox_rows{channel}` reflects the emitted rows; `hubsync_batches_total{channel,direction,result}` shows applied batches; `hubsync_rows_applied_total{channel,table,path}` advances on the receiver; `hubsync_default_partition_rows` stays 0.
+
+- Compare hub and spoke rows with `hubsync admin verify --table T --node N` after backfill completes (planned, needs M4).
+
+- Agents report the new `config_version` in `/v1/hello`; check node last seen:
+
+  ```sql
+  SELECT node_id, status, schema_version, last_seen
+  FROM hs_node ORDER BY node_id;
+  ```
+
+## Rollback and failure modes
+
+- **`plan` rejects the file:** unknown field, invalid flow shorthand (`from`/`to`), `store->store` without `store->hub`, FK crossing channels, filter hitting immutable column rules, forbidden filter tokens or an `EXPLAIN` failure. Fix `sync.yaml` in git and re-run `plan` (spec section 6).
+- **`apply` refuses because of a blocked change:** a channel remove while a table uses it or an undelivered backlog exists, or a table channel change. Resolve the dependency/drain state; do not bypass with `--confirm` (spec section 6).
+- **Rolling back a config change:** revert the commit in git and run `plan` then `apply` with the previous file. Because apply is declarative, absent objects are removed; re-adding a route later does not resend existing rows unless the printed `admin backfill` is run (spec section 6).
+- **Route added but existing rows missing on a store:** run the backfill printed by `plan`: `hubsync admin backfill --table T --node N` (spec sections 6, 9).
+- **Statement-mode trigger drift after a table change:** `capture verify` exits non-zero; regenerate with `hubsync admin capture install --table T` on that node (spec section 10).
+- **Filter changes:** filter columns must be immutable after insert; an update that moves a row between targets is not detected. Review filters as trusted administrator actions; `plan` is not a sandbox (spec section 6).
+- **Config is on the hub, not the process YAML:** channels, tables and routes live in the hub database written from `sync.yaml`, not in the process config file (spec section 10).
