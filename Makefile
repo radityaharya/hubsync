@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal
 
 lint:
 	golangci-lint run ./...
@@ -28,6 +28,11 @@ itest-shared:
 	trap 'if [ "$${KEEP:-}" != 1 ]; then scripts/itest-shared.sh down; fi' EXIT; \
 	dsn=$$(scripts/itest-shared.sh up); \
 	HS_PG_DSN="$$dsn" go test -race -count=1 -tags integration -p 4 $(PKG)
+
+# Hub restore rehearsal (test/restore): live hub + spokes, snapshot, restore,
+# admin rewind/backfill/reload. Uses the shared Postgres unless HS_PG_DSN is set.
+restore-rehearsal:
+	$(MAKE) itest-shared PKG=./test/restore/...
 
 smoke:
 	go test -count=1 -tags smoke ./test/smoke/...
