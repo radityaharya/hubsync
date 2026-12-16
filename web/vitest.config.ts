@@ -14,5 +14,9 @@ export default defineConfig({
     css: false,
     restoreMocks: true,
     clearMocks: true,
+    // jsdom renders are slow on a loaded CI host: one test failed once at the
+    // 5 s default while the machine was at load 24.
+    testTimeout: 30000,
+    hookTimeout: 30000,
   },
 })
