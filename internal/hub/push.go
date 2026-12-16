@@ -105,6 +105,9 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.recordPush(channel, "error")
 		mapped := pushApplyError(err)
+		if apply.IsFinalFailure(mapped) {
+			s.countBatch(channel, apply.DirectionReceived, apply.ResultFailed)
+		}
 		s.log.Warn("push failed",
 			logging.KeyNodeID, nodeID, logging.KeyPeer, peer,
 			logging.KeyBatchID, batchID, logging.KeyChannel, channel, "error", mapped)
@@ -125,6 +128,7 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordPush(channel, result)
+	s.countBatch(channel, apply.DirectionReceived, result)
 	s.log.Debug("push applied",
 		logging.KeyNodeID, nodeID, logging.KeyPeer, peer,
 		logging.KeyBatchID, batchID, logging.KeyChannel, channel, "result", result)
@@ -165,6 +169,14 @@ func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
 func (s *Server) recordPush(channel, result string) {
 	if s.pushBatches != nil {
 		s.pushBatches.WithLabelValues(channel, result).Inc()
+	}
+}
+
+// countBatch increments the spec hubsync_batches_total counter. It never
+// fails or blocks a batch; channel is a validated channel name.
+func (s *Server) countBatch(channel, direction, result string) {
+	if s.batches != nil {
+		s.batches.WithLabelValues(channel, direction, result).Inc()
 	}
 }
 

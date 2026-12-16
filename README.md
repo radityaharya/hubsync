@@ -153,12 +153,14 @@ Prometheus metrics are exposed on the admin listener only (`/metrics`): the hub
 exports its SQL-backed collector, push/admission/apply metrics and Go/process
 collectors; agents export push, pull, load, config-drift and janitor metrics.
 Exact names and registering files are in spec §10, the code under `internal/`,
-and the [alerts runbook](docs/runbooks/alerts.md); note that the current binary
-exports its own names (for example `hubsync_push_batches_total`,
+and the [alerts runbook](docs/runbooks/alerts.md). The spec §10 batch metrics
+(`hubsync_batches_total{channel,direction,result}`,
+`hubsync_rows_applied_total{channel,table,path}`,
+`hubsync_apply_duration_seconds{channel}`) are exported, and rules and
+dashboards use them. The pre-spec names (`hubsync_push_batches_total`,
 `hubsync_pull_batches_total`, `hubsync_apply_path_total`,
-`hubsync_push_duration_seconds`) while a few spec §10 names
-(`hubsync_batches_total`, `hubsync_rows_applied_total`,
-`hubsync_apply_duration_seconds`) are not exported under those names.
+`hubsync_push_duration_seconds`) stay exported for one release and are
+deprecated.
 
 Documentation:
 

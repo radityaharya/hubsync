@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/logging"
 	"hubsync/internal/outbox"
@@ -82,6 +83,7 @@ type pushState struct {
 	compression wire.Encoding
 	rand        clock.Rand
 	batches     *prometheus.CounterVec
+	specBatches *prometheus.CounterVec // spec hubsync_batches_total
 	rows        *prometheus.CounterVec
 
 	mu      sync.Mutex
@@ -118,7 +120,7 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
-		Help: "Batches pushed, by channel and result.",
+		Help: "Deprecated: use hubsync_batches_total{direction=\"sent\"}. Batches pushed, by channel and result.",
 	}, []string{"channel", "result"})
 	rows := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_rows_total",
@@ -133,6 +135,10 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 	if err != nil {
 		return nil, err
 	}
+	specBatches, err := apply.RegisterBatchesTotal(reg)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 
 	return &pushState{
 		outbox:      oc,
@@ -142,6 +148,7 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 		compression: enc,
 		rand:        rnd,
 		batches:     batches,
+		specBatches: specBatches,
 		rows:        rows,
 		backoff:     make(map[string]*channelBackoff),
 	}, nil
@@ -268,6 +275,17 @@ func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err err
 func (a *Agent) countBatchResult(channel string, res pushResult) {
 	if a.push.batches != nil {
 		a.push.batches.WithLabelValues(channel, string(res)).Inc()
+	}
+	// Spec hubsync_batches_total: only final outcomes. A 200 answer is
+	// applied (the agent does not read the hub's applied|duplicate body);
+	// held, retry and empty batches are not outcomes.
+	if a.push.specBatches != nil {
+		switch res {
+		case pushResultAcked:
+			a.push.specBatches.WithLabelValues(channel, apply.DirectionSent, apply.ResultApplied).Inc()
+		case pushResultFailed:
+			a.push.specBatches.WithLabelValues(channel, apply.DirectionSent, apply.ResultFailed).Inc()
+		}
 	}
 }
 

@@ -52,6 +52,27 @@ func decide(incoming, local lwwVersion) string {
 // or sequential fallback never double counts.
 type conflictTally struct {
 	counts map[string]map[string]int64 // table -> decision -> count
+	seq    map[string]struct{}         // tables applied by the sequential path (metrics only)
+}
+
+func (t *conflictTally) markSequential(tables ...string) {
+	if t == nil {
+		return
+	}
+	if t.seq == nil {
+		t.seq = make(map[string]struct{}, len(tables))
+	}
+	for _, name := range tables {
+		t.seq[name] = struct{}{}
+	}
+}
+
+func (t *conflictTally) isSequential(table string) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.seq[table]
+	return ok
 }
 
 func newConflictTally() *conflictTally {

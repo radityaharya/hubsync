@@ -39,6 +39,7 @@ const (
 type pullState struct {
 	applier BatchApplier
 	batches *prometheus.CounterVec
+	spec    *prometheus.CounterVec // spec hubsync_batches_total
 
 	mu           sync.Mutex
 	blockedUntil map[string]time.Time
@@ -58,15 +59,20 @@ func buildPullState(o Options, log *slog.Logger, clk clock.Clock, reg *prometheu
 	}
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_pull_batches_total",
-		Help: "Pulled batches handled by the agent, by channel and result.",
+		Help: "Deprecated: use hubsync_batches_total{direction=\"received\"}. Pulled batches handled by the agent, by channel and result.",
 	}, []string{"channel", "result"})
 	batches, err := registerCounterVec(reg, batches)
 	if err != nil {
 		return nil, err
 	}
+	spec, err := apply.RegisterBatchesTotal(reg)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 	return &pullState{
 		applier:      ap,
 		batches:      batches,
+		spec:         spec,
 		blockedUntil: make(map[string]time.Time),
 	}, nil
 }
@@ -74,6 +80,16 @@ func buildPullState(o Options, log *slog.Logger, clk clock.Clock, reg *prometheu
 func (a *Agent) countPullResult(channel, result string) {
 	if a.pull != nil && a.pull.batches != nil {
 		a.pull.batches.WithLabelValues(channel, result).Inc()
+	}
+	// Spec hubsync_batches_total: final outcomes of batches received from the
+	// hub. blocked is the same failed apply, so it counts once as failed.
+	if a.pull != nil && a.pull.spec != nil {
+		switch result {
+		case "applied", "duplicate":
+			a.pull.spec.WithLabelValues(channel, apply.DirectionReceived, result).Inc()
+		case "failed", "blocked":
+			a.pull.spec.WithLabelValues(channel, apply.DirectionReceived, apply.ResultFailed).Inc()
+		}
 	}
 }
 

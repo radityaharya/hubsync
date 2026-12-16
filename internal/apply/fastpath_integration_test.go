@@ -592,6 +592,7 @@ func newPerfApplier(tb testing.TB, pool *pgxpool.Pool, forceSequential bool) *ap
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Clock:           clock.Real{},
 		ForceSequential: forceSequential,
+		Registry:        prometheus.NewRegistry(),
 	})
 	if err != nil {
 		tb.Fatalf("apply.New: %v", err)

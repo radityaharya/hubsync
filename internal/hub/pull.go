@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/apply"
 	"hubsync/internal/logging"
 	"hubsync/internal/outbox"
 	"hubsync/internal/wire"
@@ -465,6 +466,15 @@ func (s *Server) writeAckResult(w http.ResponseWriter, result string) {
 func (s *Server) countPullAck(channel, result string) {
 	if s.pullBatches != nil {
 		s.pullBatches.WithLabelValues(channel, result).Inc()
+	}
+	// Spec hubsync_batches_total: the agent's final answer for a batch the hub
+	// sent. blocked is the same failed ack that reached the attempt limit, so
+	// it counts once as failed; ok (already acked) is not a new outcome.
+	switch result {
+	case "applied", "duplicate":
+		s.countBatch(channel, apply.DirectionSent, result)
+	case "failed", "blocked":
+		s.countBatch(channel, apply.DirectionSent, apply.ResultFailed)
 	}
 }
 

@@ -44,6 +44,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 		if err := a.applySequentialWithTally(ctx, tx, tables, tally); err != nil {
 			return "", tally, err
 		}
+		tally.markSequential(tables...)
 		return "sequential", tally, nil
 	}
 
@@ -159,6 +160,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 		if err := a.applySequentialWithTally(ctx, tx, seqTables, tally); err != nil {
 			return "", tally, err
 		}
+		tally.markSequential(seqTables...)
 	}
 	if len(fastPlans) > 0 {
 		return "fast", tally, nil
@@ -175,6 +177,7 @@ func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables [
 	if err := a.applySequentialWithTally(ctx, tx, allTables, tally); err != nil {
 		return "", tally, err
 	}
+	tally.markSequential(allTables...)
 	return "fallback", tally, nil
 }
 

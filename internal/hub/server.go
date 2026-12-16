@@ -66,6 +66,7 @@ type Server struct {
 	admission    *Admission
 	maxPushBody  int64
 	pushBatches  *prometheus.CounterVec
+	batches      *prometheus.CounterVec // spec hubsync_batches_total
 	pushDuration *prometheus.HistogramVec
 	loads        *load.Registry
 
@@ -213,7 +214,7 @@ func (s *Server) registerMetrics() error {
 
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
-		Help: "Pushed batches handled by the hub, by channel and result.",
+		Help: "Deprecated: use hubsync_batches_total{direction=\"received\"}. Pushed batches handled by the hub, by channel and result.",
 	}, []string{"channel", "result"})
 	if err := s.registry.Register(batches); err != nil {
 		var are prometheus.AlreadyRegisteredError
@@ -231,7 +232,7 @@ func (s *Server) registerMetrics() error {
 
 	duration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "hubsync_push_duration_seconds",
-		Help:    "Time spent applying one pushed batch, by channel.",
+		Help:    "Deprecated: use hubsync_apply_duration_seconds. Time spent applying one pushed batch, by channel.",
 		Buckets: prometheus.DefBuckets,
 	}, []string{"channel"})
 	if err := s.registry.Register(duration); err != nil {
@@ -250,7 +251,7 @@ func (s *Server) registerMetrics() error {
 
 	pullBatches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_pull_batches_total",
-		Help: "Pulled batches handled by the hub, by channel and result.",
+		Help: "Deprecated: use hubsync_batches_total{direction=\"sent\"}. Pulled batches handled by the hub, by channel and result.",
 	}, []string{"channel", "result"})
 	if err := s.registry.Register(pullBatches); err != nil {
 		var are prometheus.AlreadyRegisteredError
@@ -265,6 +266,12 @@ func (s *Server) registerMetrics() error {
 		}
 	}
 	s.pullBatches = pullBatches
+
+	specBatches, err := apply.RegisterBatchesTotal(s.registry)
+	if err != nil {
+		return fmt.Errorf("hub: %w", err)
+	}
+	s.batches = specBatches
 
 	for _, c := range []prometheus.Collector{
 		collectors.NewGoCollector(),

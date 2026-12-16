@@ -111,7 +111,7 @@ tests:
 
   - interval: 1m
     input_series:
-      - series: 'hubsync_push_batches_total{channel="trading",result="failed"}'
+      - series: 'hubsync_batches_total{channel="trading",direction="received",result="failed"}'
         values: '0 1 1 1'
     alert_rule_test:
       - eval_time: 2m
@@ -120,10 +120,11 @@ tests:
           - exp_labels:
               severity: critical
               channel: trading
+              direction: received
               result: failed
             exp_annotations:
               summary: "a batch entered the failed state"
-              description: "A push or pull batch was counted with result=failed in the last 5 minutes."
+              description: "A batch was counted in hubsync_batches_total with result=failed in the last 5 minutes."
 
   - interval: 1m
     input_series:
