@@ -43,6 +43,7 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 | [alerts.md](runbooks/alerts.md) | Every alert in spec section 10 with metric expression, threshold and first three checks. |
 | [console.md](runbooks/console.md) | Web console listener, first-run login, password change/reset, TLS proxy placement, "not collected" fields and SPA build. |
 | [soak.md](runbooks/soak.md) | Long-running soak driver against the shared Postgres, epochs, faults, invariants and result files. |
+| [postgres-versions.md](runbooks/postgres-versions.md) | Integration suite results against PostgreSQL 14, 16 and 17: commands, exact `SELECT version()`, per-package results, failure classification and the evidence for the minimum supported version. |
 
 ## Deployment and development
 
