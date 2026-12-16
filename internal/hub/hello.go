@@ -1,12 +1,14 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -21,14 +23,17 @@ import (
 var (
 	hubHelloSQL           = sqlfs.Must("hub_hello.sql")
 	hubTelemetryUpsertSQL = sqlfs.Must("hub_telemetry_upsert.sql")
+	hubAgentVersionSQL    = sqlfs.Must("hub_hello_agent_version.sql")
+	reAgentVersion        = regexp.MustCompile(`^[0-9A-Za-z._+-]{1,40}$`)
 )
 
 const (
-	maxHelloBody       = 64 << 10
-	maxTelemetryBytes  = 4 << 10
-	maxTelemetryInt    = int64(1) << 60
-	maxTelemetryFloat  = 1e12
-	telemetryKeyPrefix = "telemetry:"
+	maxHelloBody          = 64 << 10
+	maxTelemetryBytes     = 4 << 10
+	maxTelemetryInt       = int64(1) << 60
+	maxTelemetryFloat     = 1e12
+	telemetryKeyPrefix    = "telemetry:"
+	agentVersionKeyPrefix = "agent_version:"
 )
 
 func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
@@ -95,10 +100,12 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		s.clockSkew.WithLabelValues(nodeID).Set(req.Clock.Sub(now).Seconds())
 	}
 
-	// Telemetry is best effort: invalid or oversized reports are ignored and a
-	// storage failure never fails the hello (D-027).
-	if req.Telemetry != nil {
-		payload, ok := prepareTelemetry(req.Telemetry, now)
+	s.storeAgentVersion(r.Context(), nodeID, req.AgentVersion)
+
+	// Telemetry and per-channel lag are best effort: invalid or oversized
+	// reports are ignored and a storage failure never fails the hello (D-027).
+	if req.Telemetry != nil || len(req.Lag) > 0 {
+		payload, ok := prepareTelemetryReport(req.Telemetry, req.Lag, now)
 		if !ok {
 			s.log.Debug("ignoring invalid hello telemetry", logging.KeyNodeID, nodeID)
 		} else if _, err := s.pool.Exec(r.Context(), hubTelemetryUpsertSQL, telemetryKeyPrefix+nodeID, payload); err != nil {
@@ -159,15 +166,44 @@ func validTelemetry(t *wire.Telemetry) bool {
 // prepareTelemetry validates t and encodes it for hs_meta with the hub's
 // receive time added as "at". ok is false when the telemetry must be ignored.
 func prepareTelemetry(t *wire.Telemetry, at time.Time) (payload string, ok bool) {
-	if t == nil || !validTelemetry(t) {
-		return "", false
+	return prepareTelemetryReport(t, nil, at)
+}
+
+// prepareTelemetryReport is prepareTelemetry plus the optional per-channel
+// lag reported in the same hello. Negative or oversized lag entries are
+// dropped; a report with neither telemetry nor valid lag is ignored.
+func prepareTelemetryReport(t *wire.Telemetry, lag map[string]wire.LagInfo, at time.Time) (payload string, ok bool) {
+	obj := map[string]json.RawMessage{}
+	if t != nil {
+		if !validTelemetry(t) {
+			return "", false
+		}
+		raw, err := json.Marshal(t)
+		if err != nil || len(raw) > maxTelemetryBytes {
+			return "", false
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return "", false
+		}
 	}
-	raw, err := json.Marshal(t)
-	if err != nil || len(raw) > maxTelemetryBytes {
-		return "", false
+	if len(lag) > 0 {
+		clean := make(map[string]wire.LagInfo, len(lag))
+		for channel, info := range lag {
+			if channel == "" || info.PendingTxns < 0 || info.OldestAgeS < 0 ||
+				info.PendingTxns > maxTelemetryInt || info.OldestAgeS > maxTelemetryInt {
+				continue
+			}
+			clean[channel] = info
+		}
+		if len(clean) > 0 {
+			raw, err := json.Marshal(clean)
+			if err != nil {
+				return "", false
+			}
+			obj["lag"] = raw
+		}
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if t == nil && len(obj) == 0 {
 		return "", false
 	}
 	atRaw, err := json.Marshal(at.UTC())
@@ -176,10 +212,39 @@ func prepareTelemetry(t *wire.Telemetry, at time.Time) (payload string, ok bool)
 	}
 	obj["at"] = atRaw
 	out, err := json.Marshal(obj)
-	if err != nil {
+	if err != nil || len(out) > maxTelemetryBytes {
 		return "", false
 	}
 	return string(out), true
+}
+
+func validAgentVersion(v string) bool {
+	return reAgentVersion.MatchString(v)
+}
+
+// storeAgentVersion persists the reported agent version best effort. A small
+// per-server cache skips the write when the version did not change; on a cache
+// miss it falls back to the upsert.
+func (s *Server) storeAgentVersion(ctx context.Context, nodeID, version string) {
+	if !validAgentVersion(version) {
+		return
+	}
+	s.agentVersionMu.Lock()
+	cached, ok := s.agentVersions[nodeID]
+	s.agentVersionMu.Unlock()
+	if ok && cached == version {
+		return
+	}
+	if _, err := s.pool.Exec(ctx, hubAgentVersionSQL, agentVersionKeyPrefix+nodeID, version); err != nil {
+		s.log.Debug("store hello agent version failed", logging.KeyNodeID, nodeID, "error", err)
+		return
+	}
+	s.agentVersionMu.Lock()
+	if s.agentVersions == nil {
+		s.agentVersions = make(map[string]string)
+	}
+	s.agentVersions[nodeID] = version
+	s.agentVersionMu.Unlock()
 }
 
 func writeHelloDecodeError(w http.ResponseWriter, err error) {

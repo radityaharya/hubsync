@@ -56,6 +56,47 @@ func discardLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func TestD027_Insight_OverviewWaitingToHubMixed(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	known := int64(10)
+	rows := []dto.SpokeRow{
+		{ID: "store1", State: dto.StateInSync, LagSeconds: 1, WaitingToHub: &known, WaitingToSpoke: 5},
+		{ID: "store2", State: dto.StateInSync, LagSeconds: 1, WaitingToHub: nil, WaitingToSpoke: 20},
+	}
+	ins := New(Options{
+		Fleet: &fakeFleet{snap: snapshotFrom(now, 1, rows), rows: rows},
+		Clock: clk, Log: discardLog(), LagTarget: 30 * time.Second,
+	})
+	ov, err := ins.Overview(context.Background(), dto.Range1h)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if ov.Tiles.ChangesWaiting != 35 {
+		t.Errorf("ChangesWaiting = %d, want 5 + 10 + 20 = 35", ov.Tiles.ChangesWaiting)
+	}
+	if ov.Tiles.ShareToHub != nil {
+		t.Errorf("ShareToHub = %v, want nil when a spoke lacks to-hub backlog", *ov.Tiles.ShareToHub)
+	}
+
+	zero := int64(0)
+	rows2 := []dto.SpokeRow{
+		{ID: "store1", State: dto.StateInSync, LagSeconds: 1, WaitingToHub: &known, WaitingToSpoke: 5},
+		{ID: "store2", State: dto.StateInSync, LagSeconds: 1, WaitingToHub: &zero, WaitingToSpoke: 20},
+	}
+	ins2 := New(Options{
+		Fleet: &fakeFleet{snap: snapshotFrom(now, 1, rows2), rows: rows2},
+		Clock: clk, Log: discardLog(), LagTarget: 30 * time.Second,
+	})
+	ov2, err := ins2.Overview(context.Background(), dto.Range1h)
+	if err != nil {
+		t.Fatalf("Overview all known: %v", err)
+	}
+	if ov2.Tiles.ShareToHub == nil || math.Abs(*ov2.Tiles.ShareToHub-10.0/35.0) > 1e-9 {
+		t.Errorf("ShareToHub = %v, want 10/35", ov2.Tiles.ShareToHub)
+	}
+}
+
 func TestInsight_BannerSentences(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clk := &clock.Fake{T: now}
@@ -74,6 +115,10 @@ func TestInsight_BannerSentences(t *testing.T) {
 		}
 		for i := 0; i < 477; i++ {
 			rows = append(rows, dto.SpokeRow{ID: "sync" + string(rune('0'+i%10)), State: dto.StateInSync, LagSeconds: 1})
+		}
+		for i := range rows {
+			zero := int64(0)
+			rows[i].WaitingToHub = &zero
 		}
 		hubWaiting := int64(30)
 		rows[0].WaitingToHub = &hubWaiting
@@ -448,7 +493,7 @@ func TestInsight_Performance_NilSources(t *testing.T) {
 	if len(perf.DB.Statements) != 0 {
 		t.Errorf("Statements = %+v, want empty", perf.DB.Statements)
 	}
-	if perf.Capture.P50Ms != nil || perf.Capture.P99Ms != nil {
+	if perf.Capture.MeanMs != nil {
 		t.Errorf("Capture should be null: %+v", perf.Capture)
 	}
 	if len(perf.Network) != 0 {

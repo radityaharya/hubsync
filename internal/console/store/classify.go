@@ -30,6 +30,8 @@ var (
 	reSpaces       = regexp.MustCompile(`\s+`)
 )
 
+const slowLinkRTTMs = 1000.0
+
 type classifyInput struct {
 	Status            string
 	SchemaVersion     *int
@@ -41,11 +43,12 @@ type classifyInput struct {
 	DisconnectedAfter time.Duration
 	LagSeconds        float64
 	LagTarget         time.Duration
+	RTTMs             *float64
 }
 
 // classifySpoke returns the worst state and a short human detail for one
-// spoke. Paced and slow_link are never produced: the hub does not persist
-// admission-busy replies and does not collect RTT or retries today.
+// spoke. slow_link is produced from the reported RTT (above 1000 ms); paced is
+// never produced because the hub does not persist admission-busy replies.
 func classifySpoke(in classifyInput) (state, detail string) {
 	if in.HasFailing {
 		switch in.FailingChanges {
@@ -77,11 +80,19 @@ func classifySpoke(in classifyInput) (state, detail string) {
 		age := in.Now.Sub(*in.LastSeen).Truncate(time.Second)
 		return dto.StateDisconnected, fmt.Sprintf("last seen %s ago", age)
 	}
+	if in.RTTMs != nil && *in.RTTMs > slowLinkRTTMs {
+		return dto.StateSlowLink, "slow link, rtt " + formatRTTSeconds(*in.RTTMs)
+	}
 	if in.LagSeconds > in.LagTarget.Seconds() {
 		lag := time.Duration(in.LagSeconds * float64(time.Second)).Round(time.Second)
 		return dto.StateBehind, fmt.Sprintf("lag %s, target %s", lag, in.LagTarget)
 	}
 	return dto.StateInSync, "in sync"
+}
+
+func formatRTTSeconds(ms float64) string {
+	d := time.Duration(ms * float64(time.Millisecond)).Round(100 * time.Millisecond)
+	return d.String()
 }
 
 func detectErrorClass(raw string) string {

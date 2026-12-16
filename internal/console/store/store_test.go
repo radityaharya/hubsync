@@ -9,6 +9,8 @@ import (
 
 func intPtr(v int) *int { return &v }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func TestD026_ClassifySpoke_Table(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	recent := now.Add(-5 * time.Second)
@@ -133,10 +135,38 @@ func TestD026_ClassifySpoke_Table(t *testing.T) {
 			wantDetail: "in sync",
 		},
 		{
-			name:       "paced and slow_link are not produced",
+			name:       "paced is not produced and no rtt is not slow_link",
 			in:         base,
 			wantState:  dto.StateInSync,
 			wantDetail: "in sync",
+		},
+		{
+			name:       "slow link by rtt above 1000 ms",
+			in:         mut(func(in *classifyInput) { in.RTTMs = floatPtr(3400) }),
+			wantState:  dto.StateSlowLink,
+			wantDetail: "slow link, rtt 3.4s",
+		},
+		{
+			name:       "rtt exactly 1000 ms is not slow link",
+			in:         mut(func(in *classifyInput) { in.RTTMs = floatPtr(1000) }),
+			wantState:  dto.StateInSync,
+			wantDetail: "in sync",
+		},
+		{
+			name:       "slow link outranks behind",
+			in:         mut(func(in *classifyInput) { in.RTTMs = floatPtr(3400); in.LagSeconds = 100 }),
+			wantState:  dto.StateSlowLink,
+			wantDetail: "slow link, rtt 3.4s",
+		},
+		{
+			name: "failing outranks slow link",
+			in: mut(func(in *classifyInput) {
+				in.HasFailing = true
+				in.FailingChanges = 2
+				in.RTTMs = floatPtr(3400)
+			}),
+			wantState:  dto.StateFailing,
+			wantDetail: "can't apply 2 changes",
 		},
 	}
 	for _, tc := range tests {

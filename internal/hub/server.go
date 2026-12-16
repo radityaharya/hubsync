@@ -78,6 +78,9 @@ type Server struct {
 	pullWarnMu        sync.Mutex
 	pullWarnAt        map[pullKey]time.Time
 
+	agentVersionMu sync.Mutex
+	agentVersions  map[string]string
+
 	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
 	shutdownGrace time.Duration
 }
@@ -165,6 +168,7 @@ func New(o Options) (*Server, error) {
 	s.ackOwner = sqlAckOwner{pool: o.Pool}
 	s.pullActive = make(map[pullKey]struct{})
 	s.pullWarnAt = make(map[pullKey]time.Time)
+	s.agentVersions = make(map[string]string)
 	s.loads = load.NewRegistry(load.RegistryOptions{
 		Clock:         clk,
 		TTL:           o.LoadTTL,

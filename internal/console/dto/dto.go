@@ -256,30 +256,29 @@ type DBPressure struct {
 	Statements      []StatementStat `json:"statements"` // empty when pg_stat_statements is missing
 }
 
-// CaptureCost is "capture cost on spokes". Spokes do not report it to the hub
-// today, so the hub fills it only from what agents send in /hello.
+// CaptureCost is "capture cost on spokes". Agents report only a mean per
+// call per spoke in /hello telemetry (capture_mean_ms); there are no
+// percentiles and no per-table breakdown.
 type CaptureCost struct {
-	P50Ms  *float64    `json:"p50_ms"`
-	P99Ms  *float64    `json:"p99_ms"`
+	MeanMs *float64    `json:"mean_ms"`
 	Tables []TableCost `json:"tables"`
 }
 
 // TableCost is the capture cost of one table.
 type TableCost struct {
-	Table string  `json:"table"`
-	P99Ms float64 `json:"p99_ms"`
-	Note  string  `json:"note"`
+	Table  string  `json:"table"`
+	MeanMs float64 `json:"mean_ms"`
+	Note   string  `json:"note"`
 }
 
 // NetworkRow is one spoke in "network, heaviest spokes".
 type NetworkRow struct {
-	Spoke       string   `json:"spoke"`
-	SentPerDay  int64    `json:"sent_bytes_per_day"`
-	Compression *float64 `json:"compression"`
-	RTTP50Ms    *float64 `json:"rtt_p50_ms"`
-	RTTP99Ms    *float64 `json:"rtt_p99_ms"`
-	RetryRate   *float64 `json:"retry_rate"`
-	Timeouts    *int64   `json:"timeouts"`
+	Spoke         string   `json:"spoke"`
+	SentTodayRows int64    `json:"sent_today_rows"` // rows pushed today, not bytes
+	Compression   *float64 `json:"compression"`     // ratio; not reported, null
+	RTTMs         *float64 `json:"rtt_ms"`
+	RetryRate     *float64 `json:"retry_rate"`
+	Timeouts      *int64   `json:"timeouts"`
 }
 
 // CapacityItem is one bar of "capacity".
@@ -319,7 +318,7 @@ type SpokeRow struct {
 	StateDetail     string     `json:"state_detail"` // "can't apply 3 changes", "clock off 3.4s"
 	LagSeconds      float64    `json:"lag_seconds"`
 	LagSeries       []Point    `json:"lag_series"`     // last 6 hours
-	WaitingToHub    *int64     `json:"waiting_to_hub"` // null: the hub does not store the spoke-to-hub backlog
+	WaitingToHub    *int64     `json:"waiting_to_hub"` // null until the agent reports telemetry backlog_rows
 	WaitingToSpoke  int64      `json:"waiting_to_spoke"`
 	LastSeen        *time.Time `json:"last_seen"`
 	LastSeenSeconds *float64   `json:"last_seen_seconds"`
@@ -398,17 +397,19 @@ type Event struct {
 }
 
 // AgentHealth is the right-hand "agent" panel. Every gauge is null until agents
-// report it in /hello; Uptime comes from the first hello of this process.
+// report it in /hello telemetry and stays null when the report is stale.
 type AgentHealth struct {
 	UptimeSeconds        *float64 `json:"uptime_seconds"`
 	DiskFreeBytes        *int64   `json:"disk_free_bytes"`
 	DiskTotalBytes       *int64   `json:"disk_total_bytes"`
 	OutboxRows           *int64   `json:"outbox_rows"`
 	OutboxDaysKept       *float64 `json:"outbox_days_kept"`
-	CaptureP99Ms         *float64 `json:"capture_p99_ms"`
+	CaptureMeanMs        *float64 `json:"capture_mean_ms"`
 	MemoryBytes          *int64   `json:"memory_bytes"`
 	Compression          string   `json:"compression"`
 	OldestOpenTxnSeconds *float64 `json:"oldest_open_txn_seconds"`
+	Goroutines           *int64   `json:"goroutines"`
+	DBBytes              *int64   `json:"db_bytes"`
 }
 
 // SpokeDetail is GET /console/api/spokes/{id}.
@@ -419,8 +420,11 @@ type SpokeDetail struct {
 	RTTMs              *float64       `json:"rtt_ms"`
 	ClockOffsetSeconds *float64       `json:"clock_offset_seconds"`
 	ClockLimitSeconds  float64        `json:"clock_limit_seconds"`
-	ChangesSentToday   *int64         `json:"changes_sent_today"` // null: not reported by agents
+	ChangesSentToday   *int64         `json:"changes_sent_today"` // null until the agent reports sent_today_rows
 	ChangesRecvToday   int64          `json:"changes_received_today"`
+	Retries            *int64         `json:"retries"`
+	Timeouts           *int64         `json:"timeouts"`
+	TelemetryAt        *time.Time     `json:"telemetry_at"`
 	Failing            *FailingChange `json:"failing"`
 	Agent              AgentHealth    `json:"agent"`
 	LagSend            []Point        `json:"lag_send"`
