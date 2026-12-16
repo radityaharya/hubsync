@@ -117,7 +117,7 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	janStop, err := startJanitor(runCtx, pool, 0, logger, reg)
+	janStop, err := startJanitor(runCtx, pool, "store", 0, logger, reg)
 	if err != nil {
 		return fmt.Errorf("agent: %w", err)
 	}

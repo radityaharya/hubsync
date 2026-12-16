@@ -193,17 +193,25 @@ func startJanitorLoop(parent context.Context, newRunner func() (janitorRunner, e
 	}, nil
 }
 
+// processJanitorOptions builds the janitor options for a process. localGroup
+// is passed explicitly by the hub ("hub") and agent ("store") callers so purge
+// semantics never depend on the hs_node lookup in production.
+func processJanitorOptions(pool *pgxpool.Pool, localGroup string, maxOutboxAge time.Duration, logger *slog.Logger) janitor.Options {
+	return janitor.Options{
+		Pool:         pool,
+		Clock:        clock.Real{},
+		Logger:       logger,
+		Interval:     janitorInterval,
+		MaxOutboxAge: maxOutboxAge,
+		LocalGroup:   localGroup,
+	}
+}
+
 // startJanitor builds the janitor for this process and starts its loop tied to
 // parent. maxOutboxAge zero selects the janitor default (agent processes).
-func startJanitor(parent context.Context, pool *pgxpool.Pool, maxOutboxAge time.Duration, logger *slog.Logger, reg prometheus.Registerer) (func(), error) {
+func startJanitor(parent context.Context, pool *pgxpool.Pool, localGroup string, maxOutboxAge time.Duration, logger *slog.Logger, reg prometheus.Registerer) (func(), error) {
 	return startJanitorLoop(parent, func() (janitorRunner, error) {
-		j, err := janitor.New(janitor.Options{
-			Pool:         pool,
-			Clock:        clock.Real{},
-			Logger:       logger,
-			Interval:     janitorInterval,
-			MaxOutboxAge: maxOutboxAge,
-		})
+		j, err := janitor.New(processJanitorOptions(pool, localGroup, maxOutboxAge, logger))
 		if err != nil {
 			return nil, fmt.Errorf("janitor: %w", err)
 		}

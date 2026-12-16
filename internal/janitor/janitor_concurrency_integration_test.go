@@ -655,10 +655,11 @@ func TestJanitorConc_LockTimeoutBoundsStall(t *testing.T) {
 
 	logh := &concLogHandler{}
 	j, err := janitor.New(janitor.Options{
-		Pool:      pool,
-		Clock:     fake,
-		Logger:    slog.New(logh),
-		DaysAhead: 3,
+		Pool:       pool,
+		Clock:      fake,
+		Logger:     slog.New(logh),
+		DaysAhead:  3,
+		LocalGroup: "hub",
 	})
 	if err != nil {
 		t.Fatalf("janitor.New: %v", err)

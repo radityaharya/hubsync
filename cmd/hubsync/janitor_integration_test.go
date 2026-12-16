@@ -50,6 +50,49 @@ func janitorSeedOldPartitions(t *testing.T, pool *pgxpool.Pool, day time.Time) {
 	}
 }
 
+func janitorSeedOldRows(t *testing.T, pool *pgxpool.Pool, day time.Time) {
+	t.Helper()
+	janitorSeedOldPartitions(t, pool, day)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin old row seed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn DISABLE TRIGGER hs_commit_ticket`); err != nil {
+		t.Fatalf("disable commit ticket: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_txn (day, txid, channel, commit_no, row_count)
+		SELECT $1::date, (920000000 + g)::text::xid8, 'trading', g, 1
+		FROM generate_series(1, 5) g`, day); err != nil {
+		t.Fatalf("seed hs_txn: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_outbox (day, txid, channel, origin, table_name, op, pk, row_data)
+		SELECT $1::date, (920000000 + g)::text::xid8, 'trading', 'store1', 'public.items', 'I',
+		       jsonb_build_object('id', g), jsonb_build_object('id', g, 'v', g)
+		FROM generate_series(1, 5) g`, day); err != nil {
+		t.Fatalf("seed hs_outbox: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE TRIGGER hs_commit_ticket`); err != nil {
+		t.Fatalf("enable commit ticket: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit old row seed: %v", err)
+	}
+}
+
+func janitorRelationExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
+	t.Helper()
+	var exists bool
+	if err := pool.QueryRow(context.Background(),
+		"SELECT to_regclass($1) IS NOT NULL", "public."+name).Scan(&exists); err != nil {
+		t.Fatalf("to_regclass(%s): %v", name, err)
+	}
+	return exists
+}
+
 func janitorWaitRelationGone(t *testing.T, pool *pgxpool.Pool, name string) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -152,6 +195,15 @@ func TestJanitorWire_HubRunsPurgeOnStart(t *testing.T) {
 	today := janitorTestToday(t, pool)
 	oldDay := today.AddDate(0, 0, -2)
 	janitorSeedOldPartitions(t, pool, oldDay)
+	oldRowDay := today.AddDate(0, 0, -3)
+	janitorSeedOldRows(t, pool, oldRowDay)
+
+	// Deliberately give the local hub row the wrong group: the hub process must
+	// pass LocalGroup "hub" explicitly, not rely on the hs_node lookup.
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO hs_node (node_id, node_group, status) VALUES ('hub', 'store', 'active')`); err != nil {
+		t.Fatalf("seed hub hs_node row: %v", err)
+	}
 
 	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -184,6 +236,8 @@ func TestJanitorWire_HubRunsPurgeOnStart(t *testing.T) {
 
 	janitorWaitRelationGone(t, pool, "hs_outbox_"+oldDay.Format("20060102"))
 	janitorWaitRelationGone(t, pool, "hs_txn_"+oldDay.Format("20060102"))
+	janitorWaitRelationGone(t, pool, "hs_outbox_"+oldRowDay.Format("20060102"))
+	janitorWaitRelationGone(t, pool, "hs_txn_"+oldRowDay.Format("20060102"))
 
 	wantPartitions := janitorOutboxPartitionCount(t, pool)
 	if wantPartitions < 4 {
@@ -210,6 +264,15 @@ func TestJanitorWire_AgentRunsPurgeOnStart(t *testing.T) {
 	today := janitorTestToday(t, pool)
 	oldDay := today.AddDate(0, 0, -2)
 	janitorSeedOldPartitions(t, pool, oldDay)
+	oldRowDay := today.AddDate(0, 0, -3)
+	janitorSeedOldRows(t, pool, oldRowDay)
+
+	// Deliberately give the local spoke row the wrong group: the agent process
+	// must pass LocalGroup "store" explicitly, not rely on the hs_node lookup.
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO hs_node (node_id, node_group, status) VALUES ('store1', 'hub', 'active')`); err != nil {
+		t.Fatalf("seed store1 hs_node row: %v", err)
+	}
 
 	admLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -236,6 +299,24 @@ func TestJanitorWire_AgentRunsPurgeOnStart(t *testing.T) {
 
 	janitorWaitRelationGone(t, pool, "hs_outbox_"+oldDay.Format("20060102"))
 	janitorWaitRelationGone(t, pool, "hs_txn_"+oldDay.Format("20060102"))
+
+	// The unacked day must stay on the spoke: only the hub's cursor can retire it.
+	for _, name := range []string{
+		"hs_outbox_" + oldRowDay.Format("20060102"),
+		"hs_txn_" + oldRowDay.Format("20060102"),
+	} {
+		if !janitorRelationExists(t, pool, name) {
+			t.Errorf("spoke dropped unacked partition %s", name)
+		}
+	}
+	var rows int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM hs_outbox WHERE day = $1::date`, oldRowDay).Scan(&rows); err != nil {
+		t.Fatalf("count retained spoke hs_outbox rows: %v", err)
+	}
+	if rows != 5 {
+		t.Errorf("retained spoke hs_outbox rows = %d, want 5", rows)
+	}
 
 	metricsURL := "http://" + admLn.Addr().String() + "/metrics"
 	janitorWaitMetric(t, metricsURL, "hubsync_outbox_partitions",

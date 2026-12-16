@@ -241,6 +241,32 @@ func TestJanitorWire_MetricsReuseExistingCollector(t *testing.T) {
 	}
 }
 
+func TestJanitorWire_ProcessOptionsSetLocalGroup(t *testing.T) {
+	tests := []struct {
+		name     string
+		group    string
+		maxAge   time.Duration
+		interval time.Duration
+	}{
+		{name: "hub", group: "hub", maxAge: 168 * time.Hour, interval: janitorInterval},
+		{name: "agent", group: "store", maxAge: 0, interval: janitorInterval},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := processJanitorOptions(nil, tc.group, tc.maxAge, discardLogger())
+			if opts.LocalGroup != tc.group {
+				t.Errorf("LocalGroup = %q, want %q", opts.LocalGroup, tc.group)
+			}
+			if opts.MaxOutboxAge != tc.maxAge {
+				t.Errorf("MaxOutboxAge = %s, want %s", opts.MaxOutboxAge, tc.maxAge)
+			}
+			if opts.Interval != tc.interval {
+				t.Errorf("Interval = %s, want %s", opts.Interval, tc.interval)
+			}
+		})
+	}
+}
+
 func TestJanitorWire_LogsResultAndRetainedReasons(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))

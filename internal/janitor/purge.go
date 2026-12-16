@@ -2,6 +2,7 @@ package janitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,13 +17,19 @@ import (
 )
 
 const (
-	reasonTooRecent       = "too_recent"
-	reasonOpenTransaction = "open_transaction"
-	reasonPreparedXact    = "prepared_xact"
-	reasonUncommitted     = "uncommitted_ticket"
-	reasonLockTimeout     = "lock_timeout"
-	reasonUnackedPrefix   = "unacked:"
-	partitionDateLayout   = "20060102"
+	reasonTooRecent         = "too_recent"
+	reasonOpenTransaction   = "open_transaction"
+	reasonPreparedXact      = "prepared_xact"
+	reasonUncommitted       = "uncommitted_ticket"
+	reasonLockTimeout       = "lock_timeout"
+	reasonUnknownLocalGroup = "unknown_local_group"
+	reasonUnackedPrefix     = "unacked:"
+	partitionDateLayout     = "20060102"
+
+	localGroupHub     = "hub"
+	localGroupStore   = "store"
+	localGroupUnknown = ""
+	hubPeer           = "hub"
 )
 
 var (
@@ -31,6 +38,8 @@ var (
 	janitorPurgeOldestPreparedSQL   = sqlfs.Must("janitor_purge_oldest_prepared.sql")
 	janitorPurgeDayStatsSQL         = sqlfs.Must("janitor_purge_day_stats.sql")
 	janitorPurgePeerAckedSQL        = sqlfs.Must("janitor_purge_peer_acked.sql")
+	janitorPurgeSpokePeerAckedSQL   = sqlfs.Must("janitor_purge_spoke_peer_acked.sql")
+	janitorPurgeLocalGroupSQL       = sqlfs.Must("janitor_purge_local_group.sql")
 	janitorPurgeMarkOfflineSQL      = sqlfs.Must("janitor_purge_mark_offline.sql")
 	janitorPurgeDetachOutboxSQL     = sqlfs.Must("janitor_purge_detach_outbox.sql")
 	janitorPurgeDetachTxnSQL        = sqlfs.Must("janitor_purge_detach_txn.sql")
@@ -101,6 +110,18 @@ func (j *Janitor) PurgePartitions(ctx context.Context) ([]string, map[string]str
 	if err != nil {
 		return dropped, retained, fmt.Errorf("janitor: list daily partitions: %w", err)
 	}
+	localGroup, err := j.resolveLocalGroup(ctx)
+	if err != nil {
+		return dropped, retained, fmt.Errorf("janitor: determine local group: %w", err)
+	}
+	if localGroup == localGroupUnknown {
+		for _, pd := range days {
+			retained[pd.key] = reasonUnknownLocalGroup
+		}
+		j.logger.Warn("janitor: local node group unknown; retaining all partitions",
+			"days", len(days))
+		return dropped, retained, nil
+	}
 	oldestXact, err := j.oldestXactStart(ctx)
 	if err != nil {
 		return dropped, retained, fmt.Errorf("janitor: oldest transaction: %w", err)
@@ -120,7 +141,7 @@ func (j *Janitor) PurgePartitions(ctx context.Context) ([]string, map[string]str
 		if err != nil {
 			return dropped, retained, fmt.Errorf("janitor: stats for %s: %w", pd.key, err)
 		}
-		minAcked, blocker, err := j.purgePeerAcked(ctx, pd.day)
+		minAcked, blocker, err := j.purgePeerAcked(ctx, localGroup, pd.day)
 		if err != nil {
 			return dropped, retained, fmt.Errorf("janitor: peer cursors for %s: %w", pd.key, err)
 		}
@@ -252,15 +273,55 @@ func (j *Janitor) purgeDayStats(ctx context.Context, day time.Time) (bool, map[s
 	return uncommitted, maxCommit, nil
 }
 
-func (j *Janitor) purgePeerAcked(ctx context.Context, day time.Time) (map[string]int64, map[string]string, error) {
+func (j *Janitor) resolveLocalGroup(ctx context.Context) (string, error) {
+	if j.localGroup != "" {
+		return j.localGroup, nil
+	}
+	var group string
+	err := j.pool.QueryRow(ctx, janitorPurgeLocalGroupSQL).Scan(&group)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return localGroupUnknown, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch group {
+	case localGroupHub, localGroupStore:
+		return group, nil
+	default:
+		return localGroupUnknown, nil
+	}
+}
+
+func (j *Janitor) purgePeerAcked(ctx context.Context, localGroup string, day time.Time) (map[string]int64, map[string]string, error) {
+	minAcked := make(map[string]int64)
+	blocker := make(map[string]string)
+	if localGroup == localGroupStore {
+		rows, err := j.pool.Query(ctx, janitorPurgeSpokePeerAckedSQL, day)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var channel string
+			var acked int64
+			if err := rows.Scan(&channel, &acked); err != nil {
+				return nil, nil, fmt.Errorf("scan spoke peer acked: %w", err)
+			}
+			minAcked[channel] = acked
+			blocker[channel] = hubPeer
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		return minAcked, blocker, nil
+	}
 	rows, err := j.pool.Query(ctx, janitorPurgePeerAckedSQL, day)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 
-	minAcked := make(map[string]int64)
-	blocker := make(map[string]string)
 	for rows.Next() {
 		var peer, channel string
 		var acked int64
@@ -337,9 +398,19 @@ func (j *Janitor) dropPurgeDay(ctx context.Context, pd purgeDay) error {
 // longer holds old partitions forever. The hub's own row and the local node
 // are never touched.
 func (j *Janitor) MarkOfflineNodes(ctx context.Context) ([]string, error) {
+	localGroup, err := j.resolveLocalGroup(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("janitor: determine local group: %w", err)
+	}
+	if localGroup != localGroupHub {
+		if localGroup == localGroupUnknown {
+			j.logger.Warn("janitor: local node group unknown; skipping offline node marking")
+		}
+		return nil, nil
+	}
 	cutoff := j.clock.Now().UTC().Add(-j.maxOutboxAge)
 	var nodes []string
-	err := db.InTx(ctx, j.pool, func(tx pgx.Tx) error {
+	err = db.InTx(ctx, j.pool, func(tx pgx.Tx) error {
 		if err := execStep(ctx, tx, "advisory lock", janitorLockSQL); err != nil {
 			return err
 		}
