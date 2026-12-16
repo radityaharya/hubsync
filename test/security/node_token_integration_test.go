@@ -368,9 +368,15 @@ func TestSec_DisabledNodeCannotUseEndpoints(t *testing.T) {
 			t.Errorf("%s: a disabled node got %d, want 403", c.name, rec.Code)
 		}
 	}
-	// GET /v1/config does not check the node status (internal/hub/config.go,
-	// outside this task's scope): see QUESTIONS in the report.
+	// GET /v1/config must refuse a paused or blocked node too. needs_load and
+	// loading nodes still read it: they need the config to bootstrap.
 	if rec := do("store1", tok, nil, http.MethodGet, "/v1/config", nil); rec.Code != http.StatusForbidden {
-		t.Skipf("BUG outside scope (internal/hub/config.go handleConfig): a disabled node gets %d (body %.120q) instead of 403 node_blocked", rec.Code, rec.Body.String())
+		t.Errorf("config: a disabled node got %d (body %.120q), want 403 node_blocked", rec.Code, rec.Body.String())
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE hs_node SET status = 'loading' WHERE node_id = 'store1'`); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do("store1", tok, nil, http.MethodGet, "/v1/config", nil); rec.Code != http.StatusOK {
+		t.Errorf("config: a loading node got %d (body %.120q), want 200 (it needs the config to bootstrap)", rec.Code, rec.Body.String())
 	}
 }

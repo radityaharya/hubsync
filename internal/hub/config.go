@@ -29,6 +29,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A paused or blocked node gets no configuration. needs_load and loading
+	// nodes still read it: they need the config to bootstrap.
+	if s.lookup != nil {
+		if _, status, err := s.lookup.TokenHash(r.Context(), nodeID); err == nil && (status == "blocked" || status == "disabled") {
+			wire.WriteError(w, wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked"))
+			return
+		}
+	}
+
 	since, err := parseConfigSince(r)
 	if err != nil {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid since"))
