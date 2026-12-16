@@ -33,7 +33,7 @@ Hubsync is a Go service that replicates row-level changes between one central Po
 | Aggregate hub apply throughput | 10,000 rows/s sustained; a 13 million row stocktake night drains in under 30 minutes |
 | End-to-end latency, `trading` channel, link up | p95 under 30 s, including during a stocktake night |
 | Longest tolerated spoke outage | 7 days, no manual repair |
-| Capture overhead | row mode under 15% on a single-row write; statement mode under 2x the bare statement time on a 30,000-row update |
+| Capture overhead | row mode at most 3x the bare time of a single-row write (the trigger adds one outbox insert and one ticket row, so a 15% target cannot be met by this design); statement mode under 2x the bare statement time on a 30,000-row update |
 
 ### Glossary
 
@@ -155,6 +155,7 @@ CREATE TABLE hs_txn (                -- one row per capturing transaction and ch
   channel    text NOT NULL,
   commit_no  bigint,                 -- set at commit (section 5); never NULL once visible to others
   row_count  int NOT NULL DEFAULT 0, -- rows this transaction captured in this channel
+  started_at timestamptz NOT NULL DEFAULT now(),  -- transaction start time: peer lag metric
   PRIMARY KEY (day, txid, channel)
 ) PARTITION BY RANGE (day);
 CREATE INDEX ON hs_txn (channel, commit_no);
@@ -626,8 +627,10 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 | `GET /v1/config?since=N` | agent | Channels, tables, routes and settings; `304` when unchanged |
 | `POST /v1/push?channel=C` | agent | Send one batch of channel C to the hub (header line plus row lines) |
 | `GET /v1/pull?channel=C` | agent | Receive the next batch of channel C for this node, or `204` when nothing is pending. Without `channel`, the hub picks the highest-priority channel with pending data |
-| `POST /v1/ack` | agent | Confirm a pulled batch: `{"batch_id", "result": "applied" or "duplicate"}` |
-| `GET /v1/load/{table}?snapshot=ID` | agent | Stream a table for initial load (section 9) |
+| `POST /v1/ack` | agent | Report the outcome of a pulled batch: `{"batch_id", "result": "applied", "duplicate" or "failed", "error"?}`. `error` is allowed only with `failed` (truncated to 500 characters, never row data). `failed` makes the hub count an attempt on the batch (section 8); the reply is `{"result":"failed"}`, or `{"result":"blocked"}` once attempts exceed `max_attempts` |
+| `POST /v1/load/begin` | agent | Start an initial load: the hub sets the node `loading`, holds a `REPEATABLE READ` transaction that exports a snapshot, reads `K` per hub-to-store channel in it, and returns `{"load_id","snapshot","channels":{"catalog":K},"tables":[{"table","filter"}]}`. A load not finished within `load_ttl` (default 30 min) is released. At most `max_concurrent_loads` (default 2) run at once; more get `429 channel_busy` |
+| `GET /v1/load/{table}?snapshot=ID` | agent | Stream a table for initial load (section 9); also needs the `X-Load-Id` header from `begin` |
+| `POST /v1/load/finish` | agent | `{"load_id"}`: the hub sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
 | `GET /healthz`, `GET /readyz` | probes | Liveness and readiness (hub: database reachable) |
 | `GET /metrics` | monitoring | Prometheus metrics, on the admin listener only |
 
@@ -667,7 +670,7 @@ Errors are `{"error": {"code": "...", "message": "...", "retry_after_s": 30}}`.
 2. For each channel in priority order, up to `max_parallel_channels` at once: push loop (`Next(hub, channel)`, send, on `200` ack locally, repeat until empty), then pull loop (`GET /pull?channel=`, apply, `POST /ack`, repeat until `204`).
 3. Sleep `poll_interval` (default 5 s), or start again immediately if the last cycle moved data.
 
-Retry policy: exponential backoff from 1 s to 5 min with full jitter, per channel, reset after any success. HTTP timeouts: 10 s connect, 60 s idle read, no overall limit on streamed batch bodies.
+Retry policy: exponential backoff from 1 s to 5 min with full jitter, per channel, reset after any success. HTTP timeouts: 10 s connect, 60 s idle read, no overall limit on streamed batch bodies. The wait for the hub's response header on `/push` is 10 minutes, because the hub replies only after it has applied the batch: a 130,000-row stocktake batch queued behind other spokes at 10,000 rows/s shared across 16 workers can legitimately take several minutes.
 
 ### Hub-side pull semantics
 
@@ -765,6 +768,7 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 ### Failed batches
 
 - A failure rolls back the whole batch transaction. The agent retries with backoff up to `max_attempts` (default 10), then the batch becomes `failed` and the peer `blocked` for that channel. Other channels keep flowing.
+- For a batch pulled by a spoke the batch state lives on the hub, so the spoke reports an apply failure with `POST /v1/ack` result `failed`; the hub counts the attempt, and after `max_attempts` the batch is `failed` and the hub stops serving that channel to that node (`204`) until an operator runs `admin batch retry` or `skip`.
 - `on_row_error` setting: `block` (default) keeps the channel blocked until an operator acts; `dead_letter` bisects the batch by transaction, writes failing transactions whole to `hs_dead_letter`, and applies the rest. A transaction is never partly applied.
 - `hubsync admin batch retry ID` clears `failed` and retries; `hubsync admin batch skip ID` marks it acked and advances the cursor, and records who did it. Skipping loses data on purpose and is logged at `WARN`.
 
@@ -1080,7 +1084,7 @@ Rules:
 
 ### Benchmarks and thresholds (adjust after M1)
 
-- Row-mode capture on a 10-column single-row insert: under 15% extra latency.
+- Row-mode capture on a 10-column single-row insert: at most 3x the bare insert time, measured on a quiet host and reported with the absolute added latency.
 - Statement-mode capture on a 30,000-row update: under 2x the bare statement time.
 - Commit ticket ceiling on target spoke and hub hardware: measured and recorded; must exceed 500 capturing commits per second.
 - Batch cut plus stream: 20,000 rows in under 1 s on an outbox holding 10 million rows.
