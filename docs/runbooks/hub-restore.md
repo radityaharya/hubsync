@@ -14,9 +14,9 @@ Restore the hub after data loss using PostgreSQL PITR, bring the stateless hub p
 
 ## Status
 
-Status: `hubsync hub` — implemented; `hubsync admin rewind --node N --to TS` — implemented; `hubsync admin node reload --node N` — implemented; `hubsync admin verify` — implemented.
+Status: `hubsync hub` — implemented; `hubsync admin rewind --node N --to TS` — implemented; `hubsync admin rewind --local --to TS` — implemented; `hubsync admin node reload --node N` — implemented; `hubsync admin verify` — implemented.
 
-The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:00Z`) and rejects future timestamps (exit 2). Because `hs_txn` has no timestamp column (F-002 still open), `rewind` uses `hs_batch.created_at` as the rewind point (spec sections 9 and 10).
+The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:00Z`), requires exactly one of `--node` or `--local`, and rejects future timestamps (exit 2). `--node` runs against the hub's database and rewinds the hub's send cursor for spoke N; `--local` runs against a spoke's own database and rewinds that spoke's push cursor (`hs_cursor` peer `hub`) so it re-pushes to the hub. Both use `hs_txn.started_at` (F-002) as the rewind point. `--local` covers only outbox data the spoke still retains: if the rewind reaches into purged partitions it moves the cursor to the oldest retained transaction, prints a truncation warning and exits 0; run `hubsync admin backfill --table T` for the older rows (spec sections 9 and 10).
 
 ## Steps
 
@@ -30,7 +30,13 @@ The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:0
 
    Run two or more hub processes as normal behind the load balancer (spec sections 2, 10). The hub ensures its own `hub` node row at startup.
 
-3. For each spoke that may have acked data the hub no longer holds, move its cursor back so it re-pushes recent changes, using the PITR restore target time as `TS` in RFC3339 (for example `--to 2026-12-16T02:00:00Z`; future times and unknown/non-store nodes exit 2) (spec sections 9, 10):
+3. For each spoke that may have acked data the hub no longer holds, move its push cursor back on the spoke itself so it re-pushes recent changes, using the PITR restore target time as `TS` in RFC3339 (for example `--to 2026-12-16T02:00:00Z`; future times and non-store databases exit 2) (spec sections 9, 10). Run this against each spoke's own database (`database_url` points at the spoke):
+
+   ```sh
+   hubsync admin rewind --local --to TS
+   ```
+
+   If it prints a truncation warning, some rows to re-send are in purged outbox partitions; the cursor was placed at the oldest retained transaction, so run `hubsync admin backfill --table T` on that spoke for the older rows (spec section 9). Also, on the hub database, rewind the hub's send cursors for affected spokes so hub-origin changes are re-sent (future times and unknown/non-store nodes exit 2) (spec sections 9, 10):
 
    ```sh
    hubsync admin rewind --node store-017 --to TS
@@ -97,4 +103,4 @@ The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:0
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step. During a load the hub holds a snapshot transaction open, which holds back vacuum and partition drops but not sync; `max_concurrent_loads` defaults to 2 (spec section 9).
 - **Commit-number gap after promotion:** possible and harmless; gaps from aborted/rolled-back transactions are harmless by design (spec sections 5, 10).
 - **Restore to a much older point:** plan for re-pushed data and duplicates; do not delete batches, `hs_applied_batch` rows or partitions to "clean up" (spec sections 8, 10).
-- **Do not invent flags:** `rewind` takes `--node N --to RFC3339`; `node reload` takes `--node N`. Any other flag is not defined by the CLI help or the spec sections 9 and 10.
+- **Do not invent flags:** `rewind` takes either `--local --to RFC3339` (run on a spoke against its own database) or `--node N --to RFC3339` (run on the hub database); `node reload` takes `--node N`. Any other flags or combinations are rejected by the CLI help and the spec sections 9 and 10.

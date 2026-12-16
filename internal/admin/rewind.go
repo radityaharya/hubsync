@@ -33,10 +33,15 @@ type RewindChannel struct {
 	To   int64
 }
 
-// RewindResult describes what Rewind changed.
+// RewindResult describes what Rewind or RewindLocal changed.
 type RewindResult struct {
 	Channels     map[string]RewindChannel
 	BatchesReset int
+	// Truncated is true when a rewound channel's requested range reached into
+	// outbox history that was already purged; TruncatedChannels lists those
+	// channels in sorted order so the operator can run admin backfill.
+	Truncated         bool
+	TruncatedChannels []string
 }
 
 // Rewind moves a spoke's cursors on the hub back to the transaction time TS

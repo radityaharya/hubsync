@@ -128,3 +128,74 @@ func TestAdminRewind_ExitCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestAdminRewindCmd_FlagValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		node    string
+		local   bool
+		wantErr bool
+	}{
+		{name: "node only", node: "store-017", wantErr: false},
+		{name: "local only", local: true, wantErr: false},
+		{name: "neither", wantErr: true},
+		{name: "both node and local", node: "store-017", local: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRewindFlags(tc.node, tc.local)
+			if tc.wantErr && err == nil {
+				t.Fatalf("validateRewindFlags(%q, %v) = nil, want error", tc.node, tc.local)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validateRewindFlags(%q, %v) = %v, want nil", tc.node, tc.local, err)
+			}
+		})
+	}
+}
+
+func TestAdminRewindCmd_FlagsAndHelp(t *testing.T) {
+	root := newAdminCmd()
+	cmd, _, err := root.Find([]string{"rewind"})
+	if err != nil {
+		t.Fatalf("find rewind command: %v", err)
+	}
+	if f := cmd.Flags().Lookup("local"); f == nil || f.DefValue != "false" {
+		t.Fatalf("rewind --local flag = %+v, want defined bool default false", f)
+	}
+	for _, want := range []string{"--local", "--node", "spoke", "hub"} {
+		if !strings.Contains(cmd.Long, want) {
+			t.Errorf("rewind help missing %q: %s", want, cmd.Long)
+		}
+	}
+}
+
+func TestAdminRewindCmd_TruncatedWarning(t *testing.T) {
+	res := admin.RewindResult{
+		Channels:          map[string]admin.RewindChannel{"trading": {From: 10, To: 4}},
+		Truncated:         true,
+		TruncatedChannels: []string{"trading"},
+	}
+	var buf bytes.Buffer
+	if err := writeRewindWarnings(&buf, res); err != nil {
+		t.Fatalf("writeRewindWarnings: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "trading") || !strings.Contains(out, "admin backfill") {
+		t.Fatalf("truncated warning = %q, want channel and admin backfill guidance", out)
+	}
+
+	buf.Reset()
+	if err := writeRewindWarnings(&buf, admin.RewindResult{}); err != nil {
+		t.Fatalf("writeRewindWarnings empty: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("warning for non-truncated result = %q, want empty", buf.String())
+	}
+}
+
+func TestAdminRewind_ExitCodesNotSpoke(t *testing.T) {
+	if got := rewindExitCode(fmt.Errorf("wrap: %w", admin.ErrNotSpoke)); got != 2 {
+		t.Fatalf("rewindExitCode(ErrNotSpoke) = %d, want 2", got)
+	}
+}
