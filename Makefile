@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
 
 lint:
 	golangci-lint run ./...
@@ -161,3 +161,10 @@ fuzz:
 		echo "== fuzz $$pkg $$name ($(FUZZTIME))"; \
 		go test -run='^$$' -fuzz="^$$name$$" -fuzztime=$(FUZZTIME) ./internal/$$pkg; \
 	done
+
+# Upgrade and rollback rehearsal with real processes: a previous-release binary
+# (built from the commit pinned in test/upgrade) and the current binary against
+# real Postgres (shared container, own port via HS_PG_PORT). See
+# docs/runbooks/upgrade.md. Example: HS_PG_PORT=56241 make upgrade-test
+upgrade-test:
+	$(MAKE) itest-shared PKG=./test/upgrade/...
