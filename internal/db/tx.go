@@ -26,20 +26,33 @@ func InTxOpts(ctx context.Context, b TxBeginner, o pgx.TxOptions, fn func(tx pgx
 		return fmt.Errorf("db: begin: %w", err)
 	}
 
+	// finished is set once fn has returned normally and the error path or the
+	// commit owns the transaction. If the deferred func runs while it is still
+	// false, fn panicked or called runtime.Goexit (t.Fatal and t.FailNow do).
+	// recover() returns nil during Goexit, so roll back unconditionally and only
+	// re-panic when there is a panic value; otherwise the transaction and its
+	// pooled connection leak.
+	finished := false
 	defer func() {
-		if r := recover(); r != nil {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
+		if finished {
+			return
+		}
+		r := recover()
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		if r != nil {
 			panic(r)
 		}
 	}()
 
 	if err := fn(tx); err != nil {
-		if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil {
+		finished = true
+		if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
 			return errors.Join(err, fmt.Errorf("db: rollback: %w", rbErr))
 		}
 		return err
 	}
 
+	finished = true
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("db: commit: %w", err)
 	}

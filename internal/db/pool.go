@@ -28,13 +28,9 @@ func NewPool(ctx context.Context, dsn string, opt PoolOptions) (*pgxpool.Pool, e
 	if opt.MaxConns > 0 {
 		cfg.MaxConns = opt.MaxConns
 	}
-	// pgx v5 has no slog hook on ConnConfig; Logger is resolved for callers
-	// that share it with the rest of the process and reserved for tracer wiring.
-	logger := opt.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	_ = logger
+	// pgx tracing is intentionally not wired: tracelog logs query args, and
+	// those are row contents (spec section 10, Security). Any future tracer
+	// must drop args. Logger stays in PoolOptions for callers that share it.
 	cfg.AfterConnect = CreateStage
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
