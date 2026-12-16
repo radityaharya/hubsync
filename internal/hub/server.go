@@ -20,6 +20,7 @@ import (
 	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/load"
+	"hubsync/internal/metrics"
 	"hubsync/internal/outbox"
 	"hubsync/internal/route"
 	"hubsync/internal/wire"
@@ -150,30 +151,18 @@ func New(o Options) (*Server, error) {
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
+	if err := s.registry.Register(metrics.NewHubCollector(o.Pool, clk, log)); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if !errors.As(err, &are) {
+			return nil, fmt.Errorf("hub: register metrics collector: %w", err)
+		}
+	}
 	s.handler = s.buildHandler()
 	s.admin = s.buildAdminHandler()
 	return s, nil
 }
 
 func (s *Server) registerMetrics() error {
-	gauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hubsync_peer_last_seen_timestamp",
-		Help: "Unix timestamp of the last successful /hello from a peer.",
-	}, []string{"peer"})
-	if err := s.registry.Register(gauge); err != nil {
-		var are prometheus.AlreadyRegisteredError
-		if errors.As(err, &are) {
-			existing, ok := are.ExistingCollector.(*prometheus.GaugeVec)
-			if !ok {
-				return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
-			}
-			gauge = existing
-		} else {
-			return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
-		}
-	}
-	s.peerLastSeen = gauge
-
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
 		Help: "Pushed batches handled by the hub, by channel and result.",
