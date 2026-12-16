@@ -1,0 +1,1 @@
+SELECT EXISTS (SELECT 1 FROM hs_cursor WHERE peer = $1)
