@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down
 
 lint:
 	golangci-lint run ./...
@@ -66,6 +66,20 @@ soak:
 
 web:
 	scripts/build-web.sh
+
+# One-command demo fleet: a throwaway Postgres container with a hub database
+# and one database per spoke, a plaintext hub with the console enabled, N
+# agents, generated traffic and seeded console states (paused, failing,
+# disconnected, LWW conflict). State, logs and pidfiles live under
+# /tmp/hubsync/demo. Stop with `make demo-down`; verify with
+# `scripts/demo-fleet.sh --check`. See docs/runbooks/demo-fleet.md.
+demo:
+	SPOKES="$(SPOKES)" PG_PORT="$(PG_PORT)" HUB_PORT="$(HUB_PORT)" ADMIN_PORT="$(ADMIN_PORT)" scripts/demo-fleet.sh start
+
+# Stop only the processes named by pidfiles under /tmp/hubsync/demo and
+# remove the demo Postgres container (and its databases).
+demo-down:
+	PG_PORT="$(PG_PORT)" scripts/demo-fleet.sh down
 
 # Only rebuild the embedded web app when web/ exists; a checkout without the
 # web app still builds with the built-in "not built" console page.
