@@ -1,6 +1,6 @@
 //go:build integration
 
-package outbox
+package outbox_test
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/clock"
+	"hubsync/internal/outbox"
 	"hubsync/internal/testutil"
 	"hubsync/internal/wire"
 )
@@ -96,7 +97,7 @@ func seedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel stri
 	}
 }
 
-func streamRows(t *testing.T, ctx context.Context, c Cutter, b *Batch) ([]wire.Row, int) {
+func streamRows(t *testing.T, ctx context.Context, c outbox.Cutter, b *outbox.Batch) ([]wire.Row, int) {
 	t.Helper()
 	var rows []wire.Row
 	n, err := c.Stream(ctx, b, rowFunc(func(r *wire.Row) error {
@@ -114,7 +115,7 @@ func streamRows(t *testing.T, ctx context.Context, c Cutter, b *Batch) ([]wire.R
 	return rows, n
 }
 
-func encodeBatch(t *testing.T, ctx context.Context, c Cutter, b *Batch) []byte {
+func encodeBatch(t *testing.T, ctx context.Context, c outbox.Cutter, b *outbox.Batch) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	enc := wire.NewEncoder(&buf)
@@ -140,7 +141,7 @@ func encodeBatch(t *testing.T, ctx context.Context, c Cutter, b *Batch) []byte {
 	return buf.Bytes()
 }
 
-func hashBatch(t *testing.T, ctx context.Context, c Cutter, b *Batch) [32]byte {
+func hashBatch(t *testing.T, ctx context.Context, c outbox.Cutter, b *outbox.Batch) [32]byte {
 	t.Helper()
 	h := sha256.New()
 	enc := wire.NewEncoder(h)
@@ -220,7 +221,7 @@ func TestTORD1_OpenTxnDoesNotBlockLaterCommit(t *testing.T) {
 		t.Fatalf("visible committed txns before T1 commits = %d, want 1", n)
 	}
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil {
 		t.Fatalf("Next first: %v", err)
@@ -298,7 +299,7 @@ func TestTORD3_LongOpenTransactionDoesNotBlock(t *testing.T) {
 		insertOne(t, ctx, pool, id, fmt.Sprintf("short-%d", id))
 	}
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b1 == nil {
 		t.Fatalf("Next = (%+v, %v), want batch of the 3 short txns", b1, err)
@@ -355,7 +356,7 @@ func TestTORD4_AbortedTxnLeavesGap(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "first")
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b1 == nil {
 		t.Fatalf("Next first = (%+v, %v)", b1, err)
@@ -445,7 +446,7 @@ func TestTORD5_SavepointRollbackLeavesNothing(t *testing.T) {
 		t.Fatalf("hs_txn rows = %d, want 0", n)
 	}
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	if b, err := c.Next(ctx, "hub", testChannel); err != nil || b != nil {
 		t.Fatalf("Next after fully rolled-back savepoint = (%+v, %v), want (nil, nil)", b, err)
 	}
@@ -493,7 +494,7 @@ func TestTBATCH1_ResendIdentical(t *testing.T) {
 		insertOne(t, ctx, pool, id, fmt.Sprintf("r%d", id))
 	}
 	fake := &clock.Fake{T: time.Date(2026, 12, 16, 10, 11, 12, 0, time.UTC)}
-	c := New(Options{Pool: pool, Clock: fake})
+	c := outbox.New(outbox.Options{Pool: pool, Clock: fake})
 
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b1 == nil {
@@ -584,7 +585,7 @@ func TestTBATCH2_LargeTxnOneBatch(t *testing.T) {
 	}
 	smallNo := commitNoOfRow(t, ctx, pool, 100)
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b1 == nil {
 		t.Fatalf("Next large = (%+v, %v)", b1, err)
@@ -619,7 +620,7 @@ func TestTBATCH2_LargeTxnOneBatch(t *testing.T) {
 // numbers, never overlap, and stop at a transaction boundary.
 func TestTBATCH3_NeverSplitsTransaction(t *testing.T) {
 	pool, ctx := setup(t)
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	for seed := uint64(1); seed <= 10; seed++ {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
@@ -718,7 +719,7 @@ func TestAck_Idempotent(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
 	fake := &clock.Fake{T: time.Date(2026, 12, 16, 3, 4, 5, 0, time.UTC)}
-	c := New(Options{Pool: pool, Clock: fake})
+	c := outbox.New(outbox.Options{Pool: pool, Clock: fake})
 
 	b, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b == nil {
@@ -761,7 +762,7 @@ func TestAck_Idempotent(t *testing.T) {
 	if err == nil {
 		t.Fatal("Ack unknown id returned nil")
 	}
-	if !errors.Is(err, ErrBatchNotFound) {
+	if !errors.Is(err, outbox.ErrBatchNotFound) {
 		t.Fatalf("Ack unknown id error = %v, want ErrBatchNotFound", err)
 	}
 }
@@ -773,7 +774,7 @@ func TestAck_CursorOnlyMovesForward(t *testing.T) {
 	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ($1, 1)`, testChannel)
 	insertOne(t, ctx, pool, 1, "one")
 	insertOne(t, ctx, pool, 2, "two")
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	b1, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b1 == nil || b1.ToNo != 1 {
@@ -818,11 +819,11 @@ func TestNext_ConcurrentCallsReturnSameBatch(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
 	insertOne(t, ctx, pool, 2, "b")
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	const callers = 8
 	start := make(chan struct{})
-	results := make([]*Batch, callers)
+	results := make([]*outbox.Batch, callers)
 	errs := make([]error, callers)
 	var wg sync.WaitGroup
 	for i := 0; i < callers; i++ {
@@ -863,7 +864,7 @@ func TestNext_ConcurrentCallsReturnSameBatch(t *testing.T) {
 func TestNext_ConflictWithUncommittedOpenBatch(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	manualID := uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f")
 	tx, err := pool.Begin(ctx)
@@ -877,7 +878,7 @@ func TestNext_ConflictWithUncommittedOpenBatch(t *testing.T) {
 	}
 
 	type result struct {
-		b   *Batch
+		b   *outbox.Batch
 		err error
 	}
 	done := make(chan result, 1)
@@ -924,7 +925,7 @@ func TestNext_ConflictWithUncommittedOpenBatch(t *testing.T) {
 func TestFail_AttemptsAndSentinel(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
-	c := New(Options{Pool: pool, MaxAttempts: 2})
+	c := outbox.New(outbox.Options{Pool: pool, MaxAttempts: 2})
 
 	b, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b == nil {
@@ -961,7 +962,7 @@ func TestFail_AttemptsAndSentinel(t *testing.T) {
 	if err == nil {
 		t.Fatal("Fail 3 returned nil, want ErrBatchBlocked")
 	}
-	if !errors.Is(err, ErrBatchBlocked) {
+	if !errors.Is(err, outbox.ErrBatchBlocked) {
 		t.Fatalf("Fail 3 error = %v, want ErrBatchBlocked", err)
 	}
 	if got := mustQueryInt(t, ctx, pool, `SELECT attempts FROM hs_batch WHERE batch_id = $1`, b.ID); got != 3 {
@@ -976,7 +977,7 @@ func TestFail_AttemptsAndSentinel(t *testing.T) {
 
 	// Default MaxAttempts is 10: the 11th failure returns ErrBatchBlocked.
 	seedTxn(t, ctx, pool, "catalog", 1, 1)
-	def := New(Options{Pool: pool})
+	def := outbox.New(outbox.Options{Pool: pool})
 	cb, err := def.Next(ctx, "hub", "catalog")
 	if err != nil || cb == nil {
 		t.Fatalf("Next default cutter = (%+v, %v)", cb, err)
@@ -986,7 +987,7 @@ func TestFail_AttemptsAndSentinel(t *testing.T) {
 			t.Fatalf("default Fail %d: %v", i, err)
 		}
 	}
-	if err := def.Fail(ctx, cb.ID, errors.New("last")); !errors.Is(err, ErrBatchBlocked) {
+	if err := def.Fail(ctx, cb.ID, errors.New("last")); !errors.Is(err, outbox.ErrBatchBlocked) {
 		t.Fatalf("default Fail 11 error = %v, want ErrBatchBlocked", err)
 	}
 	// nil cause is accepted and leaves last_error empty.
@@ -1035,7 +1036,7 @@ func TestStream_Deterministic_NoMemoryBlowup(t *testing.T) {
 		t.Fatalf("commit seed: %v", err)
 	}
 
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 	b, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b == nil {
 		t.Fatalf("Next = (%+v, %v)", b, err)
@@ -1110,7 +1111,7 @@ func TestStream_PredicateAndCountRows(t *testing.T) {
 		t.Fatalf("commit: %v", err)
 	}
 
-	c := New(Options{
+	c := outbox.New(outbox.Options{
 		Pool: pool,
 		Routing: func(peer, channel string) (string, []any, error) {
 			if peer != "hub" || channel != testChannel {
@@ -1126,7 +1127,7 @@ func TestStream_PredicateAndCountRows(t *testing.T) {
 	if b.RowCount != 3 {
 		t.Fatalf("batch row_count = %d, want pre-routing 3", b.RowCount)
 	}
-	count, err := CountRows(ctx, c, b)
+	count, err := outbox.CountRows(ctx, c, b)
 	if err != nil {
 		t.Fatalf("CountRows: %v", err)
 	}
@@ -1145,13 +1146,13 @@ func TestStream_PredicateAndCountRows(t *testing.T) {
 
 	// Predicate error is wrapped for both Stream and CountRows.
 	predErr := errors.New("no route")
-	bad := New(Options{Pool: pool, Routing: func(string, string) (string, []any, error) {
+	bad := outbox.New(outbox.Options{Pool: pool, Routing: func(string, string) (string, []any, error) {
 		return "", nil, predErr
 	}})
 	if _, err := bad.Stream(ctx, b, rowFunc(func(*wire.Row) error { return nil })); !errors.Is(err, predErr) {
 		t.Fatalf("Stream predicate error = %v, want wrapped %v", err, predErr)
 	}
-	if _, err := CountRows(ctx, bad, b); !errors.Is(err, predErr) {
+	if _, err := outbox.CountRows(ctx, bad, b); !errors.Is(err, predErr) {
 		t.Fatalf("CountRows predicate error = %v, want wrapped %v", err, predErr)
 	}
 
@@ -1168,15 +1169,15 @@ func TestStream_PredicateAndCountRows(t *testing.T) {
 	if _, err := c.Stream(ctx, b, nil); err == nil {
 		t.Fatal("Stream nil writer returned nil error")
 	}
-	if _, err := CountRows(ctx, notACounter{}, b); err == nil {
+	if _, err := outbox.CountRows(ctx, notACounter{}, b); err == nil {
 		t.Fatal("CountRows unsupported cutter returned nil error")
 	}
 }
 
 type notACounter struct{}
 
-func (notACounter) Next(context.Context, string, string) (*Batch, error) { return nil, nil }
-func (notACounter) Stream(context.Context, *Batch, wire.RowWriter) (int, error) {
+func (notACounter) Next(context.Context, string, string) (*outbox.Batch, error) { return nil, nil }
+func (notACounter) Stream(context.Context, *outbox.Batch, wire.RowWriter) (int, error) {
 	return 0, nil
 }
 func (notACounter) MarkSent(context.Context, uuid.UUID) error    { return nil }
@@ -1188,7 +1189,7 @@ func (notACounter) Fail(context.Context, uuid.UUID, error) error { return nil }
 func TestMarkSent_StatusTransitions(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	b, err := c.Next(ctx, "hub", testChannel)
 	if err != nil || b == nil {
@@ -1218,7 +1219,7 @@ func TestMarkSent_StatusTransitions(t *testing.T) {
 	if err := c.MarkSent(ctx, b.ID); err == nil {
 		t.Fatal("MarkSent on acked batch returned nil")
 	}
-	if err := c.MarkSent(ctx, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f")); !errors.Is(err, ErrBatchNotFound) {
+	if err := c.MarkSent(ctx, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f")); !errors.Is(err, outbox.ErrBatchNotFound) {
 		t.Fatalf("MarkSent unknown error = %v, want ErrBatchNotFound", err)
 	}
 }
@@ -1227,8 +1228,8 @@ func TestMarkSent_StatusTransitions(t *testing.T) {
 func TestFail_Errors(t *testing.T) {
 	pool, ctx := setup(t)
 	insertOne(t, ctx, pool, 1, "a")
-	c := New(Options{Pool: pool})
-	if err := c.Fail(ctx, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"), errors.New("x")); !errors.Is(err, ErrBatchNotFound) {
+	c := outbox.New(outbox.Options{Pool: pool})
+	if err := c.Fail(ctx, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"), errors.New("x")); !errors.Is(err, outbox.ErrBatchNotFound) {
 		t.Fatalf("Fail unknown error = %v, want ErrBatchNotFound", err)
 	}
 	b, err := c.Next(ctx, "hub", testChannel)
@@ -1251,7 +1252,7 @@ func TestNext_MaxRowsBoundary(t *testing.T) {
 		seedTxn(t, ctx, pool, testChannel, int64(i+1), int64(rows))
 	}
 	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ($1, 5)`, testChannel)
-	c := New(Options{Pool: pool})
+	c := outbox.New(outbox.Options{Pool: pool})
 
 	want := []struct {
 		from, to  int64
@@ -1285,7 +1286,7 @@ func TestNew_CustomOptions(t *testing.T) {
 	insertOne(t, ctx, pool, 1, "a")
 	fixed := uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f")
 	fake := &clock.Fake{T: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	c := New(Options{
+	c := outbox.New(outbox.Options{
 		Pool:  pool,
 		IDs:   func() uuid.UUID { return fixed },
 		Clock: fake,

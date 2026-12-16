@@ -1,0 +1,1175 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"hubsync/internal/clock"
+	"hubsync/internal/outbox"
+	"hubsync/internal/wire"
+)
+
+type fakeBatch struct {
+	batch       *outbox.Batch
+	count       int
+	rows        []wire.Row
+	streamErr   error
+	partial     int
+	returnCount *int
+	countErr    error
+}
+
+type fakeCutter struct {
+	mu          sync.Mutex
+	queue       map[string][]*fakeBatch
+	byID        map[uuid.UUID]*fakeBatch
+	nextCalls   []string
+	markSentIDs []uuid.UUID
+	ackedIDs    []uuid.UUID
+	failedIDs   []uuid.UUID
+	failCauses  []error
+	failErr     error
+	ackErr      error
+	markSentErr error
+	nextErr     error
+}
+
+func newFakeCutter(batches ...*fakeBatch) *fakeCutter {
+	f := &fakeCutter{
+		queue: make(map[string][]*fakeBatch),
+		byID:  make(map[uuid.UUID]*fakeBatch),
+	}
+	for _, fb := range batches {
+		f.addBatch(fb)
+	}
+	return f
+}
+
+func (f *fakeCutter) addBatch(fb *fakeBatch) {
+	f.byID[fb.batch.ID] = fb
+	f.queue[fb.batch.Channel] = append(f.queue[fb.batch.Channel], fb)
+}
+
+func (f *fakeCutter) Next(ctx context.Context, peer, channel string) (*outbox.Batch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextCalls = append(f.nextCalls, peer+"/"+channel)
+	if f.nextErr != nil {
+		return nil, f.nextErr
+	}
+	q := f.queue[channel]
+	if len(q) == 0 {
+		return nil, nil
+	}
+	return q[0].batch, nil
+}
+
+// CountRows is the test seam for outbox.CountRows, whose real implementation
+// is only reachable for the concrete outbox cutter.
+func (f *fakeCutter) CountRows(ctx context.Context, b *outbox.Batch) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fb := f.byID[b.ID]
+	if fb == nil {
+		return 0, fmt.Errorf("fake: unknown batch %s", b.ID)
+	}
+	if fb.countErr != nil {
+		return 0, fb.countErr
+	}
+	return fb.count, nil
+}
+
+func (f *fakeCutter) Stream(ctx context.Context, b *outbox.Batch, w wire.RowWriter) (int, error) {
+	f.mu.Lock()
+	fb := f.byID[b.ID]
+	var rows []wire.Row
+	var streamErr error
+	var partial int
+	var returnCount *int
+	if fb != nil {
+		rows = fb.rows
+		streamErr = fb.streamErr
+		partial = fb.partial
+		returnCount = fb.returnCount
+	}
+	f.mu.Unlock()
+	if fb == nil {
+		return 0, fmt.Errorf("fake: unknown batch %s", b.ID)
+	}
+	written := 0
+	for i := range rows {
+		if streamErr != nil && i >= partial {
+			return written, streamErr
+		}
+		r := rows[i]
+		if err := w.WriteRow(&r); err != nil {
+			return written, err
+		}
+		written++
+	}
+	if streamErr != nil {
+		return written, streamErr
+	}
+	if returnCount != nil {
+		return *returnCount, nil
+	}
+	return written, nil
+}
+
+func (f *fakeCutter) pop(b *outbox.Batch) {
+	q := f.queue[b.Channel]
+	if len(q) > 0 && q[0].batch.ID == b.ID {
+		f.queue[b.Channel] = q[1:]
+	}
+}
+
+func (f *fakeCutter) MarkSent(ctx context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markSentIDs = append(f.markSentIDs, id)
+	return f.markSentErr
+}
+
+func (f *fakeCutter) Ack(ctx context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ackedIDs = append(f.ackedIDs, id)
+	if f.ackErr != nil {
+		return f.ackErr
+	}
+	if fb := f.byID[id]; fb != nil {
+		f.pop(fb.batch)
+	}
+	return nil
+}
+
+func (f *fakeCutter) Fail(ctx context.Context, id uuid.UUID, cause error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failedIDs = append(f.failedIDs, id)
+	f.failCauses = append(f.failCauses, cause)
+	if f.failErr != nil {
+		return f.failErr
+	}
+	if fb := f.byID[id]; fb != nil {
+		f.pop(fb.batch)
+	}
+	return nil
+}
+
+func (f *fakeCutter) acked() []uuid.UUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uuid.UUID(nil), f.ackedIDs...)
+}
+
+func (f *fakeCutter) failed() []uuid.UUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uuid.UUID(nil), f.failedIDs...)
+}
+
+func (f *fakeCutter) markSent() []uuid.UUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uuid.UUID(nil), f.markSentIDs...)
+}
+
+func (f *fakeCutter) nextCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.nextCalls)
+}
+
+type staticChannels []string
+
+func (s staticChannels) ListChannels(ctx context.Context) ([]string, error) {
+	return append([]string(nil), s...), nil
+}
+
+func testBatch(channel string, from, to int64) *outbox.Batch {
+	return &outbox.Batch{
+		ID:       uuid.New(),
+		Peer:     "hub",
+		Channel:  channel,
+		FromNo:   from,
+		ToNo:     to,
+		TxnCount: 1,
+		RowCount: 1,
+		Status:   "ready",
+	}
+}
+
+func testRows(from, to int64, n int) []wire.Row {
+	rows := make([]wire.Row, 0, n)
+	for i := 0; i < n; i++ {
+		c := from + int64(i) + 1
+		if c > to {
+			c = to
+		}
+		rows = append(rows, wire.Row{
+			C:      c,
+			Seq:    int64(i + 1),
+			Origin: "store1",
+			T:      "public.t_ord",
+			Op:     "I",
+			PK:     json.RawMessage(fmt.Sprintf(`{"id":%d}`, i+1)),
+			Row:    json.RawMessage(fmt.Sprintf(`{"id":%d,"v":"v%d"}`, i+1, i+1)),
+		})
+	}
+	return rows
+}
+
+type pushRecord struct {
+	Method  string
+	Path    string
+	Channel string
+	Header  http.Header
+	Body    []byte
+	BodyErr error
+}
+
+type pushHub struct {
+	srv     *httptest.Server
+	mu      sync.Mutex
+	records []pushRecord
+}
+
+func newPushHub(t *testing.T, respond func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord)) *pushHub {
+	t.Helper()
+	h := &pushHub{}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, bodyErr := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		rec := pushRecord{
+			Method:  r.Method,
+			Path:    r.URL.Path,
+			Channel: r.URL.Query().Get("channel"),
+			Header:  r.Header.Clone(),
+			Body:    body,
+			BodyErr: bodyErr,
+		}
+		h.mu.Lock()
+		h.records = append(h.records, rec)
+		n := len(h.records)
+		h.mu.Unlock()
+		respond(n, w, r, rec)
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *pushHub) URL() string { return h.srv.URL }
+
+func (h *pushHub) reqs() []pushRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]pushRecord, len(h.records))
+	copy(out, h.records)
+	return out
+}
+
+func waitHubReqs(t *testing.T, h *pushHub, n int) []pushRecord {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reqs := h.reqs()
+		if len(reqs) >= n {
+			return reqs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hub got %d requests, want %d", len(reqs), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func decodePushBody(t *testing.T, rec pushRecord) (*wire.Header, []wire.Row) {
+	t.Helper()
+	if rec.BodyErr != nil {
+		t.Fatalf("server body read error: %v", rec.BodyErr)
+	}
+	enc, err := wire.ParseEncoding(rec.Header.Get("Content-Encoding"))
+	if err != nil {
+		t.Fatalf("parse Content-Encoding %q: %v", rec.Header.Get("Content-Encoding"), err)
+	}
+	dr, err := wire.NewDecompressReader(bytes.NewReader(rec.Body), enc)
+	if err != nil {
+		t.Fatalf("decompress: %v", err)
+	}
+	defer func() { _ = dr.Close() }()
+	dec := wire.NewDecoder(dr)
+	hdr, err := dec.Header()
+	if err != nil {
+		t.Fatalf("decode header: %v", err)
+	}
+	var rows []wire.Row
+	for {
+		row, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode row: %v", err)
+		}
+		rows = append(rows, *row)
+	}
+	return hdr, rows
+}
+
+func largeRows(from, to int64, n, pad int) []wire.Row {
+	rows := make([]wire.Row, 0, n)
+	base := strings.Repeat("0123456789abcdef", pad/16+1)[:pad]
+	for i := 0; i < n; i++ {
+		c := from + int64(i) + 1
+		if c > to {
+			c = to
+		}
+		rows = append(rows, wire.Row{
+			C:      c,
+			Seq:    int64(i + 1),
+			Origin: "store1",
+			T:      "public.t_ord",
+			Op:     "I",
+			PK:     json.RawMessage(fmt.Sprintf(`{"id":%d}`, i+1)),
+			Row:    json.RawMessage(fmt.Sprintf(`{"id":%d,"pad":%q}`, i+1, base+strconv.Itoa(i))),
+		})
+	}
+	return rows
+}
+
+func pushTestOptions(hubURL string, fc outbox.Cutter) Options {
+	o := testOptions(hubURL)
+	o.Outbox = fc
+	return o
+}
+
+func counterValue(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			match := true
+			for k, v := range labels {
+				found := false
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == k && lp.GetValue() == v {
+						found = true
+						break
+					}
+				}
+				if !found {
+					match = false
+					break
+				}
+			}
+			if match {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestAgentPush_ResponseHandling(t *testing.T) {
+	blockedErr := fmt.Errorf("attempts limit: %w", outbox.ErrBatchBlocked)
+	tests := []struct {
+		name           string
+		status         int
+		errKind        error
+		retryAfter     time.Duration
+		failErr        error
+		wantAck        bool
+		wantFail       bool
+		wantErrIs      error
+		wantBlocked    bool
+		wantRetryAfter time.Duration
+		wantMetric     string
+		wantSent       int
+	}{
+		{
+			name: "200 applied or duplicate acks", status: http.StatusOK,
+			wantAck: true, wantMetric: "acked", wantSent: 1,
+		},
+		{
+			name: "400 bad_batch fails batch", errKind: wire.ErrBadBatch,
+			wantFail: true, wantErrIs: wire.ErrBadBatch, wantMetric: "failed",
+		},
+		{
+			name: "422 apply_failed fails batch", errKind: wire.ErrApplyFailed,
+			wantFail: true, wantErrIs: wire.ErrApplyFailed, wantMetric: "failed",
+		},
+		{
+			name: "422 apply_failed blocked returns ErrBatchBlocked", errKind: wire.ErrApplyFailed,
+			failErr: blockedErr, wantFail: true, wantErrIs: wire.ErrApplyFailed,
+			wantBlocked: true, wantMetric: "failed",
+		},
+		{
+			name: "409 schema_mismatch holds without fail", errKind: wire.ErrSchemaMismatch,
+			retryAfter: 30 * time.Second, wantErrIs: wire.ErrSchemaMismatch,
+			wantRetryAfter: 30 * time.Second, wantMetric: "held",
+		},
+		{
+			name: "409 reload_required returns sentinel", errKind: wire.ErrReloadRequired,
+			wantErrIs: wire.ErrReloadRequired, wantMetric: "held",
+		},
+		{
+			name: "429 channel_busy returns retry_after", errKind: wire.ErrChannelBusy,
+			retryAfter: 12 * time.Second, wantErrIs: wire.ErrChannelBusy,
+			wantRetryAfter: 12 * time.Second, wantMetric: "retry",
+		},
+		{
+			name: "413 too_large fails batch", errKind: wire.ErrTooLarge,
+			wantFail: true, wantErrIs: wire.ErrTooLarge, wantMetric: "failed",
+		},
+		{
+			name: "401 unauthorized no fail", errKind: wire.ErrUnauthorized,
+			wantErrIs: wire.ErrUnauthorized, wantMetric: "retry",
+		},
+		{
+			name: "403 node_blocked no fail", errKind: wire.ErrNodeBlocked,
+			wantErrIs: wire.ErrNodeBlocked, wantMetric: "retry",
+		},
+		{
+			name: "503 unavailable no fail", errKind: wire.ErrUnavailable,
+			wantErrIs: wire.ErrUnavailable, wantMetric: "retry",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBatch("trading", 0, 1)
+			fc := newFakeCutter(&fakeBatch{
+				batch: b,
+				count: 1,
+				rows:  testRows(0, 1, 1),
+			})
+			fc.failErr = tc.failErr
+			hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+				if tc.status == http.StatusOK || (tc.errKind == nil && tc.status == 0) {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				wire.WriteError(w, wire.Errorf(tc.errKind, tc.retryAfter, "test"))
+			})
+			a, err := New(pushTestOptions(hub.URL(), fc))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			sent, err := a.PushChannel(context.Background(), "trading")
+			if sent != tc.wantSent {
+				t.Errorf("sent = %d, want %d", sent, tc.wantSent)
+			}
+			reqs := hub.reqs()
+			if len(reqs) != 1 {
+				t.Fatalf("hub requests = %d, want 1", len(reqs))
+			}
+			if got := reqs[0].Header.Get("Content-Type"); got != "application/x-ndjson" {
+				t.Errorf("Content-Type = %q, want application/x-ndjson", got)
+			}
+			if got := reqs[0].Header.Get("Authorization"); got != "Bearer "+testToken {
+				t.Errorf("Authorization = %q", got)
+			}
+			if got := reqs[0].Header.Get("X-Node-Id"); got != "store1" {
+				t.Errorf("X-Node-Id = %q", got)
+			}
+			if reqs[0].Method != http.MethodPost || reqs[0].Path != "/v1/push" || reqs[0].Channel != "trading" {
+				t.Errorf("request = %s %s channel=%q", reqs[0].Method, reqs[0].Path, reqs[0].Channel)
+			}
+
+			acked := fc.acked()
+			failed := fc.failed()
+			if tc.wantAck {
+				if len(acked) != 1 || acked[0] != b.ID {
+					t.Errorf("acked = %v, want [%s]", acked, b.ID)
+				}
+				if len(failed) != 0 {
+					t.Errorf("failed = %v, want none", failed)
+				}
+			} else if tc.wantFail {
+				if len(failed) != 1 || failed[0] != b.ID {
+					t.Errorf("failed = %v, want [%s]", failed, b.ID)
+				}
+				if len(acked) != 0 {
+					t.Errorf("acked = %v, want none", acked)
+				}
+			} else if len(acked) != 0 || len(failed) != 0 {
+				t.Errorf("acked=%v failed=%v, want neither", acked, failed)
+			}
+
+			if tc.wantAck {
+				if err != nil {
+					t.Fatalf("PushChannel error = %v, want nil", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("PushChannel error = nil, want error")
+				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Errorf("error %v does not match %v", err, tc.wantErrIs)
+				}
+				if tc.wantBlocked && !errors.Is(err, outbox.ErrBatchBlocked) {
+					t.Errorf("error %v does not match ErrBatchBlocked", err)
+				}
+				if tc.wantRetryAfter > 0 {
+					var we *wire.Error
+					if !errors.As(err, &we) {
+						t.Errorf("error %v has no *wire.Error", err)
+					} else if we.RetryAfter != tc.wantRetryAfter {
+						t.Errorf("RetryAfter = %v, want %v", we.RetryAfter, tc.wantRetryAfter)
+					}
+				}
+			}
+			if len(fc.markSent()) != 1 || fc.markSent()[0] != b.ID {
+				t.Errorf("MarkSent = %v, want [%s]", fc.markSent(), b.ID)
+			}
+			gotBatch := counterValue(t, a.registry, "hubsync_push_batches_total", map[string]string{"channel": "trading", "result": tc.wantMetric})
+			if gotBatch != 1 {
+				t.Errorf("hubsync_push_batches_total{result=%q} = %v, want 1", tc.wantMetric, gotBatch)
+			}
+			wantRows := 0.0
+			if tc.wantAck {
+				wantRows = 1
+			}
+			gotRows := counterValue(t, a.registry, "hubsync_push_rows_total", map[string]string{"channel": "trading"})
+			if gotRows != wantRows {
+				t.Errorf("hubsync_push_rows_total = %v, want %v", gotRows, wantRows)
+			}
+		})
+	}
+}
+
+func TestAgentPush_TransportErrorDoesNotFail(t *testing.T) {
+	b := testBatch("trading", 0, 1)
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		panic(http.ErrAbortHandler)
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sent, err := a.PushChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("PushChannel error = nil, want transport error")
+	}
+	if sent != 0 {
+		t.Errorf("sent = %d, want 0", sent)
+	}
+	if len(fc.acked()) != 0 || len(fc.failed()) != 0 {
+		t.Errorf("acked=%v failed=%v, want neither", fc.acked(), fc.failed())
+	}
+	if got := counterValue(t, a.registry, "hubsync_push_batches_total", map[string]string{"channel": "trading", "result": "retry"}); got != 1 {
+		t.Errorf("result retry metric = %v, want 1", got)
+	}
+}
+
+func TestAgentPush_EmptyBatchAckedWithoutPost(t *testing.T) {
+	b := testBatch("trading", 0, 1)
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 0})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		t.Errorf("hub got request for empty batch")
+		w.WriteHeader(http.StatusOK)
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sent, err := a.PushChannel(context.Background(), "trading")
+	if err != nil {
+		t.Fatalf("PushChannel: %v", err)
+	}
+	if sent != 0 {
+		t.Errorf("sent = %d, want 0", sent)
+	}
+	if len(hub.reqs()) != 0 {
+		t.Errorf("hub requests = %d, want 0", len(hub.reqs()))
+	}
+	acked := fc.acked()
+	if len(acked) != 1 || acked[0] != b.ID {
+		t.Fatalf("acked = %v, want [%s]", acked, b.ID)
+	}
+	if len(fc.markSent()) != 0 {
+		t.Errorf("MarkSent called for empty batch: %v", fc.markSent())
+	}
+	if len(fc.failed()) != 0 {
+		t.Errorf("Fail called for empty batch: %v", fc.failed())
+	}
+	if got := counterValue(t, a.registry, "hubsync_push_batches_total", map[string]string{"channel": "trading", "result": "empty"}); got != 1 {
+		t.Errorf("result empty metric = %v, want 1", got)
+	}
+	if got := counterValue(t, a.registry, "hubsync_push_rows_total", map[string]string{"channel": "trading"}); got != 0 {
+		t.Errorf("rows metric = %v, want 0", got)
+	}
+}
+
+func TestAgentPush_HeaderAndWireBody(t *testing.T) {
+	b := testBatch("trading", 10, 12)
+	b.RowCount = 99 // deliberately different from CountRows
+	rows := testRows(10, 12, 2)
+	// Adjust rows to lie in (10, 12] with ordered seq.
+	rows[0].C, rows[0].Seq = 11, 5
+	rows[1].C, rows[1].Seq = 12, 6
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 2, rows: rows})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		w.WriteHeader(http.StatusOK)
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.meta = &fakeMeta{rows: &fakeRows{rows: [][2]string{{"schema_version", "12"}, {"config_version", "4"}}}}
+	sent, err := a.PushChannel(context.Background(), "trading")
+	if err != nil {
+		t.Fatalf("PushChannel: %v", err)
+	}
+	if sent != 1 {
+		t.Errorf("sent = %d, want 1", sent)
+	}
+	reqs := hub.reqs()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	rec := reqs[0]
+	if got := rec.Header.Get("Content-Encoding"); got != "zstd" {
+		t.Errorf("Content-Encoding = %q, want zstd", got)
+	}
+	hdr, gotRows := decodePushBody(t, rec)
+	if hdr.BatchID != b.ID {
+		t.Errorf("header.batch_id = %s, want %s", hdr.BatchID, b.ID)
+	}
+	if hdr.Node != "store1" {
+		t.Errorf("header.node = %q, want store1", hdr.Node)
+	}
+	if hdr.Channel != "trading" {
+		t.Errorf("header.channel = %q", hdr.Channel)
+	}
+	if hdr.SchemaVersion != 12 {
+		t.Errorf("header.schema_version = %d, want 12", hdr.SchemaVersion)
+	}
+	if hdr.FromNo != 10 || hdr.ToNo != 12 || hdr.TxnCount != 1 {
+		t.Errorf("header range = from=%d to=%d txn=%d, want 10/12/1", hdr.FromNo, hdr.ToNo, hdr.TxnCount)
+	}
+	if hdr.RowCount != 2 {
+		t.Errorf("header.row_count = %d, want CountRows value 2 (not batch.RowCount 99)", hdr.RowCount)
+	}
+	if len(gotRows) != 2 || gotRows[0].C != 11 || gotRows[1].C != 12 {
+		t.Fatalf("rows = %+v, want c=11,12", gotRows)
+	}
+	if gotRows[0].Origin != "store1" || gotRows[0].T != "public.t_ord" || gotRows[0].Op != "I" {
+		t.Errorf("row0 = %+v", gotRows[0])
+	}
+}
+
+func TestAgentPush_CompressionPerOption(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  string
+		want string
+		bad  bool
+	}{
+		{name: "default zstd", opt: "", want: "zstd"},
+		{name: "explicit zstd", opt: "zstd", want: "zstd"},
+		{name: "gzip", opt: "gzip", want: "gzip"},
+		{name: "invalid", opt: "br", bad: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBatch("trading", 0, 1)
+			fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
+			hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+				w.WriteHeader(http.StatusOK)
+			})
+			opts := pushTestOptions(hub.URL(), fc)
+			opts.Compression = tc.opt
+			a, err := New(opts)
+			if tc.bad {
+				if err == nil {
+					t.Fatal("New with bad compression = nil error")
+				}
+				if !errors.Is(err, wire.ErrUnsupportedEncoding) {
+					t.Errorf("error %v does not match ErrUnsupportedEncoding", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err := a.PushChannel(context.Background(), "trading"); err != nil {
+				t.Fatalf("PushChannel: %v", err)
+			}
+			rec := hub.reqs()[0]
+			if got := rec.Header.Get("Content-Encoding"); got != tc.want {
+				t.Errorf("Content-Encoding = %q, want %q", got, tc.want)
+			}
+			// The decoder also proves the compressed stream is complete.
+			if _, got := decodePushBody(t, rec); len(got) != 1 {
+				t.Errorf("decoded rows = %d, want 1", len(got))
+			}
+		})
+	}
+}
+
+func TestAgentPush_StreamErrorMidBodyIsTransportError(t *testing.T) {
+	const rowCount = 200
+	b := testBatch("trading", 0, rowCount)
+	fc := newFakeCutter(&fakeBatch{
+		batch:     b,
+		count:     rowCount,
+		rows:      largeRows(0, rowCount, rowCount, 4096),
+		streamErr: errors.New("db connection lost"),
+		partial:   100,
+	})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.BodyErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.Compression = "identity"
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sent, err := a.PushChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("PushChannel error = nil, want error")
+	}
+	if sent != 0 {
+		t.Errorf("sent = %d, want 0", sent)
+	}
+	if len(fc.acked()) != 0 || len(fc.failed()) != 0 {
+		t.Errorf("acked=%v failed=%v, want neither", fc.acked(), fc.failed())
+	}
+	reqs := waitHubReqs(t, hub, 1)
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1 (PushChannel err: %v)", len(reqs), err)
+	}
+	if reqs[0].BodyErr == nil {
+		t.Fatal("server saw a clean EOF; want a truncated-body transport error (D-018)")
+	}
+	if errors.Is(reqs[0].BodyErr, io.EOF) {
+		t.Errorf("server body error is io.EOF; want ErrUnexpectedEOF-style (D-018)")
+	}
+	if !errors.Is(reqs[0].BodyErr, io.ErrUnexpectedEOF) {
+		t.Errorf("server body error = %v, want io.ErrUnexpectedEOF (D-018)", reqs[0].BodyErr)
+	}
+}
+
+func TestAgentPush_StreamCountMismatchAborts(t *testing.T) {
+	const rowCount = 200
+	b := testBatch("trading", 0, rowCount)
+	n := 100
+	fc := newFakeCutter(&fakeBatch{
+		batch:       b,
+		count:       rowCount,
+		rows:        largeRows(0, rowCount, rowCount, 4096),
+		returnCount: &n,
+	})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.BodyErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.Compression = "identity"
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = a.PushChannel(context.Background(), "trading")
+	if err == nil {
+		t.Fatal("PushChannel error = nil, want count mismatch error")
+	}
+	if len(fc.acked()) != 0 || len(fc.failed()) != 0 {
+		t.Errorf("acked=%v failed=%v, want neither", fc.acked(), fc.failed())
+	}
+	reqs := waitHubReqs(t, hub, 1)
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1 (PushChannel err: %v)", len(reqs), err)
+	}
+	if reqs[0].BodyErr == nil {
+		t.Fatal("server saw clean EOF; want aborted body on count mismatch")
+	}
+}
+
+func TestAgentPush_SkipsChannelInBackoffUntilClockAdvances(t *testing.T) {
+	fc := newFakeCutter(&fakeBatch{
+		batch: testBatch("trading", 0, 1),
+		count: 1,
+		rows:  testRows(0, 1, 1),
+	})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if n == 1 {
+			wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "down"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"trading"}
+	fcClock := opts.Clock.(*clock.Fake)
+
+	if err := a.PushCycle(context.Background()); err == nil {
+		t.Fatal("first PushCycle error = nil, want unavailable")
+	} else if !errors.Is(err, wire.ErrUnavailable) {
+		t.Errorf("first PushCycle error %v does not match ErrUnavailable", err)
+	}
+	if got := len(hub.reqs()); got != 1 {
+		t.Fatalf("requests after first cycle = %d, want 1", got)
+	}
+	nextAfterFirst := fc.nextCount()
+
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("second PushCycle error = %v, want nil (channel skipped)", err)
+	}
+	if got := len(hub.reqs()); got != 1 {
+		t.Fatalf("requests while in backoff = %d, want 1", got)
+	}
+	if fc.nextCount() != nextAfterFirst {
+		t.Errorf("Next called while channel in backoff")
+	}
+
+	fcClock.Advance(999 * time.Millisecond)
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("third PushCycle error = %v", err)
+	}
+	if got := len(hub.reqs()); got != 1 {
+		t.Errorf("requests before backoff expiry = %d, want 1", got)
+	}
+
+	fcClock.Advance(time.Millisecond)
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("fourth PushCycle error = %v", err)
+	}
+	if got := len(hub.reqs()); got != 2 {
+		t.Fatalf("requests after backoff expiry = %d, want 2", got)
+	}
+	if len(fc.acked()) != 1 {
+		t.Errorf("acked = %v, want 1 batch", fc.acked())
+	}
+}
+
+func TestAgentPushCycle_HonoursRetryAfter(t *testing.T) {
+	fc := newFakeCutter(&fakeBatch{
+		batch: testBatch("trading", 0, 1),
+		count: 1,
+		rows:  testRows(0, 1, 1),
+	})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if n == 1 {
+			wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, 30*time.Second, "busy"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"trading"}
+	fcClock := opts.Clock.(*clock.Fake)
+
+	if err := a.PushCycle(context.Background()); err == nil {
+		t.Fatal("expected channel_busy error")
+	}
+	fcClock.Advance(29 * time.Second)
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("PushCycle during retry_after: %v", err)
+	}
+	if got := len(hub.reqs()); got != 1 {
+		t.Fatalf("requests at 29s = %d, want 1", got)
+	}
+	fcClock.Advance(time.Second)
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("PushCycle after retry_after: %v", err)
+	}
+	if got := len(hub.reqs()); got != 2 {
+		t.Fatalf("requests after retry_after = %d, want 2", got)
+	}
+}
+
+func TestAgentPushCycle_MaxParallelChannels(t *testing.T) {
+	const channelCount = 4
+	batches := make([]*fakeBatch, 0, channelCount)
+	channels := make([]string, 0, channelCount)
+	for i := 0; i < channelCount; i++ {
+		ch := fmt.Sprintf("c%d", i)
+		channels = append(channels, ch)
+		batches = append(batches, &fakeBatch{
+			batch: testBatch(ch, 0, 1),
+			count: 1,
+			rows:  testRows(0, 1, 1),
+		})
+	}
+	fc := newFakeCutter(batches...)
+	var inFlight, maxFlight, arrived atomic.Int32
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		cur := inFlight.Add(1)
+		for {
+			max := maxFlight.Load()
+			if cur <= max || maxFlight.CompareAndSwap(max, cur) {
+				break
+			}
+		}
+		if arrived.Add(1) >= 2 {
+			releaseOnce.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-time.After(500 * time.Millisecond):
+		}
+		inFlight.Add(-1)
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.MaxParallelChannels = 2
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels(channels)
+
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("PushCycle: %v", err)
+	}
+	if got := maxFlight.Load(); got != 2 {
+		t.Errorf("max concurrent POSTs = %d, want 2", got)
+	}
+	if got := len(fc.acked()); got != channelCount {
+		t.Errorf("acked = %d, want %d", got, channelCount)
+	}
+}
+
+func TestAgentPushCycle_OneFailingChannelDoesNotStopOthers(t *testing.T) {
+	badBatch := &fakeBatch{batch: testBatch("bad", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	goodBatch := &fakeBatch{batch: testBatch("good", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(badBatch, goodBatch)
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Channel == "bad" {
+			wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "down"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.MaxParallelChannels = 2
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"bad", "good"}
+
+	err = a.PushCycle(context.Background())
+	if err == nil {
+		t.Fatal("PushCycle error = nil, want joined channel error")
+	}
+	if !errors.Is(err, wire.ErrUnavailable) {
+		t.Errorf("error %v does not match ErrUnavailable", err)
+	}
+	acked := fc.acked()
+	if len(acked) != 1 || acked[0] != goodBatch.batch.ID {
+		t.Errorf("acked = %v, want [%s]", acked, goodBatch.batch.ID)
+	}
+	if got := len(hub.reqs()); got != 2 {
+		t.Errorf("requests = %d, want 2", got)
+	}
+}
+
+func TestAgentPushCycle_ChannelsInPriorityOrder(t *testing.T) {
+	order := []string{"catalog", "trading", "stocktake"}
+	batches := make([]*fakeBatch, 0, len(order))
+	for _, ch := range order {
+		batches = append(batches, &fakeBatch{
+			batch: testBatch(ch, 0, 1),
+			count: 1,
+			rows:  testRows(0, 1, 1),
+		})
+	}
+	fc := newFakeCutter(batches...)
+	var mu sync.Mutex
+	var gotOrder []string
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		mu.Lock()
+		gotOrder = append(gotOrder, rec.Channel)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.MaxParallelChannels = 1
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels(order)
+	if err := a.PushCycle(context.Background()); err != nil {
+		t.Fatalf("PushCycle: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(gotOrder) != fmt.Sprint(order) {
+		t.Errorf("channel order = %v, want %v", gotOrder, order)
+	}
+}
+
+func TestAgent_RunPushesAfterActiveHello(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       string
+		wantPushReqs int
+		wantHellos   int
+	}{
+		{name: "active pushes and loops immediately on data", status: "active", wantPushReqs: 1, wantHellos: 2},
+		{name: "needs_load does not push", status: "needs_load", wantPushReqs: 0, wantHellos: 1},
+		{name: "loading does not push", status: "loading", wantPushReqs: 0, wantHellos: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeCutter(&fakeBatch{
+				batch: testBatch("trading", 0, 1),
+				count: 1,
+				rows:  testRows(0, 1, 1),
+			})
+			hub := newFakeHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/hello" {
+					writeHelloOK(w, 1, tc.status)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			opts := pushTestOptions(hub.URL(), fc)
+			sl := &recordSleeper{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sl.onSleep = cancelAfter(cancel, 1)
+			opts.Sleeper = sl
+			a, err := New(opts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			a.push.channels = staticChannels{"trading"}
+			if err := a.Run(ctx); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			hellos, pushes := 0, 0
+			for _, req := range hub.requests() {
+				switch req.Path {
+				case "/v1/hello":
+					hellos++
+				case "/v1/push":
+					pushes++
+				}
+			}
+			if hellos != tc.wantHellos {
+				t.Errorf("hello requests = %d, want %d", hellos, tc.wantHellos)
+			}
+			if pushes != tc.wantPushReqs {
+				t.Errorf("push requests = %d, want %d", pushes, tc.wantPushReqs)
+			}
+			if got := len(sl.got()); got != 1 {
+				t.Errorf("sleeps = %v, want exactly 1", sl.got())
+			}
+		})
+	}
+}
+
+func TestAgentPush_NextError(t *testing.T) {
+	fc := newFakeCutter()
+	fc.nextErr = errors.New("db gone")
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		t.Errorf("unexpected push request")
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := a.PushChannel(context.Background(), "trading"); err == nil {
+		t.Fatal("PushChannel error = nil, want Next error")
+	}
+	if len(hub.reqs()) != 0 {
+		t.Errorf("hub requests = %d, want 0", len(hub.reqs()))
+	}
+}
+
+func TestAgentPush_MarkSentErrorStopsBeforePost(t *testing.T) {
+	b := testBatch("trading", 0, 1)
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
+	fc.markSentErr = errors.New("db gone")
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		t.Errorf("unexpected push request")
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := a.PushChannel(context.Background(), "trading"); err == nil {
+		t.Fatal("PushChannel error = nil, want MarkSent error")
+	}
+	if len(hub.reqs()) != 0 {
+		t.Errorf("hub requests = %d, want 0", len(hub.reqs()))
+	}
+	if len(fc.acked()) != 0 || len(fc.failed()) != 0 {
+		t.Errorf("acked=%v failed=%v, want neither", fc.acked(), fc.failed())
+	}
+}
+
+func TestAgentPush_LoggerHasNoRowContents(t *testing.T) {
+	var buf bytes.Buffer
+	b := testBatch("trading", 0, 1)
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "down"))
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.Logger = slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	opts.Registry = prometheus.NewRegistry()
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, _ = a.PushChannel(context.Background(), "trading")
+	logs := buf.String()
+	if logs == "" {
+		t.Fatal("expected logs")
+	}
+	for _, want := range []string{`"node_id":"store1"`, `"peer":"hub"`, `"batch_id":"` + b.ID.String() + `"`, `"channel":"trading"`} {
+		if !bytes.Contains([]byte(logs), []byte(want)) {
+			t.Errorf("logs missing %s: %s", want, logs)
+		}
+	}
+	if bytes.Contains([]byte(logs), []byte(`"v1"`)) || bytes.Contains([]byte(logs), []byte(`public.t_ord`)) {
+		t.Errorf("row contents leaked into logs: %s", logs)
+	}
+}
