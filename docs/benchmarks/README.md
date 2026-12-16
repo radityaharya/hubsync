@@ -1,10 +1,34 @@
-# Hubsync benchmarks: capture overhead and commit ticket ceiling (M1)
+# Hubsync benchmarks: capture overhead and commit ticket ceiling (M1) and M4 full run
 
-These benchmarks live in `test/bench/` behind the `integration` build tag
+The M4 full benchmark suite (`test/bench/`, `integration` build tag) measures
+every threshold in spec section 12 plus the M1 findings. Results with real
+numbers are in `RESULTS.md`; PostgreSQL setting deltas for hub apply are in
+`TUNING.md`. Run the full suite (starts one shared Postgres container, runs at
+`HS_BENCH_FULL=1` sizes, writes `docs/benchmarks/RESULTS.md`, tears down):
+
+```sh
+scripts/bench-full.sh        # or: make bench-full
+```
+
+PostgreSQL setting variants for the apply benchmark (fresh throwaway
+container per variant on port 55817):
+
+```sh
+scripts/bench-tuning.sh
+```
+
+Env knobs: `HS_BENCH_FULL=1` selects full sizes (10M outbox rows, 130,000
+stocktake rows per spoke, N=100,000 row-capture rows, 3 repetitions);
+`HS_BENCH_OUTBOX_ROWS`, `HS_BENCH_STOCKTAKE_ROWS`, `HS_BENCH_SPOKES`,
+`HS_BENCH_F001_ROWS` and `HS_BENCH_REPS` override individual sizes;
+`HS_BENCH_RESULTS_JSON` names the JSONL results file consumed by
+`test/bench/cmd/benchreport`.
+
+These M1 benchmarks live in `test/bench/` behind the `integration` build tag
 (testcontainers PostgreSQL). They measure row-mode capture overhead and the
-commit ticket ceiling. Statement-mode capture benchmarks are written but
-skipped until the generator lands in `internal/capture` (M1-capgen); see
-`installStatementCapture` in `test/bench/statement_bench_test.go`.
+commit ticket ceiling. The statement-mode capture generator now lives in
+`internal/capture`; `statement_bench_test.go` installs its generated triggers
+instead of skipping.
 
 ## How to run
 
@@ -127,12 +151,7 @@ Sample waiter lines from the benchmark output:
 
 ### Statement mode (30,000-row UPDATE)
 
-`BenchmarkCaptureStatement_Update30k` (Bare and Captured, target under 2x) is
-**SKIPPED**:
-
-```
-benchmark.go:219: statement-mode generator lands with internal/capture (M1-capgen)
-```
-
-No statement-mode numbers exist until M1-capgen merges and implements
-`installStatementCapture`.
+`BenchmarkCaptureStatement_Update30k` (Bare and Captured, target under 2x) now
+installs the generated triggers from `internal/capture`. The M4 re-measurement
+with 3 repetitions is recorded in `RESULTS.md`; see that file and `TUNING.md`
+for the current numbers.

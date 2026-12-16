@@ -16,13 +16,14 @@ const (
 	statementTableCaptured = "bench_stmt_cap"
 )
 
-// installStatementCapture is the statement-mode hook. The per-table trigger
-// generator lands with internal/capture (M1-capgen); until then it skips so the
-// statement benchmarks compile and stay skipped.
+// installStatementCapture installs the generated statement-mode capture
+// triggers from internal/capture on table.
 func installStatementCapture(tb testing.TB, pool *pgxpool.Pool, table string) bool {
 	tb.Helper()
-	tb.Skip("statement-mode generator lands with internal/capture (M1-capgen)")
-	return false
+	if err := installStatementCaptureReal(tb, pool, table); err != nil {
+		tb.Fatalf("install statement capture on %s: %v", table, err)
+	}
+	return true
 }
 
 func createStatementTable(tb testing.TB, pool *pgxpool.Pool, name string) {
