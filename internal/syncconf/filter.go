@@ -144,30 +144,10 @@ func lexFilter(s string) ([]filterToken, error) {
 				return nil, errors.New("unterminated string literal")
 			}
 		case c == '"':
-			i++
-			start := i
-			closed := false
-			var b strings.Builder
-			for i < len(s) {
-				if s[i] == '"' {
-					if i+1 < len(s) && s[i+1] == '"' {
-						b.WriteString(s[start:i])
-						b.WriteByte('"')
-						i += 2
-						start = i
-						continue
-					}
-					b.WriteString(s[start:i])
-					i++
-					closed = true
-					break
-				}
-				i++
-			}
-			if !closed {
-				return nil, errors.New("unterminated quoted identifier")
-			}
-			toks = append(toks, filterToken{kind: "ident", val: b.String()})
+			// Quoted identifiers are case-sensitive in Postgres, so they cannot be
+			// matched against the lower-case keyword allowlist. Nothing legitimate
+			// needs them: o.row_data, o.pk and o.op are lower case.
+			return nil, errors.New("quoted identifiers are not allowed")
 		case c == ':':
 			if i+1 < len(s) && s[i+1] == ':' {
 				toks = append(toks, filterToken{kind: "cast", val: "::"})
@@ -204,6 +184,11 @@ func lexFilter(s string) ([]filterToken, error) {
 			for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
 				i++
 			}
+		case c >= 0x80:
+			// Postgres allows bytes >= 0x80 inside identifiers, so "lower<e-acute>"
+			// is one identifier to Postgres but the keyword "lower" to this lexer.
+			// Non-ASCII is only legal inside a '...' literal, handled above.
+			return nil, errors.New("non-ASCII characters are only allowed inside string literals")
 		default:
 			// Operators are not validated beyond the checks above.
 			i++
