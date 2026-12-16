@@ -31,6 +31,7 @@ func newAdminCmd() *cobra.Command {
 		newAdminBackfillCmd(),
 		newAdminOwnershipCmd(), newAdminRewindCmd(),
 		newAdminVerifyCmd(),
+		newAdminSecurityCmd(),
 	)
 	return cmd
 }
@@ -72,7 +73,7 @@ func newAdminNodeCmd() *cobra.Command {
 		Use:   "node",
 		Short: "Manage nodes",
 	}
-	cmd.AddCommand(newAdminNodeRegisterCmd(), newAdminNodeReloadCmd())
+	cmd.AddCommand(newAdminNodeRegisterCmd(), newAdminNodeReloadCmd(), newAdminNodeTokenCmd())
 	return cmd
 }
 
