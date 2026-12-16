@@ -3,8 +3,12 @@
 package inprocess_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +17,7 @@ import (
 
 	"hubsync/internal/admin"
 	"hubsync/internal/testutil"
+	"hubsync/internal/wire"
 )
 
 // M1 end-to-end: a captured write on a spoke reaches the hub through the real
@@ -193,20 +198,115 @@ func TestM1E2E_ConcurrentWritersConverge(t *testing.T) {
 	}
 }
 
+type heldLoad struct {
+	nodeID string
+	token  string
+	loadID string
+}
+
+// holdLoadSlot registers a fake node and starts a hub load for it, consuming
+// one of the hub's max_concurrent_loads slots until finishLoad. The fake node
+// has no hub-to-store tables, so the held load is just an open snapshot.
+func holdLoadSlot(t *testing.T, h *testutil.Hub, nodeID string) heldLoad {
+	t.Helper()
+	token, err := admin.RegisterNode(context.Background(), h.Pool, nodeID, "store", rand.Reader)
+	if err != nil {
+		t.Fatalf("register blocker %s: %v", nodeID, err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.URL+"/v1/load/begin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", nodeID)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("blocker %s load begin: %v", nodeID, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("blocker %s load begin status = %d, want 200", nodeID, resp.StatusCode)
+	}
+	var out wire.LoadBeginResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("blocker %s decode load begin: %v", nodeID, err)
+	}
+	if out.LoadID == "" {
+		t.Fatalf("blocker %s load begin returned empty load_id", nodeID)
+	}
+	held := heldLoad{nodeID: nodeID, token: token, loadID: out.LoadID}
+	t.Cleanup(func() {
+		// Idempotent if the test already released it.
+		_ = finishLoad(context.Background(), h.URL, held)
+	})
+	return held
+}
+
+func finishLoad(ctx context.Context, hubURL string, held heldLoad) error {
+	body, err := json.Marshal(wire.LoadFinishRequest{LoadID: held.loadID})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/v1/load/finish", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+held.token)
+	req.Header.Set("X-Node-Id", held.nodeID)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("load finish status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func waitNodeStatus(t *testing.T, p *pgxpool.Pool, nodeID, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var got string
+	for {
+		if err := p.QueryRow(context.Background(),
+			`SELECT status FROM hs_node WHERE node_id = $1`, nodeID).Scan(&got); err != nil {
+			t.Fatalf("read node status: %v", err)
+		}
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node %s status = %q, want %q after %s", nodeID, got, want, timeout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestM1E2E_NodeNeedsLoadDoesNotPush(t *testing.T) {
 	h := testutil.StartHub(t)
+	// Occupy every load slot before the agent starts: the default
+	// max_concurrent_loads is 2. The agent's own load is rejected with
+	// channel_busy, so it stays in loading until we release a slot.
+	block1 := holdLoadSlot(t, h, "blocker1")
+	block2 := holdLoadSlot(t, h, "blocker2")
+
 	a := testutil.StartAgents(t, h, 1)[0]
 	registerSale(t, h.Pool, "row")
 	registerSale(t, a.Pool, "row")
 	if err := admin.NewCaptureInstaller(a.Pool).Install(context.Background(), "public.sale"); err != nil {
 		t.Fatal(err)
 	}
-	testutil.WaitHello(t, 10*time.Second, a)
-	// status stays needs_load on the hub
+	// The agent hellos needs_load and attempts its load; the hub moves it to
+	// loading before rejecting the begin because all slots are held.
+	waitNodeStatus(t, h.Pool, a.NodeID, "loading", 10*time.Second)
+
+	// A captured write while the load has not completed must not reach the
+	// hub; the spoke outbox keeps the committed transaction.
 	mustExec(t, a.Pool, `INSERT INTO public.sale VALUES (1, 1, 1, 'x')`)
-	time.Sleep(2 * time.Second)
 	if n, _ := tableDigest(t, h.Pool); n != 0 {
-		t.Fatalf("hub received %d rows from a node in needs_load, want 0", n)
+		t.Fatalf("hub received %d rows while node is loading, want 0", n)
 	}
 	var open int
 	if err := a.Pool.QueryRow(context.Background(), `SELECT count(*) FROM hs_txn WHERE commit_no IS NOT NULL`).Scan(&open); err != nil {
@@ -215,7 +315,38 @@ func TestM1E2E_NodeNeedsLoadDoesNotPush(t *testing.T) {
 	if open != 1 {
 		t.Fatalf("spoke kept %d captured transactions, want 1 (outbox must keep growing)", open)
 	}
-	// activating the node releases the backlog
-	mustExec(t, h.Pool, `UPDATE hs_node SET status = 'active' WHERE node_id = $1`, a.NodeID)
+	// The direct push path refuses a node that has not completed its load.
+	pushReq, err := http.NewRequestWithContext(context.Background(),
+		http.MethodPost, h.URL+"/v1/push?channel=trading", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushReq.Header.Set("Authorization", "Bearer "+a.Token)
+	pushReq.Header.Set("X-Node-Id", a.NodeID)
+	pushResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(pushReq)
+	if err != nil {
+		t.Fatalf("direct push: %v", err)
+	}
+	defer func() { _ = pushResp.Body.Close() }()
+	if pushResp.StatusCode != http.StatusConflict {
+		t.Fatalf("direct push status = %d, want 409 reload_required", pushResp.StatusCode)
+	}
+	var env wire.Envelope
+	if err := json.NewDecoder(pushResp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode push error envelope: %v", err)
+	}
+	if env.Error.Code != "reload_required" {
+		t.Fatalf("direct push error code = %q, want reload_required", env.Error.Code)
+	}
+
+	// Releasing a load slot lets the agent retry, complete its load and push
+	// the backlog that accumulated while it was loading.
+	if err := finishLoad(context.Background(), h.URL, block1); err != nil {
+		t.Fatalf("release blocker1: %v", err)
+	}
+	if err := finishLoad(context.Background(), h.URL, block2); err != nil {
+		t.Fatalf("release blocker2: %v", err)
+	}
 	waitDigestEqual(t, a.Pool, h.Pool, 1, 20*time.Second)
+	waitNodeStatus(t, h.Pool, a.NodeID, "active", 20*time.Second)
 }
