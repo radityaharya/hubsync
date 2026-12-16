@@ -55,7 +55,8 @@ type Options struct {
 	PollInterval time.Duration
 	Registry     *prometheus.Registry
 
-	Outbox outbox.Cutter // default: outbox.New from Pool
+	Outbox  outbox.Cutter     // default: outbox.New from Pool
+	Capture captureReconciler // default: admin.NewCaptureInstaller(Pool) when Pool is set
 	// MaxParallelChannels bounds concurrent in-flight channel batches and is
 	// also the number of persistent per-channel workers that can push at once
 	// (default 2). Each worker holds one slot for one batch. With 1, channels
@@ -85,6 +86,7 @@ type Agent struct {
 	backoff      *Backoff
 	ready        atomic.Bool
 	push         *pushState
+	config       *configState
 
 	mu       sync.RWMutex
 	lastResp wire.HelloResponse
@@ -147,6 +149,10 @@ func New(o Options) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfgState, err := newConfigState(o, reg)
+	if err != nil {
+		return nil, err
+	}
 
 	a := &Agent{
 		nodeID:       o.NodeID,
@@ -161,6 +167,7 @@ func New(o Options) (*Agent, error) {
 		registry:     reg,
 		backoff:      NewBackoff(backoffMin, backoffMax, r),
 		push:         push,
+		config:       cfgState,
 	}
 	if o.Pool != nil {
 		a.meta = o.Pool
@@ -274,6 +281,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		var wait time.Duration
 		if err == nil {
 			a.backoff.Reset()
+			if a.shouldSyncConfig(ctx, resp) {
+				if syncErr := a.SyncConfig(ctx); syncErr != nil && ctx.Err() == nil {
+					a.logger.Warn("config sync failed",
+						logging.KeyNodeID, a.nodeID,
+						"error", syncErr,
+					)
+				}
+			}
 			if resp != nil && resp.NodeStatus == "active" {
 				a.syncWorkers(ctx)
 			} else {

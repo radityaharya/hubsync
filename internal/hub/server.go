@@ -202,6 +202,7 @@ func (s *Server) buildHandler() http.Handler {
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(Auth(s.lookup, s.log))
 		r.Post("/hello", s.handleHello)
+		r.Get("/config", s.handleConfig)
 		r.Post("/push", s.handlePush)
 	})
 	return r
