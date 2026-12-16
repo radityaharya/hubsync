@@ -1,5 +1,7 @@
 # Schema migration (expand and contract)
 
+Upgrading the hubsync binaries themselves (hub, agents, rollback) is covered in [upgrade.md](upgrade.md).
+
 ## Purpose
 
 Roll out an application schema change across the hub and all spokes without losing batches: expand first (backward compatible), roll out the hub then spokes, regenerate statement-mode capture triggers, verify capture, and contract only when every node and live outbox partition is clear.

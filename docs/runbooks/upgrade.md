@@ -1,0 +1,143 @@
+# Upgrade and rollback
+
+## Purpose
+
+Upgrade a running fleet (one hub, many agents) from one hubsync release to the next without losing or duplicating a row, know what to check between steps, and know what a rollback of the binary can and cannot do.
+
+Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `0f04caa04a4aa9a48d3c49b6656b325636f0a629` (merge of M2-e2e: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 5 (migration `00005_hs_txn_started_at.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
+
+## Preconditions
+
+- Read `docs/runbooks/schema-migration.md` for application schema changes; this runbook covers the hubsync release itself.
+- You can stop and start the hub process and each agent process, and run `hubsync admin ...` with the `hubsync` role on the hub and on every spoke database.
+- Install the new binary next to the old one (for example `/usr/local/bin/hubsync.new`) so a rollback is a rename, not a download.
+- Record the starting point on the hub and on each spoke:
+
+  ```sh
+  hubsync admin migrate status --config /etc/hubsync/config.yaml
+  ```
+
+  Observed: prints one number, the highest applied goose version (`4` on the previous release).
+
+## Order of operations
+
+Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one.
+
+### 1. Hub
+
+1. Stop the old hub (SIGTERM; it exits 0).
+2. With the new binary, check and apply the hub database migrations:
+
+   ```sh
+   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 4
+   hubsync admin migrate up     --config /etc/hubsync/hub.yaml   # no output, exit 0
+   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 5
+   ```
+
+   This step is optional in the sense that `hubsync hub` and `hubsync agent` both run `migrate up` themselves at start; running it first lets you see a migration failure before the hub is serving.
+3. Regenerate the capture functions, then verify (spec section 10 step 5; `capture verify` does not compare function bodies):
+
+   ```sh
+   hubsync admin capture install --all --config /etc/hubsync/hub.yaml
+   hubsync admin capture verify      --config /etc/hubsync/hub.yaml
+   ```
+4. Start the new hub. Wait for `GET <admin_listen>/readyz` to answer 200.
+
+Check before touching any agent:
+
+- The old agents must keep syncing. Observed with two old agents running through the hub swap: their logs gain no `WARN` or `ERROR` line after the hub is back (while the hub is down they log `hello failed ... connection refused` with growing backoff, which is expected), `hs_node.last_seen` keeps advancing, and both sides converge with zero lost and zero duplicate rows.
+- Old agents send no telemetry: `SELECT value FROM hs_meta WHERE key = 'telemetry:store-1'` returns no row. The hub still records their version: `agent_version:store-1` = the old version string.
+- `hs_batch` on the hub has no `failed` rows and drains to no `ready`/`sent` rows.
+- The new hub log has no `level=ERROR` line.
+
+### 2. Agents, one at a time
+
+For each agent:
+
+1. Stop the old agent (SIGTERM; it exits 0).
+2. With the new binary, regenerate and verify capture on the spoke database:
+
+   ```sh
+   hubsync admin capture install --all --config /etc/hubsync/agent.yaml
+   hubsync admin capture verify      --config /etc/hubsync/agent.yaml
+   ```
+3. Start the new agent. It runs `migrate up` on its own database at start.
+4. Before the next agent, check: `hs_meta` key `telemetry:<node>` exists on the hub (the first hello after start), `agent_version:<node>` shows the new version, the agent's backlog drains, and the remaining old agents are still logging no `WARN`/`ERROR`.
+
+Application traffic on the spoke keeps writing during the swap: changes are captured by the triggers in the spoke's own database and sent when the agent is back. Observed: writers on the hub and on both spokes ran through the whole procedure; at the end hub and spokes held exactly what the writers had written (row counts and per-table digests equal) and `hubsync admin verify` exited 0 for every table and node.
+
+### 3. Final verification
+
+For every spoke and table, from any host that can reach both databases (exit 0 means equal, 3 differences, 1 error):
+
+```sh
+hubsync admin verify --hub-dsn "$HUB_DSN" --node-dsn "$SPOKE_DSN" --node store-1 --table public.sale --where "t.store_id = 'store-1'"
+```
+
+Also: `hs_batch` has no `failed` rows on any node, `hubsync admin migrate status` is the same on every node, and the metrics in `docs/runbooks/schema-migration.md` "Verification" are back to normal.
+
+## What breaks
+
+### Agent first (wrong order)
+
+A new agent against an old hub. D-027: the old hub decodes `/v1/hello` strictly and rejects the unknown `telemetry` field. Observed, new agent, old hub:
+
+```text
+level=WARN msg="hello failed" node_id=store-1 wait=634.690678ms error="invalid hello body"
+```
+
+repeated with exponential backoff (observed waits from about 0.2 s up to several seconds, capped at 5 minutes by spec section 7). What the test asserted about this state:
+
+- The agent process stays up and retries; it does not exit.
+- It never syncs, but its data is intact: the local tables are untouched, the capture triggers keep filling the outbox (observed backlog of unacked `trading` transactions growing from 145 to 243 in four seconds), and no batch is marked `failed`.
+- The other, old agents are unaffected (no `hello failed` in their logs).
+- Recovery needs no manual step: upgrade the hub (section 1); the waiting agent's next hello succeeds, the backlog drains, convergence is exact and `admin verify` is clean.
+
+**Known gap.** The message `invalid hello body` does not say the hub is too old or that the hub must be upgraded first. That is why this runbook exists. A skipped reproduction is in `test/upgrade` (`TestUPG3b_AgentFirstErrorNamesTheCause`). Until the message is fixed: if a freshly upgraded agent logs `hello failed ... invalid hello body` and nothing else is wrong, check which hubsync binary the hub process runs (`hubsync --version` on the hub host, and the path in its service definition) and upgrade the hub first. To go back instead, stop the agent and start the old binary: nothing needs to be undone because the old agent and the new agent read the same database.
+
+### Hub down during the upgrade
+
+Agents log `hello failed ... connection refused` and back off; their captured changes wait in the spoke outbox (spec section 5). When the hub is back they resume without operator action. `ERROR ... ack batch failed ... context canceled` lines in a process log at the moment of a SIGTERM are shutdown noise (a request was cut off mid-flight); the batch is re-sent or re-acked after restart and apply is idempotent.
+
+### `hs_meta.schema_version` is stale after `migrate up`
+
+Spec section 10 step 6 says `hs_meta.schema_version` is bumped by each migration and reported in `/hello`. Observed: `admin migrate up` (and hub or agent start, which run the same migrator) takes goose from 4 to 5 but `hs_meta.schema_version` stays `4`; only `admin init` writes it. Use `hubsync admin migrate status` as the authority for the schema version of a database, not `hs_meta`. Do not re-run `admin init` just to refresh the value: it also writes `max_txn_rows` and `cross_channel` database settings from its flags (defaults 500000 and `reject`). Skipped reproduction: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta`.
+
+## Rollback of the binary
+
+Observed after a full upgrade (hub and both agents on schema 5), then every process stopped and the previous release binary started on the already migrated databases, with writers running before, during and after:
+
+| Step | Old binary result on a schema 5 database |
+| --- | --- |
+| `hubsync admin migrate status` | prints `5`, exit 0 (it does not refuse a newer schema) |
+| `hubsync admin migrate up` | no output, exit 0 (nothing to do) |
+| `hubsync admin migrate down` | exit 1, `Error: db: migrate down: version not found`, followed by the usage text. It changes nothing: the version stays 5 and `hs_txn.started_at` is still there |
+| `hubsync hub`, `hubsync agent` | start normally and sync. No `ERROR` line in the hub log; both agents kept saying hello; convergence was exact (zero lost, zero duplicate rows) and `admin verify` was clean |
+| roll forward again to the new binary | works; convergence exact again |
+
+So a binary rollback from this release pair is **safe**: do not run `migrate down`, just stop the new processes and start the old ones in the order below. The reason it works is that migration 00005 only adds a column with a `DEFAULT` (`hs_txn.started_at timestamptz NOT NULL DEFAULT now()`), which an old binary never mentions, so its inserts still succeed. The old agent also kept running with capture functions that the new binary regenerated (`capture install --all`); they are compatible. Rows captured while the new binary ran carry a real `started_at`; rows captured by the old binary get the insert time, which is the same value.
+
+Order for a rollback: stop agents, stop the hub, start the old hub, start the old agents (the same hub-first rule as the upgrade: the old hub must not meet new agents).
+
+### Rollback limits
+
+- This is verified for the schema 4 to 5 step only. Before relying on a rollback for another release pair, read every migration in between: it is rollback-safe only if it is an expand step (new nullable column or column with a `DEFAULT`, new table or index). A migration that drops or renames a column, adds a `NOT NULL` column without a default, or changes a constraint makes the old binary fail or misbehave, and then the way back is a restore from backup (`docs/runbooks/hub-restore.md`), not a binary swap.
+- Never run the new binary's `admin migrate down` to prepare a rollback: it executes the `Down` section, which for migration 00005 is `ALTER TABLE hs_txn DROP COLUMN started_at` and discards the data in it.
+- The old binary has no knowledge of anything added after it: rows in new `hs_meta` keys (`telemetry:<node>`, `agent_version:<node>`) are ignored, not removed.
+- The old hub rejects new agents (see "Agent first"). Roll back the hub only together with every agent.
+
+## Rehearsal
+
+```sh
+HS_PG_PORT=56241 make upgrade-test        # shared Postgres container, own port
+```
+
+`test/upgrade` builds the previous release from its commit (a git worktree at `/tmp/hubsync/upgrade-old`, override with `HS_UPGRADE_OLD_DIR`) and the current tree, and starts them as real OS processes against real databases. `HS_UPGRADE_LOG_DIR=<dir>` keeps the process logs. It covers: `TestUPG1` (hub first, then agents one at a time, traffic running), `TestUPG2` (rollback of the binary and roll forward), `TestUPG3` (agent first mistake and recovery). Observed run time on the development host: 78 to 98 s for the package through `make itest-shared` (three runs), 109 s with `go test -race -v`.
+
+## Verification
+
+- `hubsync admin migrate status` is the same number on the hub and on every spoke, and equals the number in the new release notes.
+- `hubsync admin capture verify` exits 0 on every node.
+- `hubsync admin verify` exits 0 for every table and spoke.
+- `SELECT node_id, status, last_seen FROM hs_node ORDER BY node_id;` shows every spoke `active` with a recent `last_seen`; `SELECT key FROM hs_meta WHERE key LIKE 'telemetry:%'` lists every upgraded spoke.
+- No `failed` rows in `hs_batch` on any node.
