@@ -40,6 +40,13 @@ func applyDeploySync(t *testing.T, env *testEnv) (syncconf.Desired, int64) {
 	if err != nil {
 		t.Fatalf("parse deploy/sync.yaml: %v", err)
 	}
+	schema, err := os.ReadFile("../../deploy/seed/schema_hub.sql")
+	if err != nil {
+		t.Fatalf("read deploy/seed/schema_hub.sql: %v", err)
+	}
+	if _, err := env.pool.Exec(context.Background(), string(schema)); err != nil {
+		t.Fatalf("apply deploy/seed/schema_hub.sql: %v", err)
+	}
 	res, err := admin.Apply(context.Background(), env.pool, f, admin.ApplyOptions{Confirm: true})
 	if err != nil {
 		t.Fatalf("admin.Apply: %v", err)

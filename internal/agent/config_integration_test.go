@@ -285,9 +285,12 @@ func TestAgentConfig_EndToEndApplyAndRemove(t *testing.T) {
 	a := agents[0]
 
 	for _, table := range []string{"item_a", "item_b"} {
-		if _, err := a.Pool.Exec(ctx,
-			`CREATE TABLE public.`+table+` (id int PRIMARY KEY, v text)`); err != nil {
+		ddl := `CREATE TABLE public.` + table + ` (id int PRIMARY KEY, v text)`
+		if _, err := a.Pool.Exec(ctx, ddl); err != nil {
 			t.Fatalf("create public.%s on agent: %v", table, err)
+		}
+		if _, err := h.Pool.Exec(ctx, ddl); err != nil {
+			t.Fatalf("create public.%s on hub: %v", table, err)
 		}
 	}
 

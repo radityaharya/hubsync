@@ -89,6 +89,9 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	if req.ConfigVersion < cfgVersion {
 		directives = append(directives, "config_changed")
 	}
+	if status == "needs_load" || status == "loading" {
+		directives = append(directives, "reload_required")
+	}
 	resp := wire.HelloResponse{
 		ServerTime:    now,
 		ConfigVersion: cfgVersion,

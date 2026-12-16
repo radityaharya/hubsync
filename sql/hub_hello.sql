@@ -1,6 +1,8 @@
 WITH updated AS (
   UPDATE hs_node
-     SET last_seen = $1, schema_version = $2
+     SET last_seen = $1,
+         schema_version = $2,
+         status = CASE WHEN status = 'needs_load' THEN 'loading' ELSE status END
    WHERE node_id = $3
   RETURNING status
 )
