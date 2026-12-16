@@ -3,3 +3,6 @@ cover.out
 test/smoke/out/
 *.log
 .env
+
+web/node_modules
+web/dist
