@@ -30,6 +30,8 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
    SELECT key, value FROM hs_meta WHERE key = 'schema_version';
    ```
 
+   The hub must be rolled out first, also for the optional `telemetry` field added to `POST /v1/hello` (D-027): the hub decodes `/v1/hello` JSON strictly and an older hub rejects the unknown `telemetry` field, so new agents must not run before the hub is upgraded. The hub creates and overwrites `hs_meta` key `telemetry:<node_id>` from `/v1/hello`; this needs no migration and no new table.
+
 3. Roll out to spokes, one or more at a time: apply the same **expand** DDL on each spoke database, then roll the new `hubsync agent` process. Until a spoke has the new column, a hub batch containing it is held by that spoke with `schema_mismatch` and retried; nothing is lost (spec sections 7, 10, step 2). Spoke batches without the new column apply to the newer hub schema and the column takes its default (step 3). Watch held batches on the sending side:
 
    ```sql
