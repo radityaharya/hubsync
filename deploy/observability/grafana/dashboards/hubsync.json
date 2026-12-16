@@ -92,8 +92,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
       "id": 8,
       "targets": [
-        {"expr": "sum by (channel, result) (rate(hubsync_push_batches_total[5m]))", "legendFormat": "push {{channel}}/{{result}}", "refId": "A"},
-        {"expr": "sum by (channel, result) (rate(hubsync_pull_batches_total[5m]))", "legendFormat": "pull {{channel}}/{{result}}", "refId": "B"}
+        {"expr": "sum by (channel, direction, result) (rate(hubsync_batches_total[5m]))", "legendFormat": "{{direction}} {{channel}}/{{result}}", "refId": "A"}
       ],
       "title": "Batches by channel and result",
       "type": "timeseries"
@@ -104,9 +103,9 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
       "id": 9,
       "targets": [
-        {"expr": "histogram_quantile(0.95, sum by (le, channel) (rate(hubsync_push_duration_seconds_bucket[5m])))", "legendFormat": "p95 {{channel}}", "refId": "A"}
+        {"expr": "histogram_quantile(0.95, sum by (le, channel) (rate(hubsync_apply_duration_seconds_bucket[5m])))", "legendFormat": "p95 {{channel}}", "refId": "A"}
       ],
-      "title": "Push apply duration p95",
+      "title": "Apply duration p95",
       "type": "timeseries"
     },
     {
@@ -127,10 +126,10 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 32},
       "id": 11,
       "targets": [
-        {"expr": "sum by (path) (rate(hubsync_apply_path_total[5m]))", "legendFormat": "{{path}}", "refId": "A"},
+        {"expr": "sum by (path) (rate(hubsync_rows_applied_total[5m]))", "legendFormat": "rows {{path}}", "refId": "A"},
         {"expr": "sum by (table, decision) (rate(hubsync_conflicts_total[5m]))", "legendFormat": "{{table}}/{{decision}}", "refId": "B"}
       ],
-      "title": "Apply path and LWW conflicts",
+      "title": "Rows applied by path and LWW conflicts",
       "type": "timeseries"
     },
     {

@@ -45,6 +45,9 @@ var registeredMetricSpecs = []metricSpec{
 	{name: "hubsync_admission_total", typ: "counter", labels: []string{"channel", "result"}},
 	{name: "hubsync_apply_workers_in_use", typ: "gauge", labels: []string{"channel"}},
 	{name: "hubsync_apply_path_total", typ: "counter", labels: []string{"path"}},
+	{name: "hubsync_batches_total", typ: "counter", labels: []string{"channel", "direction", "result"}},
+	{name: "hubsync_rows_applied_total", typ: "counter", labels: []string{"channel", "path", "table"}},
+	{name: "hubsync_apply_duration_seconds", typ: "histogram", labels: []string{"channel"}},
 	{name: "hubsync_conflicts_total", typ: "counter", labels: []string{"decision", "table"}},
 	{name: "hubsync_relay_rows_total", typ: "counter", labels: []string{"channel", "table"}},
 	{name: "hubsync_dead_letter_txns_total", typ: "counter", labels: []string{"channel"}},
@@ -59,12 +62,13 @@ var registeredMetricSpecs = []metricSpec{
 // tables, enum-like paths/results/decisions. Identifiers such as batch ids,
 // row ids, commit numbers or error strings must never become labels.
 var allowedLabelNames = map[string]bool{
-	"channel":  true,
-	"peer":     true,
-	"table":    true,
-	"path":     true,
-	"result":   true,
-	"decision": true,
+	"channel":   true,
+	"peer":      true,
+	"table":     true,
+	"path":      true,
+	"direction": true,
+	"result":    true,
+	"decision":  true,
 }
 
 var forbiddenLabelPattern = regexp.MustCompile(`(?i)(^id$|_id$|batch|row|error|message|uuid|commit)`)
@@ -288,6 +292,47 @@ func TestObs_ApplyMetricsExportedByHubAndAgent(t *testing.T) {
 	}
 }
 
+// TestObs_SpecMetricNamesExported pins spec section 10: the three apply
+// metrics the spec names must be exported under their spec names with the
+// spec labels, by the apply collectors that the hub and the agent register.
 func TestObs_SpecMetricNamesExported(t *testing.T) {
-	t.Skip("bug outside scope: spec section 10 names hubsync_batches_total, hubsync_rows_applied_total and hubsync_apply_duration_seconds, which are not emitted; rules and dashboards use the exported hubsync_push_batches_total/hubsync_pull_batches_total, hubsync_apply_path_total and hubsync_push_duration_seconds; see QUESTIONS")
+	regs := buildRegistries(t)
+	want := map[string][]string{
+		"hubsync_batches_total":          {"channel", "direction", "result"},
+		"hubsync_rows_applied_total":     {"channel", "path", "table"},
+		"hubsync_apply_duration_seconds": {"channel"},
+	}
+	for _, owner := range []string{"hub", "agent", "apply"} {
+		for name, labels := range want {
+			d, ok := regs[owner][name]
+			if !ok {
+				t.Errorf("%s registry does not export spec metric %s", owner, name)
+				continue
+			}
+			if got := strings.Join(d.labels, ","); got != strings.Join(labels, ",") {
+				t.Errorf("%s %s labels = %q, want %q", owner, name, got, strings.Join(labels, ","))
+			}
+		}
+	}
+}
+
+// TestObs_DeprecatedMetricsMarked keeps the pre-spec names for one release and
+// requires their help text to say so.
+func TestObs_DeprecatedMetricsMarked(t *testing.T) {
+	actual := registeredMetrics(t)
+	for _, name := range []string{
+		"hubsync_push_batches_total",
+		"hubsync_pull_batches_total",
+		"hubsync_push_duration_seconds",
+		"hubsync_apply_path_total",
+	} {
+		d, ok := actual[name]
+		if !ok {
+			t.Errorf("deprecated metric %s no longer exported (it must stay for one release)", name)
+			continue
+		}
+		if !strings.Contains(d.help, "Deprecated") {
+			t.Errorf("%s help %q does not say Deprecated", name, d.help)
+		}
+	}
 }

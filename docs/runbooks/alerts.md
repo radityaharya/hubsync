@@ -13,7 +13,19 @@ Reference for every alert in spec section 10 and in `deploy/observability/rules/
 
 ## Status
 
-Status: metric names and thresholds are the spec section 10 contract; the exported names this branch actually provides are listed in the [root README](../../README.md#metrics). Rules and dashboards use the exported names: `hubsync_push_batches_total` / `hubsync_pull_batches_total` instead of `hubsync_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` instead of `hubsync_rows_applied_total` / `hubsync_apply_duration_seconds`. `HubsyncFuturePartitionsLow` uses `hubsync_outbox_partitions` as a proxy because section 10 has no separate future-partition metric; confirm future coverage with the SQL check in that entry.
+Status: the three apply metrics of spec section 10 are exported under their spec names, and rules and dashboards use them: `hubsync_batches_total{channel,direction,result}`, `hubsync_rows_applied_total{channel,table,path}` and `hubsync_apply_duration_seconds{channel}`. The pre-spec names stay exported for one release and are **deprecated** (their `# HELP` says so): `hubsync_push_batches_total`, `hubsync_pull_batches_total`, `hubsync_push_duration_seconds` and `hubsync_apply_path_total`. Migrate any private dashboard or alert to the spec names; the deprecated ones will be removed in the next release. The exported names are listed in the [root README](../../README.md#metrics). `HubsyncFuturePartitionsLow` uses `hubsync_outbox_partitions` as a proxy because section 10 has no separate future-partition metric; confirm future coverage with the SQL check in that entry.
+
+#### Meaning of the `hubsync_batches_total` labels
+
+Spec section 10 names the `direction` label but does not define its values; this is the implemented contract.
+
+| `direction` | Counted by | Meaning |
+| --- | --- | --- |
+| `sent` | agent push loop; hub when the agent acks a pulled batch | The node transmitted a batch and the peer gave a final answer. |
+| `received` | hub push handler; agent pull loop | The node received a batch over the wire and finished it. |
+| `applied` | the applier (`Apply`), on both hub and agent | Database-level outcome of one `Apply` call. |
+
+`result` is `applied`, `duplicate` or `failed`. `failed` is a final failure (`apply_failed`, `bad_batch`, or a `blocked` channel, which is the same failed batch) and is counted once per failed batch attempt. Retried, held (`schema_mismatch`, `reload_required`), `unavailable` and empty batches are not counted. One batch is counted once per direction, so never sum across `direction` when you want a batch count: filter on one direction (alerts use all directions on purpose, a failed batch is worth an alert from any side). `hubsync_rows_applied_total` `path` is `fast` or `sequential`; the applier's internal `fallback` path (fast attempt rolled back, whole batch replayed row by row) is counted as `sequential`, and rows of a rolled-back attempt or of dead-lettered batches are not counted.
 
 ## Alert entries
 
@@ -138,7 +150,7 @@ Status: metric names and thresholds are the spec section 10 contract; the export
 
 **Severity:** critical
 
-**Meaning:** `increase(hubsync_push_batches_total{result="failed"}[5m]) > 0 or increase(hubsync_pull_batches_total{result="failed"}[5m]) > 0`: any batch in `failed` (spec section 10).
+**Meaning:** `increase(hubsync_batches_total{result="failed"}[5m]) > 0`: any batch in `failed`, from any direction (spec section 10). The `direction` label shows which side saw it.
 
 **First check:**
 1. Find failed batches on the sending side: `SELECT batch_id, peer, channel, from_no, to_no, status, attempts, last_error, created_at FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
@@ -151,7 +163,7 @@ Status: metric names and thresholds are the spec section 10 contract; the export
 
 **Severity:** critical
 
-**Meaning:** `increase(hubsync_pull_batches_total{result="blocked"}[5m]) > 0`: a peer channel returned `blocked` after reaching the failed-attempt limit (spec section 10).
+**Meaning:** `increase(hubsync_pull_batches_total{result="blocked"}[5m]) > 0` (deprecated name kept on purpose: spec section 10 has no `blocked` result for `hubsync_batches_total`, which counts it as `failed`; this rule moves when the spec adds one): a peer channel returned `blocked` after reaching the failed-attempt limit (spec section 10).
 
 **First check:**
 1. Check open/failed batches for the channel: `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status IN ('failed','sent','ready') ORDER BY created_at;`.

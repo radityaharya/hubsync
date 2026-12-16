@@ -7,8 +7,8 @@ groups:
         expr: sum by (peer, channel) (hubsync_peer_backlog_rows)
       - record: hubsync:outbox_partitions:max
         expr: max(hubsync_outbox_partitions)
-      - record: hubsync:push_duration_seconds:p95
-        expr: histogram_quantile(0.95, sum by (le, channel) (rate(hubsync_push_duration_seconds_bucket[5m])))
+      - record: hubsync:apply_duration_seconds:p95
+        expr: histogram_quantile(0.95, sum by (le, channel) (rate(hubsync_apply_duration_seconds_bucket[5m])))
 
   - name: hubsync-alerts
     rules:
@@ -71,12 +71,12 @@ groups:
           description: "Capture sessions are queueing on the commit ticket lock; the commit ceiling is reached."
 
       - alert: HubsyncBatchFailed
-        expr: increase(hubsync_push_batches_total{result="failed"}[5m]) > 0 or increase(hubsync_pull_batches_total{result="failed"}[5m]) > 0
+        expr: increase(hubsync_batches_total{result="failed"}[5m]) > 0
         labels:
           severity: critical
         annotations:
           summary: "a batch entered the failed state"
-          description: "A push or pull batch was counted with result=failed in the last 5 minutes."
+          description: "A batch was counted in hubsync_batches_total with result=failed in the last 5 minutes."
 
       - alert: HubsyncChannelBlocked
         expr: increase(hubsync_pull_batches_total{result="blocked"}[5m]) > 0

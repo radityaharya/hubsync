@@ -86,6 +86,7 @@ type Applier struct {
 	conflictCounter   *prometheus.CounterVec
 	relayCounter      *prometheus.CounterVec
 	deadLetterCounter *prometheus.CounterVec
+	spec              *specMetrics // spec section 10 batches, rows and duration metrics; nil without a Registry
 	dl                deadLetterState
 
 	mu     sync.RWMutex
@@ -114,7 +115,7 @@ func New(o Options) (*Applier, error) {
 	if o.Registry != nil {
 		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "hubsync_apply_path_total",
-			Help: "Applied batches by apply path (fast, sequential, fallback).",
+			Help: "Deprecated: use hubsync_rows_applied_total{path}. Applied batches by apply path (fast, sequential, fallback).",
 		}, []string{"path"})
 		if err := o.Registry.Register(cv); err != nil {
 			var are prometheus.AlreadyRegisteredError
@@ -190,6 +191,10 @@ func New(o Options) (*Applier, error) {
 		}
 		deadLetterCounter = cv
 	}
+	spec, err := newSpecMetrics(o.Registry)
+	if err != nil {
+		return nil, err
+	}
 	clk := o.Clock
 	if clk == nil {
 		clk = clock.Real{}
@@ -215,6 +220,7 @@ func New(o Options) (*Applier, error) {
 		conflictCounter:   conflictCounter,
 		relayCounter:      relayCounter,
 		deadLetterCounter: deadLetterCounter,
+		spec:              spec,
 		tables:            make(map[string]*tableMeta),
 	}, nil
 }
@@ -273,6 +279,8 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	}
 
 	a.resetDeadLettered()
+	start := a.clk.Now()
+	var staged *decoderCopySource
 	path := ""
 	var tally *conflictTally
 	var relayed []relayCount
@@ -294,6 +302,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 
 		src := &decoderCopySource{dec: dec}
+		staged = src
 		copied, err := tx.CopyFrom(ctx,
 			pgx.Identifier{"hs_stage"},
 			[]string{"commit_no", "seq", "origin", "table_name", "op", "pk", "row_data"},
@@ -401,13 +410,16 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	})
 	if errors.Is(err, errDuplicateBatch) {
 		a.log.Debug("batch duplicate", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String())
+		a.spec.finish(h.Channel, Duplicate, nil, a.clk.Now().Sub(start))
 		return Duplicate, nil
 	}
 	if err != nil {
 		if errors.Is(err, wire.ErrSchemaMismatch) {
 			a.invalidateTables()
 		}
-		return "", classifyError(err)
+		cerr := classifyError(err)
+		a.spec.finish(h.Channel, "", cerr, a.clk.Now().Sub(start))
+		return "", cerr
 	}
 	a.setPath(path)
 	if a.pathCounter != nil {
@@ -425,6 +437,10 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			a.relayCounter.WithLabelValues(rc.channel, rc.table).Add(float64(rc.rows))
 		}
 	}
+	if path != "dead_letter" && staged != nil {
+		a.recordRows(h.Channel, staged.counts(), tally)
+	}
+	a.spec.finish(h.Channel, Applied, nil, a.clk.Now().Sub(start))
 	a.recordDeadLettered(h, peer, deadLettered)
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)
 	return Applied, nil
@@ -756,6 +772,38 @@ type decoderCopySource struct {
 	dec *wire.Decoder
 	row *wire.Row
 	err error
+
+	// Per-table staged row counts for hubsync_rows_applied_total. lastT/lastN
+	// cache the most recent table so the common run of rows for one table
+	// costs a string compare and an increment, not a map lookup.
+	tableRows map[string]*int64
+	lastT     string
+	lastN     *int64
+}
+
+func (s *decoderCopySource) countRow(table string) {
+	if s.lastN != nil && s.lastT == table {
+		*s.lastN++
+		return
+	}
+	if s.tableRows == nil {
+		s.tableRows = make(map[string]*int64)
+	}
+	n := s.tableRows[table]
+	if n == nil {
+		n = new(int64)
+		s.tableRows[table] = n
+	}
+	*n++
+	s.lastT, s.lastN = table, n
+}
+
+func (s *decoderCopySource) counts() map[string]int64 {
+	out := make(map[string]int64, len(s.tableRows))
+	for t, n := range s.tableRows {
+		out[t] = *n
+	}
+	return out
 }
 
 func (s *decoderCopySource) Next() bool {
@@ -773,6 +821,7 @@ func (s *decoderCopySource) Next() bool {
 		return false
 	}
 	s.row = r
+	s.countRow(r.T)
 	return true
 }
 

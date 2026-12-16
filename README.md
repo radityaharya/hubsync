@@ -155,20 +155,23 @@ Both roles expose Prometheus metrics on their admin listener: the hub merges the
 | `hubsync_peer_last_seen_timestamp` | gauge | `peer` | [internal/metrics/collector.go](internal/metrics/collector.go) | Unix timestamp of the last successful `/v1/hello` from the peer |
 | `hubsync_commit_ticket_waiters` | gauge | none | [internal/metrics/collector.go](internal/metrics/collector.go) | Sessions waiting on the commit ticket advisory lock, sampled from `pg_locks` |
 | `hubsync_clock_skew_seconds` | gauge | `peer` | [internal/hub/server.go](internal/hub/server.go) | Peer clock minus hub clock reported in `/v1/hello` |
-| `hubsync_push_batches_total` | counter | `channel`, `result` | [internal/hub/server.go](internal/hub/server.go) (hub) and [internal/agent/push.go](internal/agent/push.go) (agent) | Pushed batches handled, by channel and result |
-| `hubsync_push_duration_seconds` | histogram | `channel` | [internal/hub/server.go](internal/hub/server.go) | Time spent applying one pushed batch on the hub |
+| `hubsync_batches_total` | counter | `channel`, `direction`, `result` | [internal/apply/metrics.go](internal/apply/metrics.go), [internal/hub/push.go](internal/hub/push.go), [internal/agent/push.go](internal/agent/push.go), [internal/agent/pull.go](internal/agent/pull.go) | Spec section 10: batches by direction (`sent`, `received`, `applied`) and final result (`applied`, `duplicate`, `failed`); label meanings in [docs/runbooks/alerts.md](docs/runbooks/alerts.md) |
+| `hubsync_rows_applied_total` | counter | `channel`, `table`, `path` | [internal/apply/metrics.go](internal/apply/metrics.go) | Spec section 10: rows applied by `fast` or `sequential` path (`fallback` counts as `sequential`) |
+| `hubsync_apply_duration_seconds` | histogram | `channel` | [internal/apply/metrics.go](internal/apply/metrics.go) | Spec section 10: time to apply one batch, buckets 1 ms to 60 s |
+| `hubsync_push_batches_total` | counter | `channel`, `result` | [internal/hub/server.go](internal/hub/server.go) (hub) and [internal/agent/push.go](internal/agent/push.go) (agent) | **Deprecated** (use `hubsync_batches_total`): pushed batches handled, by channel and result |
+| `hubsync_push_duration_seconds` | histogram | `channel` | [internal/hub/server.go](internal/hub/server.go) | **Deprecated** (use `hubsync_apply_duration_seconds`): time spent applying one pushed batch on the hub |
 | `hubsync_admission_total` | counter | `channel`, `result` | [internal/hub/admission.go](internal/hub/admission.go) | Hub admission decisions by channel and result |
 | `hubsync_apply_workers_in_use` | gauge | `channel` | [internal/hub/admission.go](internal/hub/admission.go) | Hub apply worker slots currently held, by channel |
-| `hubsync_apply_path_total` | counter | `path` | [internal/apply/apply.go](internal/apply/apply.go) | Applied batches by apply path (`fast`, `sequential`, `fallback`) |
+| `hubsync_apply_path_total` | counter | `path` | [internal/apply/apply.go](internal/apply/apply.go) | **Deprecated** (use `hubsync_rows_applied_total`): applied batches by apply path (`fast`, `sequential`, `fallback`) |
 | `hubsync_conflicts_total` | counter | `table`, `decision` | [internal/apply/apply.go](internal/apply/apply.go) | LWW conflict decisions written to `hs_conflict_log` |
 | `hubsync_relay_rows_total` | counter | `channel`, `table` | [internal/apply/apply.go](internal/apply/apply.go) | Rows relayed into the hub outbox by the applier |
 | `hubsync_push_rows_total` | counter | `channel` | [internal/agent/push.go](internal/agent/push.go) | Rows pushed and acknowledged by the agent |
-| `hubsync_pull_batches_total` | counter | `channel`, `result` | [internal/agent/pull.go](internal/agent/pull.go) | Pulled batches handled by the agent, by channel and result |
+| `hubsync_pull_batches_total` | counter | `channel`, `result` | [internal/agent/pull.go](internal/agent/pull.go) | **Deprecated** (use `hubsync_batches_total`): pulled batches handled by the agent, by channel and result |
 | `hubsync_load_rows_total` | counter | `table` | [internal/agent/load.go](internal/agent/load.go) | Rows copied into a spoke during a snapshot load |
 | `hubsync_load_seconds` | histogram | none | [internal/agent/load.go](internal/agent/load.go) | Time spent executing one snapshot load on a spoke |
 | `hubsync_capture_drift` | gauge | `table` | [internal/agent/config.go](internal/agent/config.go) | 1 when capture trigger reconciliation failed for a table, else 0 |
 
-Spec section 10 also names metrics such as `hubsync_batches_total`, `hubsync_rows_applied_total` and `hubsync_apply_duration_seconds`; this branch exports the names above instead. Operational queries and alert thresholds are in [docs/runbooks/alerts.md](docs/runbooks/alerts.md) and [docs/runbooks/stocktake-night.md](docs/runbooks/stocktake-night.md).
+The pre-spec names marked deprecated stay exported for one release and are then removed; alert rules and dashboards already use the spec names. Operational queries and alert thresholds are in [docs/runbooks/alerts.md](docs/runbooks/alerts.md) and [docs/runbooks/stocktake-night.md](docs/runbooks/stocktake-night.md).
 
 ## Documentation and development
 
