@@ -21,6 +21,13 @@ var (
 
 const storeTelemetryKeyPrefix = "telemetry:"
 
+// LagInfo is the per-channel spoke-to-hub lag stored with the telemetry
+// report (the existing hello lag object).
+type LagInfo struct {
+	PendingTxns int64 `json:"pending_txns"`
+	OldestAgeS  int64 `json:"oldest_age_s"`
+}
+
 // Telemetry is the latest agent gauge report stored by the hub in hs_meta
 // under key telemetry:<node_id> (D-027). Absent pointer fields mean unknown.
 type Telemetry struct {
@@ -34,18 +41,25 @@ type Telemetry struct {
 	// CaptureMeanMs is the mean time per call of the capture functions
 	// since PostgreSQL last reset the function statistics, available when
 	// track_functions allows it; omitted otherwise. No percentiles exist.
-	CaptureMeanMs     *float64 `json:"capture_mean_ms,omitempty"`
-	MemoryBytes       *int64   `json:"memory_bytes,omitempty"`
-	Goroutines        *int64   `json:"goroutines,omitempty"`
-	OldestOpenTxnAgeS *int64   `json:"oldest_open_txn_age_s,omitempty"`
-	Compression       string   `json:"compression,omitempty"`
-	RTTMs             *float64 `json:"rtt_ms,omitempty"`
-	Retries           *int64   `json:"retries,omitempty"`
-	Timeouts          *int64   `json:"timeouts,omitempty"`
-	SentTodayRows     *int64   `json:"sent_today_rows,omitempty"`
-	ReceivedTodayRows *int64   `json:"received_today_rows,omitempty"`
-	BacklogRows       *int64   `json:"backlog_rows,omitempty"`
-	BacklogTxns       *int64   `json:"backlog_txns,omitempty"`
+	CaptureMeanMs     *float64           `json:"capture_mean_ms,omitempty"`
+	MemoryBytes       *int64             `json:"memory_bytes,omitempty"`
+	Goroutines        *int64             `json:"goroutines,omitempty"`
+	OldestOpenTxnAgeS *int64             `json:"oldest_open_txn_age_s,omitempty"`
+	Compression       string             `json:"compression,omitempty"`
+	RTTMs             *float64           `json:"rtt_ms,omitempty"`
+	Retries           *int64             `json:"retries,omitempty"`
+	Timeouts          *int64             `json:"timeouts,omitempty"`
+	SentTodayRows     *int64             `json:"sent_today_rows,omitempty"`
+	ReceivedTodayRows *int64             `json:"received_today_rows,omitempty"`
+	BacklogRows       *int64             `json:"backlog_rows,omitempty"`
+	BacklogTxns       *int64             `json:"backlog_txns,omitempty"`
+	Lag               map[string]LagInfo `json:"lag,omitempty"`
+}
+
+// Fresh reports whether the report is present and no older than staleAfter
+// relative to now. Stale or undated reports must not look current.
+func (t Telemetry) Fresh(now time.Time, staleAfter time.Duration) bool {
+	return t.At != nil && now.Sub(*t.At) <= staleAfter
 }
 
 func decodeTelemetry(raw []byte) (Telemetry, error) {

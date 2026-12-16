@@ -32,7 +32,7 @@ func TestD027_StoreReadTelemetry_Integration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadTelemetry missing: %v", err)
 	}
-	if missing != (store.Telemetry{}) {
+	if missing.At != nil || missing.UptimeS != nil || missing.DBBytes != nil || missing.Lag != nil {
 		t.Fatalf("missing telemetry = %+v, want zero", missing)
 	}
 

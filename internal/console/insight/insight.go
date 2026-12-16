@@ -36,35 +36,38 @@ type SettingsInput struct {
 
 // Options configures an Insight.
 type Options struct {
-	Pool      *pgxpool.Pool
-	Gatherer  prometheus.Gatherer
-	Fleet     FleetSource
-	History   *Memory // nil = a new in-memory history
-	Clock     clock.Clock
-	Config    SettingsInput
-	Build     dto.Build
-	LagTarget time.Duration
-	Log       *slog.Logger
+	Pool              *pgxpool.Pool
+	Gatherer          prometheus.Gatherer
+	Fleet             FleetSource
+	History           *Memory // nil = a new in-memory history
+	Clock             clock.Clock
+	Config            SettingsInput
+	Build             dto.Build
+	LagTarget         time.Duration
+	DisconnectedAfter time.Duration // default 60s; telemetry older than 3x is stale
+	Log               *slog.Logger
 }
 
 const (
-	defaultLagTarget  = 30 * time.Second
-	defaultSampleStep = 15 * time.Second
+	defaultLagTarget         = 30 * time.Second
+	defaultDisconnectedAfter = 60 * time.Second
+	defaultSampleStep        = 15 * time.Second
 )
 
 // Insight implements the hub-side part of dto.Reader and owns the in-memory
 // History and its sampler. It has no mutable package-level state.
 type Insight struct {
-	pool           *pgxpool.Pool
-	gatherer       prometheus.Gatherer
-	fleet          FleetSource
-	history        *Memory
-	clk            clock.Clock
-	cfg            SettingsInput
-	build          dto.Build
-	lagTarget      time.Duration
-	log            *slog.Logger
-	sampleInterval time.Duration
+	pool              *pgxpool.Pool
+	gatherer          prometheus.Gatherer
+	fleet             FleetSource
+	history           *Memory
+	clk               clock.Clock
+	cfg               SettingsInput
+	build             dto.Build
+	lagTarget         time.Duration
+	disconnectedAfter time.Duration
+	log               *slog.Logger
+	sampleInterval    time.Duration
 }
 
 // New builds an Insight. Nil Clock uses clock.Real, nil Log uses
@@ -87,17 +90,22 @@ func New(o Options) *Insight {
 	if lag <= 0 {
 		lag = defaultLagTarget
 	}
+	disconnected := o.DisconnectedAfter
+	if disconnected <= 0 {
+		disconnected = defaultDisconnectedAfter
+	}
 	return &Insight{
-		pool:           o.Pool,
-		gatherer:       o.Gatherer,
-		fleet:          o.Fleet,
-		history:        hist,
-		clk:            clk,
-		cfg:            o.Config,
-		build:          o.Build,
-		lagTarget:      lag,
-		log:            log,
-		sampleInterval: defaultSampleStep,
+		pool:              o.Pool,
+		gatherer:          o.Gatherer,
+		fleet:             o.Fleet,
+		history:           hist,
+		clk:               clk,
+		cfg:               o.Config,
+		build:             o.Build,
+		lagTarget:         lag,
+		disconnectedAfter: disconnected,
+		log:               log,
+		sampleInterval:    defaultSampleStep,
 	}
 }
 

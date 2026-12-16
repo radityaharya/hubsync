@@ -363,7 +363,7 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 	if q := queues["bothc"]; q.Direction != "both" || q.State != "idle" || q.Behind != 0 {
 		t.Errorf("bothc queue = %+v", q)
 	}
-	if !strings.Contains(d.QueueNote, "spoke-to-hub backlog is not reported to the hub yet") {
+	if !strings.Contains(d.QueueNote, "spoke-to-hub lag is reported by agents") {
 		t.Errorf("QueueNote = %q", d.QueueNote)
 	}
 	if d.ChangesRecvToday != 3 || d.ChangesSentToday != nil {

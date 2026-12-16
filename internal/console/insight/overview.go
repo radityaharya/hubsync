@@ -208,17 +208,18 @@ func (i *Insight) Overview(ctx context.Context, r dto.Range) (dto.Overview, erro
 		worstSeconds = worstRow.LagSeconds
 	}
 	var waiting, waitingToHub int64
-	haveHubWaiting := false
+	allHaveHubWaiting := len(rows) > 0
 	for _, row := range rows {
 		waiting += row.WaitingToSpoke
 		if row.WaitingToHub != nil {
-			haveHubWaiting = true
 			waiting += *row.WaitingToHub
 			waitingToHub += *row.WaitingToHub
+		} else {
+			allHaveHubWaiting = false
 		}
 	}
 	var shareToHub *float64
-	if haveHubWaiting && waiting > 0 {
+	if allHaveHubWaiting && waiting > 0 {
 		share := float64(waitingToHub) / float64(waiting)
 		shareToHub = &share
 	}

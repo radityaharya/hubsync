@@ -31,7 +31,7 @@ const (
 	defaultMaxAttempts       = 10
 	maxCompareValueRunes     = 200
 	maxErrorRunes            = 1000
-	queueNote                = "spoke-to-hub backlog is not reported to the hub yet; lag is hub-to-spoke only."
+	queueNote                = "spoke-to-hub lag is reported by agents in hello telemetry when available; otherwise lag is hub-to-spoke only."
 	clockLimitSeconds        = 2.0
 )
 
@@ -182,6 +182,7 @@ type spokeInfo struct {
 	failing        []batchInfo
 	lag            float64
 	waitingToSpoke int64
+	telemetry      *Telemetry // fresh report only; nil when absent or stale
 }
 
 type storeData struct {
@@ -276,6 +277,20 @@ func (s *Store) loadData(ctx context.Context) (*storeData, error) {
 		}
 		data.spokes[n.ID] = si
 		data.ids = append(data.ids, n.ID)
+	}
+	telemetries, err := ReadFleetTelemetry(ctx, s.pool)
+	if err != nil {
+		return nil, fmt.Errorf("console/store: load telemetry: %w", err)
+	}
+	telemetryNow := s.clk.Now().UTC()
+	staleAfter := 3 * s.disconnectedAfter
+	for id, tel := range telemetries {
+		si := data.spokes[id]
+		if si == nil || !tel.Fresh(telemetryNow, staleAfter) {
+			continue
+		}
+		fresh := tel
+		si.telemetry = &fresh
 	}
 	ensureChannel := func(spokeID, channel string, priority int, enabled bool) *channelState {
 		si := data.spokes[spokeID]
@@ -645,6 +660,12 @@ func (s *Store) historySpokeLag(id string) (total, send, receive []dto.Point) {
 }
 
 func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeRow {
+	var rtt *float64
+	var waitingToHub *int64
+	if si.telemetry != nil {
+		rtt = copyFloat64(si.telemetry.RTTMs)
+		waitingToHub = copyInt64(si.telemetry.BacklogRows)
+	}
 	in := classifyInput{
 		Status:            si.node.Status,
 		SchemaVersion:     si.node.SchemaVersion,
@@ -655,6 +676,7 @@ func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeR
 		DisconnectedAfter: s.disconnectedAfter,
 		LagSeconds:        si.lag,
 		LagTarget:         s.lagTarget,
+		RTTMs:             rtt,
 	}
 	for _, b := range si.failing {
 		in.FailingChanges += b.RowCount
@@ -689,13 +711,72 @@ func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeR
 		StateDetail:     detail,
 		LagSeconds:      si.lag,
 		LagSeries:       lagSeries,
-		WaitingToHub:    nil,
+		WaitingToHub:    waitingToHub,
 		WaitingToSpoke:  si.waitingToSpoke,
 		LastSeen:        lastSeen,
 		LastSeenSeconds: lastSeenSec,
 		AgentVersion:    si.node.AgentVersion,
 		SchemaVersion:   schemaVersion,
 	}
+}
+
+func copyInt64(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyFloat64(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func telemetryLagSend(t *Telemetry) *float64 {
+	if t == nil || len(t.Lag) == 0 {
+		return nil
+	}
+	var maxAge int64
+	for _, lag := range t.Lag {
+		if lag.OldestAgeS > maxAge {
+			maxAge = lag.OldestAgeS
+		}
+	}
+	v := float64(maxAge)
+	return &v
+}
+
+func agentHealthFromTelemetry(t *Telemetry) dto.AgentHealth {
+	if t == nil {
+		return dto.AgentHealth{}
+	}
+	out := dto.AgentHealth{
+		DiskFreeBytes:  copyInt64(t.DiskFreeBytes),
+		DiskTotalBytes: copyInt64(t.DiskTotalBytes),
+		OutboxRows:     copyInt64(t.OutboxRows),
+		CaptureMeanMs:  copyFloat64(t.CaptureMeanMs),
+		MemoryBytes:    copyInt64(t.MemoryBytes),
+		Compression:    t.Compression,
+		Goroutines:     copyInt64(t.Goroutines),
+		DBBytes:        copyInt64(t.DBBytes),
+	}
+	if t.UptimeS != nil {
+		v := float64(*t.UptimeS)
+		out.UptimeSeconds = &v
+	}
+	if t.OutboxOldestAgeS != nil {
+		v := float64(*t.OutboxOldestAgeS) / 86400.0
+		out.OutboxDaysKept = &v
+	}
+	if t.OldestOpenTxnAgeS != nil {
+		v := float64(*t.OldestOpenTxnAgeS)
+		out.OldestOpenTxnSeconds = &v
+	}
+	return out
 }
 
 func stateRank(state string) int {
@@ -714,10 +795,12 @@ func stateRank(state string) int {
 		return 5
 	case dto.StateDisconnected:
 		return 6
-	case dto.StateBehind:
+	case dto.StateSlowLink:
 		return 7
-	default:
+	case dto.StateBehind:
 		return 8
+	default:
+		return 9
 	}
 }
 
@@ -761,14 +844,26 @@ func (s *Store) Fleet(ctx context.Context) (dto.FleetSnapshot, []dto.SpokeRow, e
 		Spokes:        make([]dto.SpokeSample, 0, len(rows)),
 	}
 	for _, r := range rows {
+		var si *spokeInfo
+		if data != nil {
+			si = data.spokes[r.ID]
+		}
+		var send *float64
+		worst := r.LagSeconds
+		if si != nil {
+			send = telemetryLagSend(si.telemetry)
+			if send != nil && *send > worst {
+				worst = *send
+			}
+		}
 		snap.Spokes = append(snap.Spokes, dto.SpokeSample{
 			ID:                r.ID,
 			Zone:              r.Zone,
 			State:             r.State,
-			LagSeconds:        r.LagSeconds,
-			LagSendSeconds:    nil,
+			LagSeconds:        worst,
+			LagSendSeconds:    send,
 			LagReceiveSeconds: r.LagSeconds,
-			WaitingToHub:      nil,
+			WaitingToHub:      r.WaitingToHub,
 			WaitingToSpoke:    r.WaitingToSpoke,
 		})
 	}
@@ -1277,14 +1372,23 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 			lagSince = &t
 		}
 	}
+	tel := si.telemetry
 	queues := make([]dto.Queue, 0, len(si.order))
 	for _, name := range si.order {
 		ch := si.channels[name]
+		behind := ch.backlog
+		state := ch.queueState
+		if tel != nil && ch.direction == "to hub" {
+			if lag, ok := tel.Lag[ch.channel]; ok {
+				behind = lag.PendingTxns
+				state = channelQueueState(ch.enabled, ch.openBatch, behind)
+			}
+		}
 		queues = append(queues, dto.Queue{
 			Channel:   ch.channel,
 			Direction: ch.direction,
-			Behind:    ch.backlog,
-			State:     ch.queueState,
+			Behind:    behind,
+			State:     state,
 		})
 	}
 
@@ -1334,17 +1438,35 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 	if err != nil {
 		return dto.SpokeDetail{}, err
 	}
+	var rttMs *float64
+	var sentToday, retriesCount, timeoutsCount *int64
+	var telemetryAt *time.Time
+	agent := dto.AgentHealth{}
+	if tel != nil {
+		rttMs = copyFloat64(tel.RTTMs)
+		sentToday = copyInt64(tel.SentTodayRows)
+		retriesCount = copyInt64(tel.Retries)
+		timeoutsCount = copyInt64(tel.Timeouts)
+		if tel.At != nil {
+			at := tel.At.UTC()
+			telemetryAt = &at
+		}
+		agent = agentHealthFromTelemetry(tel)
+	}
 	return dto.SpokeDetail{
 		Row:                row,
 		LagSince:           lagSince,
 		LagTrend:           lagTrend(total),
-		RTTMs:              nil,
-		ClockOffsetSeconds: nil,
+		RTTMs:              rttMs,
+		ClockOffsetSeconds: nil, // hub clock-skew metric is not readable from the store
 		ClockLimitSeconds:  clockLimitSeconds,
-		ChangesSentToday:   nil,
+		ChangesSentToday:   sentToday,
 		ChangesRecvToday:   recvToday,
+		Retries:            retriesCount,
+		Timeouts:           timeoutsCount,
+		TelemetryAt:        telemetryAt,
 		Failing:            failing,
-		Agent:              dto.AgentHealth{},
+		Agent:              agent,
 		LagSend:            send,
 		LagReceive:         receive,
 		Queues:             queues,

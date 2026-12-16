@@ -11,6 +11,7 @@ import (
 	clientmodel "github.com/prometheus/client_model/go"
 
 	"hubsync/internal/console/dto"
+	"hubsync/internal/console/store"
 )
 
 // Performance composes the Performance view from what the hub actually
@@ -24,6 +25,16 @@ func (i *Insight) Performance(ctx context.Context, r dto.Range) (dto.Performance
 	start := now.Add(-dur)
 	fams := i.gather()
 
+	var rows []dto.SpokeRow
+	if i.fleet != nil {
+		if _, fleetRows, err := i.fleet.Fleet(ctx); err != nil {
+			i.log.Warn("console: insight performance fleet sample failed", "error", err)
+		} else {
+			rows = fleetRows
+		}
+	}
+	tels := i.freshTelemetry(ctx, now)
+
 	perf := dto.Performance{
 		GeneratedAt:    now,
 		Range:          r,
@@ -33,11 +44,167 @@ func (i *Insight) Performance(ctx context.Context, r dto.Range) (dto.Performance
 		Conflicts:      i.conflictsHeat(ctx, start, now),
 		ApplyTimes:     buildApplyTimes(fams),
 		DB:             i.dbPressure(ctx),
-		Capture:        dto.CaptureCost{Tables: []dto.TableCost{}},
-		Network:        []dto.NetworkRow{},
-		Capacity:       i.capacity(ctx, now),
+		Capture:        buildCaptureCost(rows, tels),
+		Network:        buildNetworkRows(rows, tels),
+		Capacity:       i.capacity(ctx, now, rows, tels),
 	}
 	return perf, nil
+}
+
+func (i *Insight) freshTelemetry(ctx context.Context, now time.Time) map[string]store.Telemetry {
+	if i.pool == nil {
+		return nil
+	}
+	all, err := store.ReadFleetTelemetry(ctx, i.pool)
+	if err != nil {
+		i.queryWarn("telemetry", err)
+		return nil
+	}
+	staleAfter := 3 * i.disconnectedAfter
+	out := make(map[string]store.Telemetry, len(all))
+	for id, t := range all {
+		if !t.Fresh(now, staleAfter) {
+			continue
+		}
+		out[id] = t
+	}
+	return out
+}
+
+func telemetrySpokeIDs(rows []dto.SpokeRow, tels map[string]store.Telemetry) []string {
+	if len(rows) > 0 {
+		ids := make([]string, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+	ids := make([]string, 0, len(tels))
+	for id := range tels {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func buildCaptureCost(rows []dto.SpokeRow, tels map[string]store.Telemetry) dto.CaptureCost {
+	cc := dto.CaptureCost{Tables: []dto.TableCost{}}
+	var sum float64
+	var n int
+	for _, id := range telemetrySpokeIDs(rows, tels) {
+		t, ok := tels[id]
+		if !ok || t.CaptureMeanMs == nil {
+			continue
+		}
+		sum += *t.CaptureMeanMs
+		n++
+	}
+	if n > 0 {
+		mean := sum / float64(n)
+		cc.MeanMs = &mean
+	}
+	return cc
+}
+
+func buildNetworkRows(rows []dto.SpokeRow, tels map[string]store.Telemetry) []dto.NetworkRow {
+	out := []dto.NetworkRow{}
+	for _, id := range telemetrySpokeIDs(rows, tels) {
+		t, ok := tels[id]
+		if !ok {
+			continue
+		}
+		row := dto.NetworkRow{Spoke: id}
+		has := false
+		if t.SentTodayRows != nil {
+			row.SentTodayRows = *t.SentTodayRows
+			has = true
+		}
+		if t.RTTMs != nil {
+			v := *t.RTTMs
+			row.RTTMs = &v
+			has = true
+		}
+		if t.Timeouts != nil {
+			v := *t.Timeouts
+			row.Timeouts = &v
+			has = true
+		}
+		// RetryRate needs "sent batches today", which is not reported, and
+		// Compression is a ratio while agents report only the algorithm name.
+		if !has {
+			continue
+		}
+		out = append(out, row)
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].SentTodayRows != out[b].SentTodayRows {
+			return out[a].SentTodayRows > out[b].SentTodayRows
+		}
+		return out[a].Spoke < out[b].Spoke
+	})
+	return out
+}
+
+func buildDiskCapacity(rows []dto.SpokeRow, tels map[string]store.Telemetry) *dto.CapacityItem {
+	var total, free int64
+	var count int
+	for _, id := range telemetrySpokeIDs(rows, tels) {
+		t, ok := tels[id]
+		if !ok || t.DiskTotalBytes == nil || t.DiskFreeBytes == nil || *t.DiskTotalBytes <= 0 {
+			continue
+		}
+		tot := *t.DiskTotalBytes
+		fr := *t.DiskFreeBytes
+		if fr < 0 {
+			fr = 0
+		}
+		if fr > tot {
+			fr = tot
+		}
+		total += tot
+		free += fr
+		count++
+	}
+	if count == 0 || total <= 0 {
+		return nil
+	}
+	used := total - free
+	ratio := float64(used) / float64(total)
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	level := "ok"
+	if ratio >= 0.9 {
+		level = "warn"
+	}
+	return &dto.CapacityItem{
+		Key:   "disk",
+		Label: "Spoke disk",
+		Value: fmt.Sprintf("%s used of %s", formatBytes(used), formatBytes(total)),
+		Ratio: ratio,
+		Note:  pluralSpokes(count) + " reporting",
+		Level: level,
+	}
+}
+
+func formatBytes(n int64) string {
+	if n < 0 {
+		n = 0
+	}
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB"}
+	v := float64(n)
+	i := 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if i == 0 {
+		return fmt.Sprintf("%d B", n)
+	}
+	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
 func (i *Insight) dbPressure(ctx context.Context) dto.DBPressure {
@@ -318,7 +485,7 @@ func (i *Insight) dbPrimary() string {
 	return cfg.ConnConfig.Host
 }
 
-func (i *Insight) capacity(ctx context.Context, now time.Time) []dto.CapacityItem {
+func (i *Insight) capacity(ctx context.Context, now time.Time, rows []dto.SpokeRow, tels map[string]store.Telemetry) []dto.CapacityItem {
 	items := []dto.CapacityItem{}
 	maxAge := i.cfg.MaxOutboxAge
 	if maxAge <= 0 {
@@ -334,25 +501,18 @@ func (i *Insight) capacity(ctx context.Context, now time.Time) []dto.CapacityIte
 	}
 	var oldestID string
 	var oldestAge time.Duration
-	if i.fleet != nil {
-		_, rows, err := i.fleet.Fleet(ctx)
-		if err != nil {
-			i.log.Warn("console: insight capacity fleet sample failed", "error", err)
-		} else {
-			for _, row := range rows {
-				if row.LastSeen == nil {
-					continue
-				}
-				age := now.Sub(*row.LastSeen)
-				offline := row.State == dto.StateDisconnected || age > 60*time.Second
-				if !offline {
-					continue
-				}
-				if age > oldestAge {
-					oldestAge = age
-					oldestID = row.ID
-				}
-			}
+	for _, row := range rows {
+		if row.LastSeen == nil {
+			continue
+		}
+		age := now.Sub(*row.LastSeen)
+		offline := row.State == dto.StateDisconnected || age > 60*time.Second
+		if !offline {
+			continue
+		}
+		if age > oldestAge {
+			oldestAge = age
+			oldestID = row.ID
 		}
 	}
 	if oldestID != "" {
@@ -373,6 +533,9 @@ func (i *Insight) capacity(ctx context.Context, now time.Time) []dto.CapacityIte
 		item.Note = "oldest offline spoke " + oldestID
 	}
 	items = append(items, item)
+	if disk := buildDiskCapacity(rows, tels); disk != nil {
+		items = append(items, *disk)
+	}
 	return items
 }
 
