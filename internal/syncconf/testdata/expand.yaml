@@ -1,0 +1,23 @@
+version: 1
+channels:
+  c1: {}
+  c2: {}
+tables:
+  public.a:
+    channel: c1
+  public.b:
+    channel: c2
+    capture: statement
+  public.c:
+    channel: c1
+    capture: row
+routes:
+  - tables: [public.a, public.b]
+    flows: [store->hub]
+  - tables: [public.a]
+    flows: [hub->store, store->store]
+    filter: "o.pk->>'id' = :target"
+    enabled: false
+  - tables: [public.c]
+    flows: [store->hub, hub->store, store->store]
+    lww: true
