@@ -56,7 +56,7 @@ function StageBar({
       <span className="font-mono text-[13px] text-[#9AA6A2]">{label}</span>
       <div className="flex h-[34px] gap-0.5" role="img" aria-label={`${label} latency by stage: ${stages.map((s) => `${s.label} ${fmtLatencyMs(s.seconds * 1000)}`).join(", ")}`}>
         {stages.length === 0 ? (
-          <div className="flex w-full items-center pl-2 text-xs text-[#7F8B87]">not collected</div>
+          <div className="flex w-full items-center pl-2 text-xs text-[#7F8B87]">no stage timed yet</div>
         ) : (
           stages.map((stage) => {
             const meta = stageMeta(stage)
@@ -74,7 +74,11 @@ function StageBar({
           })
         )}
       </div>
-      <span className="text-right font-mono text-lg">{fmtLatencyMs(total * 1000)}</span>
+      {stages.length === 0 ? (
+        <span className="text-right text-xs text-[#7F8B87]">not collected</span>
+      ) : (
+        <span className="text-right font-mono text-lg">{fmtLatencyMs(total * 1000)}</span>
+      )}
     </div>
   )
 }

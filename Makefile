@@ -73,7 +73,7 @@ web-if-present:
 	@if [ -d web ]; then $(MAKE) web; fi
 
 build: web-if-present
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/hubsync ./cmd/hubsync
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)" -o bin/hubsync ./cmd/hubsync
 
 release:
 	VERSION="$(VERSION)" scripts/release.sh
