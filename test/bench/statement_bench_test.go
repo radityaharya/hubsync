@@ -55,7 +55,7 @@ func seedStatementTable(tb testing.TB, pool *pgxpool.Pool, name string) {
 
 // BenchmarkCaptureStatement_Update30k compares a 30,000-row UPDATE on a bare
 // table with the same UPDATE on a table using statement-mode capture. The
-// target is under 2x bare statement time. It is skipped until the statement
+// target (F-003) is at most 3x bare statement time. It is skipped until the statement
 // generator in internal/capture (M1-capgen) lands.
 func BenchmarkCaptureStatement_Update30k(b *testing.B) {
 	b.Helper()

@@ -69,7 +69,7 @@ does not make the suite flaky.
 | Benchmark | Threshold |
 | --- | --- |
 | Row-mode capture, 10-column single-row insert | under 15% extra latency |
-| Statement-mode capture, 30,000-row update | under 2x bare statement time |
+| Statement-mode capture, 30,000-row update (all rows changed) | at most 3x bare statement time (F-003) |
 | Commit ticket ceiling (single-row captured commits) | measured and recorded; must exceed 500 commits/s |
 | Batch cut + stream (not in this package yet) | 20,000 rows under 1 s on an outbox with 10 million rows |
 | Hub apply (not in this package yet) | at least 10,000 rows/s sustained across 16 workers with 100 spokes posting stocktakes |

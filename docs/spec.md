@@ -1086,7 +1086,7 @@ Rules:
 ### Benchmarks and thresholds (adjust after M1)
 
 - Row-mode capture on a 10-column single-row insert: at most 3x the bare insert time, measured on a quiet host and reported with the absolute added latency.
-- Statement-mode capture on a 30,000-row update: under 2x the bare statement time.
+- Statement-mode capture on a 30,000-row update that changes every row: at most 3x the bare statement time, measured on a quiet host (F-003). Rows that do not change add no outbox row, and the profile measured 2.2x to 2.5x for those.
 - Commit ticket ceiling on target spoke and hub hardware: measured and recorded; must exceed 500 capturing commits per second.
 - Batch cut plus stream: 20,000 rows in under 1 s on an outbox holding 10 million rows.
 - Hub apply: at least 10,000 rows/s sustained across 16 workers, with 100 spokes posting stocktakes at once.

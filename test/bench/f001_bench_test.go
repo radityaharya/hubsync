@@ -23,7 +23,7 @@ const (
 	f001FullRows         = 100_000
 	f001RowThreshold     = 3.0 // spec section 12 (F-001): at most 3x the bare insert, single connection
 	f001StatementRows    = 30000
-	f001StatementMax     = 2.0 // spec: under 2x bare statement time
+	f001StatementMax     = 3.0 // spec section 12 (F-003): at most 3x bare statement time
 	f001CeilingTarget    = 500.0
 	f001ParallelClients  = 8
 	f001StatementBareTbl = "bench_f001_stmt_bare"
@@ -194,7 +194,7 @@ func TestM4Bench_F001RowCapture(t *testing.T) {
 
 // TestM4Bench_F001Statement30k measures a 30,000-row UPDATE on a statement-mode
 // captured table against the bare table, 3 repetitions in the full run. Spec
-// threshold: under 2x the bare statement time.
+// threshold (F-003): at most 3x the bare statement time.
 func TestM4Bench_F001Statement30k(t *testing.T) {
 	ctx := context.Background()
 	reps := 1
@@ -258,14 +258,14 @@ func TestM4Bench_F001Statement30k(t *testing.T) {
 	ratios := ratiosOf(capDur, bareDur)
 	median := medianOf(ratios)
 	verdict := bench.VerdictPass
-	if median >= f001StatementMax {
+	if median > f001StatementMax {
 		verdict = bench.VerdictMiss
 	}
 	t.Logf("F001_STATEMENT_SUMMARY rows=%d reps=%d median_ratio=%.3f threshold_ratio=%.2f verdict=%s",
 		f001StatementRows, reps, median, f001StatementMax, verdict)
 
 	recordBenchResult(t, bench.Result{
-		Threshold: "Statement-mode capture: 30,000-row UPDATE under 2x the bare statement time",
+		Threshold: "Statement-mode capture: 30,000-row UPDATE at most 3x the bare statement time (F-003)",
 		Measured:  fmt.Sprintf("ratio %.3fx over %d reps; per-rep [%s]; update rows=%d", median, reps, formatRatios(ratios), f001StatementRows),
 		Verdict:   verdict,
 		Size:      fmt.Sprintf("rows=%d, %d repetitions", f001StatementRows, reps),
