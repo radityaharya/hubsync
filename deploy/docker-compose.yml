@@ -1,0 +1,149 @@
+name: hubsync
+
+services:
+  pg-hub:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    command: ["postgres", "-c", "wal_compression=zstd"]
+    volumes:
+      - pg-hub-data:/var/lib/postgresql
+      - ./seed/schema_hub.sql:/docker-entrypoint-initdb.d/01-schema_hub.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  pg-store1:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    command: ["postgres", "-c", "wal_compression=zstd"]
+    volumes:
+      - pg-store1-data:/var/lib/postgresql
+      - ./seed/schema_store.sql:/docker-entrypoint-initdb.d/01-schema_store.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  pg-store2:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    command: ["postgres", "-c", "wal_compression=zstd"]
+    volumes:
+      - pg-store2-data:/var/lib/postgresql/data
+      - ./seed/schema_store.sql:/docker-entrypoint-initdb.d/01-schema_store.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  hub-1:
+    image: hubsync:dev
+    command: ["hub", "--config", "/etc/hubsync/config.yaml"]
+    volumes:
+      - ./config/hub-1.yaml:/etc/hubsync/config.yaml:ro
+      - ./secrets:/etc/hubsync/secrets:ro
+    depends_on:
+      pg-hub:
+        condition: service_healthy
+
+  hub-2:
+    image: hubsync:dev
+    command: ["hub", "--config", "/etc/hubsync/config.yaml"]
+    volumes:
+      - ./config/hub-2.yaml:/etc/hubsync/config.yaml:ro
+      - ./secrets:/etc/hubsync/secrets:ro
+    depends_on:
+      pg-hub:
+        condition: service_healthy
+
+  lb:
+    image: haproxy:3.2-alpine
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      hub-1:
+        condition: service_started
+      hub-2:
+        condition: service_started
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host", "0.0.0.0", "-config", "/etc/toxiproxy/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy/toxiproxy.json:/etc/toxiproxy/toxiproxy.json:ro
+    depends_on:
+      lb:
+        condition: service_started
+
+  agent-store1:
+    image: hubsync:dev
+    command: ["agent", "--config", "/etc/hubsync/config.yaml"]
+    volumes:
+      - ./config/store1.yaml:/etc/hubsync/config.yaml:ro
+      - ./secrets:/etc/hubsync/secrets:ro
+    depends_on:
+      pg-store1:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
+
+  agent-store2:
+    image: hubsync:dev
+    command: ["agent", "--config", "/etc/hubsync/config.yaml"]
+    volumes:
+      - ./config/store2.yaml:/etc/hubsync/config.yaml:ro
+      - ./secrets:/etc/hubsync/secrets:ro
+    depends_on:
+      pg-store2:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      hub-1:
+        condition: service_started
+      hub-2:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_started
+
+volumes:
+  pg-hub-data:
+  pg-store1-data:
+  pg-store2-data:

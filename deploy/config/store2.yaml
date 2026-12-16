@@ -1,0 +1,11 @@
+node_id: store2
+role: agent
+database_url: postgres://postgres:postgres@pg-store2:5432/postgres?sslmode=disable
+log: { level: info, format: json }
+compression: zstd
+agent:
+  hub_url: https://toxiproxy:8444
+  token_file: /etc/hubsync/secrets/store2.token
+  poll_interval: 5s
+  max_parallel_channels: 2
+  max_attempts: 10
