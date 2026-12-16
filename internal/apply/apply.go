@@ -54,7 +54,7 @@ type Options struct {
 	Clock           clock.Clock
 	WorkMem         string               // default "64MB", applied transaction-locally
 	ForceSequential bool                 // tests: always use the sequential path
-	Registry        *prometheus.Registry // optional; registers hubsync_apply_path_total
+	Registry        *prometheus.Registry // optional; registers hubsync_apply_path_total and hubsync_conflicts_total
 }
 
 // Result is the outcome of applying one batch.
@@ -73,6 +73,7 @@ type Applier struct {
 	workMem         string
 	forceSequential bool
 	pathCounter     *prometheus.CounterVec
+	conflictCounter *prometheus.CounterVec
 
 	mu     sync.RWMutex
 	tables map[string]*tableMeta
@@ -116,12 +117,33 @@ func New(o Options) (*Applier, error) {
 		}
 		pathCounter = cv
 	}
+	var conflictCounter *prometheus.CounterVec
+	if o.Registry != nil {
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hubsync_conflicts_total",
+			Help: "LWW conflicts logged in hs_conflict_log by table and decision.",
+		}, []string{"table", "decision"})
+		if err := o.Registry.Register(cv); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+				if !ok {
+					return nil, fmt.Errorf("apply: register conflict metric: %w", err)
+				}
+				cv = existing
+			} else {
+				return nil, fmt.Errorf("apply: register conflict metric: %w", err)
+			}
+		}
+		conflictCounter = cv
+	}
 	return &Applier{
 		pool:            o.Pool,
 		log:             log,
 		workMem:         workMem,
 		forceSequential: o.ForceSequential,
 		pathCounter:     pathCounter,
+		conflictCounter: conflictCounter,
 		tables:          make(map[string]*tableMeta),
 	}, nil
 }
@@ -162,6 +184,7 @@ type tableMeta struct {
 	deleteSQL           string
 	fastDeleteSQL       string
 	secondaryConstraint bool
+	LWW                 bool // any enabled hs_route for this table has lww = true
 
 	fastMu sync.RWMutex
 	fast   map[string]string // column-set signature -> upsert SQL
@@ -177,6 +200,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	}
 
 	path := ""
+	var tally *conflictTally
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -227,11 +251,12 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
 			return fmt.Errorf("apply: savepoint: %w", err)
 		}
-		p, err := a.applyStagedBatch(ctx, tx)
+		p, t, err := a.applyStagedBatch(ctx, tx)
 		if err != nil {
 			return err
 		}
 		path = p
+		tally = t
 		return nil
 	})
 	if errors.Is(err, errDuplicateBatch) {
@@ -248,11 +273,22 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	if a.pathCounter != nil {
 		a.pathCounter.WithLabelValues(path).Inc()
 	}
+	if a.conflictCounter != nil && tally != nil {
+		for table, decisions := range tally.counts {
+			for decision, n := range decisions {
+				a.conflictCounter.WithLabelValues(table, decision).Add(float64(n))
+			}
+		}
+	}
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)
 	return Applied, nil
 }
 
 func (a *Applier) applySequential(ctx context.Context, tx pgx.Tx, tables []string) error {
+	return a.applySequentialWithTally(ctx, tx, tables, newConflictTally())
+}
+
+func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, tables []string, tally *conflictTally) error {
 	if len(tables) == 0 {
 		return nil
 	}
@@ -289,14 +325,14 @@ func (a *Applier) applySequential(ctx context.Context, tx pgx.Tx, tables []strin
 			return nil
 		}
 		for _, r := range chunk {
-			if err := a.applyRow(ctx, tx, r); err != nil {
+			if err := a.applyRow(ctx, tx, r, tally); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow) error {
+func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *conflictTally) error {
 	meta, err := a.metaFor(ctx, tx, r.tableName)
 	if err != nil {
 		return err
@@ -308,6 +344,30 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow) error {
 	rowKeys, err := validateObjectKeys(meta, r.tableName, []byte(r.rowData))
 	if err != nil {
 		return err
+	}
+
+	if meta.LWW {
+		if r.op == "D" {
+			return lwwDeleteError(r.tableName, r.pk)
+		}
+		if r.op != "I" && r.op != "U" {
+			return fmt.Errorf("%w: invalid op %q", wire.ErrBadBatch, r.op)
+		}
+		if err := validateLWWIncomingRow(r.tableName, rowKeys); err != nil {
+			return err
+		}
+		conflictStmt := meta.lwwConflictRowSQL()
+		if err := logLWWConflictRow(ctx, tx, r.tableName, conflictStmt, r.commitNo, r.seq, r.pk, r.rowData, tally); err != nil {
+			return fmt.Errorf("apply: table %s: %w", r.tableName, err)
+		}
+		upsertStmt, err := meta.lwwRowUpsertSQL(rowKeys)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, upsertStmt, r.rowData); err != nil {
+			return fmt.Errorf("apply: table %s: %w", r.tableName, err)
+		}
+		return nil
 	}
 
 	var stmt, arg string
@@ -422,6 +482,16 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		return nil, fmt.Errorf("apply: read constraints %s: %w", tableName, err)
 	}
 
+	var lww bool
+	if err := tx.QueryRow(ctx, lwwRouteSQL, tableName).Scan(&lww); err != nil {
+		return nil, fmt.Errorf("apply: read LWW route %s: %w", tableName, err)
+	}
+	if lww {
+		if err := checkLWWLocalColumns(ctx, tx, tableName, schema, table, localSet); err != nil {
+			return nil, err
+		}
+	}
+
 	m := &tableMeta{
 		schema:              schema,
 		table:               table,
@@ -432,6 +502,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		localSet:            localSet,
 		writable:            writable,
 		secondaryConstraint: secondary,
+		LWW:                 lww,
 		fast:                make(map[string]string),
 	}
 	for i, c := range pkCols {

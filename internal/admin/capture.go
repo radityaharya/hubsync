@@ -152,6 +152,15 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 		if _, err := tx.Exec(ctx, script.NoTruncate); err != nil {
 			return fmt.Errorf("create no_truncate trigger: %w", err)
 		}
+		isLWW, err := tableHasEnabledLWWTouch(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if isLWW {
+			if err := capture.InstallTouch(ctx, tx, key); err != nil {
+				return fmt.Errorf("install touch triggers: %w", err)
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -187,6 +196,9 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 			if _, err := tx.Exec(ctx, stmt); err != nil {
 				return fmt.Errorf("drop capture object %d: %w", idx+1, err)
 			}
+		}
+		if err := capture.RemoveTouch(ctx, tx, key); err != nil {
+			return fmt.Errorf("drop touch triggers: %w", err)
 		}
 		return nil
 	})
@@ -277,6 +289,10 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 		if err != nil {
 			return err
 		}
+		lwwTables, err := loadLWWTouchTables(ctx, tx)
+		if err != nil {
+			return err
+		}
 
 		registered := make(map[string]bool, len(tables))
 		triggersByTable := make(map[string]map[string]string, len(tables))
@@ -348,6 +364,14 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 						Detail: fmt.Sprintf("%s (tgenabled=%s)", trigName, enabled),
 					})
 				}
+			}
+
+			if lwwTables[key] {
+				touch, err := capture.VerifyTouch(ctx, tx, key)
+				if err != nil {
+					return err
+				}
+				drifts = append(drifts, touchDrifts(key, touch)...)
 			}
 
 			handledMode := make(map[string]bool)
