@@ -318,8 +318,8 @@ type SpokeRow struct {
 	State           string     `json:"state"`
 	StateDetail     string     `json:"state_detail"` // "can't apply 3 changes", "clock off 3.4s"
 	LagSeconds      float64    `json:"lag_seconds"`
-	LagSeries       []Point    `json:"lag_series"` // last 6 hours
-	WaitingToHub    int64      `json:"waiting_to_hub"`
+	LagSeries       []Point    `json:"lag_series"`     // last 6 hours
+	WaitingToHub    *int64     `json:"waiting_to_hub"` // null: the hub does not store the spoke-to-hub backlog
 	WaitingToSpoke  int64      `json:"waiting_to_spoke"`
 	LastSeen        *time.Time `json:"last_seen"`
 	LastSeenSeconds *float64   `json:"last_seen_seconds"`
@@ -330,7 +330,7 @@ type SpokeRow struct {
 // ConfigRollout is the third fleet card.
 type ConfigRollout struct {
 	Version   int64      `json:"version"`
-	Applied   int        `json:"applied"`
+	Applied   *int       `json:"applied"` // null: the hub does not record per-node config version
 	Waiting   int        `json:"waiting"`
 	AppliedAt *time.Time `json:"applied_at"`
 }
@@ -419,7 +419,7 @@ type SpokeDetail struct {
 	RTTMs              *float64       `json:"rtt_ms"`
 	ClockOffsetSeconds *float64       `json:"clock_offset_seconds"`
 	ClockLimitSeconds  float64        `json:"clock_limit_seconds"`
-	ChangesSentToday   int64          `json:"changes_sent_today"`
+	ChangesSentToday   *int64         `json:"changes_sent_today"` // null: not reported by agents
 	ChangesRecvToday   int64          `json:"changes_received_today"`
 	Failing            *FailingChange `json:"failing"`
 	Agent              AgentHealth    `json:"agent"`
@@ -434,7 +434,7 @@ type SpokeDetail struct {
 // TokenInfo is the token state shown on the spoke page (never the token).
 type TokenInfo struct {
 	PreviousValidUntil *time.Time `json:"previous_valid_until"`
-	GraceSeconds       float64    `json:"grace_seconds"`
+	GraceSeconds       *float64   `json:"grace_seconds"`
 }
 
 // ---- Errors and conflicts ------------------------------------------------

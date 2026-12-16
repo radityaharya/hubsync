@@ -102,10 +102,10 @@ type SpokeSample struct {
 	ID                string
 	Zone              string
 	State             string
-	LagSeconds        float64 // worst of the two directions
-	LagSendSeconds    float64 // spoke to hub
-	LagReceiveSeconds float64 // hub to spoke
-	WaitingToHub      int64
+	LagSeconds        float64  // worst of the two directions
+	LagSendSeconds    *float64 // spoke to hub; nil when unknown
+	LagReceiveSeconds float64  // hub to spoke
+	WaitingToHub      *int64
 	WaitingToSpoke    int64
 }
 
