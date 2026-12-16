@@ -1,0 +1,181 @@
+package syncconf
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type filterToken struct {
+	kind string // "ident", "param", "dot", "cast"
+	val  string
+}
+
+// validateFilter is the M0 lexical check for route filter expressions.
+// It rejects statement separators and SQL comments, and allows references
+// only to o.row_data, o.pk, o.op and :target.
+func validateFilter(expr string) error {
+	if strings.Contains(expr, ";") {
+		return errors.New("must not contain ';'")
+	}
+	if strings.Contains(expr, "--") {
+		return errors.New("must not contain '--'")
+	}
+	if strings.Contains(expr, "/*") {
+		return errors.New("must not contain '/*'")
+	}
+	tokens, err := lexFilter(expr)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return errors.New("must not be empty")
+	}
+	for i := 0; i < len(tokens); {
+		tok := tokens[i]
+		switch tok.kind {
+		case "param":
+			if tok.val != "target" {
+				return fmt.Errorf("may reference only :target, got :%s", tok.val)
+			}
+			i++
+		case "ident":
+			lower := strings.ToLower(tok.val)
+			if lower == "o" && i+2 < len(tokens) && tokens[i+1].kind == "dot" && tokens[i+2].kind == "ident" {
+				col := strings.ToLower(tokens[i+2].val)
+				if col == "row_data" || col == "pk" || col == "op" {
+					i += 3
+					continue
+				}
+				return fmt.Errorf("may reference only o.row_data, o.pk, o.op and :target, got o.%s", tokens[i+2].val)
+			}
+			if isFilterKeyword(lower) {
+				i++
+				continue
+			}
+			if i > 0 && tokens[i-1].kind == "cast" {
+				i++
+				continue
+			}
+			if i > 0 && tokens[i-1].kind == "ident" && strings.EqualFold(tokens[i-1].val, "as") {
+				i++
+				continue
+			}
+			return fmt.Errorf("may reference only o.row_data, o.pk, o.op and :target, got %q", tok.val)
+		case "dot", "cast":
+			return fmt.Errorf("unexpected token %q", tok.val)
+		default:
+			i++
+		}
+	}
+	return nil
+}
+
+func lexFilter(s string) ([]filterToken, error) {
+	var toks []filterToken
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			i++
+		case c == '\'':
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, errors.New("unterminated string literal")
+			}
+		case c == '"':
+			i++
+			start := i
+			closed := false
+			var b strings.Builder
+			for i < len(s) {
+				if s[i] == '"' {
+					if i+1 < len(s) && s[i+1] == '"' {
+						b.WriteString(s[start:i])
+						b.WriteByte('"')
+						i += 2
+						start = i
+						continue
+					}
+					b.WriteString(s[start:i])
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, errors.New("unterminated quoted identifier")
+			}
+			toks = append(toks, filterToken{kind: "ident", val: b.String()})
+		case c == ':':
+			if i+1 < len(s) && s[i+1] == ':' {
+				toks = append(toks, filterToken{kind: "cast", val: "::"})
+				i += 2
+				continue
+			}
+			i++
+			start := i
+			for i < len(s) && isIdentPart(s[i]) {
+				i++
+			}
+			if start == i {
+				return nil, errors.New("invalid ':' in filter")
+			}
+			toks = append(toks, filterToken{kind: "param", val: s[start:i]})
+		case c == '.':
+			toks = append(toks, filterToken{kind: "dot", val: "."})
+			i++
+		case isIdentStart(c):
+			start := i
+			i++
+			for i < len(s) && isIdentPart(s[i]) {
+				i++
+			}
+			toks = append(toks, filterToken{kind: "ident", val: s[start:i]})
+		case c >= '0' && c <= '9':
+			i++
+			for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+				i++
+			}
+		default:
+			// Operators and parentheses are not validated beyond the checks above.
+			i++
+		}
+	}
+	return toks, nil
+}
+
+func isIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func isFilterKeyword(s string) bool {
+	switch s {
+	case "and", "or", "not", "is", "null", "true", "false", "in", "between",
+		"like", "ilike", "similar", "to", "escape", "case", "when", "then",
+		"else", "end", "cast", "as", "coalesce", "nullif", "greatest", "least",
+		"lower", "upper", "trim", "btrim", "ltrim", "rtrim", "length",
+		"substring", "exists", "distinct", "any", "all", "some",
+		"current_date", "current_timestamp":
+		return true
+	}
+	return false
+}

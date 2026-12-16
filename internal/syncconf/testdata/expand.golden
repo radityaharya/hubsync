@@ -1,0 +1,7 @@
+public.a	hub	store	o.pk->>'id' = :target	false	false
+public.a	store	hub		false	true
+public.a	store	store	o.pk->>'id' = :target	false	false
+public.b	store	hub		false	true
+public.c	hub	store		true	true
+public.c	store	hub		true	true
+public.c	store	store		true	true

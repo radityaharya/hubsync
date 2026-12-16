@@ -1,0 +1,61 @@
+version: 1
+
+channels:
+  catalog:
+    priority: 10
+    reserved_workers: 2
+  trading:
+    priority: 20
+    reserved_workers: 8
+  shared:
+    priority: 30
+    reserved_workers: 1
+  stocktake:
+    priority: 90
+    reserved_workers: 0
+
+tables:
+  public.product:
+    channel: catalog
+    capture: row
+  public.price:
+    channel: catalog
+    capture: statement
+  public.sale:
+    channel: trading
+    capture: row
+  public.sale_line:
+    channel: trading
+    capture: row
+  public.payment:
+    channel: trading
+    capture: row
+  public.stock_movement:
+    channel: trading
+    capture: row
+  public.customer:
+    channel: shared
+    capture: row
+  public.stocktake:
+    channel: stocktake
+    capture: row
+  public.stocktake_line:
+    channel: stocktake
+    capture: statement
+  public.stock_adjustment:
+    channel: stocktake
+    capture: statement
+
+routes:
+  - tables: [public.product]
+    flows: [hub->store]
+  - tables: [public.price]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = :target"
+  - tables: [public.sale, public.sale_line, public.payment, public.stock_movement]
+    flows: [store->hub]
+  - tables: [public.stocktake, public.stocktake_line, public.stock_adjustment]
+    flows: [store->hub]
+  - tables: [public.customer]
+    flows: [store->hub, hub->store, store->store]
+    lww: true

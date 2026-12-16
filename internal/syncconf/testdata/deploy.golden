@@ -1,0 +1,12 @@
+public.customer	hub	store		true	true
+public.customer	store	hub		true	true
+public.customer	store	store		true	true
+public.payment	store	hub		false	true
+public.price	hub	store	o.row_data->>'store_id' = :target	false	true
+public.product	hub	store		false	true
+public.sale	store	hub		false	true
+public.sale_line	store	hub		false	true
+public.stock_adjustment	store	hub		false	true
+public.stock_movement	store	hub		false	true
+public.stocktake	store	hub		false	true
+public.stocktake_line	store	hub		false	true
