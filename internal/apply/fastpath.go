@@ -28,75 +28,115 @@ var (
 // exclusion constraint, or when key sets differ between rows of a table in
 // the same batch. Mixed batches apply the fast tables first and then the
 // sequential tables in the same transaction.
-func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, error) {
+func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *conflictTally, error) {
+	tally := newConflictTally()
 	tables, err := stagedTables(ctx, tx)
 	if err != nil {
-		return "", err
+		return "", tally, err
 	}
 	if len(tables) == 0 {
 		if a.forceSequential {
-			return "sequential", nil
+			return "sequential", tally, nil
 		}
-		return "fast", nil
+		return "fast", tally, nil
 	}
 	if a.forceSequential {
-		if err := a.applySequential(ctx, tx, tables); err != nil {
-			return "", err
+		if err := a.applySequentialWithTally(ctx, tx, tables, tally); err != nil {
+			return "", tally, err
 		}
-		return "sequential", nil
+		return "sequential", tally, nil
 	}
 
 	type fastPlan struct {
-		name      string
-		upsertSQL string
-		deleteSQL string
-		hasDelete bool
+		name           string
+		upsertSQL      string
+		deleteSQL      string
+		hasDelete      bool
+		lww            bool
+		lwwConflictSQL string
 	}
 	var fastPlans []fastPlan
 	var seqTables []string
 	for _, name := range tables {
 		meta, err := a.metaFor(ctx, tx, name)
 		if err != nil {
-			return "", err
+			return "", tally, err
 		}
 		if err := validateStagedTable(ctx, tx, meta, name); err != nil {
-			return "", err
+			return "", tally, err
 		}
 		keys, keySets, err := stagedKeySets(ctx, tx, name)
 		if err != nil {
-			return "", err
+			return "", tally, err
 		}
 		var hasDelete bool
 		if err := tx.QueryRow(ctx, stageHasDeleteSQL, name).Scan(&hasDelete); err != nil {
-			return "", fmt.Errorf("apply: check staged deletes: %w", err)
+			return "", tally, fmt.Errorf("apply: check staged deletes: %w", err)
+		}
+		if meta.LWW {
+			if hasDelete {
+				pk, err := stagedDeletePK(ctx, tx, name)
+				if err != nil {
+					return "", tally, err
+				}
+				return "", tally, lwwDeleteError(name, pk)
+			}
+			if err := checkLWWIncomingColumns(ctx, tx, name); err != nil {
+				return "", tally, err
+			}
 		}
 		if meta.secondaryConstraint || keySets > 1 {
 			seqTables = append(seqTables, name)
 			continue
 		}
 		var upsertSQL string
+		var lwwConflictSQL string
 		if keySets == 1 {
 			cols := writableForKeys(meta, keys)
 			if len(cols) == 0 {
-				return "", fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
+				return "", tally, fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
 			}
-			upsertSQL = meta.fastUpsertSQL(cols)
+			if meta.LWW {
+				upsertSQL = meta.lwwUpsertSQL(cols, true)
+				lwwConflictSQL = meta.lwwConflictFastSQL()
+			} else {
+				upsertSQL = meta.fastUpsertSQL(cols)
+			}
 		}
 		fastPlans = append(fastPlans, fastPlan{
-			name:      name,
-			upsertSQL: upsertSQL,
-			deleteSQL: meta.fastDeleteSQL,
-			hasDelete: hasDelete,
+			name:           name,
+			upsertSQL:      upsertSQL,
+			deleteSQL:      meta.fastDeleteSQL,
+			hasDelete:      hasDelete,
+			lww:            meta.LWW,
+			lwwConflictSQL: lwwConflictSQL,
 		})
 	}
 
 	for _, fp := range fastPlans {
+		if fp.lww {
+			if err := logLWWConflictsFast(ctx, tx, fp.name, fp.lwwConflictSQL, tally); err != nil {
+				if isFastConflict(err) {
+					return a.fallbackSequential(ctx, tx, tables)
+				}
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+			}
+			if fp.upsertSQL != "" {
+				if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
+					if isFastConflict(err) {
+						return a.fallbackSequential(ctx, tx, tables)
+					}
+					return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+				}
+			}
+			continue
+		}
 		if fp.hasDelete {
 			if _, err := tx.Exec(ctx, fp.deleteSQL, fp.name); err != nil {
 				if isFastConflict(err) {
 					return a.fallbackSequential(ctx, tx, tables)
 				}
-				return "", fmt.Errorf("apply: table %s: %w", fp.name, err)
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
 		}
 		if fp.upsertSQL != "" {
@@ -104,30 +144,31 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, erro
 				if isFastConflict(err) {
 					return a.fallbackSequential(ctx, tx, tables)
 				}
-				return "", fmt.Errorf("apply: table %s: %w", fp.name, err)
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
 		}
 	}
 	if len(seqTables) > 0 {
-		if err := a.applySequential(ctx, tx, seqTables); err != nil {
-			return "", err
+		if err := a.applySequentialWithTally(ctx, tx, seqTables, tally); err != nil {
+			return "", tally, err
 		}
 	}
 	if len(fastPlans) > 0 {
-		return "fast", nil
+		return "fast", tally, nil
 	}
-	return "sequential", nil
+	return "sequential", tally, nil
 }
 
-func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string) (string, error) {
+func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string) (string, *conflictTally, error) {
 	if _, err := tx.Exec(ctx, rollbackSavepointSQL); err != nil {
-		return "", fmt.Errorf("apply: rollback to savepoint: %w", err)
+		return "", newConflictTally(), fmt.Errorf("apply: rollback to savepoint: %w", err)
 	}
 	a.invalidateTables()
-	if err := a.applySequential(ctx, tx, allTables); err != nil {
-		return "", err
+	tally := newConflictTally()
+	if err := a.applySequentialWithTally(ctx, tx, allTables, tally); err != nil {
+		return "", tally, err
 	}
-	return "fallback", nil
+	return "fallback", tally, nil
 }
 
 func isFastConflict(err error) bool {
