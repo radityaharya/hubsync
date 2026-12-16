@@ -30,6 +30,7 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 
 | Runbook | Purpose |
 | --- | --- |
+| [getting-started-your-schema.md](runbooks/getting-started-your-schema.md) | From your own schema to a hub and one spoke with `init`, `admin tables discover` and `status`; the friendly error hints. |
 | [add-a-spoke.md](runbooks/add-a-spoke.md) | Register a node, deliver its token (`0400`), configure the agent, first `/hello`, initial load and verification. |
 | [schema-migration.md](runbooks/schema-migration.md) | Expand and contract migrations across hub then spokes, regenerate statement-mode triggers and run `capture verify`. |
 | [blocked-channel.md](runbooks/blocked-channel.md) | Find a failed batch in `hs_batch`, read `last_error`, `admin batch retry` or `skip`, `dead_letter`, and who/when logging. |

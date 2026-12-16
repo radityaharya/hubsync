@@ -35,11 +35,19 @@ extract_file() {
   grep -oE '`hubsync [^`]+`' "$f" 2>/dev/null | sed 's/^`//; s/`$//' || true
   # Fenced code blocks: lines whose first word is hubsync.
   awk '
-    /^[[:space:]]*```/ { in_block = !in_block; next }
+    /^[[:space:]]*```/ {
+      in_block = !in_block
+      # A ```text block quotes command output: only "$ hubsync ..." lines in it
+      # are commands, a bare "hubsync dev ..." line is output.
+      text_block = in_block && ($0 ~ /```text/)
+      next
+    }
     in_block {
       line = $0
       sub(/^[[:space:]]+/, "", line)
+      had_prompt = (line ~ /^\$[[:space:]]+/)
       sub(/^\$[[:space:]]+/, "", line)
+      if (text_block && !had_prompt) next
       if (line ~ /^hubsync[[:space:]]/) print line
     }
   ' "$f"
