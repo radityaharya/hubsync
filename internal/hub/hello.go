@@ -85,12 +85,16 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		s.peerLastSeen.WithLabelValues(nodeID).Set(float64(now.UnixNano()) / 1e9)
 	}
 
+	directives := []string{}
+	if req.ConfigVersion < cfgVersion {
+		directives = append(directives, "config_changed")
+	}
 	resp := wire.HelloResponse{
 		ServerTime:    now,
 		ConfigVersion: cfgVersion,
 		NodeStatus:    status,
 		RetryAfterS:   map[string]int{},
-		Directives:    []string{},
+		Directives:    directives,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
