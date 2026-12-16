@@ -33,7 +33,8 @@ func setupStoreDB(t *testing.T) (*pgxpool.Pool, context.Context) {
 	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "hub")
 	execSQL(t, ctx, pool, `INSERT INTO hs_meta (key, value) VALUES
-		('schema_version', '13'), ('config_version', '7')`)
+		('schema_version', '13'), ('config_version', '7')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	if _, err := admin.RegisterNode(ctx, pool, "hub", "hub", nil); err != nil {
 		t.Fatalf("register hub node: %v", err)
 	}

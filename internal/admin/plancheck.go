@@ -269,8 +269,12 @@ func checkForeignKeys(ctx context.Context, q pgxQuerier, keys []string, channelO
 			})
 		}
 		if !deferrable {
+			// Spec section 3: plan rejects a foreign key between synced tables
+			// that is not DEFERRABLE. Without it the applier cannot defer the
+			// key per batch and a batch mixing child deletes with new parents
+			// and children blocks its channel (found by imp-chaos).
 			problems = append(problems, Problem{
-				Severity: SeverityWarning,
+				Severity: SeverityError,
 				Code:     "fk_not_deferrable",
 				Table:    child,
 				Message: fmt.Sprintf("foreign key %q to %s is not DEFERRABLE; declare it DEFERRABLE INITIALLY IMMEDIATE",

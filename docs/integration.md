@@ -64,7 +64,7 @@ under `tables` with one channel and declared in `hs_table` by
 - **Foreign keys.** Foreign keys between synced tables stay inside one
   channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer
   them per batch. `admin plan` rejects a foreign key that crosses channels
-  (`fk_cross_channel`) and warns when it is not deferrable
+  (`fk_cross_channel`) and one that is not deferrable
   (`fk_not_deferrable`) (spec §3, §6).
 - **Statement-mode keys are immutable.** Tables in statement capture mode have
   immutable primary keys; the capture trigger raises if a statement changes

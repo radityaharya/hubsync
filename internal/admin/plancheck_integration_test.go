@@ -215,7 +215,7 @@ routes:
     flows: [store->hub]
 `,
 			want: []wantProblem{
-				{severity: admin.SeverityWarning, code: "fk_not_deferrable", table: "public.child", contains: []string{"public.parent", "DEFERRABLE"}},
+				{severity: admin.SeverityError, code: "fk_not_deferrable", table: "public.child", contains: []string{"public.parent", "DEFERRABLE"}},
 			},
 		},
 		{

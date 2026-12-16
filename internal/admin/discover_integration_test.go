@@ -14,12 +14,12 @@ import (
 
 const dxSchemaSQL = `
 CREATE TABLE country (code text PRIMARY KEY, name text NOT NULL);
-CREATE TABLE product (id bigint PRIMARY KEY, name text NOT NULL, country text REFERENCES country(code));
+CREATE TABLE product (id bigint PRIMARY KEY, name text NOT NULL, country text REFERENCES country(code) DEFERRABLE INITIALLY IMMEDIATE);
 CREATE TABLE price (id bigint PRIMARY KEY, product_id bigint NOT NULL REFERENCES product(id) DEFERRABLE INITIALLY IMMEDIATE, amount numeric);
 CREATE TABLE sale (store_id int, sale_no bigint, PRIMARY KEY (store_id, sale_no));
 CREATE TABLE sale_line (store_id int, sale_no bigint, line_no int, qty int,
   PRIMARY KEY (store_id, sale_no, line_no),
-  FOREIGN KEY (store_id, sale_no) REFERENCES sale (store_id, sale_no));
+  FOREIGN KEY (store_id, sale_no) REFERENCES sale (store_id, sale_no) DEFERRABLE INITIALLY IMMEDIATE);
 CREATE TABLE note (id bigint, body text);
 CREATE UNLOGGED TABLE scratch (id bigint PRIMARY KEY);
 CREATE TABLE ledger (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, amount int);
