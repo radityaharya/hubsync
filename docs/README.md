@@ -21,6 +21,7 @@ Operator procedures. Each runbook lists a `Status:` line per `hubsync` command i
 | [blocked-channel.md](runbooks/blocked-channel.md) | Find a failed batch in `hs_batch`, read `last_error`, `admin batch retry|skip`, `dead_letter`, and who/when logging. |
 | [stocktake-night.md](runbooks/stocktake-night.md) | Stocktake priority 90, reserved workers, `429 channel_busy`, staggering, backlog metrics and normal lag. |
 | [hub-restore.md](runbooks/hub-restore.md) | PITR restore, `admin rewind`, `admin node reload`, harmless duplicates and `admin verify`. |
+| [hub-failover.md](runbooks/hub-failover.md) | Kill the primary, promote the standby, re-point and restart the stateless hubs, agents recover unchanged, post-failover checks. |
 | [spoke-replacement.md](runbooks/spoke-replacement.md) | Restored spoke reload, token rotation with `token_grace`, and decommissioning an old node. |
 | [sync-config.md](runbooks/sync-config.md) | The `sync.yaml` git workflow: `admin plan -f`, `admin apply -f`, risk table, `--confirm`, backfill after enabling routes. |
 | [alerts.md](runbooks/alerts.md) | Every alert in spec section 10 with metric expression, threshold and first three checks. |
