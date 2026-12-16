@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hubsync/hubsync/docs/sync.schema.json",
+  "title": "Hubsync sync.yaml",
+  "description": "JSON Schema for the declarative Hubsync sync configuration (spec section 6). Derived from the strict parser in internal/syncconf: unknown fields and duplicate keys are rejected, channels, tables and routes are validated, and apply is declarative (an object absent from the file is removed).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {
+      "description": "Schema version. Must be 1.",
+      "type": "integer",
+      "const": 1
+    },
+    "channels": {
+      "description": "Channels keyed by channel name. Every synced table belongs to exactly one channel; order and priority are per channel.",
+      "type": "object",
+      "default": {},
+      "propertyNames": {
+        "$ref": "#/$defs/channelName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/channel"
+      }
+    },
+    "tables": {
+      "description": "Synced tables keyed by canonical table name (<schema>.<relname>, unquoted).",
+      "type": "object",
+      "default": {},
+      "propertyNames": {
+        "$ref": "#/$defs/tableName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/table"
+      }
+    },
+    "routes": {
+      "description": "Routes. Each route expands to one hs_route row per (table, flow). Apply is declarative: routes absent from this list are removed.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/route"
+      }
+    }
+  },
+  "$defs": {
+    "channelName": {
+      "description": "Channel name, matching the hs_channel CHECK regex.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,30}$"
+    },
+    "tableName": {
+      "description": "Canonical table name: schema and relation name exactly as in the PostgreSQL catalog, joined by one dot, with no quoting (for example app.order, public.Mixed Case, select.user). Both parts are non-empty, contain no dot, double quote or control character, and are limited to 63 bytes each by the parser. Names with a dot or double quote anywhere are rejected.",
+      "type": "string",
+      "pattern": "^[^.\"\u0000-\u001f\u007f]+\\.[^.\"\u0000-\u001f\u007f]+$"
+    },
+    "flow": {
+      "description": "Direction of a route: <from_group>-><to_group>, groups hub or store. hub->hub is rejected; store->store means hub relay and requires store->hub; filters are allowed only on flows into stores.",
+      "type": "string",
+      "enum": ["store->hub", "hub->store", "store->store"]
+    },
+    "channel": {
+      "description": "Channel settings. Omitted keys take the hs_channel DDL defaults shown.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "priority": {
+          "description": "Serve order; lower is served first.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 100
+        },
+        "max_rows": {
+          "description": "Soft batch size in rows.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 20000
+        },
+        "max_bytes": {
+          "description": "Soft batch size in uncompressed bytes.",
+          "type": "integer",
+          "minimum": 1024,
+          "default": 33554432
+        },
+        "reserved_workers": {
+          "description": "Hub apply workers kept for this channel.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "enabled": {
+          "description": "Whether the channel is enabled.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "table": {
+      "description": "Synced table settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel"],
+      "properties": {
+        "channel": {
+          "description": "Required. Must be a key of channels.",
+          "type": "string",
+          "minLength": 1
+        },
+        "capture": {
+          "description": "Capture mode. row uses one generic per-row trigger; statement uses generated per-statement triggers with transition tables and requires an immutable primary key. Default row.",
+          "type": "string",
+          "enum": ["row", "statement"],
+          "default": "row"
+        }
+      }
+    },
+    "route": {
+      "description": "One route. Tables x flows becomes one hs_route row per pair; a pair may appear only once across all routes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tables", "flows"],
+      "properties": {
+        "tables": {
+          "description": "Required, at least one. Each entry must be a key of tables.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "flows": {
+          "description": "Required, at least one. Explicit flows; the from/to shorthand is rejected. store->store requires store->hub on the same table. lww applies to all three flows of a shared table.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/flow"
+          }
+        },
+        "filter": {
+          "description": "Optional SQL boolean expression over o.row_data, o.pk, o.op and :target (for example o.row_data->>'store_id' = :target). Allowed only on routes whose flows do not include store->hub. Filter columns must be immutable after insert. An empty string is treated as no filter by the parser.",
+          "type": "string"
+        },
+        "lww": {
+          "description": "Last-write-wins on (updated_at, updated_by). Requires capture row for every table in the route and flows exactly store->hub, hub->store and store->store. Default false.",
+          "type": "boolean",
+          "default": false
+        },
+        "enabled": {
+          "description": "Whether the expanded routes are enabled. Default true.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  }
+}

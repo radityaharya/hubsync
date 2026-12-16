@@ -12,6 +12,7 @@ deployment assets.
 | [Troubleshooting](troubleshooting.md) | Symptom, cause, check and fix for blocked channels, `schema_mismatch`, rejected tokens, clock skew, capture drift, disk/outbox pressure, stuck loads, `429 channel_busy` and Compose port conflicts. |
 | [Glossary](glossary.md) | Hubsync terms from the spec vocabulary: node, origin, outbox, batch, cursor, commit ticket, channel, route, relay, LWW, purge, load and more. |
 | [FAQ](faq.md) | Why the commit ticket exists, ordering and idempotency, conflicts, schema changes, offline spokes, stocktakes, limits and console. |
+| [Integration guide](integration.md) | What an application team must do before syncing a schema: table requirements and table-name spelling, ownership, conflicts and LWW, poison rows, migrations, generated/identity columns, idempotency, transaction and bulk-load limits, clocks, monitoring, console and local testing with `make demo`. |
 | [Security model](security.md) | Tokens and rotation/grace, TLS, database roles, web console credentials/sessions, log scrubbing, security and ownership check commands. |
 
 ## Contract and process

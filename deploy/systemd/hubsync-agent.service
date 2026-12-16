@@ -1,0 +1,41 @@
+[Unit]
+Description=Hubsync spoke agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hubsync
+Group=hubsync
+EnvironmentFile=-/etc/hubsync/hubsync-agent.env
+ExecStartPre=/usr/local/bin/hubsync doctor --config /etc/hubsync/config.yaml
+ExecStart=/usr/local/bin/hubsync agent --config /etc/hubsync/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Hardening. The process only reads /etc/hubsync (config, token file, CA)
+# and writes logs to the journal, so no ReadWritePaths entry is needed.
+# agent.data_dir, when set, is only read for free-disk telemetry. Add a
+# ReadWritePaths entry only if you later give the process a writable local
+# directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
