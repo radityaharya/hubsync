@@ -1,0 +1,1 @@
+ALTER TABLE hs_txn ATTACH PARTITION hs_txn_default DEFAULT
