@@ -15,7 +15,7 @@ import (
 // Migrate runs embedded migrations on pool. dir is "up" (all), "down" (one step), "reset" (down to 0).
 func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 	sqlDB := stdlib.OpenDBFromPool(pool)
-	defer sqlDB.Close()
+	defer func() { _ = sqlDB.Close() }()
 
 	locker, err := lock.NewPostgresSessionLocker()
 	if err != nil {
@@ -46,7 +46,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 // MigrationVersion returns the highest migration version recorded in the database.
 func MigrationVersion(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	sqlDB := stdlib.OpenDBFromPool(pool)
-	defer sqlDB.Close()
+	defer func() { _ = sqlDB.Close() }()
 
 	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations.FS)
 	if err != nil {

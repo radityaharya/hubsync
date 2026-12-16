@@ -104,7 +104,7 @@ func Default() *Config {
 // files, validates the result and returns it. Relative *_file paths are
 // resolved against the directory containing path.
 func Load(path string, environ []string) (*Config, error) {
-	doc, err := os.ReadFile(path)
+	doc, err := os.ReadFile(path) //nolint:gosec // path comes from operator config file location
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
@@ -172,7 +172,7 @@ func (c *Config) loadSecrets() error {
 }
 
 func readSecret(path, field string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // path comes from operator config (*_file)
 	if err != nil {
 		return "", fmt.Errorf("%w: %s: %w", ErrInvalid, field, err)
 	}

@@ -41,7 +41,7 @@ type World struct {
 func NewWorld(cfg Config) *World {
 	w := &World{
 		Seed: cfg.Seed,
-		Rand: rand.New(rand.NewPCG(uint64(cfg.Seed), 0x6873796e63)),
+		Rand: rand.New(rand.NewPCG(uint64(cfg.Seed), 0x6873796e63)), //nolint:gosec // deterministic simulator RNG, not security-sensitive
 		Clock: &clock.Fake{
 			T: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		},
@@ -82,7 +82,7 @@ func runWithInvariants(ctx context.Context, cfg Config, w *World, invs []Invaria
 		out = io.Discard
 	}
 	res := Result{Seed: cfg.Seed}
-	fmt.Fprintf(out, "seed=%d\n", cfg.Seed)
+	_, _ = fmt.Fprintf(out, "seed=%d\n", cfg.Seed)
 
 	if err := ctx.Err(); err != nil {
 		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, err)
@@ -94,7 +94,7 @@ func runWithInvariants(ctx context.Context, cfg Config, w *World, invs []Invaria
 		res.Err = err
 	}
 	for _, v := range vs {
-		fmt.Fprintf(out, "FAIL seed=%d invariant=%s: %s\n", cfg.Seed, v.Invariant, v.Detail)
+		_, _ = fmt.Fprintf(out, "FAIL seed=%d invariant=%s: %s\n", cfg.Seed, v.Invariant, v.Detail)
 	}
 	return res
 }

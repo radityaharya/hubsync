@@ -35,7 +35,7 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, runSi
 	_ = hours
 
 	if *soak {
-		fmt.Fprintln(stdout, "soak: not implemented until M4")
+		_, _ = fmt.Fprintln(stdout, "soak: not implemented until M4")
 		return 2
 	}
 
@@ -44,7 +44,7 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, runSi
 		list = []sim.Seed{sim.Seed(*seed)}
 	} else {
 		if *seeds < 1 {
-			fmt.Fprintf(stderr, "sim: -seeds must be >= 1 (got %d)\n", *seeds)
+			_, _ = fmt.Fprintf(stderr, "sim: -seeds must be >= 1 (got %d)\n", *seeds)
 			return 2
 		}
 		for i := 1; i <= *seeds; i++ {
@@ -66,9 +66,9 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, runSi
 		}
 		failed = true
 		if res.Err != nil {
-			fmt.Fprintf(stdout, "ERROR seed=%d: %v\n", s, res.Err)
+			_, _ = fmt.Fprintf(stdout, "ERROR seed=%d: %v\n", s, res.Err)
 		}
-		fmt.Fprintf(stdout, "make sim SEEDS=1 SEED=%d\n", s)
+		_, _ = fmt.Fprintf(stdout, "make sim SEEDS=1 SEED=%d\n", s)
 	}
 	if failed {
 		return 1

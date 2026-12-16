@@ -115,7 +115,7 @@ func newAdminNodeRegisterCmd() *cobra.Command {
 }
 
 func readTokenFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // path comes from operator CLI flag (--token-file)
 	if err != nil {
 		return "", fmt.Errorf("admin: read token file %s: %w", path, err)
 	}
