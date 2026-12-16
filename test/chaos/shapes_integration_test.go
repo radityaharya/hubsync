@@ -317,11 +317,14 @@ func TestChaosDeferredAndNotDeferrableFK(t *testing.T) {
 			r.converge(40*time.Second, verifyOpts{})
 			r.assertNothingStuck()
 		})
-		t.Run(mode+"/not_deferrable_plain_batches", func(t *testing.T) {
+		// A NOT DEFERRABLE key between synced tables is rejected by plan
+		// (TestChaosPlanRejectsNotDeferrableFK); the spec form is DEFERRABLE
+		// INITIALLY IMMEDIATE, exercised here with the same plain batches.
+		t.Run(mode+"/initially_immediate_plain_batches", func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, 1)
 			r.ddl(`CREATE TABLE public.par (id int PRIMARY KEY, v int)`,
-				`CREATE TABLE public.kid (id int PRIMARY KEY, par_id int NOT NULL REFERENCES public.par)`)
+				`CREATE TABLE public.kid (id int PRIMARY KEY, par_id int NOT NULL REFERENCES public.par DEFERRABLE INITIALLY IMMEDIATE)`)
 			r.applySync(syncYAML(mode, "public.par", "public.kid"))
 			sp := r.spoke().Pool
 			mustExec(t, sp, `INSERT INTO public.par SELECT g, 1 FROM generate_series(1, 30) g`)
@@ -337,11 +340,11 @@ func TestChaosDeferredAndNotDeferrableFK(t *testing.T) {
 }
 
 // A batch that deletes child rows and inserts a new parent plus a new child
-// breaks on a NOT DEFERRABLE foreign key (spec section 3 requires DEFERRABLE
-// and says admin plan rejects a config that breaks it; plan only warns).
+// broke on a NOT DEFERRABLE foreign key. Spec section 3 requires DEFERRABLE
+// and admin plan now rejects such a config, so the scenario is unreachable.
 func TestChaosNotDeferrableFKMixedBatch(t *testing.T) {
 	t.Parallel()
-	bug(t, "on a NOT DEFERRABLE foreign key (public.kid.par_id -> public.par), one batch holding [delete child rows] + [insert a new parent and a new child] fails on the hub with 'apply: apply_failed: postgres 23503' (insert on kid violates kid_par_id_fkey, Key (par_id)=(100) is not present in table par): the child upsert runs before the parent upsert; the batch is retried until blocked and the channel stops; the same data in a batch without the child delete applies fine; 'admin plan' reports only warning fk_not_deferrable, while spec section 3 says plan rejects a config that breaks the DEFERRABLE rule")
+	t.Skip("NOT DEFERRABLE keys between synced tables are now rejected by admin plan (spec section 3), so this config cannot be applied; before that, a batch of [delete child rows] + [new parent and child] failed with apply_failed 23503 and blocked the channel")
 	r := newRig(t, 1)
 	r.ddl(`CREATE TABLE public.par (id int PRIMARY KEY, v int)`,
 		`CREATE TABLE public.kid (id int PRIMARY KEY, par_id int NOT NULL REFERENCES public.par)`)
@@ -359,7 +362,9 @@ func TestChaosNotDeferrableFKMixedBatch(t *testing.T) {
 	r.assertNothingStuck()
 }
 
-func TestChaosPlanWarnsOnNotDeferrableFK(t *testing.T) {
+// TestChaosPlanRejectsNotDeferrableFK: spec section 3, plan rejects a NOT
+// DEFERRABLE foreign key between synced tables and apply refuses the config.
+func TestChaosPlanRejectsNotDeferrableFK(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 0)
 	r.ddl(`CREATE TABLE public.par (id int PRIMARY KEY)`, `CREATE TABLE public.kid (id int PRIMARY KEY, par_id int REFERENCES public.par)`)
@@ -371,18 +376,21 @@ func TestChaosPlanWarnsOnNotDeferrableFK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var found string
-	for _, p := range plan.Problems {
+	var found *admin.Problem
+	for i, p := range plan.Problems {
 		if p.Code == "fk_not_deferrable" {
-			found = p.String()
+			found = &plan.Problems[i]
 		}
 	}
-	if found == "" {
+	if found == nil {
 		t.Fatalf("plan did not flag the non-deferrable FK: %+v", plan.Problems)
 	}
-	obs(t, "plan on a NOT DEFERRABLE FK: %s", found)
-	if _, err := admin.Apply(ctxBG(), r.hub.Pool, f, admin.ApplyOptions{Confirm: true}); err != nil {
-		t.Fatalf("apply of a config with only a warning: %v", err)
+	if found.Severity != admin.SeverityError {
+		t.Fatalf("fk_not_deferrable severity = %v, want error (spec section 3)", found.Severity)
+	}
+	obs(t, "plan on a NOT DEFERRABLE FK: %s", found.String())
+	if _, err := admin.Apply(ctxBG(), r.hub.Pool, f, admin.ApplyOptions{Confirm: true}); err == nil {
+		t.Fatal("apply accepted a config with a NOT DEFERRABLE foreign key between synced tables")
 	}
 }
 
