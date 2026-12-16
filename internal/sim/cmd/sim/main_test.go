@@ -157,6 +157,9 @@ func TestSim_DBFlags(t *testing.T) {
 	if got.Seed != 9 || got.Spokes != 4 || got.DSN != "postgres://sim" || got.SimDuration != 30*time.Second || got.Out == nil {
 		t.Fatalf("DBConfig = %+v", got)
 	}
+	if got.MinFiredRatio != sim.DefaultMinFiredRatio {
+		t.Fatalf("MinFiredRatio = %v, want default %v", got.MinFiredRatio, sim.DefaultMinFiredRatio)
+	}
 	for _, want := range []string{
 		"FAIL seed=9 invariant=I2_hub_rows_on_spokes: boom",
 		"make sim-db SEEDS=1 SEED=9",
@@ -164,5 +167,23 @@ func TestSim_DBFlags(t *testing.T) {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("stdout %q does not contain %q", stdout.String(), want)
 		}
+	}
+}
+
+func TestSim_DBFlagsMinFiredAndOps(t *testing.T) {
+	var got sim.DBConfig
+	var stdout, stderr bytes.Buffer
+	code := runWithBoth(context.Background(),
+		[]string{"-db", "-seed", "4", "-ops", "37", "-min-fired", "0.5", "-spokes", "3", "-dsn", "postgres://sim"},
+		&stdout, &stderr, sim.Run,
+		func(ctx context.Context, cfg sim.DBConfig) sim.Result {
+			got = cfg
+			return sim.Result{Seed: cfg.Seed}
+		})
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if got.MinFiredRatio != 0.5 || got.WorkloadOps != 37 {
+		t.Fatalf("DBConfig = %+v, want MinFiredRatio 0.5 WorkloadOps 37", got)
 	}
 }

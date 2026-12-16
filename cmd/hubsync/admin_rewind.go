@@ -16,20 +16,30 @@ import (
 
 func newAdminRewindCmd() *cobra.Command {
 	var node, to string
+	var local bool
 	cmd := &cobra.Command{
 		Use:   "rewind",
-		Short: "Move a spoke's cursor back on the hub so recent transactions are re-sent",
-		Long: "Move a spoke's cursor back on the hub so transactions started at or after --to are re-cut and re-sent.\n\n" +
+		Short: "Move a cursor back so recent transactions are re-sent",
+		Long: "Rewind a sync cursor so transactions started at or after --to are cut and sent again.\n\n" +
+			"Exactly one of --node and --local is required; they are mutually exclusive.\n\n" +
+			"--node N --to TS runs against the hub's database (database_url in the config) and " +
+			"moves spoke N's send cursor on the hub back so the hub re-sends its changes to N.\n\n" +
+			"--local --to TS runs against the command's own database, a spoke's database, and " +
+			"moves that spoke's push cursor (hs_cursor peer 'hub') back so the spoke re-pushes " +
+			"its changes to the hub. It covers only outbox data the spoke still retains; older " +
+			"rows need admin backfill. If the rewind would reach into purged outbox partitions " +
+			"the cursor is placed at the oldest retained transaction and a warning tells you to " +
+			"run admin backfill.\n\n" +
 			"The rewind point uses hs_txn.started_at: for each channel the smallest commit_no " +
 			"of a transaction with started_at >= --to sets the cursor acked_no to commit_no - 1 " +
-			"when that is lower than the current acked_no, and all batches for that peer and " +
-			"channel with to_no >= commit_no are deleted. Channels with no such transactions are " +
+			"when that is lower than the current acked_no, and all batches for that channel " +
+			"from commit_no onward are deleted. Channels with no such transactions are " +
 			"untouched. --to must be an RFC3339 timestamp (for example 2026-12-16T02:00:00Z) and " +
-			"cannot be in the future. The node status is unchanged.",
+			"cannot be in the future. For --node the node status is unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if node == "" {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "admin rewind: --node is required")
+			if err := validateRewindFlags(node, local); err != nil {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), fmt.Errorf("admin rewind: %w", err))
 				os.Exit(2)
 			}
 			toTime, err := parseRewindTime(to)
@@ -48,7 +58,12 @@ func newAdminRewindCmd() *cobra.Command {
 			}
 			defer pool.Close()
 
-			res, err := admin.Rewind(ctx, pool, node, toTime, currentOperator())
+			var res admin.RewindResult
+			if local {
+				res, err = admin.RewindLocal(ctx, pool, toTime, currentOperator())
+			} else {
+				res, err = admin.Rewind(ctx, pool, node, toTime, currentOperator())
+			}
 			if err != nil {
 				if rewindExitCode(err) == 2 {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), fmt.Errorf("admin rewind: %w", err))
@@ -56,12 +71,27 @@ func newAdminRewindCmd() *cobra.Command {
 				}
 				return fmt.Errorf("admin rewind: %w", err)
 			}
-			return writeRewindResult(cmd.OutOrStdout(), res)
+			if err := writeRewindResult(cmd.OutOrStdout(), res); err != nil {
+				return err
+			}
+			return writeRewindWarnings(cmd.ErrOrStderr(), res)
 		},
 	}
-	cmd.Flags().StringVar(&node, "node", "", "spoke node id to rewind")
+	cmd.Flags().StringVar(&node, "node", "", "spoke node id to rewind on the hub database")
+	cmd.Flags().BoolVar(&local, "local", false, "rewind this spoke's own push cursor (run against the spoke database)")
 	cmd.Flags().StringVar(&to, "to", "", "rewind target timestamp in RFC3339 (for example 2026-12-16T02:00:00Z)")
 	return cmd
+}
+
+func validateRewindFlags(node string, local bool) error {
+	switch {
+	case local && node != "":
+		return errors.New("--node and --local are mutually exclusive")
+	case !local && node == "":
+		return errors.New("one of --node or --local is required")
+	default:
+		return nil
+	}
 }
 
 func parseRewindTime(s string) (time.Time, error) {
@@ -93,11 +123,35 @@ func writeRewindResult(w io.Writer, res admin.RewindResult) error {
 	return nil
 }
 
+func writeRewindWarnings(w io.Writer, res admin.RewindResult) error {
+	if !res.Truncated {
+		return nil
+	}
+	channels := append([]string(nil), res.TruncatedChannels...)
+	if len(channels) == 0 {
+		for ch := range res.Channels {
+			channels = append(channels, ch)
+		}
+	}
+	sort.Strings(channels)
+	for _, channel := range channels {
+		if _, err := fmt.Fprintf(w,
+			"warning: channel %s: some rows to re-send were already purged; "+
+				"the cursor was placed at the oldest retained transaction. "+
+				"Run `hubsync admin backfill --table T` for the older rows.\n", channel); err != nil {
+			return fmt.Errorf("admin rewind: write warning: %w", err)
+		}
+	}
+	return nil
+}
+
 func rewindExitCode(err error) int {
 	switch {
 	case err == nil:
 		return 0
-	case errors.Is(err, admin.ErrRewindForward), errors.Is(err, admin.ErrNodeNotFound):
+	case errors.Is(err, admin.ErrRewindForward),
+		errors.Is(err, admin.ErrNodeNotFound),
+		errors.Is(err, admin.ErrNotSpoke):
 		return 2
 	default:
 		return 1
