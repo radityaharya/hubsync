@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz
 
 lint:
 	golangci-lint run ./...
@@ -121,3 +121,25 @@ bench-full:
 # streaming-replication pair with docker (HS_HA_PORT_BASE, default 55930).
 ha:
 	go test -count=1 -tags integration -timeout 20m ./test/ha/...
+
+# Native Go fuzz targets for every parser and decoder of untrusted or operator
+# input, run one after the other (go test -fuzz accepts one target per run).
+# FUZZTIME is the time per target. See docs/runbooks/fuzzing.md.
+FUZZTIME ?= 30s
+FUZZ_TARGETS = \
+	wire:FuzzDecoder wire:FuzzDecoderTruncated wire:FuzzDecodeJSONBodies \
+	wire:FuzzHelloRequest wire:FuzzDecodeError wire:FuzzErrorEnvelopeRoundTrip \
+	wire:FuzzNegotiate wire:FuzzCompressFraming wire:FuzzDecompressGarbage \
+	wire:FuzzRowRoundTrip \
+	route:FuzzBuildPredicate route:FuzzBuildPredicateNoMatch \
+	syncconf:FuzzParse syncconf:FuzzFilterTokens \
+	config:FuzzConfigParse config:FuzzConfigEnvOverride \
+	outbox:FuzzStreamRowEncoding outbox:FuzzWithPredicate outbox:FuzzLastErrorText \
+	load:FuzzRewriteFilter load:FuzzQuoteTable load:FuzzValidSnapshotID
+
+fuzz:
+	@set -e; for t in $(FUZZ_TARGETS); do \
+		pkg=$${t%%:*}; name=$${t##*:}; \
+		echo "== fuzz $$pkg $$name ($(FUZZTIME))"; \
+		go test -run='^$$' -fuzz="^$$name$$" -fuzztime=$(FUZZTIME) ./internal/$$pkg; \
+	done

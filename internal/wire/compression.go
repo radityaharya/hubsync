@@ -17,6 +17,11 @@ import (
 // corrupt compressed content is a bad batch; transport errors (truncated
 // bodies, resets, context cancellation) are unavailable so the sender retries.
 func compressionError(err error) error {
+	// A compressed stream that ends before its frame is complete (including one
+	// that never started) is a truncated transport, never a clean end (D-018).
+	if errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		err = io.ErrUnexpectedEOF
+	}
 	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
 		return fmt.Errorf("%w: %w", ErrTooLarge, err)
 	}
@@ -122,7 +127,8 @@ func NewCompressWriter(w io.Writer, enc Encoding) (io.WriteCloser, error) {
 func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 	switch enc {
 	case EncZstd:
-		zd, err := zstd.NewReader(r,
+		cr := &countingReader{r: r}
+		zd, err := zstd.NewReader(cr,
 			zstd.WithDecoderMaxMemory(uint64(MaxUncompressedBody)),
 			zstd.WithDecoderMaxWindow(64<<20),
 			zstd.WithDecoderConcurrency(1),
@@ -130,7 +136,7 @@ func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 		if err != nil {
 			return nil, compressionError(err)
 		}
-		return zstdReadCloser{zd}, nil
+		return &zstdReadCloser{d: zd, src: cr}, nil
 	case EncGzip:
 		gr, err := gzip.NewReader(r)
 		if err != nil {
@@ -145,13 +151,34 @@ func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 }
 
 type zstdReadCloser struct {
-	d *zstd.Decoder
+	d   *zstd.Decoder
+	src *countingReader
 }
 
-func (z zstdReadCloser) Read(p []byte) (int, error) { return z.d.Read(p) }
-func (z zstdReadCloser) Close() error {
+// Read treats a source that ended without a single byte of frame as truncated:
+// the zstd decoder reads an empty input as an empty, cleanly ended stream.
+func (z *zstdReadCloser) Read(p []byte) (int, error) {
+	n, err := z.d.Read(p)
+	if err == io.EOF && z.src.n == 0 { //nolint:errorlint // io.EOF is the decoder's clean end
+		return n, compressionError(io.ErrUnexpectedEOF)
+	}
+	return n, err
+}
+
+func (z *zstdReadCloser) Close() error {
 	z.d.Close()
 	return nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 type nopWriteCloser struct{ io.Writer }

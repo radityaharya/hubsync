@@ -44,6 +44,11 @@ func SplitTableName(raw string) (schema, name string, err error) {
 	if raw == "" {
 		return "", "", errors.New("load: empty table name")
 	}
+	if strings.IndexByte(raw, 0) >= 0 {
+		// pgx.Identifier.Sanitize drops NUL bytes, which would quote to a
+		// different, valid identifier. PostgreSQL names cannot contain NUL.
+		return "", "", errors.New("load: table name contains a NUL byte")
+	}
 	parts := strings.Split(raw, ".")
 	switch len(parts) {
 	case 1:
@@ -92,9 +97,24 @@ func RewriteFilter(expr, target string) (string, error) {
 			return "", fmt.Errorf("load: unsupported filter parameter :%s", tok.Val)
 		}
 		b.WriteString(expr[last:tok.Start])
+		// The literal must stay a token of its own: "'a':target" would fuse
+		// into the one literal 'a''x', and "AND:target" into AND'x'.
+		if tok.Start > 0 && glues(expr[tok.Start-1]) {
+			b.WriteByte(' ')
+		}
 		b.WriteString(lit)
+		if tok.End < len(expr) && glues(expr[tok.End]) {
+			b.WriteByte(' ')
+		}
 		last = tok.End
 	}
 	b.WriteString(expr[last:])
 	return b.String(), nil
+}
+
+// glues reports whether c, directly next to the substituted literal, would
+// merge with it into one token (identifier, number, doubled quote, prefix).
+func glues(c byte) bool {
+	return c == '_' || c == '.' || c == '\'' || c == '$' || c >= 0x80 ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
