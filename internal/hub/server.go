@@ -20,6 +20,7 @@ import (
 	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/load"
+	"hubsync/internal/metrics"
 	"hubsync/internal/outbox"
 	"hubsync/internal/route"
 	"hubsync/internal/wire"
@@ -47,16 +48,16 @@ type Options struct {
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID       string
-	pool         *pgxpool.Pool
-	clock        clock.Clock
-	log          *slog.Logger
-	version      string
-	registry     *prometheus.Registry
-	lookup       NodeLookup
-	peerLastSeen *prometheus.GaugeVec
-	handler      http.Handler
-	admin        http.Handler
+	nodeID    string
+	pool      *pgxpool.Pool
+	clock     clock.Clock
+	log       *slog.Logger
+	version   string
+	registry  *prometheus.Registry
+	lookup    NodeLookup
+	clockSkew *prometheus.GaugeVec
+	handler   http.Handler
+	admin     http.Handler
 
 	applier      batchApplier
 	admission    *Admission
@@ -162,29 +163,35 @@ func New(o Options) (*Server, error) {
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
+	if err := s.registry.Register(metrics.NewHubCollector(o.Pool, clk, log)); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if !errors.As(err, &are) {
+			return nil, fmt.Errorf("hub: register metrics collector: %w", err)
+		}
+	}
 	s.handler = s.buildHandler()
 	s.admin = s.buildAdminHandler()
 	return s, nil
 }
 
 func (s *Server) registerMetrics() error {
-	gauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hubsync_peer_last_seen_timestamp",
-		Help: "Unix timestamp of the last successful /hello from a peer.",
+	clockSkew := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hubsync_clock_skew_seconds",
+		Help: "Peer clock minus hub clock in seconds, reported by /v1/hello.",
 	}, []string{"peer"})
-	if err := s.registry.Register(gauge); err != nil {
+	if err := s.registry.Register(clockSkew); err != nil {
 		var are prometheus.AlreadyRegisteredError
 		if errors.As(err, &are) {
 			existing, ok := are.ExistingCollector.(*prometheus.GaugeVec)
 			if !ok {
-				return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
+				return fmt.Errorf("hub: register clock_skew metric: %w", err)
 			}
-			gauge = existing
+			clockSkew = existing
 		} else {
-			return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
+			return fmt.Errorf("hub: register clock_skew metric: %w", err)
 		}
 	}
-	s.peerLastSeen = gauge
+	s.clockSkew = clockSkew
 
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
