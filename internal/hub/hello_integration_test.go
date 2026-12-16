@@ -1,0 +1,409 @@
+//go:build integration
+
+package hub_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"hubsync/internal/clock"
+	"hubsync/internal/db"
+	"hubsync/internal/hub"
+	"hubsync/internal/testutil"
+	"hubsync/internal/wire"
+)
+
+type testEnv struct {
+	pool *pgxpool.Pool
+	srv  *hub.Server
+	clk  *clock.Fake
+	reg  *prometheus.Registry
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	pool := testutil.NewDB(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("db.Migrate up: %v", err)
+	}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: t0}
+	reg := prometheus.NewRegistry()
+	srv, err := hub.New(hub.Options{
+		NodeID:   "hub",
+		Pool:     pool,
+		Clock:    clk,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Version:  "test",
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	return &testEnv{pool: pool, srv: srv, clk: clk, reg: reg}
+}
+
+func insertNode(t *testing.T, pool *pgxpool.Pool, nodeID, group, status string, hash []byte) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(),
+		`INSERT INTO hs_node (node_id, node_group, token_hash, status) VALUES ($1, $2, $3, $4)`,
+		nodeID, group, hash, status)
+	if err != nil {
+		t.Fatalf("insert node %s: %v", nodeID, err)
+	}
+}
+
+func doHello(t *testing.T, h http.Handler, nodeID, token string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/hello", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", nodeID)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func helloBody(t *testing.T, nodeID string, schemaVersion int64) []byte {
+	t.Helper()
+	b, err := json.Marshal(wire.HelloRequest{
+		NodeID:        nodeID,
+		AgentVersion:  "0.1.0",
+		SchemaVersion: schemaVersion,
+		ConfigVersion: 0,
+		Clock:         time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC),
+		Lag:           map[string]wire.LagInfo{},
+	})
+	if err != nil {
+		t.Fatalf("marshal hello: %v", err)
+	}
+	return b
+}
+
+func TestHub_Hello_UpdatesNodeAndConfigVersion(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "secret-token-store1"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 7))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var resp wire.HelloResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+	}
+	if resp.NodeStatus != "active" {
+		t.Errorf("node_status = %q, want active", resp.NodeStatus)
+	}
+	if resp.ConfigVersion != 0 {
+		t.Errorf("config_version = %d, want 0 when hs_meta has none", resp.ConfigVersion)
+	}
+	if !resp.ServerTime.Equal(env.clk.T) {
+		t.Errorf("server_time = %v, want %v", resp.ServerTime, env.clk.T)
+	}
+	if resp.RetryAfterS == nil || len(resp.RetryAfterS) != 0 {
+		t.Errorf("retry_after_s = %#v, want non-nil empty", resp.RetryAfterS)
+	}
+	if resp.Directives == nil || len(resp.Directives) != 0 {
+		t.Errorf("directives = %#v, want non-nil empty", resp.Directives)
+	}
+	if strings.Contains(rec.Body.String(), "reload_required") {
+		t.Errorf("M0 must never emit reload_required: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"directives":[]`) {
+		t.Errorf("expected directives to encode as []: %s", rec.Body.String())
+	}
+
+	var lastSeen time.Time
+	var schemaVersion *int
+	if err := env.pool.QueryRow(context.Background(),
+		`SELECT last_seen, schema_version FROM hs_node WHERE node_id = 'store1'`).
+		Scan(&lastSeen, &schemaVersion); err != nil {
+		t.Fatalf("query node: %v", err)
+	}
+	if !lastSeen.Equal(env.clk.T) {
+		t.Errorf("last_seen = %v, want %v", lastSeen, env.clk.T)
+	}
+	if schemaVersion == nil || *schemaVersion != 7 {
+		t.Errorf("schema_version = %v, want 7", schemaVersion)
+	}
+
+	if _, err := env.pool.Exec(context.Background(),
+		`INSERT INTO hs_meta (key, value) VALUES ('config_version', '42')`); err != nil {
+		t.Fatalf("insert config_version: %v", err)
+	}
+	env.clk.Advance(time.Minute)
+
+	rec = doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 8))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	resp = wire.HelloResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+	if resp.ConfigVersion != 42 {
+		t.Errorf("config_version = %d, want 42", resp.ConfigVersion)
+	}
+	if err := env.pool.QueryRow(context.Background(),
+		`SELECT last_seen, schema_version FROM hs_node WHERE node_id = 'store1'`).
+		Scan(&lastSeen, &schemaVersion); err != nil {
+		t.Fatalf("query node second: %v", err)
+	}
+	if !lastSeen.Equal(env.clk.T) {
+		t.Errorf("second last_seen = %v, want %v", lastSeen, env.clk.T)
+	}
+	if schemaVersion == nil || *schemaVersion != 8 {
+		t.Errorf("second schema_version = %v, want 8", schemaVersion)
+	}
+}
+
+func TestHub_Hello_Blocked(t *testing.T) {
+	for _, status := range []string{"blocked", "disabled"} {
+		t.Run(status, func(t *testing.T) {
+			env := newTestEnv(t)
+			token := "token-" + status
+			insertNode(t, env.pool, "store1", "store", status, hub.HashToken(token))
+
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 1))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if envl.Error.Code != "node_blocked" {
+				t.Errorf("code = %q, want node_blocked", envl.Error.Code)
+			}
+		})
+	}
+}
+
+func TestHub_Hello_Statuses(t *testing.T) {
+	for _, status := range []string{"needs_load", "loading", "active"} {
+		t.Run(status, func(t *testing.T) {
+			env := newTestEnv(t)
+			token := "token-" + status
+			insertNode(t, env.pool, "store1", "store", status, hub.HashToken(token))
+
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 1))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			var resp wire.HelloResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if resp.NodeStatus != status {
+				t.Errorf("node_status = %q, want %q", resp.NodeStatus, status)
+			}
+		})
+	}
+}
+
+func TestHub_Hello_UnknownJSONField(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	body := []byte(`{"node_id":"store1","agent_version":"0.1","schema_version":1,"config_version":0,"clock":"2026-12-16T10:00:00Z","lag":{},"unknown_field":true}`)
+	rec := doHello(t, env.srv.Handler(), "store1", token, body)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if envl.Error.Code != "bad_batch" {
+		t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+	}
+}
+
+func TestHub_Hello_BodyTooLarge(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	body := []byte(`{"node_id":"store1","agent_version":"` + strings.Repeat("a", 65<<10) + `"}`)
+	rec := doHello(t, env.srv.Handler(), "store1", token, body)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if envl.Error.Code != "too_large" {
+		t.Errorf("code = %q, want too_large", envl.Error.Code)
+	}
+}
+
+func TestHub_Hello_BadBodyStaysBadBatch(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	valid := helloBody(t, "store1", 1)
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"malformed json", []byte(`{"node_id":`)},
+		{"wrong field type", []byte(`{"node_id":123}`)},
+		{"trailing data", append(append([]byte{}, valid...), []byte(` {}`)...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if envl.Error.Code != "bad_batch" {
+				t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+			}
+		})
+	}
+}
+
+func TestHub_Hello_SchemaVersionRange(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	invalid := []int64{-1, -2147483648 - 1, 2147483647 + 1}
+	for _, sv := range invalid {
+		t.Run(fmt.Sprintf("reject_%d", sv), func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", sv))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if envl.Error.Code != "bad_batch" {
+				t.Errorf("code = %q, want bad_batch", envl.Error.Code)
+			}
+			if envl.Error.Message != "invalid schema_version" {
+				t.Errorf("message = %q, want %q", envl.Error.Message, "invalid schema_version")
+			}
+			var seen bool
+			if err := env.pool.QueryRow(context.Background(),
+				`SELECT last_seen IS NOT NULL FROM hs_node WHERE node_id = 'store1'`).
+				Scan(&seen); err != nil {
+				t.Fatalf("query node: %v", err)
+			}
+			if seen {
+				t.Errorf("invalid schema_version updated last_seen")
+			}
+		})
+	}
+
+	for _, sv := range []int64{0, 2147483647} {
+		t.Run(fmt.Sprintf("accept_%d", sv), func(t *testing.T) {
+			rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", sv))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			var stored *int
+			if err := env.pool.QueryRow(context.Background(),
+				`SELECT schema_version FROM hs_node WHERE node_id = 'store1'`).
+				Scan(&stored); err != nil {
+				t.Fatalf("query node: %v", err)
+			}
+			if stored == nil || int64(*stored) != sv {
+				t.Errorf("schema_version = %v, want %d", stored, sv)
+			}
+		})
+	}
+}
+
+func TestHub_Readyz_ClosedPool(t *testing.T) {
+	env := newTestEnv(t)
+
+	rec := httptest.NewRecorder()
+	env.srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	env.pool.Close()
+
+	rec = httptest.NewRecorder()
+	env.srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready status after close = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if envl.Error.Code != "unavailable" {
+		t.Errorf("code = %q, want unavailable", envl.Error.Code)
+	}
+}
+
+func TestHub_Metrics_LastSeenGauge(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "secret-token-store1"
+	insertNode(t, env.pool, "store1", "store", "active", hub.HashToken(token))
+
+	rec := doHello(t, env.srv.Handler(), "store1", token, helloBody(t, "store1", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hello status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	env.srv.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	linePrefix := `hubsync_peer_last_seen_timestamp{peer="store1"} `
+	var value float64
+	found := false
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, linePrefix) {
+			found = true
+			v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, linePrefix)), 64)
+			if err != nil {
+				t.Fatalf("parse gauge value from %q: %v", line, err)
+			}
+			value = v
+		}
+	}
+	if !found {
+		t.Fatalf("gauge metric not found in /metrics output:\n%s", body)
+	}
+	if want := float64(env.clk.T.UnixNano()) / 1e9; math.Abs(value-want) > 1 {
+		t.Errorf("gauge value = %v, want approximately %v", value, want)
+	}
+	if !strings.Contains(body, "go_goroutines") {
+		t.Errorf("expected Go collector metrics in admin output")
+	}
+	if strings.Contains(body, `peer="store2"`) {
+		t.Errorf("unexpected peer label in metrics")
+	}
+}
