@@ -1,0 +1,1 @@
+ALTER TABLE hs_outbox DETACH PARTITION %s

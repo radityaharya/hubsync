@@ -26,6 +26,10 @@ const (
 	defaultInterval  = 5 * time.Minute
 	defaultDaysAhead = 3
 
+	defaultMaxOutboxAge     = 7 * 24 * time.Hour
+	defaultBatchRetention   = 7 * 24 * time.Hour
+	defaultAppliedRetention = 30 * 24 * time.Hour
+
 	defaultTxnPartition    = "hs_txn_default"
 	defaultOutboxPartition = "hs_outbox_default"
 )
@@ -55,23 +59,29 @@ var (
 // defaults (5m and 3). Nil Clock, Logger and Sleeper select the real
 // implementations.
 type Options struct {
-	Pool      *pgxpool.Pool
-	Clock     clock.Clock
-	Logger    *slog.Logger
-	Interval  time.Duration // default 5m
-	DaysAhead int           // default 3
-	Sleeper   clock.Sleeper // default clock.RealSleeper{}
+	Pool             *pgxpool.Pool
+	Clock            clock.Clock
+	Logger           *slog.Logger
+	Interval         time.Duration // default 5m
+	DaysAhead        int           // default 3
+	MaxOutboxAge     time.Duration // default 7d
+	BatchRetention   time.Duration // default 7d
+	AppliedRetention time.Duration // default 30d
+	Sleeper          clock.Sleeper // default clock.RealSleeper{}
 }
 
 // Janitor creates daily partitions ahead of time and moves rows held by the
 // DEFAULT partitions into day partitions.
 type Janitor struct {
-	pool      *pgxpool.Pool
-	clock     clock.Clock
-	logger    *slog.Logger
-	interval  time.Duration
-	daysAhead int
-	sleeper   clock.Sleeper
+	pool             *pgxpool.Pool
+	clock            clock.Clock
+	logger           *slog.Logger
+	interval         time.Duration
+	daysAhead        int
+	maxOutboxAge     time.Duration
+	batchRetention   time.Duration
+	appliedRetention time.Duration
+	sleeper          clock.Sleeper
 }
 
 // New validates o and applies defaults.
@@ -85,11 +95,29 @@ func New(o Options) (*Janitor, error) {
 	if o.DaysAhead < 0 {
 		return nil, fmt.Errorf("janitor: days ahead %d must not be negative", o.DaysAhead)
 	}
+	if o.MaxOutboxAge < 0 {
+		return nil, fmt.Errorf("janitor: max outbox age %s must not be negative", o.MaxOutboxAge)
+	}
+	if o.BatchRetention < 0 {
+		return nil, fmt.Errorf("janitor: batch retention %s must not be negative", o.BatchRetention)
+	}
+	if o.AppliedRetention < 0 {
+		return nil, fmt.Errorf("janitor: applied retention %s must not be negative", o.AppliedRetention)
+	}
 	if o.Interval == 0 {
 		o.Interval = defaultInterval
 	}
 	if o.DaysAhead == 0 {
 		o.DaysAhead = defaultDaysAhead
+	}
+	if o.MaxOutboxAge == 0 {
+		o.MaxOutboxAge = defaultMaxOutboxAge
+	}
+	if o.BatchRetention == 0 {
+		o.BatchRetention = defaultBatchRetention
+	}
+	if o.AppliedRetention == 0 {
+		o.AppliedRetention = defaultAppliedRetention
 	}
 	if o.Clock == nil {
 		o.Clock = clock.Real{}
@@ -101,24 +129,34 @@ func New(o Options) (*Janitor, error) {
 		o.Sleeper = clock.RealSleeper{}
 	}
 	return &Janitor{
-		pool:      o.Pool,
-		clock:     o.Clock,
-		logger:    o.Logger,
-		interval:  o.Interval,
-		daysAhead: o.DaysAhead,
-		sleeper:   o.Sleeper,
+		pool:             o.Pool,
+		clock:            o.Clock,
+		logger:           o.Logger,
+		interval:         o.Interval,
+		daysAhead:        o.DaysAhead,
+		maxOutboxAge:     o.MaxOutboxAge,
+		batchRetention:   o.BatchRetention,
+		appliedRetention: o.AppliedRetention,
+		sleeper:          o.Sleeper,
 	}, nil
 }
 
-// Result summarizes one RunOnce pass. Created and Repaired hold UTC day
-// strings ("YYYY-MM-DD"); Failed is keyed by UTC day. DefaultRows holds the
-// row count found in each DEFAULT partition at the start of the repair phase,
-// keyed by partition relation name.
+// Result summarizes one RunOnce pass. Created, Dropped and Repaired hold UTC
+// day strings ("YYYY-MM-DD"); Failed is keyed by UTC day for partition
+// creation and repair, or by step name ("repair", "mark_offline", "purge",
+// "cleanup") for a step-level error. DefaultRows holds the row count found in
+// each DEFAULT partition at the start of the repair phase, keyed by partition
+// relation name. Retained maps each retained day to its purge reason; Cleaned
+// holds deleted batch row counts keyed by table name.
 type Result struct {
-	Created     []string
-	Failed      map[string]error
-	Repaired    []string
-	DefaultRows map[string]int64
+	Created      []string
+	Failed       map[string]error
+	Repaired     []string
+	DefaultRows  map[string]int64
+	Dropped      []string
+	Retained     map[string]string
+	Cleaned      map[string]int64
+	OfflineNodes []string
 }
 
 // RunOnce ensures partitions for today through today+DaysAhead, one day per
@@ -132,6 +170,8 @@ func (j *Janitor) RunOnce(ctx context.Context) (Result, error) {
 			defaultTxnPartition:    0,
 			defaultOutboxPartition: 0,
 		},
+		Retained: make(map[string]string),
+		Cleaned:  make(map[string]int64),
 	}
 
 	now := j.clock.Now().UTC()
@@ -155,26 +195,66 @@ func (j *Janitor) RunOnce(ctx context.Context) (Result, error) {
 
 	days, err := j.scanDefaultRows(ctx, res.DefaultRows)
 	if err != nil {
-		return res, fmt.Errorf("janitor: scan default partitions: %w", err)
-	}
-	for _, table := range []string{defaultTxnPartition, defaultOutboxPartition} {
-		if n := res.DefaultRows[table]; n > 0 {
-			j.logger.Warn("janitor: default partition holds rows",
-				logging.KeyTable, table, "rows", n)
+		wrapped := fmt.Errorf("janitor: scan default partitions: %w", err)
+		res.Failed["repair"] = wrapped
+		j.logger.Error("janitor: repair default rows failed", "error", wrapped)
+	} else {
+		for _, table := range []string{defaultTxnPartition, defaultOutboxPartition} {
+			if n := res.DefaultRows[table]; n > 0 {
+				j.logger.Warn("janitor: default partition holds rows",
+					logging.KeyTable, table, "rows", n)
+			}
+		}
+		for _, day := range days {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			key := day.Format(dateLayout)
+			if err := j.repairDay(ctx, day); err != nil {
+				res.Failed[key] = err
+				j.logDayError("repair default partition", day, err)
+				continue
+			}
+			res.Repaired = append(res.Repaired, key)
 		}
 	}
 
-	for _, day := range days {
-		if err := ctx.Err(); err != nil {
-			return res, err
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if nodes, err := j.MarkOfflineNodes(ctx); err != nil {
+		res.Failed["mark_offline"] = err
+		j.logger.Error("janitor: mark offline nodes failed", "error", err)
+	} else {
+		res.OfflineNodes = nodes
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if dropped, retained, err := j.PurgePartitions(ctx); err != nil {
+		res.Failed["purge"] = err
+		if dropped != nil {
+			res.Dropped = dropped
 		}
-		key := day.Format(dateLayout)
-		if err := j.repairDay(ctx, day); err != nil {
-			res.Failed[key] = err
-			j.logDayError("repair default partition", day, err)
-			continue
+		if retained != nil {
+			res.Retained = retained
 		}
-		res.Repaired = append(res.Repaired, key)
+		j.logger.Error("janitor: purge partitions failed", "error", err)
+	} else {
+		res.Dropped = dropped
+		res.Retained = retained
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if cleaned, err := j.CleanupBatches(ctx); err != nil {
+		res.Failed["cleanup"] = err
+		if cleaned != nil {
+			res.Cleaned = cleaned
+		}
+		j.logger.Error("janitor: cleanup batches failed", "error", err)
+	} else {
+		res.Cleaned = cleaned
 	}
 	return res, nil
 }

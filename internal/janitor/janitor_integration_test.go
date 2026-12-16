@@ -264,8 +264,10 @@ func TestJanitorRunOnce_AdvancesClock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PartitionCount: %v", err)
 	}
-	if cnt != 6 {
-		t.Fatalf("PartitionCount = %d, want 6", cnt)
+	// After the purge only today (base+2) through base+5 remain attached;
+	// base and base+1 were empty old days and were dropped.
+	if cnt != 4 {
+		t.Fatalf("PartitionCount = %d, want 4", cnt)
 	}
 
 	res2, err := j.RunOnce(ctx)
@@ -465,8 +467,13 @@ func TestJanitorRunOnce_Concurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PartitionCount: %v", err)
 	}
-	if cnt != 8 {
-		t.Fatalf("PartitionCount = %d, want 8", cnt)
+	// After the purge only today (base) through base+3 remain attached when the
+	// four empty old days are dropped. Under this +20d fake clock, the other
+	// concurrent RunOnce's transactions can look like open transactions started
+	// before the end of those old days, so all four may legally be retained
+	// (open_transaction) as well; no partial count is possible.
+	if cnt != 4 && cnt != 8 {
+		t.Fatalf("PartitionCount = %d, want 4 or 8", cnt)
 	}
 }
 
