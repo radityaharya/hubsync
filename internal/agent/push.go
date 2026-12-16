@@ -78,14 +78,14 @@ type pushState struct {
 	outbox      outbox.Cutter
 	channels    channelLister
 	maxParallel int
+	gate        *gate
 	compression wire.Encoding
 	rand        clock.Rand
 	batches     *prometheus.CounterVec
 	rows        *prometheus.CounterVec
 
-	mu       sync.Mutex
-	backoff  map[string]*channelBackoff
-	lastSent int64
+	mu      sync.Mutex
+	backoff map[string]*channelBackoff
 }
 
 func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.Registry) (*pushState, error) {
@@ -138,6 +138,7 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 		outbox:      oc,
 		channels:    metaChannelLister{q: q},
 		maxParallel: maxParallel,
+		gate:        newGate(maxParallel, clk),
 		compression: enc,
 		rand:        rnd,
 		batches:     batches,
@@ -177,23 +178,42 @@ func (a *Agent) PushChannel(ctx context.Context, channel string) (sent int, err 
 		return 0, nil
 	}
 	for {
+		sentOne, err := a.pushOne(ctx, channel)
+		if sentOne {
+			sent++
+		}
+		if err != nil {
+			return sent, err
+		}
+		if !sentOne {
+			return sent, nil
+		}
+	}
+}
+
+// pushOne sends at most one batch for channel. It returns sent=true when a
+// batch was POSTed and acked; sent=false with a nil error means the outbox has
+// nothing ready for this channel. Empty batches are acked and skipped without
+// counting as sent.
+func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err error) {
+	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return sent, fmt.Errorf("agent: push %s: %w", channel, ctxErr)
+			return false, fmt.Errorf("agent: push %s: %w", channel, ctxErr)
 		}
 		b, err := a.push.outbox.Next(ctx, hubPeer, channel)
 		if err != nil {
-			return sent, fmt.Errorf("agent: push %s: next batch: %w", channel, err)
+			return false, fmt.Errorf("agent: push %s: next batch: %w", channel, err)
 		}
 		if b == nil {
-			return sent, nil
+			return false, nil
 		}
 		rows, err := a.countBatchRows(ctx, b)
 		if err != nil {
-			return sent, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, err)
+			return false, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, err)
 		}
 		if rows == 0 {
 			if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
-				return sent, fmt.Errorf("agent: push %s: ack empty batch %s: %w", channel, b.ID, err)
+				return false, fmt.Errorf("agent: push %s: ack empty batch %s: %w", channel, b.ID, err)
 			}
 			a.countBatchResult(channel, pushResultEmpty)
 			a.logger.Debug("empty batch acked",
@@ -205,7 +225,7 @@ func (a *Agent) PushChannel(ctx context.Context, channel string) (sent int, err 
 			continue
 		}
 		if err := a.push.outbox.MarkSent(ctx, b.ID); err != nil {
-			return sent, fmt.Errorf("agent: push %s: mark sent %s: %w", channel, b.ID, err)
+			return false, fmt.Errorf("agent: push %s: mark sent %s: %w", channel, b.ID, err)
 		}
 		res, sendErr := a.sendBatch(ctx, channel, b, rows)
 		if sendErr != nil {
@@ -218,7 +238,7 @@ func (a *Agent) PushChannel(ctx context.Context, channel string) (sent int, err 
 				"result", string(res),
 				"error", sendErr,
 			)
-			return sent, sendErr
+			return false, sendErr
 		}
 		if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
 			a.countBatchResult(channel, pushResultRetry)
@@ -229,9 +249,8 @@ func (a *Agent) PushChannel(ctx context.Context, channel string) (sent int, err 
 				logging.KeyChannel, channel,
 				"error", err,
 			)
-			return sent, fmt.Errorf("agent: push %s: ack batch %s: %w", channel, b.ID, err)
+			return false, fmt.Errorf("agent: push %s: ack batch %s: %w", channel, b.ID, err)
 		}
-		sent++
 		a.countBatchResult(channel, pushResultAcked)
 		a.push.rows.WithLabelValues(channel).Add(float64(rows))
 		a.logger.Info("batch pushed",
@@ -241,6 +260,7 @@ func (a *Agent) PushChannel(ctx context.Context, channel string) (sent int, err 
 			logging.KeyChannel, channel,
 			"rows", rows,
 		)
+		return true, nil
 	}
 }
 
@@ -381,9 +401,10 @@ func (a *Agent) handlePushError(ctx context.Context, channel string, b *outbox.B
 
 // PushCycle reads enabled channels in priority order and runs PushChannel for
 // up to MaxParallelChannels at once. Channel errors are joined for logging and
-// do not cancel other channels.
+// do not cancel other channels. Run uses persistent per-channel workers
+// instead; PushCycle remains a synchronous single pass for unit tests and
+// tools.
 func (a *Agent) PushCycle(ctx context.Context) error {
-	a.setLastPushSent(0)
 	if a.push.outbox == nil || a.push.channels == nil {
 		return nil
 	}
@@ -402,7 +423,6 @@ func (a *Agent) PushCycle(ctx context.Context) error {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var errs []error
-	var totalSent int64
 
 outer:
 	for _, channel := range channels {
@@ -425,7 +445,7 @@ outer:
 		go func(ch string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			sent, err := a.PushChannel(ctx, ch)
+			_, err := a.PushChannel(ctx, ch)
 			if err != nil {
 				if ctx.Err() == nil {
 					a.recordChannelError(ch, err)
@@ -436,14 +456,136 @@ outer:
 				return
 			}
 			a.resetChannelBackoff(ch)
-			mu.Lock()
-			totalSent += int64(sent)
-			mu.Unlock()
 		}(channel)
 	}
 	wg.Wait()
-	a.setLastPushSent(totalSent)
 	return errors.Join(errs...)
+}
+
+// channelWorker is a persistent worker for one channel.
+type channelWorker struct {
+	priority int
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+// syncWorkers lists enabled channels and makes the set of persistent channel
+// workers match it. Removed or disabled channels have their worker stopped;
+// new channels get a worker. Must be called only from Run's goroutine.
+func (a *Agent) syncWorkers(ctx context.Context) {
+	if a.push.outbox == nil {
+		return
+	}
+	channels, err := a.push.channels.ListChannels(ctx)
+	if err != nil {
+		a.logger.Warn("list channels failed",
+			logging.KeyNodeID, a.nodeID,
+			logging.KeyPeer, hubPeer,
+			"error", err,
+		)
+		return
+	}
+	desired := make(map[string]int, len(channels))
+	for i, ch := range channels {
+		// ListChannels returns channels in priority order, so the position is
+		// the priority rank used by the gate.
+		desired[ch] = i
+	}
+
+	a.workersMu.Lock()
+	defer a.workersMu.Unlock()
+	if a.workers == nil {
+		a.workers = make(map[string]*channelWorker)
+	}
+
+	var stopping []*channelWorker
+	for ch, w := range a.workers {
+		prio, ok := desired[ch]
+		if ok && prio == w.priority {
+			continue
+		}
+		delete(a.workers, ch)
+		w.cancel()
+		stopping = append(stopping, w)
+	}
+	for _, w := range stopping {
+		<-w.done
+	}
+
+	for ch, prio := range desired {
+		if _, ok := a.workers[ch]; ok {
+			continue
+		}
+		wctx, cancel := context.WithCancel(ctx)
+		w := &channelWorker{
+			priority: prio,
+			cancel:   cancel,
+			done:     make(chan struct{}),
+		}
+		a.workers[ch] = w
+		go func(ch string, prio int, wctx context.Context, done chan struct{}) {
+			defer close(done)
+			a.channelWorker(wctx, ch, prio)
+		}(ch, prio, wctx, w.done)
+	}
+}
+
+// stopWorkers cancels every persistent channel worker and waits for them to
+// exit.
+func (a *Agent) stopWorkers() {
+	a.workersMu.Lock()
+	defer a.workersMu.Unlock()
+	for _, w := range a.workers {
+		w.cancel()
+	}
+	for _, w := range a.workers {
+		<-w.done
+	}
+	a.workers = nil
+}
+
+// channelWorker runs one channel forever until ctx ends. It holds a gate slot
+// for exactly one batch, so a slow POST on this channel never blocks another
+// channel's worker.
+func (a *Agent) channelWorker(ctx context.Context, channel string, priority int) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if wait := a.channelWait(channel); wait > 0 {
+			if err := a.sleeper.Sleep(ctx, wait); err != nil {
+				return
+			}
+			continue
+		}
+		if err := a.push.gate.acquire(ctx, priority); err != nil {
+			return
+		}
+		ok, err := func() (bool, error) {
+			defer a.push.gate.release()
+			return a.pushOne(ctx, channel)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.recordChannelError(channel, err)
+			a.logger.Warn("channel push failed",
+				logging.KeyNodeID, a.nodeID,
+				logging.KeyPeer, hubPeer,
+				logging.KeyChannel, channel,
+				"error", err,
+			)
+			continue
+		}
+		a.resetChannelBackoff(channel)
+		if ok {
+			continue
+		}
+		if err := a.sleeper.Sleep(ctx, a.pollInterval); err != nil {
+			return
+		}
+	}
 }
 
 func (a *Agent) channelStateLocked(channel string) *channelBackoff {
@@ -459,13 +601,21 @@ func (a *Agent) channelStateLocked(channel string) *channelBackoff {
 }
 
 func (a *Agent) channelReady(channel string) bool {
+	return a.channelWait(channel) <= 0
+}
+
+func (a *Agent) channelWait(channel string) time.Duration {
 	a.push.mu.Lock()
 	defer a.push.mu.Unlock()
 	st := a.push.backoff[channel]
 	if st == nil || !st.hasUntil {
-		return true
+		return 0
 	}
-	return !a.clock.Now().Before(st.until)
+	wait := st.until.Sub(a.clock.Now())
+	if wait <= 0 {
+		return 0
+	}
+	return wait
 }
 
 func (a *Agent) recordChannelError(channel string, err error) {
@@ -492,16 +642,4 @@ func (a *Agent) resetChannelBackoff(channel string) {
 		st.until = time.Time{}
 		st.hasUntil = false
 	}
-}
-
-func (a *Agent) setLastPushSent(n int64) {
-	a.push.mu.Lock()
-	a.push.lastSent = n
-	a.push.mu.Unlock()
-}
-
-func (a *Agent) pushMoved() bool {
-	a.push.mu.Lock()
-	defer a.push.mu.Unlock()
-	return a.push.lastSent > 0
 }

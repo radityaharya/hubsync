@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,8 @@ func newFakeCutter(batches ...*fakeBatch) *fakeCutter {
 }
 
 func (f *fakeCutter) addBatch(fb *fakeBatch) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.byID[fb.batch.ID] = fb
 	f.queue[fb.batch.Channel] = append(f.queue[fb.batch.Channel], fb)
 }
@@ -197,10 +200,50 @@ func (f *fakeCutter) nextCount() int {
 	return len(f.nextCalls)
 }
 
+func (f *fakeCutter) nextCallsFor(channel string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.nextCalls {
+		if strings.HasSuffix(c, "/"+channel) {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeCutter) ackedHas(id uuid.UUID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, got := range f.ackedIDs {
+		if got == id {
+			return true
+		}
+	}
+	return false
+}
+
 type staticChannels []string
 
 func (s staticChannels) ListChannels(ctx context.Context) ([]string, error) {
 	return append([]string(nil), s...), nil
+}
+
+type dynamicChannels struct {
+	mu       sync.Mutex
+	channels []string
+}
+
+func (d *dynamicChannels) Set(channels ...string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.channels = append([]string(nil), channels...)
+}
+
+func (d *dynamicChannels) ListChannels(ctx context.Context) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.channels...), nil
 }
 
 func testBatch(channel string, from, to int64) *outbox.Batch {
@@ -1049,11 +1092,10 @@ func TestAgent_RunPushesAfterActiveHello(t *testing.T) {
 		name         string
 		status       string
 		wantPushReqs int
-		wantHellos   int
 	}{
-		{name: "active pushes and loops immediately on data", status: "active", wantPushReqs: 1, wantHellos: 2},
-		{name: "needs_load does not push", status: "needs_load", wantPushReqs: 0, wantHellos: 1},
-		{name: "loading does not push", status: "loading", wantPushReqs: 0, wantHellos: 1},
+		{name: "active pushes", status: "active", wantPushReqs: 1},
+		{name: "needs_load does not push", status: "needs_load", wantPushReqs: 0},
+		{name: "loading does not push", status: "loading", wantPushReqs: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1070,38 +1112,519 @@ func TestAgent_RunPushesAfterActiveHello(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			})
 			opts := pushTestOptions(hub.URL(), fc)
-			sl := &recordSleeper{}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			sl.onSleep = cancelAfter(cancel, 1)
-			opts.Sleeper = sl
+			opts.PollInterval = 10 * time.Millisecond
+			opts.Sleeper = clock.RealSleeper{}
 			a, err := New(opts)
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
 			a.push.channels = staticChannels{"trading"}
-			if err := a.Run(ctx); err != nil {
-				t.Fatalf("Run: %v", err)
-			}
-			hellos, pushes := 0, 0
-			for _, req := range hub.requests() {
-				switch req.Path {
-				case "/v1/hello":
-					hellos++
-				case "/v1/push":
-					pushes++
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- a.Run(ctx) }()
+
+			count := func(path string) int {
+				n := 0
+				for _, req := range hub.requests() {
+					if req.Path == path {
+						n++
+					}
 				}
+				return n
 			}
-			if hellos != tc.wantHellos {
-				t.Errorf("hello requests = %d, want %d", hellos, tc.wantHellos)
+			waitForCondition(t, 2*time.Second, "hello request", func() bool {
+				return count("/v1/hello") >= 1
+			})
+			if tc.wantPushReqs > 0 {
+				waitForCondition(t, 2*time.Second, "push request after active hello", func() bool {
+					return count("/v1/push") >= tc.wantPushReqs
+				})
 			}
-			if pushes != tc.wantPushReqs {
-				t.Errorf("push requests = %d, want %d", pushes, tc.wantPushReqs)
+			time.Sleep(50 * time.Millisecond)
+			if got := count("/v1/push"); got != tc.wantPushReqs {
+				t.Errorf("push requests = %d, want %d", got, tc.wantPushReqs)
 			}
-			if got := len(sl.got()); got != 1 {
-				t.Errorf("sleeps = %v, want exactly 1", sl.got())
+
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Run did not return after cancel")
 			}
 		})
+	}
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if fn() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAgentWorkers_SlowChannelDoesNotBlockOthers(t *testing.T) {
+	bulkBatch := &fakeBatch{batch: testBatch("bulk", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(bulkBatch)
+
+	bulkStarted := make(chan struct{})
+	var bulkStartedOnce sync.Once
+	bulkRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bulkRelease) }) }
+
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		if rec.Channel == "bulk" {
+			bulkStartedOnce.Do(func() { close(bulkStarted) })
+			select {
+			case <-bulkRelease:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.MaxParallelChannels = 2
+	opts.PollInterval = 10 * time.Millisecond
+	opts.Sleeper = clock.RealSleeper{}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"bulk", "interactive"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer release()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "bulk POST to start", func() bool {
+		select {
+		case <-bulkStarted:
+			return true
+		default:
+			return false
+		}
+	})
+
+	interBatch := &fakeBatch{batch: testBatch("interactive", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc.addBatch(interBatch)
+
+	waitForCondition(t, 2*time.Second, "interactive batch pushed while bulk is in flight", func() bool {
+		for _, req := range hub.reqs() {
+			if req.Path == "/v1/push" && req.Channel == "interactive" {
+				return true
+			}
+		}
+		return false
+	})
+	waitForCondition(t, 2*time.Second, "interactive batch acked while bulk is in flight", func() bool {
+		for _, id := range fc.acked() {
+			if id == interBatch.batch.ID {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Bulk must still be blocked: the interactive channel did not wait for it.
+	for _, id := range fc.acked() {
+		if id == bulkBatch.batch.ID {
+			t.Fatal("bulk batch acked before release; test gate not held")
+		}
+	}
+
+	release()
+	waitForCondition(t, 2*time.Second, "bulk batch acked after release", func() bool {
+		for _, id := range fc.acked() {
+			if id == bulkBatch.batch.ID {
+				return true
+			}
+		}
+		return false
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestAgentWorkers_StopWhenNodeNotActive(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	var status atomic.Int32 // 0 = active, 1 = needs_load
+	var hellos atomic.Int32
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			hellos.Add(1)
+			if status.Load() == 1 {
+				writeHelloOK(w, 1, "needs_load")
+				return
+			}
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	first := &fakeBatch{batch: testBatch("trading", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(first)
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.PollInterval = 10 * time.Millisecond
+	opts.Sleeper = clock.RealSleeper{}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"trading"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "initial batch pushed while active", func() bool {
+		return fc.ackedHas(first.batch.ID)
+	})
+
+	// Flip the node status; the workers must stop and stop calling Next.
+	before := hellos.Load()
+	status.Store(1)
+	waitForCondition(t, 2*time.Second, "hello with needs_load", func() bool {
+		return hellos.Load() > before
+	})
+	// Let the hello handler finish stopWorkers, then confirm Next is quiet.
+	last := fc.nextCount()
+	deadline := time.Now().Add(time.Second)
+	for {
+		time.Sleep(30 * time.Millisecond)
+		cur := fc.nextCount()
+		if cur == last {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Next kept being called after needs_load (from %d to %d)", last, cur)
+		}
+		last = cur
+	}
+
+	// While inactive, data committed on the spoke is not pushed.
+	blocked := &fakeBatch{batch: testBatch("trading", 1, 2), count: 1, rows: testRows(1, 2, 1)}
+	fc.addBatch(blocked)
+	time.Sleep(50 * time.Millisecond)
+	if fc.ackedHas(blocked.batch.ID) {
+		t.Fatal("batch was pushed while node status was needs_load")
+	}
+
+	// Back to active: workers must start again and push the waiting batch.
+	status.Store(0)
+	waitForCondition(t, 2*time.Second, "batch pushed after node became active again", func() bool {
+		return fc.ackedHas(blocked.batch.ID)
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	a.client.CloseIdleConnections()
+
+	// No goroutine leaks: worker goroutines must be gone after Run returns.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		got := runtime.NumGoroutine()
+		if got <= baseline+2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines after Run = %d, want <= %d (baseline %d)", got, baseline+2, baseline)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestAgentWorkers_ErrorBackoffPerChannel(t *testing.T) {
+	badBatch := &fakeBatch{batch: testBatch("bad", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	good1 := &fakeBatch{batch: testBatch("good", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(badBatch, good1)
+
+	var badReqs atomic.Int32
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		if rec.Channel == "bad" {
+			badReqs.Add(1)
+			wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "down"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Real clock and sleeper so the per-channel backoff (~1s for attempt 0)
+	// is not compressed by a fake clock while the other channel keeps moving.
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.Clock = clock.Real{}
+	opts.Sleeper = clock.RealSleeper{}
+	opts.PollInterval = 10 * time.Millisecond
+	opts.MaxParallelChannels = 2
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels{"bad", "good"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "bad channel first attempt", func() bool {
+		return badReqs.Load() >= 1
+	})
+	waitForCondition(t, 2*time.Second, "good first batch acked", func() bool {
+		return fc.ackedHas(good1.batch.ID)
+	})
+
+	good2 := &fakeBatch{batch: testBatch("good", 1, 2), count: 1, rows: testRows(1, 2, 1)}
+	fc.addBatch(good2)
+	waitForCondition(t, 2*time.Second, "good second batch acked while bad is backed off", func() bool {
+		return fc.ackedHas(good2.batch.ID)
+	})
+	// The bad channel must still be inside its per-channel backoff.
+	time.Sleep(100 * time.Millisecond)
+	if got := badReqs.Load(); got != 1 {
+		t.Errorf("bad channel requests during backoff = %d, want 1", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestAgentWorkers_NewChannelPickedUp(t *testing.T) {
+	trading := &fakeBatch{batch: testBatch("trading", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	catalog := &fakeBatch{batch: testBatch("catalog", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(trading, catalog)
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.PollInterval = 10 * time.Millisecond
+	opts.Sleeper = clock.RealSleeper{}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	chans := &dynamicChannels{}
+	chans.Set("trading")
+	a.push.channels = chans
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "trading batch acked", func() bool {
+		return fc.ackedHas(trading.batch.ID)
+	})
+	chans.Set("catalog", "trading")
+	waitForCondition(t, 2*time.Second, "new catalog channel picked up", func() bool {
+		return fc.ackedHas(catalog.batch.ID)
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestAgentWorkers_DisabledChannelStopped(t *testing.T) {
+	catalog1 := &fakeBatch{batch: testBatch("catalog", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	trading1 := &fakeBatch{batch: testBatch("trading", 0, 1), count: 1, rows: testRows(0, 1, 1)}
+	fc := newFakeCutter(catalog1, trading1)
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.PollInterval = 10 * time.Millisecond
+	opts.Sleeper = clock.RealSleeper{}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	chans := &dynamicChannels{}
+	chans.Set("catalog", "trading")
+	a.push.channels = chans
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "initial catalog and trading acked", func() bool {
+		return fc.ackedHas(catalog1.batch.ID) && fc.ackedHas(trading1.batch.ID)
+	})
+
+	// Disable trading: the worker must stop polling it.
+	chans.Set("catalog")
+	last := fc.nextCallsFor("trading")
+	deadline := time.Now().Add(time.Second)
+	for {
+		time.Sleep(30 * time.Millisecond)
+		cur := fc.nextCallsFor("trading")
+		if cur == last {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("trading Next kept being called after disable (%d -> %d)", last, cur)
+		}
+		last = cur
+	}
+
+	trading2 := &fakeBatch{batch: testBatch("trading", 1, 2), count: 1, rows: testRows(1, 2, 1)}
+	fc.addBatch(trading2)
+	catalog2 := &fakeBatch{batch: testBatch("catalog", 1, 2), count: 1, rows: testRows(1, 2, 1)}
+	fc.addBatch(catalog2)
+	waitForCondition(t, 2*time.Second, "catalog still pushes after trading disabled", func() bool {
+		return fc.ackedHas(catalog2.batch.ID)
+	})
+	time.Sleep(60 * time.Millisecond)
+	if fc.ackedHas(trading2.batch.ID) {
+		t.Fatal("disabled trading channel was pushed")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestAgentWorkers_MaxParallelChannels(t *testing.T) {
+	const channelCount = 4
+	batches := make([]*fakeBatch, 0, channelCount)
+	channels := make([]string, 0, channelCount)
+	for i := 0; i < channelCount; i++ {
+		ch := fmt.Sprintf("c%d", i)
+		channels = append(channels, ch)
+		batches = append(batches, &fakeBatch{
+			batch: testBatch(ch, 0, 1),
+			count: 1,
+			rows:  testRows(0, 1, 1),
+		})
+	}
+	fc := newFakeCutter(batches...)
+	var inFlight, maxFlight, arrived atomic.Int32
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		if rec.Path == "/v1/hello" {
+			writeHelloOK(w, 1, "active")
+			return
+		}
+		cur := inFlight.Add(1)
+		for {
+			max := maxFlight.Load()
+			if cur <= max || maxFlight.CompareAndSwap(max, cur) {
+				break
+			}
+		}
+		if arrived.Add(1) >= 2 {
+			releaseOnce.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-time.After(500 * time.Millisecond):
+		}
+		inFlight.Add(-1)
+		w.WriteHeader(http.StatusOK)
+	})
+	opts := pushTestOptions(hub.URL(), fc)
+	opts.MaxParallelChannels = 2
+	opts.PollInterval = 10 * time.Millisecond
+	opts.Sleeper = clock.RealSleeper{}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.push.channels = staticChannels(channels)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	waitForCondition(t, 3*time.Second, "all channel batches acked", func() bool {
+		return len(fc.acked()) == channelCount
+	})
+	if got := maxFlight.Load(); got > 2 {
+		t.Errorf("max concurrent POSTs = %d, want <= 2", got)
+	} else if got != 2 {
+		t.Errorf("max concurrent POSTs = %d, want 2", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
 	}
 }
 
