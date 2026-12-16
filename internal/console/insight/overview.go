@@ -63,8 +63,14 @@ func buildBanner(c stateCounts, total int, lagTarget time.Duration) dto.Banner {
 		if c.schemaBehind == 1 {
 			are = "is"
 		}
-		b.Title = fmt.Sprintf("%s %s you: %d can't apply changes, %d %s missing a schema migration.",
-			pluralSpokes(needYou), verb, cantApply, c.schemaBehind, are)
+		var parts []string
+		if cantApply > 0 {
+			parts = append(parts, fmt.Sprintf("%d can't apply changes", cantApply))
+		}
+		if c.schemaBehind > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s missing a schema migration", c.schemaBehind, are))
+		}
+		b.Title = fmt.Sprintf("%s %s you: %s.", pluralSpokes(needYou), verb, strings.Join(parts, ", "))
 	case total == 0:
 		b.Level = "ok"
 		b.Title = "No spokes registered"
@@ -86,6 +92,20 @@ func buildBanner(c stateCounts, total int, lagTarget time.Duration) dto.Banner {
 	b.Detail = fmt.Sprintf("%d %s behind the %s target; the other %d %s in sync.",
 		c.behind, behindVerb, formatDurationShort(lagTarget), c.inSync, inSyncVerb)
 	return b
+}
+
+func offlineDetail(n int) string {
+	if n == 1 {
+		return "1 spoke has not contacted the hub in over 60s."
+	}
+	return fmt.Sprintf("%d spokes have not contacted the hub in over 60s.", n)
+}
+
+func blockedDetail(n int) string {
+	if n == 1 {
+		return "1 spoke is blocked from syncing."
+	}
+	return fmt.Sprintf("%d spokes are blocked from syncing.", n)
 }
 
 func pluralSpokes(n int) string {
@@ -197,6 +217,10 @@ func (i *Insight) Overview(ctx context.Context, r dto.Range) (dto.Overview, erro
 
 	var worstRow *dto.SpokeRow
 	for idx := range enriched {
+		// Only behind spokes: the tile counts them, so "worst" must come from them.
+		if enriched[idx].State != dto.StateBehind {
+			continue
+		}
 		if worstRow == nil || enriched[idx].LagSeconds > worstRow.LagSeconds {
 			worstRow = &enriched[idx]
 		}
@@ -392,7 +416,7 @@ func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows
 		items = append(items, dto.FailingItem{
 			Kind:    "blocked",
 			Title:   "Blocked",
-			Detail:  fmt.Sprintf("%d spokes are blocked from syncing.", len(blocked)),
+			Detail:  blockedDetail(len(blocked)),
 			Since:   since,
 			Spokes:  blocked,
 			Actions: []string{"open"},
@@ -418,7 +442,7 @@ func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows
 		items = append(items, dto.FailingItem{
 			Kind:    "offline",
 			Title:   "Offline",
-			Detail:  fmt.Sprintf("%d spokes have not contacted the hub in over 60s.", len(offline)),
+			Detail:  offlineDetail(len(offline)),
 			Since:   offlineSince,
 			Spokes:  offline,
 			Actions: []string{"open"},

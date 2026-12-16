@@ -338,8 +338,10 @@
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 20px;
-  white-space: pre-wrap;
-  word-break: break-word;
+  /* One line per YAML line. The preview pane scrolls horizontally; wrapping
+     inside the flex children scrambled long lines. */
+  white-space: pre;
+  min-width: max-content;
 }
 .ln .n {
   width: 38px;

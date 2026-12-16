@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/chart"
 import type { Annotation, Point } from "@/api/schema"
 import { axisTicks, niceCeil } from "@/lib/charts"
-import { fmtClock, fmtDuration } from "@/lib/format"
+import { fmtAxisDuration, fmtClock, fmtDuration } from "@/lib/format"
 
 type Row = { t: number; median: number | null; p99: number | null }
 
@@ -79,7 +79,7 @@ export function OverviewLagChart({
             domain={[0, yMax]}
             ticks={ticks}
             width={42}
-            tickFormatter={(v: number) => fmtDuration(v)}
+            tickFormatter={(v: number) => fmtAxisDuration(v)}
             axisLine={false}
             tickLine={false}
             tick={{ fill: "var(--label)", fontSize: 11, fontFamily: "Geist Mono, monospace" }}

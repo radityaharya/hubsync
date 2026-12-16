@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   fmtAgoLong,
+  fmtAxisDuration,
   fmtBytes,
   fmtCompact,
   fmtCompactParts,
@@ -86,5 +87,25 @@ describe("number and duration formatters", () => {
     expect(fmtAgoLong(new Date(now.getTime() - 12 * 1000), now)).toBe("12s ago")
     expect(fmtAgoLong(new Date(now.getTime() - 2 * 3600 * 1000), now)).toBe("2h ago")
     expect(fmtAgoLong(new Date(now.getTime() - 3 * 86400 * 1000), now)).toBe("3 days ago")
+  })
+})
+
+describe("fmtAxisDuration", () => {
+  it.each([
+    [0, "0"],
+    [5, "5s"],
+    [30, "30s"],
+    [60, "1m"],
+    [150, "2.5m"],
+    [450, "7.5m"],
+    [600, "10m"],
+    [5400, "1.5h"],
+    [7200, "2h"],
+    [172800, "2d"],
+    [Number.NaN, "0"],
+  ])("%s -> %s and never contains a space", (secs, want) => {
+    const got = fmtAxisDuration(secs)
+    expect(got).toBe(want)
+    expect(got).not.toContain(" ")
   })
 })

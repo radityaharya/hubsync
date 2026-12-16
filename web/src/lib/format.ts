@@ -33,6 +33,17 @@ export function fmtDuration(seconds: number): string {
   return sign + `${Number(s.toFixed(2))}s`
 }
 
+// fmtAxisDuration is a one-token duration for chart axes: "2.5m", never "2m 30s",
+// so an axis label cannot wrap onto two lines.
+export function fmtAxisDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0"
+  const short = (v: number, unit: string) => `${Number(v.toFixed(1))}${unit}`
+  if (seconds >= 86400) return short(seconds / 86400, "d")
+  if (seconds >= 3600) return short(seconds / 3600, "h")
+  if (seconds >= 60) return short(seconds / 60, "m")
+  return short(seconds, "s")
+}
+
 export function fmtDurationParts(seconds: number): DurationParts {
   const text = fmtDuration(seconds)
   if (text.includes(" ")) return { value: text, unit: "" }

@@ -24,7 +24,8 @@ export function ApplyTimesChart({ buckets }: { buckets: Bucket[] }) {
             dataKey="label"
             axisLine={{ stroke: "var(--border)" }}
             tickLine={false}
-            tick={{ fill: "var(--label)", fontSize: 10.5, fontFamily: "Geist Mono, monospace" }}
+            interval={0}
+            tick={{ fill: "var(--label)", fontSize: 9, fontFamily: "Geist Mono, monospace" }}
           />
           <YAxis hide domain={[0, max]} />
           <ChartTooltip

@@ -332,7 +332,9 @@ export default function OverviewPage() {
           </div>
           <div className="lbl mt-2 text-[#9AA6A2]">
             {tiles.share_to_hub === null ? (
-              <NullValue />
+              <>
+                headed to hub <NullValue />
+              </>
             ) : (
               `${Math.round(tiles.share_to_hub * 100)}% headed to hub`
             )}

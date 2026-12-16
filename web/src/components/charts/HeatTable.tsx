@@ -3,6 +3,16 @@ import { heatColor } from "@/lib/charts"
 import { fmtCompact, fmtInt } from "@/lib/format"
 import { conflictCellColors } from "@/lib/state"
 
+// shortColumn turns an ISO hour such as 2026-12-15T18:00:00Z into "18:00" (and
+// "15 18:00" when it is the first column or midnight, so the day stays visible).
+// Other labels are returned unchanged.
+export function shortColumn(col: string, first: boolean): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(col)
+  if (!m) return col
+  const hhmm = `${m[4]}:${m[5]}`
+  return first || hhmm === "00:00" ? `${m[3]} ${hhmm}` : hhmm
+}
+
 export function ChangesHeatMap({ heat }: { heat: Heat }) {
   const max = Math.max(1, ...heat.rows.flatMap((r) => r.values))
   const step = heat.columns.length > 12 ? Math.ceil(heat.columns.length / 8) : 1
@@ -17,8 +27,8 @@ export function ChangesHeatMap({ heat }: { heat: Heat }) {
           >
             <span />
             {heat.columns.map((col, i) => (
-              <span key={`${col}-${i}`} className="text-center">
-                {i % step === 0 ? col : ""}
+              <span key={`${col}-${i}`} className="overflow-hidden text-center whitespace-nowrap" title={col}>
+                {i % step === 0 ? shortColumn(col, i === 0) : ""}
               </span>
             ))}
             <span className="text-right">per day</span>

@@ -7,7 +7,7 @@ import {
 } from "@/components/ui/chart"
 import type { Point } from "@/api/schema"
 import { axisTicks, niceCeil } from "@/lib/charts"
-import { fmtClock, fmtDuration } from "@/lib/format"
+import { fmtAxisDuration, fmtClock, fmtDuration } from "@/lib/format"
 
 const config: ChartConfig = {
   send: { label: "sending to hub", color: "var(--primary)" },
@@ -58,7 +58,7 @@ export function SpokeLagChart({ send, receive }: { send: Point[]; receive: Point
             domain={[0, yMax]}
             ticks={ticks}
             width={40}
-            tickFormatter={(v: number) => (v === 0 ? "0" : v >= 60 ? `${Math.round(v / 60)}m` : fmtDuration(v))}
+            tickFormatter={(v: number) => fmtAxisDuration(v)}
             axisLine={false}
             tickLine={false}
             tick={{ fill: "var(--label)", fontSize: 11, fontFamily: "Geist Mono, monospace" }}
