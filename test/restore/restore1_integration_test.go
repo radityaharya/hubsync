@@ -300,7 +300,8 @@ func TestRestore1_RewindThenConverge(t *testing.T) {
 		}
 	}
 
-	// Phase D: rewind refusals, then rewind each spoke to the snapshot TS.
+	// Phase D: refusals, then rewind each spoke's push cursor locally
+	// (--local) and the hub's send cursor per node (--node) to the snapshot TS.
 	refusals := []struct {
 		name    string
 		node    string
@@ -315,13 +316,37 @@ func TestRestore1_RewindThenConverge(t *testing.T) {
 		_, err := admin.Rewind(ctx, h.pool, tc.node, tc.to, "restore-rehearsal")
 		restoreRequireErrIs(t, err, tc.wantErr, tc.name)
 	}
+	_, err := admin.RewindLocal(ctx, spokes[0].pool, time.Now().UTC().Add(time.Hour), "restore-rehearsal")
+	restoreRequireErrIs(t, err, admin.ErrRewindForward, "local forward target")
+	_, err = admin.RewindLocal(ctx, h.pool, snapTS, "restore-rehearsal")
+	restoreRequireErrIs(t, err, admin.ErrNotSpoke, "local against hub database")
+
 	for _, s := range spokes {
 		res, err := admin.Rewind(ctx, h.pool, s.nodeID, snapTS, "restore-rehearsal")
 		if err != nil {
 			t.Fatalf("admin.Rewind(%s, %s): %v", s.nodeID, snapTS.Format(time.RFC3339), err)
 		}
-		t.Logf("rewind %s to %s: batches_reset=%d cursor_changes=%v",
+		t.Logf("hub rewind --node %s to %s: batches_reset=%d cursor_changes=%v",
 			s.nodeID, snapTS.Format(time.RFC3339), res.BatchesReset, res.Channels)
+	}
+	for _, s := range spokes {
+		res, err := admin.RewindLocal(ctx, s.pool, snapTS, "restore-rehearsal")
+		if err != nil {
+			t.Fatalf("admin.RewindLocal(%s, %s): %v", s.nodeID, snapTS.Format(time.RFC3339), err)
+		}
+		t.Logf("local rewind %s to %s: batches_reset=%d truncated=%v cursor_changes=%v",
+			s.nodeID, snapTS.Format(time.RFC3339), res.BatchesReset, res.Truncated, res.Channels)
+		if res.Truncated {
+			t.Fatalf("local rewind %s unexpectedly truncated channels=%v", s.nodeID, res.TruncatedChannels)
+		}
+		rc, ok := res.Channels[restoreChannelTrading]
+		if !ok {
+			t.Fatalf("local rewind %s did not move trading cursor: %+v", s.nodeID, res)
+		}
+		if rc.To != phaseASpokeCursor[s.nodeID] || rc.From <= rc.To {
+			t.Fatalf("local rewind %s trading cursor = %d -> %d, want -> Phase A %d from higher",
+				s.nodeID, rc.From, rc.To, phaseASpokeCursor[s.nodeID])
+		}
 	}
 
 	// Hub-origin Phase B changes were lost by the restore. The operator
@@ -343,34 +368,12 @@ func TestRestore1_RewindThenConverge(t *testing.T) {
 	waitCondition(t, restoreQuiesceTimeout, "hub-origin Phase B re-applied to spokes",
 		func() (bool, string) { return productEqualityProblem(ctx, h, spokes) })
 
-	// The spec expects rewind to make spokes re-push recent changes so the
-	// hub regains Phase B spoke-owned rows. Wait briefly for that path.
-	rewindRecovered := false
-	deadline := time.Now().Add(30 * time.Second)
-	var unionProblem string
-	for {
-		ok, problem := saleUnionProblem(ctx, h, spokes, 2*restoreRowsPerSpokePerPhase)
-		if ok {
-			rewindRecovered = true
-			break
-		}
-		unionProblem = problem
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !rewindRecovered {
-		t.Errorf("after admin rewind to the snapshot timestamp, hub did not regain Phase B spoke-owned rows: %s", unionProblem)
-		// Continue the rehearsal with the operator recovery that works on
-		// this build: backfill re-emits the rows each spoke still holds.
-		for _, s := range spokes {
-			res := restoreRunBackfill(t, ctx, s, "public.sale")
-			t.Logf("operator backfill %s public.sale: rows=%d chunks=%d", s.nodeID, res.Rows, res.Chunks)
-		}
-		waitCondition(t, restoreQuiesceTimeout, "hub union after operator backfill",
-			func() (bool, string) { return saleUnionProblem(ctx, h, spokes, 2*restoreRowsPerSpokePerPhase) })
-	}
+	// Local rewind reset each spoke's push cursor to the Phase A boundary and
+	// deleted its later batches, so the spoke agents re-push Phase B sales and
+	// the restored hub regains the full spoke-owned union.
+	waitCondition(t, restoreQuiesceTimeout, "hub regains Phase B spoke-owned rows after local rewind",
+		func() (bool, string) { return saleUnionProblem(ctx, h, spokes, 2*restoreRowsPerSpokePerPhase) })
+	t.Logf("local rewind on each spoke re-pushed Phase B rows; hub converged to the union")
 
 	// Final convergence assertions: exact row counts and checksums, no loss,
 	// duplicates absorbed.
@@ -456,11 +459,4 @@ func TestRestore1_RewindThenConverge(t *testing.T) {
 		t.Errorf("hs_applied_batch rows for replayed batch = %d, want 1", got)
 	}
 	restoreAssertNoDuplicateApplied(t, ctx, h.pool, "hub after duplicate replay")
-	// Wait for the duplicate push response ack on the hub node cursor? Push
-	// does not move the hub cursor; the replay only added hs_applied_batch.
-	if rewindRecovered {
-		t.Logf("rewind alone converged spoke-owned data after hub restore")
-	} else {
-		t.Logf("rewind alone did not re-push spoke-owned rows; operator backfill converged the hub")
-	}
 }
