@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spf13/cobra"
+
+	"hubsync/internal/clock"
+	"hubsync/internal/config"
+	"hubsync/internal/db"
+	"hubsync/internal/hub"
+	"hubsync/internal/logging"
+	sqlfs "hubsync/sql"
+)
+
+var insertNodeSQL = sqlfs.Must("admin_insert_node.sql")
+
+type hubListeners struct {
+	public net.Listener
+	admin  net.Listener
+}
+
+func newHubCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "hub",
+		Short: "Run the hub HTTP server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := loadConfig(cmd)
+			if err != nil {
+				return fmt.Errorf("hub: %w", err)
+			}
+			logger, err := logging.New(cmd.ErrOrStderr(), cfg.Log.Level, cfg.Log.Format)
+			if err != nil {
+				return fmt.Errorf("hub: %w", err)
+			}
+			slog.SetDefault(logger)
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+			return runHub(ctx, cfg, logger, nil)
+		},
+	}
+}
+
+func loadConfig(cmd *cobra.Command) (*config.Config, error) {
+	path := adminConfigPath(cmd)
+	cfg, err := config.Load(path, os.Environ())
+	if err != nil {
+		return nil, fmt.Errorf("load config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		if insecurePlaintext {
+			return nil, nil
+		}
+		return nil, errors.New("hub: tls_cert_file and tls_key_file are required unless insecure_plaintext is set")
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("hub: tls_cert_file and tls_key_file must both be set")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("hub: load TLS key pair: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
+}
+
+// runHub opens the database, ensures the hub's own hs_node row, and serves the
+// public and admin listeners until ctx is done. When ls is nil the listeners
+// are bound from cfg.Hub.Listen and cfg.Hub.AdminListen.
+func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hubListeners) error {
+	if cfg == nil {
+		return errors.New("hub: nil config")
+	}
+	if cfg.Role != config.RoleHub {
+		return fmt.Errorf("hub: config role is %q, want %q", cfg.Role, config.RoleHub)
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	tlsConf, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.InsecurePlaintext)
+	if err != nil {
+		return err
+	}
+
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{
+		MaxConns: int32(cfg.Hub.ApplyWorkers + 8),
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("hub: open database: %w", err)
+	}
+	defer pool.Close()
+
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		return fmt.Errorf("hub: %w", err)
+	}
+	if _, err := pool.Exec(ctx, insertNodeSQL, "hub", "hub", nil, "active"); err != nil {
+		return fmt.Errorf("hub: ensure self node row: %w", err)
+	}
+
+	srv, err := hub.New(hub.Options{
+		NodeID:   cfg.NodeID,
+		Pool:     pool,
+		Clock:    clock.Real{},
+		Logger:   logger,
+		Version:  version,
+		Registry: prometheus.NewRegistry(),
+	})
+	if err != nil {
+		return err
+	}
+
+	if ls == nil {
+		pub, err := net.Listen("tcp", cfg.Hub.Listen)
+		if err != nil {
+			return fmt.Errorf("hub: listen %s: %w", cfg.Hub.Listen, err)
+		}
+		adm, err := net.Listen("tcp", cfg.Hub.AdminListen)
+		if err != nil {
+			_ = pub.Close()
+			return fmt.Errorf("hub: listen admin %s: %w", cfg.Hub.AdminListen, err)
+		}
+		ls = &hubListeners{public: pub, admin: adm}
+	}
+	if ls.public == nil || ls.admin == nil {
+		return errors.New("hub: public and admin listeners are required")
+	}
+	defer func() { _ = ls.public.Close() }()
+	defer func() { _ = ls.admin.Close() }()
+
+	return srv.Run(ctx, ls.public, ls.admin, tlsConf)
+}

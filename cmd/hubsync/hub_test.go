@@ -1,0 +1,100 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"hubsync/internal/config"
+)
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestHubCmd_RoleMismatch(t *testing.T) {
+	cfg := &config.Config{Role: config.RoleAgent, NodeID: "store1"}
+	err := runHub(context.Background(), cfg, discardLogger(), nil)
+	if err == nil {
+		t.Fatal("runHub with agent role: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "role") {
+		t.Errorf("runHub role error = %q, want mention of role", err)
+	}
+}
+
+func TestBuildTLSConfig(t *testing.T) {
+	const certDir = "../../deploy/secrets"
+	validCert := filepath.Join(certDir, "tls.crt")
+	validKey := filepath.Join(certDir, "tls.key")
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+
+	tests := []struct {
+		name     string
+		certFile string
+		keyFile  string
+		insecure bool
+		wantNil  bool
+		wantErr  bool
+	}{
+		{
+			name:     "valid cert and key",
+			certFile: validCert,
+			keyFile:  validKey,
+		},
+		{
+			name:     "no files insecure plaintext",
+			insecure: true,
+			wantNil:  true,
+		},
+		{
+			name:    "no files not insecure",
+			wantErr: true,
+		},
+		{
+			name:     "missing cert file",
+			certFile: missing,
+			keyFile:  validKey,
+			wantErr:  true,
+		},
+		{
+			name:     "missing key file",
+			certFile: validCert,
+			keyFile:  missing,
+			wantErr:  true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildTLSConfig(tc.certFile, tc.keyFile, tc.insecure)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("buildTLSConfig = (%v, nil), want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildTLSConfig: %v", err)
+			}
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("buildTLSConfig = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("buildTLSConfig = nil, want config")
+			}
+			if got.MinVersion != tls.VersionTLS12 {
+				t.Errorf("MinVersion = %d, want %d", got.MinVersion, tls.VersionTLS12)
+			}
+			if len(got.Certificates) != 1 {
+				t.Errorf("Certificates = %d, want 1", len(got.Certificates))
+			}
+		})
+	}
+}
