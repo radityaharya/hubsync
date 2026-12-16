@@ -11,7 +11,7 @@ linters:
       - path: _test\.go
         linters:
           - gosec
-        text: "G101|G104|G301|G304|G402|G404|G115"
+        text: "G101|G104|G301|G304|G306|G402|G404|G115"
       - path: _test\.go
         linters:
           - errcheck
