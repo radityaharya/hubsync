@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"hubsync/internal/db"
 )
 
 // PGVersion returns $HS_PG_VERSION or "18".
@@ -81,7 +84,7 @@ func NewDB(t testing.TB) *pgxpool.Pool {
 		t.Fatalf("testutil: create database: %v", err)
 	}
 
-	pool, err := pgxpool.New(ctx, withDB(baseDSN, name))
+	pool, err := db.NewPool(ctx, withDB(baseDSN, name), db.PoolOptions{})
 	if err != nil {
 		t.Fatalf("testutil: pool: %v", err)
 	}
@@ -95,6 +98,44 @@ func NewDB(t testing.TB) *pgxpool.Pool {
 		_, _ = a.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
 	})
 	return pool
+}
+
+// NewMigratedDB creates a fresh database, migrates it up, and sets the
+// per-database hubsync.node_id, max_txn_rows and cross_channel settings for
+// nodeID. The returned pool is recreated after ALTER DATABASE so its
+// connections see the settings.
+func NewMigratedDB(t testing.TB, nodeID string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool := NewDB(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("testutil: migrate up: %v", err)
+	}
+
+	var dbName string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
+		t.Fatalf("testutil: current_database: %v", err)
+	}
+	ident := pgx.Identifier{dbName}.Sanitize()
+	lit := "'" + strings.ReplaceAll(nodeID, "'", "''") + "'"
+	for _, stmt := range []string{
+		"ALTER DATABASE " + ident + " SET hubsync.node_id = " + lit,
+		"ALTER DATABASE " + ident + " SET hubsync.max_txn_rows = '500000'",
+		"ALTER DATABASE " + ident + " SET hubsync.cross_channel = 'reject'",
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("testutil: %s: %v", stmt, err)
+		}
+	}
+	dsn := DSN(t, pool)
+	pool.Close()
+
+	newPool, err := db.NewPool(ctx, dsn, db.PoolOptions{})
+	if err != nil {
+		t.Fatalf("testutil: reopen migrated pool: %v", err)
+	}
+	t.Cleanup(newPool.Close)
+	return newPool
 }
 
 // DSN returns the connection string of the pool's database.
