@@ -28,6 +28,7 @@ func newAdminCmd() *cobra.Command {
 		newAdminCaptureCmd(),
 		newAdminPlanCmd(), newAdminApplyCmd(),
 		newAdminBatchCmd(), newAdminDeadletterCmd(),
+		newAdminBackfillCmd(),
 	)
 	return cmd
 }
@@ -69,7 +70,7 @@ func newAdminNodeCmd() *cobra.Command {
 		Use:   "node",
 		Short: "Manage nodes",
 	}
-	cmd.AddCommand(newAdminNodeRegisterCmd())
+	cmd.AddCommand(newAdminNodeRegisterCmd(), newAdminNodeReloadCmd())
 	return cmd
 }
 
