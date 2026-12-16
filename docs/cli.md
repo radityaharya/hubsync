@@ -44,7 +44,8 @@ Available Commands:
   node        Manage nodes
   ownership   Check write privileges against table ownership routes
   plan        Show the diff between sync.yaml and the database
-  rewind      Move a spoke's cursor back on the hub so recent batches are re-sent
+  rewind      Move a spoke's cursor back on the hub so recent transactions are re-sent
+  security    Security checks
   verify      Compare row counts and per-key-range checksums between hub and node
 
 Flags:
@@ -333,6 +334,7 @@ Usage:
 Available Commands:
   register    Register a node and issue its token
   reload      Set a node to needs_load so the next hello starts an initial load
+  token       Rotate or inspect node API tokens
 
 Flags:
   -h, --help   help for node
@@ -371,6 +373,65 @@ Usage:
 
 Flags:
   -h, --help          help for reload
+      --node string   node id
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin node token --help`
+
+```text
+Rotate or inspect node API tokens
+
+Usage:
+  hubsync admin node token [command]
+
+Available Commands:
+  rotate      Issue a new token for a node; the old token stays valid for token_grace
+  show        Show whether a node has a previous token still inside its grace window
+
+Flags:
+  -h, --help   help for token
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin node token [command] --help" for more information about a command.
+```
+
+## `hubsync admin node token rotate --help`
+
+```text
+Issue a new API token for a store node and print it once. The previous
+token remains valid until the grace window ends (default hub.token_grace, or 24h
+when no config is available); --grace 0 revokes it immediately. With --token-file
+the new token is written to that path with mode 0400 and only the path is printed.
+The token is never logged.
+
+Usage:
+  hubsync admin node token rotate [flags]
+
+Flags:
+      --grace duration      how long the previous token stays valid (default: config hub.token_grace or 24h); 0 revokes immediately (default 24h0m0s)
+  -h, --help                help for rotate
+      --node string         node id
+      --token-file string   write the new token to this file with mode 0400 and print only the path
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin node token show --help`
+
+```text
+Show whether a node has a previous token still inside its grace window
+
+Usage:
+  hubsync admin node token show [flags]
+
+Flags:
+  -h, --help          help for show
       --node string   node id
 
 Global Flags:
@@ -433,9 +494,9 @@ Global Flags:
 ## `hubsync admin rewind --help`
 
 ```text
-Move a spoke's cursor back on the hub so recent batches are re-sent.
+Move a spoke's cursor back on the hub so transactions started at or after --to are re-cut and re-sent.
 
-hs_txn has no timestamp column, so the rewind point uses hs_batch.created_at: for each channel the cursor acked_no is set to the from_no of the earliest batch for (node, channel) with created_at >= --to, and all batches for that peer and channel created at or after --to are deleted. --to must be an RFC3339 timestamp (for example 2026-12-16T02:00:00Z) and cannot be in the future. The node status is unchanged.
+The rewind point uses hs_txn.started_at: for each channel the smallest commit_no of a transaction with started_at >= --to sets the cursor acked_no to commit_no - 1 when that is lower than the current acked_no, and all batches for that peer and channel with to_no >= commit_no are deleted. Channels with no such transactions are untouched. --to must be an RFC3339 timestamp (for example 2026-12-16T02:00:00Z) and cannot be in the future. The node status is unchanged.
 
 Usage:
   hubsync admin rewind [flags]
@@ -444,6 +505,46 @@ Flags:
   -h, --help          help for rewind
       --node string   spoke node id to rewind
       --to string     rewind target timestamp in RFC3339 (for example 2026-12-16T02:00:00Z)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin security --help`
+
+```text
+Security checks
+
+Usage:
+  hubsync admin security [command]
+
+Available Commands:
+  check       Check role privileges, token hash access, plaintext config and token file permissions
+
+Flags:
+  -h, --help   help for security
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin security [command] --help" for more information about a command.
+```
+
+## `hubsync admin security check --help`
+
+```text
+Check that non-hubsync application roles have no privilege on hs_* tables,
+that hs_node.token_hash is not readable by them, that a hub is not configured to
+serve plaintext HTTP on a non-loopback listener, and that an agent token file has
+mode 0400.
+
+Exit codes: 0 no issues, 3 issues found, 1 error.
+
+Usage:
+  hubsync admin security check [flags]
+
+Flags:
+  -h, --help   help for check
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
