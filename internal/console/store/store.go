@@ -31,7 +31,7 @@ const (
 	defaultMaxAttempts       = 10
 	maxCompareValueRunes     = 200
 	maxErrorRunes            = 1000
-	queueNote                = "Spoke-to-hub backlog is not stored by the hub today; 0 there means unknown. Lag is hub-to-spoke only."
+	queueNote                = "spoke-to-hub backlog is not reported to the hub yet; lag is hub-to-spoke only."
 	clockLimitSeconds        = 2.0
 )
 
@@ -62,6 +62,7 @@ type Options struct {
 	LagTarget         time.Duration // default 30s
 	DisconnectedAfter time.Duration // default 60s
 	MaxAttempts       int           // default 10 (agent default)
+	TokenGrace        time.Duration // hub.token_grace; used for TokenInfo.GraceSeconds
 	History           dto.History   // optional; nil yields empty series
 	Log               *slog.Logger  // default slog.Default()
 }
@@ -74,6 +75,7 @@ type Store struct {
 	lagTarget         time.Duration
 	disconnectedAfter time.Duration
 	maxAttempts       int
+	tokenGrace        time.Duration
 	history           dto.History
 	log               *slog.Logger
 }
@@ -101,6 +103,7 @@ func New(pool *pgxpool.Pool, o Options) *Store {
 		lagTarget:         o.LagTarget,
 		disconnectedAfter: o.DisconnectedAfter,
 		maxAttempts:       o.MaxAttempts,
+		tokenGrace:        o.TokenGrace,
 		history:           o.History,
 		log:               o.Log,
 	}
@@ -686,7 +689,7 @@ func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeR
 		StateDetail:     detail,
 		LagSeconds:      si.lag,
 		LagSeries:       lagSeries,
-		WaitingToHub:    0,
+		WaitingToHub:    nil,
 		WaitingToSpoke:  si.waitingToSpoke,
 		LastSeen:        lastSeen,
 		LastSeenSeconds: lastSeenSec,
@@ -763,9 +766,9 @@ func (s *Store) Fleet(ctx context.Context) (dto.FleetSnapshot, []dto.SpokeRow, e
 			Zone:              r.Zone,
 			State:             r.State,
 			LagSeconds:        r.LagSeconds,
-			LagSendSeconds:    0,
+			LagSendSeconds:    nil,
 			LagReceiveSeconds: r.LagSeconds,
-			WaitingToHub:      0,
+			WaitingToHub:      nil,
 			WaitingToSpoke:    r.WaitingToSpoke,
 		})
 	}
@@ -969,8 +972,8 @@ func buildFleet(rows []dto.SpokeRow, configVersion int64) dto.Fleet {
 		LatestSchema:   latestSchema,
 		Config: dto.ConfigRollout{
 			Version: configVersion,
-			Applied: 0,
-			Waiting: len(rows),
+			Applied: nil,
+			Waiting: 0,
 		},
 	}
 }
@@ -1078,10 +1081,12 @@ func (s *Store) tokenInfo(ctx context.Context, id string) (dto.TokenInfo, error)
 		return dto.TokenInfo{}, nil
 	}
 	exp := prev.Expires.UTC()
-	return dto.TokenInfo{
-		PreviousValidUntil: &exp,
-		GraceSeconds:       0,
-	}, nil
+	info := dto.TokenInfo{PreviousValidUntil: &exp}
+	if s.clk.Now().UTC().Before(exp) {
+		grace := s.tokenGrace.Seconds()
+		info.GraceSeconds = &grace
+	}
+	return info, nil
 }
 
 func (s *Store) changesReceivedToday(ctx context.Context, id string, now time.Time) (int64, error) {
@@ -1336,7 +1341,7 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		RTTMs:              nil,
 		ClockOffsetSeconds: nil,
 		ClockLimitSeconds:  clockLimitSeconds,
-		ChangesSentToday:   0,
+		ChangesSentToday:   nil,
 		ChangesRecvToday:   recvToday,
 		Failing:            failing,
 		Agent:              dto.AgentHealth{},

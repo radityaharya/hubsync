@@ -185,11 +185,15 @@ func TestD026_Store_StatesAndFleet_Integration(t *testing.T) {
 	if r := findRow(t, page.Rows, "store-schema"); r.StateDetail != "schema v12, hub v13" {
 		t.Errorf("schema detail = %q", r.StateDetail)
 	}
-	if r := findRow(t, page.Rows, "store-behind"); r.LagSeconds < 39.9 || r.LagSeconds > 40.1 || r.WaitingToSpoke != 3 || r.WaitingToHub != 0 {
-		t.Errorf("behind row = lag %v waiting %d/%d", r.LagSeconds, r.WaitingToSpoke, r.WaitingToHub)
+	if r := findRow(t, page.Rows, "store-behind"); r.LagSeconds < 39.9 || r.LagSeconds > 40.1 || r.WaitingToSpoke != 3 || r.WaitingToHub != nil {
+		t.Errorf("behind row = lag %v waiting %d/%v", r.LagSeconds, r.WaitingToSpoke, r.WaitingToHub)
 	}
-	if r := findRow(t, page.Rows, "store-insync"); r.LagSeconds != 0 || r.WaitingToSpoke != 0 {
-		t.Errorf("insync row = lag %v waiting %d", r.LagSeconds, r.WaitingToSpoke)
+	if r := findRow(t, page.Rows, "store-insync"); r.LagSeconds != 0 || r.WaitingToSpoke != 0 || r.WaitingToHub != nil {
+		t.Errorf("insync row = lag %v waiting %d/%v", r.LagSeconds, r.WaitingToSpoke, r.WaitingToHub)
+	}
+	if page.Fleet.Config.Version != 7 || page.Fleet.Config.Applied != nil ||
+		page.Fleet.Config.Waiting != 0 || page.Fleet.Config.AppliedAt != nil {
+		t.Errorf("fleet config = %+v, want version 7, unknown applied, 0 known waiting", page.Fleet.Config)
 	}
 	if page.Counts["all"] != 10 || page.Counts["failing"] != 1 || page.Counts["behind"] != 1 ||
 		page.Counts["disconnected"] != 2 || page.Counts["old_agent"] != 0 {
@@ -225,8 +229,8 @@ func TestD026_Store_StatesAndFleet_Integration(t *testing.T) {
 	}
 	if behindSample.State != dto.StateBehind || behindSample.Zone != "default" ||
 		behindSample.LagReceiveSeconds < 39.9 || behindSample.LagReceiveSeconds > 40.1 ||
-		behindSample.LagSendSeconds != 0 || behindSample.LagSeconds != behindSample.LagReceiveSeconds ||
-		behindSample.WaitingToSpoke != 3 || behindSample.WaitingToHub != 0 {
+		behindSample.LagSendSeconds != nil || behindSample.LagSeconds != behindSample.LagReceiveSeconds ||
+		behindSample.WaitingToSpoke != 3 || behindSample.WaitingToHub != nil {
 		t.Errorf("behind sample = %+v", behindSample)
 	}
 }
@@ -262,7 +266,7 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 		VALUES ($1, 'public.sale', '{"id":1}'::jsonb, 'store1', 'incoming_won',
 		        '{"id":1,"name":"old"}'::jsonb, '{"id":1,"name":"new"}'::jsonb)`, t0.Add(-10*time.Second))
 
-	st := store.New(pool, store.Options{Clock: fc})
+	st := store.New(pool, store.Options{Clock: fc, TokenGrace: 24 * time.Hour})
 	d, err := st.SpokeDetail(ctx, "store1")
 	if err != nil {
 		t.Fatalf("SpokeDetail store1: %v", err)
@@ -276,8 +280,8 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 	if d.Row.State != dto.StateFailing || d.Row.StateDetail != "can't apply 3 changes" {
 		t.Errorf("state = %q/%q", d.Row.State, d.Row.StateDetail)
 	}
-	if d.Row.WaitingToHub != 0 || d.Row.WaitingToSpoke != 1 {
-		t.Errorf("waiting = %d/%d, want 0/1", d.Row.WaitingToHub, d.Row.WaitingToSpoke)
+	if d.Row.WaitingToHub != nil || d.Row.WaitingToSpoke != 1 {
+		t.Errorf("waiting = %v/%d, want nil/1", d.Row.WaitingToHub, d.Row.WaitingToSpoke)
 	}
 	if d.ClockLimitSeconds != 2 || d.RTTMs != nil || d.ClockOffsetSeconds != nil || d.LagSince != nil || d.LagTrend != "flat" {
 		t.Errorf("clock/rtt/lag metadata = %+v", d)
@@ -323,8 +327,8 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 	if d.Token.PreviousValidUntil == nil || !d.Token.PreviousValidUntil.Equal(tokenExpiry) {
 		t.Errorf("token previous_valid_until = %v, want %v", d.Token.PreviousValidUntil, tokenExpiry)
 	}
-	if d.Token.GraceSeconds != 0 {
-		t.Errorf("token grace seconds = %v, want 0 (not stored)", d.Token.GraceSeconds)
+	if d.Token.GraceSeconds == nil || *d.Token.GraceSeconds != (24*time.Hour).Seconds() {
+		t.Errorf("token grace seconds = %v, want 86400", d.Token.GraceSeconds)
 	}
 
 	if len(d.Events) == 0 {
@@ -359,13 +363,16 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 	if q := queues["bothc"]; q.Direction != "both" || q.State != "idle" || q.Behind != 0 {
 		t.Errorf("bothc queue = %+v", q)
 	}
-	if d.QueueNote == "" {
-		t.Error("QueueNote is empty")
+	if !strings.Contains(d.QueueNote, "spoke-to-hub backlog is not reported to the hub yet") {
+		t.Errorf("QueueNote = %q", d.QueueNote)
 	}
-	if d.ChangesRecvToday != 3 || d.ChangesSentToday != 0 {
-		t.Errorf("changes today sent/recv = %d/%d, want 0/3", d.ChangesSentToday, d.ChangesRecvToday)
+	if d.ChangesRecvToday != 3 || d.ChangesSentToday != nil {
+		t.Errorf("changes today sent/recv = %v/%d, want nil/3", d.ChangesSentToday, d.ChangesRecvToday)
 	}
 
+	expired := t0.Add(-time.Hour)
+	execSQL(t, ctx, pool, `INSERT INTO hs_meta (key, value) VALUES ($1, $2)`,
+		tokenauth.PrevKey("store2"), tokenauth.FormatPrevious(make([]byte, 32), expired))
 	d2, err := st.SpokeDetail(ctx, "store2")
 	if err != nil {
 		t.Fatalf("SpokeDetail store2: %v", err)
@@ -376,6 +383,13 @@ func TestD026_Store_NodeMetaDetailEventsAndToken_Integration(t *testing.T) {
 	}
 	if d2.Failing != nil {
 		t.Errorf("store2 Failing = %+v, want nil", d2.Failing)
+	}
+	if d2.Token.PreviousValidUntil == nil || !d2.Token.PreviousValidUntil.Equal(expired) ||
+		d2.Token.GraceSeconds != nil {
+		t.Errorf("store2 expired token = %+v, want expiry %v and nil grace", d2.Token, expired)
+	}
+	if d2.ChangesSentToday != nil || d2.Row.WaitingToHub != nil {
+		t.Errorf("store2 unknown fields = sent %v waiting %v", d2.ChangesSentToday, d2.Row.WaitingToHub)
 	}
 	if _, err := st.SpokeDetail(ctx, "hub"); !errors.Is(err, dto.ErrNotFound) {
 		t.Errorf("SpokeDetail(hub) err = %v, want ErrNotFound", err)
