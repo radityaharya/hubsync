@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ func simTestDSN(t *testing.T) string {
 }
 
 func TestSimDB_Seeds1To5Green(t *testing.T) {
+	t.Setenv("HS_SIM_STOCKTAKE_LINES", "2500")
 	dsn := simTestDSN(t)
 	for seed := Seed(1); seed <= 5; seed++ {
 		seed := seed
@@ -236,12 +238,12 @@ func TestSimDB_InvariantDetectsDivergence(t *testing.T) {
 		t.Logf("I7 detail includes commit number: %s", v.Detail)
 	}
 
-	// I4 and I6 remain M3 stubs even with real pools.
+	// I4 and I6 must be clean on the valid (restored) state.
 	for _, name := range []string{"I4_commit_order_whole_txn", "I6_conflict_log_explains_lww"} {
 		inv := findInvariant(t, name)
 		vs, err := inv.Check(ctx, env.world)
 		if err != nil || len(vs) != 0 {
-			t.Errorf("%s stub returned (%v, %v), want nil, nil", name, vs, err)
+			t.Errorf("%s returned (%v, %v), want nil, nil", name, vs, err)
 		}
 	}
 }
@@ -257,4 +259,341 @@ func createOldPartition(t *testing.T, pool *pgxpool.Pool, parent string, day tim
 	sql := fmt.Sprintf("CREATE TABLE %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')",
 		ident, parentIdent, d, next)
 	execNoCapture(t, pool, sql)
+}
+
+type testAppliedEntry struct {
+	receiver  nodeRef
+	sender    nodeRef
+	peer      string
+	channel   string
+	batchID   string
+	fromNo    int64
+	toNo      int64
+	appliedAt time.Time
+}
+
+func findAppliedGroup(t *testing.T, ctx context.Context, w *World) []testAppliedEntry {
+	t.Helper()
+	nodes := worldNodes(w)
+	byID := make(map[string]nodeRef, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	groups := make(map[string][]testAppliedEntry)
+	var keys []string
+	for _, rec := range nodes {
+		applied, err := loadAppliedBatches(ctx, rec.Pool)
+		if err != nil {
+			t.Fatalf("load applied batches on %s: %v", rec.ID, err)
+		}
+		for _, a := range applied {
+			sender, ok := byID[a.peer]
+			if !ok {
+				continue
+			}
+			info, _, channel, err := loadSenderBatch(ctx, sender.Pool, a.batchID)
+			if err != nil {
+				t.Fatalf("load sender batch %s on %s: %v", a.batchID, sender.ID, err)
+			}
+			e := testAppliedEntry{
+				receiver:  rec,
+				sender:    sender,
+				peer:      a.peer,
+				channel:   channel,
+				batchID:   a.batchID,
+				fromNo:    info.fromNo,
+				toNo:      info.toNo,
+				appliedAt: a.appliedAt,
+			}
+			key := rec.ID + "|" + sender.ID + "|" + channel
+			if _, ok := groups[key]; !ok {
+				keys = append(keys, key)
+			}
+			groups[key] = append(groups[key], e)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		entries := groups[key]
+		sort.SliceStable(entries, func(i, j int) bool {
+			if !entries[i].appliedAt.Equal(entries[j].appliedAt) {
+				return entries[i].appliedAt.Before(entries[j].appliedAt)
+			}
+			return entries[i].fromNo < entries[j].fromNo
+		})
+		if len(entries) >= 2 {
+			return entries
+		}
+	}
+	t.Fatalf("no receiver/sender/channel group with at least two applied batches; groups=%d", len(groups))
+	return nil
+}
+
+type testConflictRow struct {
+	node     nodeRef
+	id       int64
+	table    string
+	pk       string
+	decision string
+}
+
+func findConflicts(t *testing.T, ctx context.Context, w *World, decision string) []testConflictRow {
+	t.Helper()
+	var out []testConflictRow
+	for _, n := range worldNodes(w) {
+		rows, err := n.Pool.Query(ctx,
+			`SELECT id, table_name, pk::text, decision
+			   FROM hs_conflict_log
+			  WHERE ($1 = '' OR decision = $1)
+			  ORDER BY id`, decision)
+		if err != nil {
+			t.Fatalf("query hs_conflict_log on %s: %v", n.ID, err)
+		}
+		for rows.Next() {
+			var c testConflictRow
+			c.node = n
+			if err := rows.Scan(&c.id, &c.table, &c.pk, &c.decision); err != nil {
+				rows.Close()
+				t.Fatalf("scan hs_conflict_log on %s: %v", n.ID, err)
+			}
+			out = append(out, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("read hs_conflict_log on %s: %v", n.ID, err)
+		}
+		rows.Close()
+	}
+	return out
+}
+
+func hasI4Violation(t *testing.T, ctx context.Context, w *World, wantSubstrs ...string) bool {
+	t.Helper()
+	vs, err := findInvariant(t, "I4_commit_order_whole_txn").Check(ctx, w)
+	if err != nil {
+		t.Fatalf("I4 check: %v", err)
+	}
+	for _, v := range vs {
+		ok := true
+		for _, sub := range wantSubstrs {
+			if !strings.Contains(v.Detail, sub) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	t.Fatalf("I4: no violation matching %v; got %+v", wantSubstrs, vs)
+	return false
+}
+
+func hasI6Violation(t *testing.T, ctx context.Context, w *World, wantSubstrs ...string) bool {
+	t.Helper()
+	vs, err := findInvariant(t, "I6_conflict_log_explains_lww").Check(ctx, w)
+	if err != nil {
+		t.Fatalf("I6 check: %v", err)
+	}
+	for _, v := range vs {
+		ok := true
+		for _, sub := range wantSubstrs {
+			if !strings.Contains(v.Detail, sub) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	t.Fatalf("I6: no violation matching %v; got %+v", wantSubstrs, vs)
+	return false
+}
+
+func TestSimDB_I4I6NegativeDetection(t *testing.T) {
+	t.Setenv("HS_SIM_STOCKTAKE_LINES", "2500")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	dsn := simTestDSN(t)
+	env, err := newDBEnv(DBConfig{Seed: 3, Spokes: 3, WorkloadOps: 12, DSN: dsn})
+	if err != nil {
+		t.Fatalf("newDBEnv: %v", err)
+	}
+	defer env.cleanup()
+	if err := env.prepare(ctx); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if err := env.runWorkload(ctx); err != nil {
+		t.Fatalf("runWorkload: %v", err)
+	}
+	if qv, err := env.quiesce(ctx, 60*time.Second); err != nil {
+		t.Fatalf("quiesce: %v", err)
+	} else if qv != nil {
+		t.Fatalf("quiesce violation: %+v", *qv)
+	}
+	env.stopAgents()
+
+	// Baseline: both invariants must be clean before corruption.
+	if vs, err := findInvariant(t, "I4_commit_order_whole_txn").Check(ctx, env.world); err != nil || len(vs) != 0 {
+		t.Fatalf("I4 baseline = (%v, %v)", vs, err)
+	}
+	if vs, err := findInvariant(t, "I6_conflict_log_explains_lww").Check(ctx, env.world); err != nil || len(vs) != 0 {
+		t.Fatalf("I6 baseline = (%v, %v)", vs, err)
+	}
+
+	group := findAppliedGroup(t, ctx, env.world)
+	first, second := group[0], group[1]
+
+	t.Run("I4 shuffle applied_at order", func(t *testing.T) {
+		for _, e := range []testAppliedEntry{first, second} {
+			if _, err := e.receiver.Pool.Exec(ctx,
+				`UPDATE hs_applied_batch SET applied_at = $2 WHERE batch_id = $1::uuid`,
+				e.batchID, e.appliedAt); err != nil {
+				t.Fatalf("restore applied_at: %v", err)
+			}
+		}
+		// Swap the two applied_at values so the later range sorts first.
+		if _, err := first.receiver.Pool.Exec(ctx,
+			`UPDATE hs_applied_batch SET applied_at = $2 WHERE batch_id = $1::uuid`,
+			first.batchID, second.appliedAt); err != nil {
+			t.Fatalf("shuffle first applied_at: %v", err)
+		}
+		if _, err := second.receiver.Pool.Exec(ctx,
+			`UPDATE hs_applied_batch SET applied_at = $2 WHERE batch_id = $1::uuid`,
+			second.batchID, first.appliedAt); err != nil {
+			t.Fatalf("shuffle second applied_at: %v", err)
+		}
+		hasI4Violation(t, ctx, env.world,
+			"node="+first.receiver.ID, "peer="+first.peer, "channel="+first.channel,
+			"batch="+first.batchID, "prev_batch="+second.batchID)
+		for _, e := range []testAppliedEntry{first, second} {
+			if _, err := e.receiver.Pool.Exec(ctx,
+				`UPDATE hs_applied_batch SET applied_at = $2 WHERE batch_id = $1::uuid`,
+				e.batchID, e.appliedAt); err != nil {
+				t.Fatalf("restore applied_at: %v", err)
+			}
+		}
+		if vs, err := findInvariant(t, "I4_commit_order_whole_txn").Check(ctx, env.world); err != nil || len(vs) != 0 {
+			t.Fatalf("I4 after restore = (%v, %v)", vs, err)
+		}
+	})
+
+	t.Run("I4 missing applied batch", func(t *testing.T) {
+		e := second
+		if _, err := e.receiver.Pool.Exec(ctx,
+			`DELETE FROM hs_applied_batch WHERE peer = $1 AND batch_id = $2::uuid`,
+			e.peer, e.batchID); err != nil {
+			t.Fatalf("delete applied batch: %v", err)
+		}
+		hasI4Violation(t, ctx, env.world,
+			"node="+e.receiver.ID, "peer="+e.peer, "channel="+e.channel)
+		if _, err := e.receiver.Pool.Exec(ctx,
+			`INSERT INTO hs_applied_batch (peer, batch_id, applied_at) VALUES ($1, $2::uuid, $3)`,
+			e.peer, e.batchID, e.appliedAt); err != nil {
+			t.Fatalf("restore applied batch: %v", err)
+		}
+		if vs, err := findInvariant(t, "I4_commit_order_whole_txn").Check(ctx, env.world); err != nil || len(vs) != 0 {
+			t.Fatalf("I4 after restore = (%v, %v)", vs, err)
+		}
+	})
+
+	t.Run("I4 gap in ranges", func(t *testing.T) {
+		gapFrom := first.toNo + 1
+		newTo := second.toNo
+		if gapFrom >= second.toNo {
+			newTo = second.toNo + 1
+		}
+		if _, err := second.sender.Pool.Exec(ctx,
+			`UPDATE hs_batch SET from_no = $2, to_no = $3 WHERE batch_id = $1::uuid`,
+			second.batchID, gapFrom, newTo); err != nil {
+			t.Fatalf("create gap: %v", err)
+		}
+		hasI4Violation(t, ctx, env.world,
+			"node="+second.receiver.ID, "peer="+second.peer, "channel="+second.channel,
+			"batch="+second.batchID)
+		if _, err := second.sender.Pool.Exec(ctx,
+			`UPDATE hs_batch SET from_no = $2, to_no = $3 WHERE batch_id = $1::uuid`,
+			second.batchID, second.fromNo, second.toNo); err != nil {
+			t.Fatalf("restore range: %v", err)
+		}
+		if vs, err := findInvariant(t, "I4_commit_order_whole_txn").Check(ctx, env.world); err != nil || len(vs) != 0 {
+			t.Fatalf("I4 after restore = (%v, %v)", vs, err)
+		}
+	})
+
+	conflicts := findConflicts(t, ctx, env.world, "")
+	if len(conflicts) == 0 {
+		t.Fatal("workload produced no hs_conflict_log rows")
+	}
+	winners := findConflicts(t, ctx, env.world, "incoming_won")
+	if len(winners) == 0 {
+		t.Fatalf("workload produced no incoming_won hs_conflict_log rows (all=%d)", len(conflicts))
+	}
+
+	t.Run("I6 flip logged decision", func(t *testing.T) {
+		c := conflicts[0]
+		flipped := "incoming_won"
+		if c.decision == "incoming_won" {
+			flipped = "local_won"
+		}
+		if _, err := c.node.Pool.Exec(ctx,
+			`UPDATE hs_conflict_log SET decision = $2 WHERE id = $1`, c.id, flipped); err != nil {
+			t.Fatalf("flip decision: %v", err)
+		}
+		hasI6Violation(t, ctx, env.world,
+			"node="+c.node.ID, "table="+c.table, "key="+c.pk, "decision="+flipped)
+		if _, err := c.node.Pool.Exec(ctx,
+			`UPDATE hs_conflict_log SET decision = $2 WHERE id = $1`, c.id, c.decision); err != nil {
+			t.Fatalf("restore decision: %v", err)
+		}
+		if vs, err := findInvariant(t, "I6_conflict_log_explains_lww").Check(ctx, env.world); err != nil || len(vs) != 0 {
+			t.Fatalf("I6 after restore = (%v, %v)", vs, err)
+		}
+	})
+
+	t.Run("I6 delete winner", func(t *testing.T) {
+		c := winners[0]
+		ctl, err := loadControl(ctx, env.world.Hub.Pool)
+		if err != nil {
+			t.Fatalf("load control: %v", err)
+		}
+		pkCols, err := ctl.pkFor(c.table)
+		if err != nil {
+			t.Fatalf("pk for %s: %v", c.table, err)
+		}
+		selSQL, err := buildRowByPKSQL(c.table, pkCols)
+		if err != nil {
+			t.Fatalf("build select: %v", err)
+		}
+		var rowJSON string
+		if err := c.node.Pool.QueryRow(ctx, selSQL, c.pk).Scan(&rowJSON); err != nil {
+			t.Fatalf("read winner row: %v", err)
+		}
+		parts := strings.SplitN(c.table, ".", 2)
+		if len(parts) != 2 {
+			t.Fatalf("bad table name %q", c.table)
+		}
+		tableIdent := pgx.Identifier{parts[0], parts[1]}.Sanitize()
+		left := make([]string, len(pkCols))
+		right := make([]string, len(pkCols))
+		for i, col := range pkCols {
+			q := pgx.Identifier{col}.Sanitize()
+			left[i] = "t." + q
+			right[i] = "r." + q
+		}
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s AS t WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
+			tableIdent, strings.Join(left, ", "), strings.Join(right, ", "), tableIdent)
+		execNoCapture(t, c.node.Pool, delSQL, c.pk)
+		hasI6Violation(t, ctx, env.world,
+			"node="+c.node.ID, "table="+c.table, "key="+c.pk, "decision="+c.decision)
+		insSQL := fmt.Sprintf(
+			"INSERT INTO %s SELECT * FROM jsonb_populate_record(NULL::%s, $1::jsonb)",
+			tableIdent, tableIdent)
+		execNoCapture(t, c.node.Pool, insSQL, rowJSON)
+		if vs, err := findInvariant(t, "I6_conflict_log_explains_lww").Check(ctx, env.world); err != nil || len(vs) != 0 {
+			t.Fatalf("I6 after restore = (%v, %v)", vs, err)
+		}
+	})
 }

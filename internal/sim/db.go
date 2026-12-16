@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -102,6 +103,16 @@ type dbEnv struct {
 	agents    []*managedAgent
 
 	partitionRestarts map[int][]int
+	holdMu            sync.Mutex
+	heldTxs           []heldTx
+	asyncWG           sync.WaitGroup
+	asyncMu           sync.Mutex
+	asyncErrs         []error
+}
+
+type heldTx struct {
+	tx        pgx.Tx
+	releaseAt int
 }
 
 func newDBEnv(cfg DBConfig) (*dbEnv, error) {
@@ -197,12 +208,59 @@ const simSchemaSaleDDL = `CREATE TABLE public.sale (
 	PRIMARY KEY (site_id, sale_id)
 )`
 
+const simSchemaCustomerDDL = `CREATE TABLE public.customer (
+	customer_id bigint PRIMARY KEY,
+	name        text NOT NULL,
+	updated_at  timestamptz NOT NULL,
+	updated_by  text NOT NULL,
+	deleted_at  timestamptz
+)`
+
+const simSchemaStocktakeDDL = `CREATE TABLE public.stocktake (
+	store_id     text NOT NULL,
+	stocktake_id bigint NOT NULL,
+	status       text NOT NULL CHECK (status IN ('counting','posted','cancelled')),
+	started_at   timestamptz NOT NULL DEFAULT now(),
+	posted_at    timestamptz,
+	PRIMARY KEY (store_id, stocktake_id)
+)`
+
+const simSchemaStocktakeLineDDL = `CREATE TABLE public.stocktake_line (
+	store_id     text NOT NULL,
+	stocktake_id bigint NOT NULL,
+	line_no      int NOT NULL,
+	item_id      bigint NOT NULL,
+	counted_qty  int NOT NULL,
+	counted_at   timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (store_id, stocktake_id, line_no),
+	FOREIGN KEY (store_id, stocktake_id) REFERENCES public.stocktake (store_id, stocktake_id)
+		DEFERRABLE INITIALLY IMMEDIATE
+)`
+
+const simSchemaStockAdjustmentDDL = `CREATE TABLE public.stock_adjustment (
+	store_id      text NOT NULL,
+	stocktake_id  bigint NOT NULL,
+	adjustment_no int NOT NULL,
+	item_id       bigint NOT NULL,
+	qty_delta     int NOT NULL,
+	at            timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (store_id, stocktake_id, adjustment_no),
+	FOREIGN KEY (store_id, stocktake_id) REFERENCES public.stocktake (store_id, stocktake_id)
+		DEFERRABLE INITIALLY IMMEDIATE
+)`
+
 const simSyncYAML = `version: 1
 channels:
   catalog:
     priority: 10
   trading:
     priority: 20
+  shared:
+    priority: 30
+    reserved_workers: 1
+  stocktake:
+    priority: 90
+    max_rows: 2000
 tables:
   public.product:
     channel: catalog
@@ -213,17 +271,35 @@ tables:
   public.sale:
     channel: trading
     capture: row
+  public.customer:
+    channel: shared
+    capture: row
+  public.stocktake:
+    channel: stocktake
+    capture: row
+  public.stocktake_line:
+    channel: stocktake
+    capture: statement
+  public.stock_adjustment:
+    channel: stocktake
+    capture: statement
 routes:
   - tables: [public.product]
     flows: [hub->store]
   - tables: [public.price]
     flows: [hub->store]
     filter: "o.row_data->>'store_id' = :target"
-  - tables: [public.sale]
+  - tables: [public.sale, public.stocktake, public.stocktake_line, public.stock_adjustment]
     flows: [store->hub]
+  - tables: [public.customer]
+    flows: [store->hub, hub->store, store->store]
+    lww: true
 `
 
-var simCaptureTables = []string{"public.product", "public.price", "public.sale"}
+var simCaptureTables = []string{
+	"public.product", "public.price", "public.sale",
+	"public.customer", "public.stocktake", "public.stocktake_line", "public.stock_adjustment",
+}
 
 func (e *dbEnv) prepare(ctx context.Context) error {
 	type nodeSpec struct {
@@ -377,7 +453,10 @@ func withDatabaseName(dsn, name string) (string, error) {
 }
 
 func createSimSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	for _, ddl := range []string{simSchemaProductDDL, simSchemaPriceDDL, simSchemaSaleDDL} {
+	for _, ddl := range []string{
+		simSchemaProductDDL, simSchemaPriceDDL, simSchemaSaleDDL,
+		simSchemaCustomerDDL, simSchemaStocktakeDDL, simSchemaStocktakeLineDDL, simSchemaStockAdjustmentDDL,
+	} {
 		if _, err := pool.Exec(ctx, ddl); err != nil {
 			return err
 		}
@@ -397,6 +476,10 @@ func applySimConfig(ctx context.Context, hubPool *pgxpool.Pool) error {
 		`UPDATE hs_table SET pk_cols = ARRAY['product_id'] WHERE table_name = 'public.product'`,
 		`UPDATE hs_table SET pk_cols = ARRAY['store_id','product_id'] WHERE table_name = 'public.price'`,
 		`UPDATE hs_table SET pk_cols = ARRAY['site_id','sale_id'] WHERE table_name = 'public.sale'`,
+		`UPDATE hs_table SET pk_cols = ARRAY['customer_id'] WHERE table_name = 'public.customer'`,
+		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id'] WHERE table_name = 'public.stocktake'`,
+		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id','line_no'] WHERE table_name = 'public.stocktake_line'`,
+		`UPDATE hs_table SET pk_cols = ARRAY['store_id','stocktake_id','adjustment_no'] WHERE table_name = 'public.stock_adjustment'`,
 	} {
 		if _, err := hubPool.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("set hs_table pk_cols: %w", err)
@@ -406,11 +489,31 @@ func applySimConfig(ctx context.Context, hubPool *pgxpool.Pool) error {
 }
 
 func (e *dbEnv) startHub(pool *pgxpool.Pool) error {
-	pub, err := net.Listen("tcp", "127.0.0.1:0")
+	return e.startHubOn(pool, "127.0.0.1:0", "127.0.0.1:0")
+}
+
+func listenWithRetry(addr string) (net.Listener, error) {
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	var lastErr error
+	for i := 0; i < 40; i++ {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+		time.Sleep(25 * time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+func (e *dbEnv) startHubOn(pool *pgxpool.Pool, pubAddr, admAddr string) error {
+	pub, err := listenWithRetry(pubAddr)
 	if err != nil {
 		return fmt.Errorf("hub public listen: %w", err)
 	}
-	adm, err := net.Listen("tcp", "127.0.0.1:0")
+	adm, err := listenWithRetry(admAddr)
 	if err != nil {
 		_ = pub.Close()
 		return fmt.Errorf("hub admin listen: %w", err)
@@ -437,6 +540,31 @@ func (e *dbEnv) startHub(pool *pgxpool.Pool) error {
 	e.hubAdm = adm
 	e.hubURL = "http://" + pub.Addr().String()
 	return nil
+}
+
+// restartHub simulates a hub process restart on the same database: it
+// terminates the hub's other database backends (so an apply in flight rolls
+// back or loses its connection), stops the in-process hub server and starts a
+// fresh one on the same listener addresses so agents reconnect unchanged.
+func (e *dbEnv) restartHub(ctx context.Context) error {
+	if e.hubPub == nil || e.hubAdm == nil {
+		return nil
+	}
+	pubAddr := e.hubPub.Addr().String()
+	admAddr := e.hubAdm.Addr().String()
+	_, _ = e.world.Hub.Pool.Exec(ctx, `SELECT count(*) FROM (
+		SELECT pg_terminate_backend(pid)
+		  FROM pg_stat_activity
+		 WHERE datname = current_database()
+		   AND pid <> pg_backend_pid()
+		   AND state <> 'idle'
+	) AS terminated`)
+	if err := e.stopHub(); err != nil {
+		return err
+	}
+	// Drop any pool connections that the simulated process kill left broken.
+	e.world.Hub.Pool.Reset()
+	return e.startHubOn(e.world.Hub.Pool, pubAddr, admAddr)
 }
 
 func (e *dbEnv) stopHub() error {
@@ -593,13 +721,55 @@ func (e *dbEnv) readyState(ctx context.Context) (bool, string, error) {
 			return false, fmt.Sprintf("node %s config_version=%d want %d", spoke.ID, localVersion, hubVersion), nil
 		}
 	}
+	ctl, err := loadControl(ctx, hubPool)
+	if err != nil {
+		return false, "", err
+	}
+	lwwTables := make(map[string]bool)
+	for _, r := range ctl.Routes {
+		if r.LWW {
+			lwwTables[r.Table] = true
+		}
+	}
+	wantCount := int64(0)
+	// Count expected capture/touch triggers per registered table from the
+	// hub's hs_table mode and enabled LWW routes.
+	modeRows, err := hubPool.Query(ctx, simTableModesSQL)
+	if err != nil {
+		return false, "", err
+	}
+	modes := make(map[string]string)
+	for modeRows.Next() {
+		var table, mode string
+		if err := modeRows.Scan(&table, &mode); err != nil {
+			modeRows.Close()
+			return false, "", err
+		}
+		modes[table] = mode
+	}
+	if err := modeRows.Err(); err != nil {
+		modeRows.Close()
+		return false, "", err
+	}
+	modeRows.Close()
+	for table, mode := range modes {
+		switch mode {
+		case "statement":
+			wantCount += 4
+		default:
+			wantCount += 2
+		}
+		if lwwTables[table] {
+			wantCount += 2
+		}
+	}
 	for _, node := range e.allNodes() {
 		var n int64
 		if err := node.Pool.QueryRow(ctx, simTriggerCountSQL).Scan(&n); err != nil {
 			return false, "", err
 		}
-		if n < int64(len(simCaptureTables)*2) {
-			return false, fmt.Sprintf("node %s has %d capture triggers", node.ID, n), nil
+		if n < wantCount {
+			return false, fmt.Sprintf("node %s has %d capture triggers, want at least %d", node.ID, n, wantCount), nil
 		}
 	}
 	return true, "", nil
@@ -612,42 +782,71 @@ func (e *dbEnv) runWorkload(ctx context.Context) error {
 	for _, f := range faults {
 		faultsAt[f.AtOp] = append(faultsAt[f.AtOp], f)
 	}
+	var firstErr error
+loop:
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("workload: %w", err)
+			firstErr = fmt.Errorf("workload: %w", err)
+			break
 		}
 		if targets, ok := e.partitionRestarts[i]; ok {
 			for _, target := range targets {
 				if err := e.startAgent(e.agents[target]); err != nil {
-					return err
+					firstErr = err
+					break loop
 				}
 			}
 			delete(e.partitionRestarts, i)
 		}
+		if err := e.releaseHolds(i); err != nil {
+			firstErr = fmt.Errorf("release held transaction at op %d: %w", i, err)
+			break
+		}
 		for _, f := range faultsAt[i] {
 			if err := e.applyFault(ctx, f); err != nil {
-				return fmt.Errorf("fault %s at op %d: %w", f.Kind, i, err)
+				firstErr = fmt.Errorf("fault %s at op %d: %w", f.Kind, i, err)
+				break loop
 			}
 		}
+		if op.Kind == OpStocktake {
+			e.launchStocktake(ctx, i, op)
+			continue
+		}
 		if err := e.executeOp(ctx, op); err != nil {
-			return fmt.Errorf("op %d (%s): %w", i, op.Kind, err)
+			firstErr = fmt.Errorf("op %d (%s): %w", i, op.Kind, err)
+			break
 		}
 	}
-	for idx, targets := range e.partitionRestarts {
-		for _, target := range targets {
-			if err := e.startAgent(e.agents[target]); err != nil {
-				return fmt.Errorf("restart partition at %d: %w", idx, err)
+	var pending []int
+	for idx := range e.partitionRestarts {
+		pending = append(pending, idx)
+	}
+	sort.Ints(pending)
+	for _, idx := range pending {
+		for _, target := range e.partitionRestarts[idx] {
+			if err := e.startAgent(e.agents[target]); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("restart partition at %d: %w", idx, err)
 			}
 		}
 	}
 	e.partitionRestarts = make(map[int][]int)
+	if err := e.releaseAllHolds(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	e.asyncWG.Wait()
+	if errs := e.takeAsyncErrs(); len(errs) > 0 {
+		firstErr = errors.Join(firstErr, errors.Join(errs...))
+	}
 	for _, a := range e.agents {
 		a.ft.disarm()
 	}
-	return nil
+	return firstErr
 }
 
 func (e *dbEnv) applyFault(ctx context.Context, f faultPlan) error {
+	if f.Kind == faultRestartHub {
+		return e.restartHub(ctx)
+	}
 	if f.Target < 0 || f.Target >= len(e.agents) {
 		return nil
 	}
@@ -682,9 +881,112 @@ func (e *dbEnv) applyFault(ctx context.Context, f faultPlan) error {
 			pathPrefix: f.PathPrefix,
 			cutBytes:   f.CutBytes,
 		}, simFaultWait)
+	case faultHoldTx:
+		return e.startHeldTx(ctx, f.Target, f.AtOp+f.HoldOps)
+	case faultAbortAfterCapture:
+		return e.abortAfterCapture(ctx, f.Target, f.KeyID)
 	default:
 		return nil
 	}
+}
+
+func (e *dbEnv) startHeldTx(ctx context.Context, target, releaseAt int) error {
+	pool := e.agents[target].pool
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin held transaction on %s: %w", e.agents[target].nodeID, err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT count(*) FROM public.hs_outbox`); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("open held transaction on %s: %w", e.agents[target].nodeID, err)
+	}
+	e.holdMu.Lock()
+	e.heldTxs = append(e.heldTxs, heldTx{tx: tx, releaseAt: releaseAt})
+	e.holdMu.Unlock()
+	return nil
+}
+
+func (e *dbEnv) releaseHolds(beforeOp int) error {
+	e.holdMu.Lock()
+	var release []pgx.Tx
+	remaining := e.heldTxs[:0]
+	for _, h := range e.heldTxs {
+		if h.releaseAt <= beforeOp {
+			release = append(release, h.tx)
+		} else {
+			remaining = append(remaining, h)
+		}
+	}
+	e.heldTxs = remaining
+	e.holdMu.Unlock()
+	for _, tx := range release {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := tx.Commit(ctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("commit held transaction: %w", err)
+		}
+	}
+	return nil
+}
+
+func (e *dbEnv) releaseAllHolds() error {
+	e.holdMu.Lock()
+	txs := e.heldTxs
+	e.heldTxs = nil
+	e.holdMu.Unlock()
+	if len(txs) == 0 {
+		return nil
+	}
+	return e.releaseHoldsAt(txs)
+}
+
+func (e *dbEnv) releaseHoldsAt(txs []heldTx) error {
+	var firstErr error
+	for _, h := range txs {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := h.tx.Commit(ctx)
+		cancel()
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("commit held transaction: %w", err)
+		}
+	}
+	return firstErr
+}
+
+func (e *dbEnv) abortAfterCapture(ctx context.Context, target int, keyID int64) error {
+	pool := e.agents[target].pool
+	storeID := e.agents[target].nodeID
+	// A trading transaction: capture runs, then the transaction rolls back.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin abort sale transaction on %s: %w", storeID, err)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO public.sale (site_id, sale_id, total, qty) VALUES ($1, $2, $3, $4)`,
+		storeID, keyID, 4242, 2); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("capture abort sale on %s: %w", storeID, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		return fmt.Errorf("rollback abort sale on %s: %w", storeID, err)
+	}
+	// A shared transaction: if it leaked, I3 would see it on the hub only.
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin abort customer transaction on %s: %w", storeID, err)
+	}
+	if _, err := tx2.Exec(ctx,
+		`INSERT INTO public.customer (customer_id, name, updated_at, updated_by, deleted_at)
+		 VALUES ($1, $2, clock_timestamp(), current_setting('hubsync.node_id'), NULL)`,
+		keyID, fmt.Sprintf("aborted-%d", keyID)); err != nil {
+		_ = tx2.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("capture abort customer on %s: %w", storeID, err)
+	}
+	if err := tx2.Rollback(ctx); err != nil {
+		return fmt.Errorf("rollback abort customer on %s: %w", storeID, err)
+	}
+	return nil
 }
 
 func waitTrigger(ch <-chan struct{}, d time.Duration) bool {
@@ -806,9 +1108,145 @@ func (e *dbEnv) executeOp(ctx context.Context, op WorkloadOp) error {
 		}
 		return nil
 
+	case OpCustomer:
+		pool := e.world.Hub.Pool
+		if op.Spoke >= 0 {
+			if op.Spoke >= len(e.world.Spokes) {
+				return fmt.Errorf("customer op spoke index %d out of range", op.Spoke)
+			}
+			pool = e.world.Spokes[op.Spoke].Pool
+		} else if op.Spoke < -1 {
+			return fmt.Errorf("customer op spoke index %d out of range", op.Spoke)
+		}
+		name := fmt.Sprintf("customer-%d-%d", op.KeyID, op.Value)
+		if op.Update {
+			_, err := pool.Exec(ctx,
+				`INSERT INTO public.customer (customer_id, name, updated_at, updated_by, deleted_at)
+				 VALUES ($1, $2, clock_timestamp(), current_setting('hubsync.node_id'),
+				         CASE WHEN $3 THEN clock_timestamp() ELSE NULL END)
+				 ON CONFLICT (customer_id) DO UPDATE
+				 SET name = EXCLUDED.name,
+				     deleted_at = CASE WHEN $3 THEN clock_timestamp() ELSE NULL END`,
+				op.KeyID, name, op.Deleted)
+			if err != nil {
+				return fmt.Errorf("update customer: %w", err)
+			}
+			return nil
+		}
+		_, err := pool.Exec(ctx,
+			`INSERT INTO public.customer (customer_id, name, updated_at, updated_by, deleted_at)
+			 VALUES ($1, $2, clock_timestamp(), current_setting('hubsync.node_id'),
+			         CASE WHEN $3 THEN clock_timestamp() ELSE NULL END)`,
+			op.KeyID, name, op.Deleted)
+		if err != nil {
+			return fmt.Errorf("insert customer: %w", err)
+		}
+		return nil
+
+	case OpStocktake:
+		return e.executeStocktake(ctx, op)
+
 	default:
 		return fmt.Errorf("unknown op kind %q", op.Kind)
 	}
+}
+
+func (e *dbEnv) launchStocktake(ctx context.Context, opIndex int, op WorkloadOp) {
+	e.asyncWG.Add(1)
+	go func() {
+		defer e.asyncWG.Done()
+		if err := e.executeStocktake(ctx, op); err != nil {
+			e.asyncMu.Lock()
+			e.asyncErrs = append(e.asyncErrs, fmt.Errorf("op %d (stocktake): %w", opIndex, err))
+			e.asyncMu.Unlock()
+		}
+	}()
+}
+
+func (e *dbEnv) takeAsyncErrs() []error {
+	e.asyncMu.Lock()
+	defer e.asyncMu.Unlock()
+	out := e.asyncErrs
+	e.asyncErrs = nil
+	return out
+}
+
+func (e *dbEnv) executeStocktake(ctx context.Context, op WorkloadOp) error {
+	if op.Spoke < 0 || op.Spoke >= len(e.world.Spokes) {
+		return fmt.Errorf("stocktake op spoke index %d out of range", op.Spoke)
+	}
+	pool := e.world.Spokes[op.Spoke].Pool
+	storeID := e.world.Spokes[op.Spoke].ID
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO public.stocktake (store_id, stocktake_id, status, started_at)
+		 VALUES ($1, $2, 'counting', clock_timestamp())`,
+		storeID, op.KeyID); err != nil {
+		return fmt.Errorf("insert stocktake header: %w", err)
+	}
+	lineNo := 1
+	totalLines := 0
+	for _, chunk := range op.Chunks {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("stocktake chunks: %w", ctxErr)
+		}
+		if chunk <= 0 {
+			continue
+		}
+		last := lineNo + chunk - 1
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO public.stocktake_line (store_id, stocktake_id, line_no, item_id, counted_qty)
+			 SELECT $1, $2, gs,
+			        ((gs::bigint * 31 + $3) % 997) + 1,
+			        ((gs::bigint * 7 + $3) % 50)::int
+			   FROM generate_series($4::int, $5::int) AS gs`,
+			storeID, op.KeyID, op.KeyID, lineNo, last); err != nil {
+			return fmt.Errorf("insert stocktake_line chunk %d..%d: %w", lineNo, last, err)
+		}
+		lineNo = last + 1
+		totalLines += chunk
+	}
+	if totalLines == 0 {
+		totalLines = op.Lines
+	}
+	adjCount := totalLines / 10
+	if adjCount < 1 {
+		adjCount = 1
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin stocktake posting: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	tag, err := tx.Exec(ctx,
+		`UPDATE public.stocktake SET status = 'posted', posted_at = clock_timestamp()
+		  WHERE store_id = $1 AND stocktake_id = $2`,
+		storeID, op.KeyID)
+	if err != nil {
+		return fmt.Errorf("post stocktake header: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("post stocktake header affected %d rows, want 1", tag.RowsAffected())
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO public.stock_adjustment (store_id, stocktake_id, adjustment_no, item_id, qty_delta, at)
+		 SELECT $1, $2, gs,
+		        ((gs::bigint * 31 + $3) % 997) + 1,
+		        ((gs::bigint * 13 + $3) % 21 - 10)::int,
+		        clock_timestamp()
+		   FROM generate_series(1, $4::int) AS gs`,
+		storeID, op.KeyID, op.KeyID, adjCount); err != nil {
+		return fmt.Errorf("insert stocktake adjustments: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit stocktake posting: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func (e *dbEnv) quiesce(ctx context.Context, timeout time.Duration) (*Violation, error) {
