@@ -482,6 +482,162 @@ func TestJanitorConc_CaptureDuringRepairKeepsCommitNo(t *testing.T) {
 	concTriggerEnabled(t, ctx, pool)
 }
 
+// concSeedDefaultDayLive inserts n hs_outbox rows before hs_txn rows for day
+// into the DEFAULT partitions. Taking hs_outbox before hs_txn matches the lock
+// order of a capture transaction, so seeding can run alongside live captures.
+func concSeedDefaultDayLive(t *testing.T, ctx context.Context, pool *pgxpool.Pool, day time.Time, n int) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin live seed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_outbox (day, txid, channel, origin, table_name, op, pk, row_data)
+		SELECT $1::date, (800000000 + g)::text::xid8, 'repair', 'hub', 'public.items', 'I',
+		       jsonb_build_object('id', g), jsonb_build_object('id', g, 'v', g)
+		FROM generate_series(1, $2::int) g`, day, n); err != nil {
+		t.Fatalf("live seed hs_outbox: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_txn (day, txid, channel)
+		SELECT $1::date, (800000000 + g)::text::xid8, 'repair'
+		FROM generate_series(1, $2::int) g`, day, n); err != nil {
+		t.Fatalf("live seed hs_txn: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit live seed: %v", err)
+	}
+}
+
+func concPgCode(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
+func TestJanitorConc_NoDeadlockUnderRepeatedRepair(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	dsn := testutil.DSN(t, pool)
+	setupConcTable(t, pool)
+
+	base := dbToday(t, pool)
+	fake := &clock.Fake{T: base}
+	j := newJanitor(t, pool, fake, 3)
+
+	const workers = 8
+	conns := make([]*pgx.Conn, workers)
+	for i := range conns {
+		conns[i] = concConnect(t, ctx, dsn)
+	}
+
+	stop := make(chan struct{})
+	var ready, wg sync.WaitGroup
+	ready.Add(workers)
+	var idSeq atomic.Int64
+	var mu sync.Mutex
+	var deadlocks, unexpected []error
+	var commitCount int
+
+	recordErr := func(op string, err error) {
+		if err == nil {
+			return
+		}
+		wrapped := concWrapErr(op, err)
+		code := concPgCode(err)
+		mu.Lock()
+		defer mu.Unlock()
+		if code == "40P01" {
+			deadlocks = append(deadlocks, wrapped)
+		} else if code != "55P03" {
+			unexpected = append(unexpected, wrapped)
+		}
+	}
+
+	for _, conn := range conns {
+		wg.Add(1)
+		go func(conn *pgx.Conn) {
+			defer wg.Done()
+			first := true
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				id := idSeq.Add(1)
+				err := func() error {
+					tx, err := conn.Begin(ctx)
+					if err != nil {
+						return fmt.Errorf("begin: %w", err)
+					}
+					if _, err := tx.Exec(ctx, `INSERT INTO public.conc_items (id, v) VALUES ($1, 'v')`, id); err != nil {
+						_ = tx.Rollback(context.Background())
+						return fmt.Errorf("insert: %w", err)
+					}
+					if err := tx.Commit(ctx); err != nil {
+						return fmt.Errorf("commit: %w", err)
+					}
+					mu.Lock()
+					commitCount++
+					mu.Unlock()
+					return nil
+				}()
+				if err != nil {
+					recordErr("capture txn", err)
+				}
+				if first {
+					first = false
+					ready.Done()
+				}
+			}
+		}(conn)
+	}
+	ready.Wait()
+
+	deadline := time.Now().Add(5 * time.Second)
+	iterations := 0
+	for i := 0; ; i++ {
+		if time.Now().After(deadline) {
+			break
+		}
+		day := base.AddDate(0, 0, 10+i)
+		concSeedDefaultDayLive(t, ctx, pool, day, 50)
+		res, err := j.RunOnce(ctx)
+		iterations++
+		if err != nil {
+			recordErr("RunOnce", err)
+		}
+		for key, ferr := range res.Failed {
+			if concPgCode(ferr) == "55P03" {
+				continue
+			}
+			recordErr("repair day "+key, ferr)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	mu.Lock()
+	dls := append([]error(nil), deadlocks...)
+	unexp := append([]error(nil), unexpected...)
+	commits := commitCount
+	mu.Unlock()
+	if len(dls) != 0 {
+		t.Errorf("got %d 40P01 deadlock errors: %v", len(dls), dls)
+	}
+	if len(unexp) != 0 {
+		t.Errorf("capture/repair errors other than 55P03 lock_timeout: %v", unexp)
+	}
+	t.Logf("%d repair iterations and %d capture commits in 5s", iterations, commits)
+	if commits == 0 {
+		t.Fatal("no capture transaction committed during the test")
+	}
+}
+
 func TestJanitorConc_LockTimeoutBoundsStall(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "hub")

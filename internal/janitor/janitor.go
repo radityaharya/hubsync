@@ -33,6 +33,8 @@ const (
 var (
 	janitorLockSQL                 = sqlfs.Must("janitor_lock.sql")
 	janitorLockTimeoutSQL          = sqlfs.Must("janitor_lock_timeout.sql")
+	janitorLockOutboxSQL           = sqlfs.Must("janitor_lock_outbox.sql")
+	janitorLockTxnSQL              = sqlfs.Must("janitor_lock_txn.sql")
 	janitorEnsureSQL               = sqlfs.Must("janitor_ensure.sql")
 	janitorDefaultRowsSQL          = sqlfs.Must("janitor_default_rows.sql")
 	janitorDetachTxnDefaultSQL     = sqlfs.Must("janitor_detach_txn_default.sql")
@@ -247,10 +249,19 @@ func (j *Janitor) repairDay(ctx context.Context, day time.Time) error {
 		if err := execStep(ctx, tx, "set lock_timeout", janitorLockTimeoutSQL); err != nil {
 			return err
 		}
-		if err := execStep(ctx, tx, "detach hs_txn_default", janitorDetachTxnDefaultSQL); err != nil {
+		// Capture locks hs_outbox before hs_txn. Take the parent locks in the
+		// same order before touching any default partition, so in-flight
+		// captures drain first and new ones queue behind this transaction.
+		if err := execStep(ctx, tx, "lock hs_outbox", janitorLockOutboxSQL); err != nil {
+			return err
+		}
+		if err := execStep(ctx, tx, "lock hs_txn", janitorLockTxnSQL); err != nil {
 			return err
 		}
 		if err := execStep(ctx, tx, "detach hs_outbox_default", janitorDetachOutboxDefaultSQL); err != nil {
+			return err
+		}
+		if err := execStep(ctx, tx, "detach hs_txn_default", janitorDetachTxnDefaultSQL); err != nil {
 			return err
 		}
 		var n int
@@ -263,25 +274,25 @@ func (j *Janitor) repairDay(ctx context.Context, day time.Time) error {
 		if err := execStep(ctx, tx, "disable hs_commit_ticket", janitorDisableTxnTriggerSQL); err != nil {
 			return err
 		}
-		if err := execStep(ctx, tx, "move hs_txn rows", janitorMoveTxnRowsSQL, day); err != nil {
-			return err
-		}
-		if err := execStep(ctx, tx, "delete hs_txn_default rows", janitorDeleteTxnRowsSQL, day); err != nil {
-			return err
-		}
 		if err := execStep(ctx, tx, "move hs_outbox rows", janitorMoveOutboxRowsSQL, day); err != nil {
 			return err
 		}
 		if err := execStep(ctx, tx, "delete hs_outbox_default rows", janitorDeleteOutboxRowsSQL, day); err != nil {
 			return err
 		}
+		if err := execStep(ctx, tx, "move hs_txn rows", janitorMoveTxnRowsSQL, day); err != nil {
+			return err
+		}
+		if err := execStep(ctx, tx, "delete hs_txn_default rows", janitorDeleteTxnRowsSQL, day); err != nil {
+			return err
+		}
 		if err := execStep(ctx, tx, "enable hs_commit_ticket", janitorEnableTxnTriggerSQL); err != nil {
 			return err
 		}
-		if err := execStep(ctx, tx, "attach hs_txn_default", janitorAttachTxnDefaultSQL); err != nil {
+		if err := execStep(ctx, tx, "attach hs_outbox_default", janitorAttachOutboxDefaultSQL); err != nil {
 			return err
 		}
-		if err := execStep(ctx, tx, "attach hs_outbox_default", janitorAttachOutboxDefaultSQL); err != nil {
+		if err := execStep(ctx, tx, "attach hs_txn_default", janitorAttachTxnDefaultSQL); err != nil {
 			return err
 		}
 		return nil
