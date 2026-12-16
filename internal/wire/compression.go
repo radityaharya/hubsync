@@ -1,0 +1,250 @@
+package wire
+
+import (
+	"compress/flate"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// compressionError classifies an error from a decompressor or the transport
+// underneath it. Exceeding the decoder memory or window limit is too_large;
+// corrupt compressed content is a bad batch; transport errors (truncated
+// bodies, resets, context cancellation) are unavailable so the sender retries.
+func compressionError(err error) error {
+	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	}
+	if isCorruptCompressionError(err) {
+		return fmt.Errorf("%w: %w", ErrBadBatch, err)
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// isCorruptCompressionError reports whether err is a deterministic corrupt
+// compressed-stream error rather than a transport failure.
+func isCorruptCompressionError(err error) bool {
+	var corrupt flate.CorruptInputError
+	if errors.As(err, &corrupt) {
+		return true
+	}
+	for _, target := range []error{
+		gzip.ErrHeader,
+		gzip.ErrChecksum,
+		zstd.ErrMagicMismatch,
+		zstd.ErrReservedBlockType,
+		zstd.ErrCRCMismatch,
+		zstd.ErrUnknownDictionary,
+		zstd.ErrBlockTooSmall,
+		zstd.ErrCompressedSizeTooBig,
+		zstd.ErrUnexpectedBlockSize,
+		zstd.ErrWindowSizeTooSmall,
+		zstd.ErrFrameSizeExceeded,
+		zstd.ErrFrameSizeMismatch,
+		zstd.ErrSnappyCorrupt,
+		zstd.ErrSnappyTooLarge,
+		zstd.ErrSnappyUnsupported,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	// The zstd decoder also returns unexported errors for corrupt frames.
+	msg := err.Error()
+	for _, marker := range []string{
+		"invalid input:",
+		"corrupt stream",
+		"corrupt block",
+		"corrupted input",
+		"block too small",
+		"unexpected block size",
+		"literal block was treeless",
+		"reserved bit set on frame header",
+		"snappy:",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Encoding is an HTTP Content-Encoding value understood by Hubsync.
+type Encoding string
+
+const (
+	EncZstd     Encoding = "zstd"
+	EncGzip     Encoding = "gzip"
+	EncIdentity Encoding = "identity"
+)
+
+// ParseEncoding parses a Content-Encoding header value. An empty value means
+// identity. Unknown encodings return ErrUnsupportedEncoding.
+func ParseEncoding(contentEncoding string) (Encoding, error) {
+	switch strings.ToLower(strings.TrimSpace(contentEncoding)) {
+	case "", "identity":
+		return EncIdentity, nil
+	case "zstd":
+		return EncZstd, nil
+	case "gzip":
+		return EncGzip, nil
+	default:
+		return "", fmt.Errorf("%w: %q", ErrUnsupportedEncoding, contentEncoding)
+	}
+}
+
+// NewCompressWriter wraps w with the requested encoder. Close flushes the
+// frame and does not close w.
+func NewCompressWriter(w io.Writer, enc Encoding) (io.WriteCloser, error) {
+	switch enc {
+	case EncZstd:
+		zw, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("wire: zstd writer: %w", err)
+		}
+		return zw, nil
+	case EncGzip:
+		return gzip.NewWriter(w), nil
+	case EncIdentity:
+		return nopWriteCloser{Writer: w}, nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedEncoding, enc)
+	}
+}
+
+// NewDecompressReader wraps r with the requested decoder. Close does not close
+// the underlying reader.
+func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
+	switch enc {
+	case EncZstd:
+		zd, err := zstd.NewReader(r,
+			zstd.WithDecoderMaxMemory(uint64(MaxUncompressedBody)),
+			zstd.WithDecoderMaxWindow(64<<20),
+			zstd.WithDecoderConcurrency(1),
+		)
+		if err != nil {
+			return nil, compressionError(err)
+		}
+		return zstdReadCloser{zd}, nil
+	case EncGzip:
+		gr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, compressionError(err)
+		}
+		return gr, nil
+	case EncIdentity:
+		return nopReadCloser{Reader: r}, nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedEncoding, enc)
+	}
+}
+
+type zstdReadCloser struct {
+	d *zstd.Decoder
+}
+
+func (z zstdReadCloser) Read(p []byte) (int, error) { return z.d.Read(p) }
+func (z zstdReadCloser) Close() error {
+	z.d.Close()
+	return nil
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+type nopReadCloser struct{ io.Reader }
+
+func (nopReadCloser) Close() error { return nil }
+
+func validEncoding(enc Encoding) bool {
+	switch enc {
+	case EncZstd, EncGzip, EncIdentity:
+		return true
+	}
+	return false
+}
+
+type acceptSet struct {
+	allowed     map[string]bool
+	wildcard    bool
+	hasWildcard bool
+}
+
+func parseAcceptEncoding(s string) acceptSet {
+	a := acceptSet{allowed: make(map[string]bool)}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		fields := strings.Split(part, ";")
+		token := strings.ToLower(strings.TrimSpace(fields[0]))
+		if token == "" {
+			continue
+		}
+		ok := true
+		for _, p := range fields[1:] {
+			p = strings.TrimSpace(p)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64); err == nil {
+					ok = v > 0
+				}
+			}
+		}
+		if token == "*" {
+			a.wildcard = ok
+			a.hasWildcard = true
+		} else {
+			a.allowed[token] = ok
+		}
+	}
+	return a
+}
+
+func (a acceptSet) allows(enc Encoding) bool {
+	if ok, found := a.allowed[string(enc)]; found {
+		return ok
+	}
+	if a.hasWildcard {
+		return a.wildcard
+	}
+	// identity is acceptable unless explicitly refused.
+	return enc == EncIdentity
+}
+
+// Negotiate picks a response encoding from Accept-Encoding. preferred is
+// tried first, then zstd > gzip > identity. If nothing acceptable is offered,
+// identity is returned.
+func Negotiate(acceptEncoding string, preferred Encoding) Encoding {
+	accepted := parseAcceptEncoding(acceptEncoding)
+	candidates := []Encoding{preferred, EncZstd, EncGzip, EncIdentity}
+	var seen [3]bool
+	for _, c := range candidates {
+		if !validEncoding(c) {
+			continue
+		}
+		var idx int
+		switch c {
+		case EncZstd:
+			idx = 0
+		case EncGzip:
+			idx = 1
+		default:
+			idx = 2
+		}
+		if seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		if accepted.allows(c) {
+			return c
+		}
+	}
+	return EncIdentity
+}
