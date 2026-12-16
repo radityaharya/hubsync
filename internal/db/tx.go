@@ -45,15 +45,21 @@ func InTxOpts(ctx context.Context, b TxBeginner, o pgx.TxOptions, fn func(tx pgx
 	}()
 
 	if err := fn(tx); err != nil {
+		// finished is set after Rollback returns: if Rollback itself panicked,
+		// the deferred func must still try to release the connection.
+		rbErr := tx.Rollback(context.WithoutCancel(ctx))
 		finished = true
-		if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+		if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
 			return errors.Join(err, fmt.Errorf("db: rollback: %w", rbErr))
 		}
 		return err
 	}
 
+	// finished is set after Commit returns: a panic inside Commit would skip
+	// pgxpool's connection release, so the deferred Rollback must still run.
+	commitErr := tx.Commit(ctx)
 	finished = true
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitErr; err != nil {
 		return fmt.Errorf("db: commit: %w", err)
 	}
 	return nil
