@@ -1,0 +1,405 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hubsync/internal/db"
+	"hubsync/internal/syncconf"
+	sqlfs "hubsync/sql"
+)
+
+var (
+	adminSyncLockSQL          = sqlfs.Must("admin_sync_lock.sql")
+	adminSyncReadChannelsSQL  = sqlfs.Must("admin_sync_read_channels.sql")
+	adminSyncReadTablesSQL    = sqlfs.Must("admin_sync_read_tables.sql")
+	adminSyncReadRoutesSQL    = sqlfs.Must("admin_sync_read_routes.sql")
+	adminSyncUpsertChannelSQL = sqlfs.Must("admin_sync_upsert_channel.sql")
+	adminSyncUpsertTableSQL   = sqlfs.Must("admin_sync_upsert_table.sql")
+	adminSyncDeleteRouteSQL   = sqlfs.Must("admin_sync_delete_route.sql")
+	adminSyncDeleteTableSQL   = sqlfs.Must("admin_sync_delete_table.sql")
+	adminSyncDeleteChannelSQL = sqlfs.Must("admin_sync_delete_channel.sql")
+	adminSyncUpsertRouteSQL   = sqlfs.Must("admin_sync_upsert_route.sql")
+	adminSyncBumpVersionSQL   = sqlfs.Must("admin_sync_bump_version.sql")
+	adminSyncSetHashSQL       = sqlfs.Must("admin_sync_set_hash.sql")
+	adminSyncConfigVersionSQL = sqlfs.Must("admin_sync_config_version.sql")
+)
+
+// ErrBlocked is returned by Apply when the sync config contains a blocked
+// change. It is returned even when ApplyOptions.Confirm is true.
+var ErrBlocked = errors.New("admin: blocked changes present")
+
+// ErrNeedsConfirm is returned by Apply when the sync config contains changes
+// that require --confirm and Confirm is false.
+var ErrNeedsConfirm = errors.New("admin: changes need --confirm")
+
+type pgxQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// PlanResult is the outcome of diffing sync.yaml against the database.
+type PlanResult struct {
+	Changes      []syncconf.Change
+	Warnings     []string
+	Hash         string
+	Blocked      bool
+	NeedsConfirm bool
+	Backfills    []string
+}
+
+// ApplyOptions controls Apply.
+type ApplyOptions struct {
+	Confirm bool
+}
+
+// ApplyResult describes what Apply did.
+type ApplyResult struct {
+	ConfigVersion int64
+	NoChange      bool
+	Added         int
+	Modified      int
+	Removed       int
+}
+
+// ReadCurrent reads hs_channel, hs_table and hs_route and returns them as a
+// syncconf.Desired sorted the same way Normalize sorts.
+func ReadCurrent(ctx context.Context, q pgxQuerier) (syncconf.Desired, error) {
+	var d syncconf.Desired
+
+	rows, err := q.Query(ctx, adminSyncReadChannelsSQL)
+	if err != nil {
+		return syncconf.Desired{}, fmt.Errorf("read hs_channel: %w", err)
+	}
+	d.Channels = make([]syncconf.ChannelRow, 0)
+	for rows.Next() {
+		var c syncconf.ChannelRow
+		if err := rows.Scan(&c.Channel, &c.Priority, &c.MaxRows, &c.MaxBytes, &c.ReservedWorkers, &c.Enabled); err != nil {
+			rows.Close()
+			return syncconf.Desired{}, fmt.Errorf("scan hs_channel: %w", err)
+		}
+		d.Channels = append(d.Channels, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return syncconf.Desired{}, fmt.Errorf("read hs_channel: %w", err)
+	}
+	rows.Close()
+	sort.Slice(d.Channels, func(i, j int) bool { return d.Channels[i].Channel < d.Channels[j].Channel })
+
+	rows, err = q.Query(ctx, adminSyncReadTablesSQL)
+	if err != nil {
+		return syncconf.Desired{}, fmt.Errorf("read hs_table: %w", err)
+	}
+	d.Tables = make([]syncconf.TableRow, 0)
+	for rows.Next() {
+		var t syncconf.TableRow
+		if err := rows.Scan(&t.Table, &t.Channel, &t.Capture); err != nil {
+			rows.Close()
+			return syncconf.Desired{}, fmt.Errorf("scan hs_table: %w", err)
+		}
+		d.Tables = append(d.Tables, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return syncconf.Desired{}, fmt.Errorf("read hs_table: %w", err)
+	}
+	rows.Close()
+	sort.Slice(d.Tables, func(i, j int) bool { return d.Tables[i].Table < d.Tables[j].Table })
+
+	rows, err = q.Query(ctx, adminSyncReadRoutesSQL)
+	if err != nil {
+		return syncconf.Desired{}, fmt.Errorf("read hs_route: %w", err)
+	}
+	d.Routes = make([]syncconf.RouteRow, 0)
+	for rows.Next() {
+		var r syncconf.RouteRow
+		if err := rows.Scan(&r.Table, &r.FromGroup, &r.ToGroup, &r.Filter, &r.LWW, &r.Enabled); err != nil {
+			rows.Close()
+			return syncconf.Desired{}, fmt.Errorf("scan hs_route: %w", err)
+		}
+		d.Routes = append(d.Routes, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return syncconf.Desired{}, fmt.Errorf("read hs_route: %w", err)
+	}
+	rows.Close()
+	sort.Slice(d.Routes, func(i, j int) bool {
+		a, b := d.Routes[i], d.Routes[j]
+		if a.Table != b.Table {
+			return a.Table < b.Table
+		}
+		if a.FromGroup != b.FromGroup {
+			return a.FromGroup < b.FromGroup
+		}
+		return a.ToGroup < b.ToGroup
+	})
+
+	return d, nil
+}
+
+// Plan validates file, reads the current state and diffs it against the
+// normalised file. No database checks beyond ReadCurrent run in M1.
+func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanResult, error) {
+	if file == nil {
+		return PlanResult{}, errors.New("admin: sync plan: nil file")
+	}
+	if err := file.Validate(); err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
+	warnings := file.Warnings()
+	current, err := ReadCurrent(ctx, pool)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
+	desired := file.Normalize()
+	changes := syncconf.Diff(current, desired)
+
+	res := PlanResult{
+		Changes:   changes,
+		Warnings:  warnings,
+		Hash:      desired.Hash(),
+		Backfills: backfillCommands(changes),
+	}
+	for _, c := range changes {
+		switch c.Risk {
+		case syncconf.RiskBlocked:
+			res.Blocked = true
+		case syncconf.RiskConfirm:
+			res.NeedsConfirm = true
+		}
+	}
+	return res, nil
+}
+
+func backfillCommands(changes []syncconf.Change) []string {
+	var out []string
+	for _, c := range changes {
+		if c.Object != "route" || c.Risk != syncconf.RiskConfirm || !strings.Contains(c.Reason, "admin backfill") {
+			continue
+		}
+		table, _, toGroup, err := parseRouteKey(c.Key)
+		if err != nil {
+			continue
+		}
+		out = append(out, fmt.Sprintf("hubsync admin backfill --table %s --node %s", table, toGroup))
+	}
+	return out
+}
+
+func parseRouteKey(key string) (table, from, to string, err error) {
+	colon := strings.Index(key, ":")
+	if colon <= 0 {
+		return "", "", "", fmt.Errorf("invalid route key %q", key)
+	}
+	table = key[:colon]
+	rest := key[colon+1:]
+	arrow := strings.Index(rest, "->")
+	if arrow <= 0 || arrow+2 >= len(rest) {
+		return "", "", "", fmt.Errorf("invalid route key %q", key)
+	}
+	from = rest[:arrow]
+	to = rest[arrow+2:]
+	return table, from, to, nil
+}
+
+// Apply writes file to the database in one transaction. It validates and
+// plans first, refuses blocked changes even with Confirm, requires Confirm for
+// risky changes, and leaves config_version untouched when there is no change.
+func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts ApplyOptions) (ApplyResult, error) {
+	plan, err := Plan(ctx, pool, file)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if plan.Blocked {
+		return ApplyResult{}, blockedError(plan.Changes)
+	}
+	if plan.NeedsConfirm && !opts.Confirm {
+		return ApplyResult{}, needsConfirmError(plan.Changes)
+	}
+
+	desired := file.Normalize()
+	if len(plan.Changes) == 0 {
+		version, err := currentConfigVersion(ctx, pool)
+		if err != nil {
+			return ApplyResult{}, fmt.Errorf("admin: apply: %w", err)
+		}
+		return ApplyResult{ConfigVersion: version, NoChange: true}, nil
+	}
+
+	var result ApplyResult
+	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, adminSyncLockSQL); err != nil {
+			return fmt.Errorf("take sync config lock: %w", err)
+		}
+		current, err := ReadCurrent(ctx, tx)
+		if err != nil {
+			return err
+		}
+		changes := syncconf.Diff(current, desired)
+		if hasRisk(changes, syncconf.RiskBlocked) {
+			return blockedError(changes)
+		}
+		if hasRisk(changes, syncconf.RiskConfirm) && !opts.Confirm {
+			return needsConfirmError(changes)
+		}
+		if len(changes) == 0 {
+			version, err := queryConfigVersion(ctx, tx)
+			if err != nil {
+				return err
+			}
+			result = ApplyResult{ConfigVersion: version, NoChange: true}
+			return nil
+		}
+		if err := applyChanges(ctx, tx, desired, changes); err != nil {
+			return err
+		}
+		var version int64
+		if err := tx.QueryRow(ctx, adminSyncBumpVersionSQL).Scan(&version); err != nil {
+			return fmt.Errorf("bump config_version: %w", err)
+		}
+		if _, err := tx.Exec(ctx, adminSyncSetHashSQL, desired.Hash()); err != nil {
+			return fmt.Errorf("set config_hash: %w", err)
+		}
+		added, modified, removed := countChanges(changes)
+		result = ApplyResult{
+			ConfigVersion: version,
+			Added:         added,
+			Modified:      modified,
+			Removed:       removed,
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrBlocked) || errors.Is(err, ErrNeedsConfirm) {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{}, fmt.Errorf("admin: apply: %w", err)
+	}
+	return result, nil
+}
+
+func applyChanges(ctx context.Context, tx pgx.Tx, desired syncconf.Desired, changes []syncconf.Change) error {
+	for _, c := range desired.Channels {
+		if _, err := tx.Exec(ctx, adminSyncUpsertChannelSQL,
+			c.Channel, c.Priority, c.MaxRows, c.MaxBytes, c.ReservedWorkers, c.Enabled); err != nil {
+			return fmt.Errorf("upsert channel %s: %w", c.Channel, err)
+		}
+	}
+	for _, t := range desired.Tables {
+		if _, err := tx.Exec(ctx, adminSyncUpsertTableSQL,
+			t.Table, t.Channel, t.Capture); err != nil {
+			return fmt.Errorf("upsert table %s: %w", t.Table, err)
+		}
+	}
+	// Delete in FK-safe order: routes reference tables, tables reference channels.
+	for _, c := range changes {
+		if c.Kind != syncconf.Remove || c.Object != "route" {
+			continue
+		}
+		table, from, to, err := parseRouteKey(c.Key)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, adminSyncDeleteRouteSQL, table, from, to); err != nil {
+			return fmt.Errorf("delete route %s: %w", c.Key, err)
+		}
+	}
+	for _, c := range changes {
+		if c.Kind != syncconf.Remove || c.Object != "table" {
+			continue
+		}
+		if _, err := tx.Exec(ctx, adminSyncDeleteTableSQL, c.Key); err != nil {
+			return fmt.Errorf("delete table %s: %w", c.Key, err)
+		}
+	}
+	for _, c := range changes {
+		if c.Kind != syncconf.Remove || c.Object != "channel" {
+			continue
+		}
+		if _, err := tx.Exec(ctx, adminSyncDeleteChannelSQL, c.Key); err != nil {
+			return fmt.Errorf("delete channel %s: %w", c.Key, err)
+		}
+	}
+	for _, r := range desired.Routes {
+		if _, err := tx.Exec(ctx, adminSyncUpsertRouteSQL,
+			r.Table, r.FromGroup, r.ToGroup, r.Filter, r.LWW, r.Enabled); err != nil {
+			return fmt.Errorf("upsert route %s:%s->%s: %w", r.Table, r.FromGroup, r.ToGroup, err)
+		}
+	}
+	return nil
+}
+
+func hasRisk(changes []syncconf.Change, risk syncconf.Risk) bool {
+	for _, c := range changes {
+		if c.Risk == risk {
+			return true
+		}
+	}
+	return false
+}
+
+func countChanges(changes []syncconf.Change) (added, modified, removed int) {
+	for _, c := range changes {
+		switch c.Kind {
+		case syncconf.Add:
+			added++
+		case syncconf.Modify:
+			modified++
+		case syncconf.Remove:
+			removed++
+		}
+	}
+	return added, modified, removed
+}
+
+func changeSummary(c syncconf.Change) string {
+	s := fmt.Sprintf("%s %s %s", c.Kind, c.Object, c.Key)
+	if c.Field != "" {
+		s += fmt.Sprintf(" %s: %s -> %s", c.Field, c.Old, c.New)
+	}
+	return s
+}
+
+func blockedError(changes []syncconf.Change) error {
+	var parts []string
+	for _, c := range changes {
+		if c.Risk == syncconf.RiskBlocked {
+			parts = append(parts, changeSummary(c))
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrBlocked, strings.Join(parts, "; "))
+}
+
+func needsConfirmError(changes []syncconf.Change) error {
+	var parts []string
+	for _, c := range changes {
+		if c.Risk == syncconf.RiskConfirm {
+			parts = append(parts, changeSummary(c))
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrNeedsConfirm, strings.Join(parts, "; "))
+}
+
+func currentConfigVersion(ctx context.Context, q pgxQuerier) (int64, error) {
+	v, err := queryConfigVersion(ctx, q)
+	if err != nil {
+		return 0, fmt.Errorf("read config_version: %w", err)
+	}
+	return v, nil
+}
+
+func queryConfigVersion(ctx context.Context, q pgxQuerier) (int64, error) {
+	var v int64
+	if err := q.QueryRow(ctx, adminSyncConfigVersionSQL).Scan(&v); err != nil {
+		return 0, fmt.Errorf("read config_version: %w", err)
+	}
+	return v, nil
+}

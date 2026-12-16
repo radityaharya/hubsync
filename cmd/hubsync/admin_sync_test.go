@@ -1,0 +1,235 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"hubsync/internal/admin"
+	"hubsync/internal/syncconf"
+)
+
+func writeTempFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func TestAdminSyncCmd_Flags(t *testing.T) {
+	adminCmd := newAdminCmd()
+	for _, name := range []string{"plan", "apply"} {
+		sub, _, err := adminCmd.Find([]string{name})
+		if err != nil {
+			t.Fatalf("find admin subcommand %s: %v", name, err)
+		}
+		if sub.Name() != name {
+			t.Errorf("subcommand = %q, want %q", sub.Name(), name)
+		}
+	}
+
+	plan := newAdminPlanCmd()
+	fileFlag := plan.Flags().Lookup("file")
+	if fileFlag == nil {
+		t.Fatal("plan --file flag is not defined")
+	}
+	if fileFlag.Shorthand != "f" {
+		t.Errorf("plan --file shorthand = %q, want f", fileFlag.Shorthand)
+	}
+	if fileFlag.DefValue != "" {
+		t.Errorf("plan --file default = %q, want empty", fileFlag.DefValue)
+	}
+	if err := plan.ParseFlags([]string{"-f", "sync.yaml"}); err != nil {
+		t.Fatalf("parse plan flags: %v", err)
+	}
+	if got, err := plan.Flags().GetString("file"); err != nil || got != "sync.yaml" {
+		t.Errorf("plan --file = %q, %v; want sync.yaml", got, err)
+	}
+
+	apply := newAdminApplyCmd()
+	applyFile := apply.Flags().Lookup("file")
+	if applyFile == nil || applyFile.Shorthand != "f" || applyFile.DefValue != "" {
+		t.Fatalf("apply --file flag = %+v, want shorthand f with empty default", applyFile)
+	}
+	confirm := apply.Flags().Lookup("confirm")
+	if confirm == nil {
+		t.Fatal("apply --confirm flag is not defined")
+	}
+	if confirm.DefValue != "false" {
+		t.Errorf("apply --confirm default = %q, want false", confirm.DefValue)
+	}
+	if err := apply.ParseFlags([]string{"-f", "sync.yaml", "--confirm"}); err != nil {
+		t.Fatalf("parse apply flags: %v", err)
+	}
+	if got, err := apply.Flags().GetBool("confirm"); err != nil || !got {
+		t.Errorf("apply --confirm = %v, %v; want true", got, err)
+	}
+}
+
+func TestAdminSync_FormatPlan_Golden(t *testing.T) {
+	tests := []struct {
+		name string
+		res  admin.PlanResult
+		want string
+	}{
+		{
+			name: "mixed changes with backfill warning and blocked",
+			res: admin.PlanResult{
+				Changes: []syncconf.Change{
+					{Kind: syncconf.Add, Object: "channel", Key: "catalog", Risk: syncconf.RiskNone},
+					{Kind: syncconf.Modify, Object: "channel", Key: "trading", Field: "priority",
+						Old: "20", New: "25", Risk: syncconf.RiskNone},
+					{Kind: syncconf.Add, Object: "route", Key: "public.product:hub->store",
+						Risk: syncconf.RiskConfirm, Reason: "existing rows are not sent; run admin backfill for the target"},
+					{Kind: syncconf.Remove, Object: "table", Key: "public.old",
+						Risk: syncconf.RiskConfirm, Reason: "capture stops on every node; outbox history is still delivered"},
+					{Kind: syncconf.Modify, Object: "table", Key: "public.moved", Field: "channel",
+						Old: "a", New: "b", Risk: syncconf.RiskBlocked, Reason: "moving a table to another channel requires the drain procedure"},
+				},
+				Warnings:     []string{`channel "unused" is not used by any table`},
+				Hash:         "abc123",
+				Blocked:      true,
+				NeedsConfirm: true,
+				Backfills:    []string{"hubsync admin backfill --table public.product --node store"},
+			},
+			want: "none add channel catalog\n" +
+				"none modify channel trading priority: 20 -> 25\n" +
+				"confirm add route public.product:hub->store existing rows are not sent; run admin backfill for the target\n" +
+				"confirm remove table public.old capture stops on every node; outbox history is still delivered\n" +
+				"blocked modify table public.moved channel: a -> b moving a table to another channel requires the drain procedure\n" +
+				"hubsync admin backfill --table public.product --node store\n" +
+				"warning: channel \"unused\" is not used by any table\n" +
+				"config hash: abc123\n" +
+				"5 changes, 2 need --confirm, 1 blocked\n",
+		},
+		{
+			name: "no changes",
+			res:  admin.PlanResult{Hash: "def456"},
+			want: "config hash: def456\nno changes\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := writePlan(&out, tc.res); err != nil {
+				t.Fatalf("writePlan: %v", err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("writePlan output:\n%q\nwant:\n%q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestAdminSync_FormatApply(t *testing.T) {
+	tests := []struct {
+		name string
+		res  admin.ApplyResult
+		want string
+	}{
+		{
+			name: "applied",
+			res:  admin.ApplyResult{ConfigVersion: 2, Added: 3, Modified: 1, Removed: 2},
+			want: "applied config_version 2 (+3 ~1 -2)\n",
+		},
+		{
+			name: "no changes",
+			res:  admin.ApplyResult{NoChange: true, ConfigVersion: 2},
+			want: "no changes\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := writeApply(&out, tc.res); err != nil {
+				t.Fatalf("writeApply: %v", err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("writeApply output = %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestAdminSync_ExitCodes(t *testing.T) {
+	blockedErr := fmt.Errorf("apply: %w", admin.ErrBlocked)
+	needsConfirmErr := fmt.Errorf("apply: %w", admin.ErrNeedsConfirm)
+	otherErr := errors.New("parse failed")
+
+	planTests := []struct {
+		name string
+		res  admin.PlanResult
+		err  error
+		want int
+	}{
+		{name: "no changes", res: admin.PlanResult{}, want: 0},
+		{name: "changes", res: admin.PlanResult{NeedsConfirm: true}, want: 0},
+		{name: "invalid file", err: otherErr, want: 1},
+		{name: "blocked", res: admin.PlanResult{Blocked: true}, want: 2},
+		{name: "blocked with error still 1", res: admin.PlanResult{Blocked: true}, err: otherErr, want: 1},
+	}
+	for _, tc := range planTests {
+		t.Run("plan/"+tc.name, func(t *testing.T) {
+			if got := planExitCode(tc.res, tc.err); got != tc.want {
+				t.Errorf("planExitCode = %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	applyTests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "ok", want: 0},
+		{name: "needs confirm", err: needsConfirmErr, want: 1},
+		{name: "invalid file", err: otherErr, want: 1},
+		{name: "blocked", err: blockedErr, want: 2},
+	}
+	for _, tc := range applyTests {
+		t.Run("apply/"+tc.name, func(t *testing.T) {
+			if got := applyExitCode(tc.err); got != tc.want {
+				t.Errorf("applyExitCode = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdminSync_NeedsConfirmMessage(t *testing.T) {
+	err := fmt.Errorf("admin: changes need --confirm: %w", admin.ErrNeedsConfirm)
+	got := needsConfirmMessage(err, "sync.yaml")
+	for _, want := range []string{"--confirm", "plan", "sync.yaml"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("needsConfirmMessage = %q, want substring %q", got, want)
+		}
+	}
+}
+
+func TestAdminSync_LoadFile(t *testing.T) {
+	t.Run("valid deploy file", func(t *testing.T) {
+		f, err := loadSyncFile("../../deploy/sync.yaml")
+		if err != nil {
+			t.Fatalf("loadSyncFile: %v", err)
+		}
+		if f.Version != syncconf.Version {
+			t.Errorf("version = %d, want %d", f.Version, syncconf.Version)
+		}
+	})
+	t.Run("unknown field rejected", func(t *testing.T) {
+		path := writeTempFile(t, "sync.yaml", "version: 1\nbogus: true\n")
+		if _, err := loadSyncFile(path); err == nil {
+			t.Fatal("loadSyncFile with unknown field = nil error, want error")
+		}
+	})
+	t.Run("missing file", func(t *testing.T) {
+		if _, err := loadSyncFile("../../deploy/does-not-exist.yaml"); err == nil {
+			t.Fatal("loadSyncFile missing = nil error, want error")
+		}
+	})
+}
