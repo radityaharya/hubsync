@@ -115,10 +115,18 @@ func TestM1E2E_CapturedWriteReachesHub(t *testing.T) {
 			}
 
 			// the spoke's cursor advanced and the hub recorded the batches
+			// The hub converges before the agent has recorded the ack locally, so
+			// poll for the cursor instead of reading it once.
 			var acked int64
-			if err := a.Pool.QueryRow(ctx,
-				`SELECT coalesce(max(acked_no),0) FROM hs_cursor WHERE peer='hub' AND channel='trading'`).Scan(&acked); err != nil {
-				t.Fatal(err)
+			for deadline := time.Now().Add(10 * time.Second); ; {
+				if err := a.Pool.QueryRow(ctx,
+					`SELECT coalesce(max(acked_no),0) FROM hs_cursor WHERE peer='hub' AND channel='trading'`).Scan(&acked); err != nil {
+					t.Fatal(err)
+				}
+				if acked >= 3 || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 			if acked < 3 {
 				t.Fatalf("spoke acked_no = %d, want >= 3 (three commits)", acked)
