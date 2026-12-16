@@ -30,6 +30,7 @@ func newAdminCmd() *cobra.Command {
 		newAdminBatchCmd(), newAdminDeadletterCmd(),
 		newAdminBackfillCmd(),
 		newAdminOwnershipCmd(), newAdminRewindCmd(),
+		newAdminVerifyCmd(),
 	)
 	return cmd
 }
