@@ -38,6 +38,13 @@ type Table struct {
 	Channel string
 	PKCols  []string // ordered primary key columns
 	Mode    string   // "row" | "statement"
+	// JSONCompare forces the statement-mode UPDATE change filter to use
+	// to_jsonb(n) IS DISTINCT FROM to_jsonb(o) instead of the row comparison
+	// n IS DISTINCT FROM o. The installer sets it when any column's type lacks
+	// a safe default btree equality operator (for example json, xml or point),
+	// or when its equality operator does not agree with the JSONB comparison.
+	// The zero value uses the row comparison.
+	JSONCompare bool
 }
 
 // Script is the SQL for installing capture on one table.
@@ -261,7 +268,7 @@ func noTruncateSQL(t Table) string {
 func statementInsertFunction(t Table) string {
 	tableLit := sqlLiteral(formattedTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -284,7 +291,11 @@ func statementUpdateFunction(t Table) string {
 	newPK := pkTuple("n", t.PKCols)
 	oldPK := pkTuple("o", t.PKCols)
 	errMsg := sqlLiteral("hubsync: primary key of " + formattedTableName(t) + " cannot change in statement mode")
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+	filter := "n IS DISTINCT FROM o"
+	if t.JSONCompare {
+		filter = "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)"
+	}
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -299,7 +310,7 @@ BEGIN
          to_jsonb(n)
   FROM new_rows n
   JOIN old_rows o ON %s = %s
-  WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);
+  WHERE %s;
   GET DIAGNOSTICS cnt = ROW_COUNT;
   IF cnt > 0 THEN PERFORM hs_register(%s, cnt); END IF;
   RETURN NULL;
@@ -307,13 +318,13 @@ END $$;`,
 		quoteIdent(FunctionName(t, "upd")),
 		newPK, oldPK, errMsg,
 		channelLit, tableLit, pkObjectExpr("n", t.PKCols),
-		oldPK, newPK, channelLit)
+		oldPK, newPK, filter, channelLit)
 }
 
 func statementDeleteFunction(t Table) string {
 	tableLit := sqlLiteral(formattedTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;

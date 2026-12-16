@@ -1,5 +1,5 @@
 -- Functions
-CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_ins"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_ins"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -13,7 +13,7 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_upd"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_upd"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
@@ -28,13 +28,13 @@ BEGIN
          to_jsonb(n)
   FROM new_rows n
   JOIN old_rows o ON (o."store_id", o."stocktake_id", o."line_no") = (n."store_id", n."stocktake_id", n."line_no")
-  WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);
+  WHERE n IS DISTINCT FROM o;
   GET DIAGNOSTICS cnt = ROW_COUNT;
   IF cnt > 0 THEN PERFORM hs_register('stocktake', cnt); END IF;
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_del"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION "hs_cap_stocktake_line_del"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
