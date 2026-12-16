@@ -14,6 +14,7 @@ Available Commands:
   admin       Administrative commands
   agent       Run the spoke agent
   completion  Generate the autocompletion script for the specified shell
+  doctor      Preflight checks for a hub or agent configuration
   help        Help about any command
   hub         Run the hub HTTP server
 
@@ -644,6 +645,38 @@ Usage:
 
 Flags:
   -h, --help   help for agent
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync doctor --help`
+
+```text
+Run read-only preflight checks against the configuration, the database and
+(for agents) the hub before starting a hubsync process.
+
+Checks include: config validity; role; database reachability and latency;
+PostgreSQL version (minimum 14) and wal_level; connection privileges; hs_
+control tables and migration version; capture verify drift and the stale
+function body reminder; max_connections headroom for hub.apply_workers+8;
+track_functions and pg_stat_statements (informational); statement and idle
+transaction timeouts that could break long applies; for agents, hub /readyz
+reachability over TLS, clock skew from the Date header, token file permissions
+and token acceptance through the read-only GET /v1/config endpoint; free disk
+space on agent.data_dir when set; and the hub console configuration.
+
+Every check prints a fix hint when action is needed. Row contents and tokens are
+never printed.
+
+Exit codes: 0 all checks ok, 1 warnings only, 2 any failure.
+
+Usage:
+  hubsync doctor [flags]
+
+Flags:
+  -h, --help   help for doctor
+      --json   write the report as JSON
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

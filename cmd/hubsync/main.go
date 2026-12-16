@@ -27,6 +27,7 @@ func newRootCmd() *cobra.Command {
 		newHubCmd(),
 		newAgentCmd(),
 		newAdminCmd(),
+		newDoctorCmd(),
 	)
 	return root
 }
