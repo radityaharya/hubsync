@@ -41,6 +41,7 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 | [alerts.md](runbooks/alerts.md) | Every alert in spec section 10 with metric expression, threshold and first three checks. |
 | [console.md](runbooks/console.md) | Web console listener, first-run login, password change/reset, TLS proxy placement, "not collected" fields and SPA build. |
 | [soak.md](runbooks/soak.md) | Long-running soak driver against the shared Postgres, epochs, faults, invariants and result files. |
+| [limits.md](runbooks/limits.md) | Measured limits (rows per transaction, row size, names, channels, spokes), what happens when exceeded, error text, knobs and open bugs. |
 
 ## Deployment and development
 
