@@ -49,6 +49,7 @@ export function SpokeLagChart({ send, receive }: { send: Point[]; receive: Point
             type="number"
             domain={[minT, maxT]}
             tickCount={5}
+            padding={{ left: 14, right: 14 }}
             tickFormatter={(v: number) => fmtClock(new Date(v * 1000))}
             axisLine={false}
             tickLine={false}

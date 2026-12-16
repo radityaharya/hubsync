@@ -70,6 +70,7 @@ export function OverviewLagChart({
             type="number"
             domain={[minT, maxT]}
             tickCount={7}
+            padding={{ left: 14, right: 14 }}
             tickFormatter={(v: number) => fmtClock(new Date(v * 1000))}
             axisLine={false}
             tickLine={false}
