@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -323,12 +325,17 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	if enc != wire.EncIdentity {
 		w.Header().Set("Content-Encoding", string(enc))
 	}
+	// Integrity end markers: the row count and decompressed byte count of the
+	// whole table stream. Both are sent as HTTP trailers after the last byte so
+	// a stream truncated at a compression frame boundary cannot look complete.
+	w.Header().Set("Trailer", loadTrailerRows+", "+loadTrailerBytes)
 	w.WriteHeader(http.StatusOK)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 
-	_, copyErr := tx.Conn().PgConn().CopyTo(ctx, cw, copySQL)
+	counted := &loadByteCounter{w: cw}
+	tag, copyErr := tx.Conn().PgConn().CopyTo(ctx, counted, copySQL)
 	if copyErr == nil {
 		copyErr = cw.Close()
 	}
@@ -339,6 +346,26 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		// truncated table for a complete one (D-018).
 		panic(http.ErrAbortHandler)
 	}
+	w.Header().Set(loadTrailerRows, strconv.FormatInt(tag.RowsAffected(), 10))
+	w.Header().Set(loadTrailerBytes, strconv.FormatInt(counted.n, 10))
+}
+
+const (
+	loadTrailerRows  = "X-Load-Rows"
+	loadTrailerBytes = "X-Load-Bytes"
+)
+
+// loadByteCounter counts the uncompressed CSV bytes written to the
+// compression writer for the integrity trailer.
+type loadByteCounter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *loadByteCounter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func loadTableColumns(ctx context.Context, tx pgx.Tx, schema, name string) ([]string, error) {

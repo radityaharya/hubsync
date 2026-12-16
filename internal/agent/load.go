@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +33,9 @@ var (
 
 const (
 	maxLoadBeginResponse = 4 << 20
+	loadTrailerRows      = "X-Load-Rows"
+	loadTrailerBytes     = "X-Load-Bytes"
+	maxLoadDrainReads    = 64
 )
 
 func needsLoad(resp *wire.HelloResponse) bool {
@@ -260,33 +265,155 @@ func (a *Agent) loadCopyTable(ctx context.Context, tx pgx.Tx, loadID, snapshot, 
 		_ = resp.Body.Close()
 		return fmt.Errorf("agent: load %s: %w", table, err)
 	}
-	enc, err := wire.ParseEncoding(resp.Header.Get("Content-Encoding"))
+	stream, err := openLoadTableStream(resp)
 	if err != nil {
 		_ = resp.Body.Close()
 		return fmt.Errorf("agent: load %s: %w", table, err)
 	}
-	dr, err := wire.NewDecompressReader(resp.Body, enc)
-	if err != nil {
-		_ = resp.Body.Close()
-		return fmt.Errorf("agent: load %s: %w", table, err)
-	}
-	defer func() {
-		_ = dr.Close()
-		_ = resp.Body.Close()
-	}()
+	defer func() { _ = stream.Close() }()
 
 	copySQL, err := buildAgentCopySQL(table, cols)
 	if err != nil {
 		return fmt.Errorf("agent: load %s: %w", table, err)
 	}
-	tag, err := tx.Conn().PgConn().CopyFrom(ctx, dr, copySQL)
+	tag, err := tx.Conn().PgConn().CopyFrom(ctx, stream, copySQL)
 	if err != nil {
 		return fmt.Errorf("agent: load %s: copy: %w", table, err)
+	}
+	if err := stream.Verify(tag.RowsAffected()); err != nil {
+		return fmt.Errorf("agent: load %s: %w", table, err)
 	}
 	if rows != nil {
 		rows.WithLabelValues(table).Add(float64(tag.RowsAffected()))
 	}
 	return nil
+}
+
+// loadTableStream is one table's HTTP response stream. It decompresses the
+// body and verifies the integrity trailers (row and decompressed byte counts)
+// once the COPY has consumed it.
+type loadTableStream struct {
+	resp   *http.Response
+	reader *loadTableReader
+}
+
+func openLoadTableStream(resp *http.Response) (*loadTableStream, error) {
+	enc, err := wire.ParseEncoding(resp.Header.Get("Content-Encoding"))
+	if err != nil {
+		return nil, err
+	}
+	dr, err := wire.NewDecompressReader(resp.Body, enc)
+	if err != nil {
+		return nil, err
+	}
+	return &loadTableStream{
+		resp: resp,
+		reader: &loadTableReader{
+			body: resp.Body,
+			r:    dr,
+		},
+	}, nil
+}
+
+func (s *loadTableStream) Read(p []byte) (int, error) { return s.reader.Read(p) }
+
+func (s *loadTableStream) Close() error { return s.reader.Close() }
+
+// Verify drains the body (so the client has parsed the trailers), then checks
+// that the trailers are present and match the rows COPYed and the decompressed
+// bytes read. A missing or mismatching trailer is a transport-class error: the
+// table stream was cut or altered and must not be committed.
+func (s *loadTableStream) Verify(rowsCopied int64) error {
+	if err := drainLoadBody(s.resp.Body); err != nil {
+		return err
+	}
+	rowsRaw := strings.TrimSpace(s.resp.Trailer.Get(loadTrailerRows))
+	bytesRaw := strings.TrimSpace(s.resp.Trailer.Get(loadTrailerBytes))
+	if rowsRaw == "" || bytesRaw == "" {
+		return fmt.Errorf("%w: load table stream missing integrity trailers", wire.ErrUnavailable)
+	}
+	wantRows, err := strconv.ParseInt(rowsRaw, 10, 64)
+	if err != nil || wantRows < 0 {
+		return fmt.Errorf("%w: invalid %s trailer %q", wire.ErrUnavailable, loadTrailerRows, rowsRaw)
+	}
+	wantBytes, err := strconv.ParseInt(bytesRaw, 10, 64)
+	if err != nil || wantBytes < 0 {
+		return fmt.Errorf("%w: invalid %s trailer %q", wire.ErrUnavailable, loadTrailerBytes, bytesRaw)
+	}
+	if wantRows != rowsCopied {
+		return fmt.Errorf("%w: load table rows copied %d != trailer %d", wire.ErrUnavailable, rowsCopied, wantRows)
+	}
+	if got := s.reader.bytesRead(); got != wantBytes {
+		return fmt.Errorf("%w: load table bytes read %d != trailer %d", wire.ErrUnavailable, got, wantBytes)
+	}
+	return nil
+}
+
+// drainLoadBody consumes the terminator and trailers of a response whose
+// compressed payload has been fully decoded. Any leftover byte is trailing
+// data, not a clean end.
+func drainLoadBody(body io.Reader) error {
+	var buf [1]byte
+	for i := 0; i < maxLoadDrainReads; i++ {
+		n, err := body.Read(buf[:])
+		if n > 0 {
+			return fmt.Errorf("%w: trailing data after load table stream", wire.ErrUnavailable)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%w: read load table trailer: %w", wire.ErrUnavailable, err)
+		}
+	}
+	return fmt.Errorf("%w: load table trailer did not end", wire.ErrUnavailable)
+}
+
+// loadTableReader owns the decompress decoder and the response body. Close
+// closes the response body first so an in-flight Read blocked on the network
+// returns, then takes the lock (waiting for that Read to leave the decoder)
+// before closing the decoder. This keeps Close safe against pgx CopyFrom's
+// reader goroutine on the context-cancel path.
+type loadTableReader struct {
+	mu     sync.Mutex
+	body   io.ReadCloser
+	r      io.ReadCloser
+	closed bool
+	n      int64
+}
+
+var errLoadReaderClosed = errors.New("agent: load: table stream closed")
+
+func (l *loadTableReader) Read(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return 0, errLoadReaderClosed
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	return n, err
+}
+
+func (l *loadTableReader) Close() error {
+	bodyErr := l.body.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	decErr := l.r.Close()
+	if bodyErr != nil {
+		return bodyErr
+	}
+	return decErr
+}
+
+func (l *loadTableReader) bytesRead() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.n
 }
 
 func parseLoadColumns(header string) ([]string, error) {
