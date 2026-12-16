@@ -248,7 +248,7 @@ func TestCaptureGen_InstallGolden(t *testing.T) {
 			name: "identifiers needing quoting",
 			table: Table{
 				Schema:  "public",
-				Name:    `Odd "Table"`,
+				Name:    `Odd Table`,
 				Channel: "trading",
 				PKCols:  []string{"Select", `weird "col"`},
 				Mode:    "statement",
@@ -269,7 +269,7 @@ func TestCaptureGen_InstallGolden(t *testing.T) {
 		{
 			name: "sql injection attempts in identifiers stay quoted",
 			table: Table{
-				Schema:  `pub"lic`,
+				Schema:  `pub lic`,
 				Name:    `t; DROP TABLE x; --`,
 				Channel: "trading",
 				PKCols:  []string{`col'; DROP TABLE x; --`},
@@ -389,6 +389,26 @@ func TestCaptureGen_ValidationErrors(t *testing.T) {
 			name:    "empty table name",
 			mutate:  func(tbl *Table) { tbl.Name = "" },
 			wantErr: ErrEmptyName,
+		},
+		{
+			name:    "dot in schema",
+			mutate:  func(tbl *Table) { tbl.Schema = "my.schema" },
+			wantErr: ErrAmbiguousName,
+		},
+		{
+			name:    "dot in table name",
+			mutate:  func(tbl *Table) { tbl.Name = "my.table" },
+			wantErr: ErrAmbiguousName,
+		},
+		{
+			name:    "double quote in schema",
+			mutate:  func(tbl *Table) { tbl.Schema = `my"schema` },
+			wantErr: ErrAmbiguousName,
+		},
+		{
+			name:    "double quote in table name",
+			mutate:  func(tbl *Table) { tbl.Name = `with"quote` },
+			wantErr: ErrAmbiguousName,
 		},
 		{
 			name:    "empty channel",
@@ -615,4 +635,66 @@ func countPrefix(stmts []string, prefix string) int {
 		}
 	}
 	return n
+}
+
+// TestCaptureGen_D028_CanonicalTableName: the table name a statement-mode
+// function writes into hs_outbox is the unquoted <schema>.<relname> (D-028
+// item 5), whatever quoting the identifiers need as SQL text.
+func TestCaptureGen_D028_CanonicalTableName(t *testing.T) {
+	cases := []struct {
+		schema, name, want string
+	}{
+		{"public", "sale", "public.sale"},
+		{"app", "order", "app.order"},
+		{"public", "user", "public.user"},
+		{"public", "Mixed Case", "public.Mixed Case"},
+		{"select", "from", "select.from"},
+		{"public", "T\u00e4ble \u00fcnic\u00f6de", "public.T\u00e4ble \u00fcnic\u00f6de"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			if got := CanonicalName(tc.schema, tc.name); got != tc.want {
+				t.Fatalf("CanonicalName = %q, want %q", got, tc.want)
+			}
+			script, err := Install(Table{Schema: tc.schema, Name: tc.name, Channel: "trading", PKCols: []string{"id"}, Mode: "statement"})
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if len(script.Functions) != 3 {
+				t.Fatalf("Functions = %d, want 3", len(script.Functions))
+			}
+			lit := sqlLiteral(tc.want)
+			for i, fn := range script.Functions {
+				if !strings.Contains(fn, ", "+lit+", ") {
+					t.Errorf("function %d does not write canonical table name %s:\n%s", i, lit, fn)
+				}
+			}
+		})
+	}
+}
+
+// TestCaptureGen_D028_FunctionNameIncludesSchema: statement-mode functions of
+// same-named tables in different schemas must not collide (they used to share
+// hs_cap_<table>_<suffix>, so the second install overwrote the first and the
+// first table captured under the other table's name). Tables in schema public
+// keep their historical function names.
+func TestCaptureGen_D028_FunctionNameIncludesSchema(t *testing.T) {
+	pub := Table{Schema: "public", Name: "order"}
+	sel := Table{Schema: "select", Name: "order"}
+	if got, want := FunctionName(pub, "ins"), "hs_cap_order_ins"; got != want {
+		t.Errorf("FunctionName(public.order) = %q, want unchanged %q", got, want)
+	}
+	if FunctionName(pub, "ins") == FunctionName(sel, "ins") {
+		t.Errorf("public.order and select.order share function name %q", FunctionName(pub, "ins"))
+	}
+	// A public table can never be named like a non-public one: names with a
+	// dot are rejected, and only non-public function names contain a dot.
+	if strings.Contains(FunctionName(pub, "ins"), ".") || !strings.Contains(FunctionName(sel, "ins"), ".") {
+		t.Errorf("function names public=%q select=%q", FunctionName(pub, "ins"), FunctionName(sel, "ins"))
+	}
+	long := Table{Schema: "some_schema", Name: strings.Repeat("n", 70)}
+	other := Table{Schema: "other_schema", Name: strings.Repeat("n", 70)}
+	if a, b := FunctionName(long, "ins"), FunctionName(other, "ins"); a == b || len(a) > 63 || len(b) > 63 {
+		t.Errorf("long names: %q (%d) vs %q (%d)", a, len(a), b, len(b))
+	}
 }

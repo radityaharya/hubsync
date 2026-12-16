@@ -11,7 +11,7 @@ ins AS (
   INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
   SELECT $2::text,
          current_setting('hubsync.node_id'),
-         format('%I.%I', $3::text, $4::text),
+         $3::text || '.' || $4::text,  -- canonical unquoted <schema>.<relname> (D-028 item 5)
          'I',
          jsonb_build_object({{pk_json_args}}),
          ch.row_data

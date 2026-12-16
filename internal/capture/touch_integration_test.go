@@ -510,14 +510,14 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 5 {
-		t.Errorf("migration version = %d, want 5", version)
+	if version != 6 {
+		t.Errorf("migration version = %d, want 6", version)
 	}
 	functionsExist(true)
 
-	// "down" reverts one step: 5 -> 4 keeps the touch functions (00004), a
-	// second step 4 -> 3 removes them.
-	for i := 0; i < 2; i++ {
+	// "down" reverts one step: 6 -> 5 -> 4 keep the touch functions (00004), a
+	// third step 4 -> 3 removes them.
+	for i := 0; i < 3; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down step %d: %v", i+1, err)
 		}
@@ -538,8 +538,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 5 {
-		t.Errorf("migration version after re-up = %d, want 5", version)
+	if version != 6 {
+		t.Errorf("migration version after re-up = %d, want 6", version)
 	}
 	functionsExist(true)
 }

@@ -25,6 +25,10 @@ var (
 	// ErrInvalidChannel is returned when Table.Channel does not match
 	// ^[a-z][a-z0-9_]{0,30}$.
 	ErrInvalidChannel = errors.New("capture: channel must match ^[a-z][a-z0-9_]{0,30}$")
+	// ErrAmbiguousName is returned when the schema or table name contains a
+	// dot or a double quote. The canonical stored spelling is the unquoted
+	// <schema>.<relname> (see CanonicalName), which is ambiguous for such names.
+	ErrAmbiguousName = errors.New("capture: schema and table names must not contain '.' or '\"'")
 )
 
 var channelPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
@@ -60,11 +64,28 @@ type Script struct {
 	NoTruncate string
 }
 
+// CanonicalName returns the one spelling used wherever Hubsync stores or
+// compares a table name (hs_table.table_name, hs_outbox.table_name, wire rows,
+// hs_stage, sync.yaml keys, routes): the catalog schema name and relation name
+// joined by a dot, with no quoting. Quoting is applied only when SQL text is
+// built. It is the same text hs_capture_row writes
+// (TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME).
+func CanonicalName(schema, name string) string {
+	return schema + "." + name
+}
+
 // FunctionName returns the generated statement-mode function name for suffix,
-// hs_cap_<table>_<suffix>. If the name exceeds PostgreSQL's 63-byte identifier
+// hs_cap_<table>_<suffix> for tables in schema public and
+// hs_cap_<schema>.<table>_<suffix> for every other schema, so same-named tables
+// in different schemas never share (and overwrite) each other's functions. A
+// dot cannot occur in a schema or table name (validate rejects it), so the two
+// forms never collide. If the name exceeds PostgreSQL's 63-byte identifier
 // limit it is truncated and suffixed with a deterministic SHA-256 hash.
 func FunctionName(t Table, suffix string) string {
 	base := "hs_cap_" + t.Name + "_" + suffix
+	if t.Schema != "public" {
+		base = "hs_cap_" + t.Schema + "." + t.Name + "_" + suffix
+	}
 	if len(base) <= maxIdentBytes {
 		return base
 	}
@@ -157,6 +178,9 @@ func validate(t Table) error {
 	if t.Schema == "" || t.Name == "" {
 		return fmt.Errorf("%w: schema=%q table=%q", ErrEmptyName, t.Schema, t.Name)
 	}
+	if strings.ContainsAny(t.Schema+t.Name, `."`) {
+		return fmt.Errorf("%w: table %q (schema=%q, name=%q)", ErrAmbiguousName, CanonicalName(t.Schema, t.Name), t.Schema, t.Name)
+	}
 	if len(t.PKCols) == 0 {
 		return ErrNoPrimaryKey
 	}
@@ -182,40 +206,10 @@ func qualifiedTable(t Table) string {
 	return quoteIdent(t.Schema) + "." + quoteIdent(t.Name)
 }
 
-// formatIdent renders s the way PostgreSQL's format('%I', s) does for
-// ordinary identifiers: simple lowercase ASCII names are left bare, anything
-// else is double-quoted with embedded quotes doubled. The row trigger builds
-// the outbox table_name with format('%I.%I'), so statement-mode functions must
-// embed the same text for T-CAP-7.
-func formatIdent(s string) string {
-	if isSimpleIdent(s) {
-		return s
-	}
-	return quoteIdent(s)
-}
-
-func isSimpleIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z':
-		case c == '_':
-		case c >= '0' && c <= '9' && i > 0:
-		case c == '$' && i > 0:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// formattedTableName returns schema.table as format('%I.%I', schema, table)
-// renders it.
-func formattedTableName(t Table) string {
-	return formatIdent(t.Schema) + "." + formatIdent(t.Name)
+// canonicalTableName returns the unquoted schema.table text stored in the
+// outbox table_name column.
+func canonicalTableName(t Table) string {
+	return CanonicalName(t.Schema, t.Name)
 }
 
 // sqlLiteral renders s as a single-quoted SQL string literal.
@@ -266,7 +260,7 @@ func noTruncateSQL(t Table) string {
 }
 
 func statementInsertFunction(t Table) string {
-	tableLit := sqlLiteral(formattedTableName(t))
+	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;
@@ -286,11 +280,11 @@ END $$;`,
 }
 
 func statementUpdateFunction(t Table) string {
-	tableLit := sqlLiteral(formattedTableName(t))
+	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	newPK := pkTuple("n", t.PKCols)
 	oldPK := pkTuple("o", t.PKCols)
-	errMsg := sqlLiteral("hubsync: primary key of " + formattedTableName(t) + " cannot change in statement mode")
+	errMsg := sqlLiteral("hubsync: primary key of " + canonicalTableName(t) + " cannot change in statement mode")
 	filter := "n IS DISTINCT FROM o"
 	if t.JSONCompare {
 		filter = "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)"
@@ -322,7 +316,7 @@ END $$;`,
 }
 
 func statementDeleteFunction(t Table) string {
-	tableLit := sqlLiteral(formattedTableName(t))
+	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE cnt bigint;

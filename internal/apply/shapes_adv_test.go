@@ -697,12 +697,13 @@ func TestAdvKnown_IdentityAlwaysColumn(t *testing.T) {
 		`{"id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","seq":5,"v":"x"}`))
 }
 
-// TestAdvKnown_ReservedWordTableNameCaptureMismatch: capture writes
-// format('%I.%I') into the outbox, which quotes reserved words, but hs_table
-// (and syncconf's tableNameRE) hold the unquoted text, so the applier rejects
-// every batch for a table named like a reserved word as "unregistered table".
+// TestAdvKnown_ReservedWordTableNameCaptureMismatch (D-028 item 5, fixed):
+// capture used to write format('%I.%I') into the outbox, which quotes reserved
+// words (app."order"), while hs_table holds the canonical unquoted
+// <schema>.<relname>, so the applier rejected every batch for a table named
+// like a reserved word as "unregistered table". Capture now writes the
+// canonical spelling and the captured name must be accepted by apply.
 func TestAdvKnown_ReservedWordTableNameCaptureMismatch(t *testing.T) {
-	t.Skip("QUESTION: capture emits app.\"order\" (format %I) but hs_table holds app.order; apply rejects as unregistered table. Outside internal/apply (migrations/00003 hs_capture_row, internal/capture/gen.go formattedTableName, syncconf tableNameRE)")
 	pool := setupDB(t)
 	mustExec(t, pool, `CREATE TABLE app."order" (id int PRIMARY KEY, v text)`)
 	registerTable(t, pool, "app.order", "trading", "id")

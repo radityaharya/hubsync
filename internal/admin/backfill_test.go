@@ -93,7 +93,7 @@ func TestBackfill_BuildChunkSQLQuotesIdentifiers(t *testing.T) {
 		`t."id" AS pk0`,
 		`t."note'col" AS pk1`,
 		`'note''col'`,
-		`format('%I.%I', $3::text, $4::text)`,
+		`$3::text || '.' || $4::text`,
 	} {
 		if !strings.Contains(sql, want) {
 			t.Errorf("chunk SQL missing %q:\n%s", want, sql)

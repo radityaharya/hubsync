@@ -161,3 +161,12 @@ func TestLWW_CheckTouchColumns(t *testing.T) {
 		})
 	}
 }
+
+func TestParseTouchTableName_D028_RejectsDoubleQuote(t *testing.T) {
+	if _, _, err := parseTouchTableName(`public.with"quote`); err == nil || !strings.Contains(err.Error(), `public.with\"quote`) {
+		t.Fatalf("parseTouchTableName with a double quote = %v, want an error naming the table", err)
+	}
+	if s, n, err := parseTouchTableName("select.Mixed Case"); err != nil || s != "select" || n != "Mixed Case" {
+		t.Fatalf("parseTouchTableName(select.Mixed Case) = %q, %q, %v", s, n, err)
+	}
+}

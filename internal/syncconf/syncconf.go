@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -54,7 +55,6 @@ var ErrInvalid = errors.New("syncconf: invalid")
 
 var (
 	channelNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
-	tableNameRE   = regexp.MustCompile(`^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$`)
 )
 
 const (
@@ -63,6 +63,50 @@ const (
 	defaultMaxBytes        int64 = 33554432
 	defaultReservedWorkers       = 0
 )
+
+// maxIdentBytes is PostgreSQL's identifier length limit (NAMEDATALEN-1).
+const maxIdentBytes = 63
+
+// ValidateTableName checks a sync.yaml table key. The one canonical spelling of
+// a table name everywhere Hubsync stores or compares it (hs_table, hs_outbox,
+// wire rows, hs_stage, routes) is the unquoted <schema>.<relname> exactly as in
+// the catalog, so reserved words, mixed case, spaces and non-ASCII characters
+// are accepted as is; quoting happens only where SQL text is built. A name
+// whose schema or relation part contains a dot or a double quote cannot be
+// split back unambiguously, so it is rejected rather than guessed. The error
+// returned wraps ErrInvalid.
+func ValidateTableName(name string) error {
+	if msg := tableNameProblem(name); msg != "" {
+		return fmt.Errorf("%w: %s", ErrInvalid, msg)
+	}
+	return nil
+}
+
+// tableNameProblem returns why name is not a valid canonical table name, or "".
+func tableNameProblem(name string) string {
+	if !utf8.ValidString(name) {
+		return fmt.Sprintf("table name %q is not valid UTF-8", name)
+	}
+	if strings.ContainsRune(name, '"') {
+		return fmt.Sprintf("table name %q contains a double quote; schema and table names containing a double quote are not supported", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Sprintf("table name %q contains a control character", name)
+		}
+	}
+	if strings.Count(name, ".") != 1 {
+		return fmt.Sprintf("table name %q must be schema-qualified as <schema>.<table> with exactly one dot; names containing a dot in the schema or table part are not supported", name)
+	}
+	schema, rel, _ := strings.Cut(name, ".")
+	if schema == "" || rel == "" {
+		return fmt.Sprintf("table name %q must be schema-qualified as <schema>.<table> with both parts non-empty", name)
+	}
+	if len(schema) > maxIdentBytes || len(rel) > maxIdentBytes {
+		return fmt.Sprintf("table name %q: schema and table names are limited to 63 bytes", name)
+	}
+	return ""
+}
 
 // Parse decodes b strictly (unknown fields rejected, duplicate map keys are an
 // error) and then validates the result.
@@ -116,8 +160,8 @@ func (f *File) Validate() error {
 	for _, name := range tableNames {
 		ts := f.Tables[name]
 		path := "tables[" + name + "]"
-		if !tableNameRE.MatchString(name) {
-			errs = append(errs, fmt.Errorf("%w: %s: table name must be schema-qualified with lower-case identifiers", ErrInvalid, path))
+		if msg := tableNameProblem(name); msg != "" {
+			errs = append(errs, fmt.Errorf("%w: %s: %s", ErrInvalid, path, msg))
 		}
 		if ts.Channel == "" {
 			errs = append(errs, fmt.Errorf("%w: %s.channel: required", ErrInvalid, path))
