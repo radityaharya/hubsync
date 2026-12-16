@@ -13,7 +13,7 @@ Diagnose a channel that has stopped on a failed batch: find the batch in `hs_bat
 
 ## Status
 
-Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented. `NOT YET`: the apply-side `hub.on_row_error: dead_letter` path (the config key, dead-letter storage model and admin commands exist, but apply does not yet bisect and dead-letter failing transactions); `NOT YET`: reporting a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023, docs-only on this branch).
+Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented. The apply-side dead-letter path — implemented (`internal/apply/deadletter.go`: when `hs_meta.on_row_error` is `dead_letter`, apply bisects a failing batch by transaction and writes failing transactions whole to `hs_dead_letter`); reporting a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023) — implemented (`internal/hub/pull.go`, `internal/agent/pull.go`).
 
 ## Steps
 
@@ -66,7 +66,7 @@ Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--cha
      hubsync admin batch skip ID --confirm
      ```
 
-   - **Dead-letter instead of blocking** is NOT YET implemented end-to-end: the config key `hub.on_row_error: dead_letter` and the `hs_dead_letter` model/admin commands exist, but the apply path does not yet bisect a batch by transaction, write failing transactions whole to `hs_dead_letter`, and apply the rest. Do not rely on this alternative until that worker lands.
+   - **Dead-letter instead of blocking** is implemented in the apply path: the config key `hub.on_row_error: dead_letter` and the `hs_dead_letter` model/admin commands exist, and when `hs_meta.on_row_error` is `dead_letter` the applier bisects a failing batch by transaction, writes each failing transaction whole to `hs_dead_letter` and applies the rest. More than 64 failing transactions in one batch (or a non-`apply_failed` error while bisecting) reverts to block behaviour; a transaction whose deferred constraint depends on a dead-lettered transaction also fails and is dead-lettered whole, so a dead letter can cascade.
 
 4. Inspect stored dead letters with the admin CLI (whole transactions, never single rows; do not paste `rows` contents into logs or tickets):
 
@@ -119,7 +119,7 @@ Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--cha
 - **`skip` is irreversible data loss:** the batch is acked and the cursor advances past it. Record why, who and when; confirm business acceptance. Skipping requires `--confirm` and is logged at `WARN` (spec section 8).
 - **Skipping without `--confirm`:** exits 2 after printing a preview; no rows change and no batch is acked. Re-run with `--confirm` only after accepting the data loss.
 - **`retry` without a fix:** the batch fails again, counts another attempt and can return to `failed`; fix the cause or choose dead-letter/skip.
-- **`dead_letter`:** NOT YET wired into apply on this branch; the dead-letter storage model and `admin deadletter` inspection commands are implemented, but failing transactions are not yet bisected into `hs_dead_letter` automatically.
+- **`dead_letter`:** wired into apply: when `hs_meta.on_row_error` is `dead_letter`, failing transactions are bisected whole into `hs_dead_letter` and the rest of the batch is applied; inspect them with `admin deadletter list|show`. More than 64 failing transactions in one batch, or a non-`apply_failed` failure while bisecting, reverts to block behaviour.
 - **`schema_mismatch` cannot be skipped away:** the receiver holds the batch and retries; never drop columns from the payload (spec sections 7, 10).
 - **Blocked node:** `403 node_blocked` stops syncing for that node and retries `/hello` every 5 minutes; check `hs_node.status` and escalate rather than editing `hs_node` by hand (spec sections 7, 10).
 - **Config flag ambiguity:** the spec names `admin batch retry ID` and `admin batch skip ID` without extra flags; do not add flags not in the spec (see spec section 8).

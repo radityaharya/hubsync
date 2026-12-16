@@ -98,6 +98,7 @@ version:
 docs-check:
 	scripts/gen-cli-docs.sh --check
 	scripts/docs-links-check.sh
+	scripts/docs-commands-check.sh
 
 obs-check:
 	scripts/obs-check.sh

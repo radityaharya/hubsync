@@ -13,7 +13,7 @@ Reference for every alert in spec section 10 and in `deploy/observability/rules/
 
 ## Status
 
-Status: metric names and thresholds are the spec section 10 contract; the exported names this branch actually provides are listed in the [root README](../../README.md#metrics). Rules and dashboards use the exported names: `hubsync_push_batches_total` / `hubsync_pull_batches_total` instead of `hubsync_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` instead of `hubsync_rows_applied_total` / `hubsync_apply_duration_seconds`. `HubsyncFuturePartitionsLow` uses `hubsync_outbox_partitions` as a proxy because section 10 has no separate future-partition metric; confirm future coverage with the SQL check in that entry.
+Status: metric names and thresholds are the spec section 10 contract; the exported names this branch actually provides are listed in the [root README](../../README.md#cli-metrics-and-docs). Rules and dashboards use the exported names: `hubsync_push_batches_total` / `hubsync_pull_batches_total` instead of `hubsync_batches_total`, `hubsync_apply_path_total` and `hubsync_push_duration_seconds` instead of `hubsync_rows_applied_total` / `hubsync_apply_duration_seconds`. `HubsyncFuturePartitionsLow` uses `hubsync_outbox_partitions` as a proxy because section 10 has no separate future-partition metric; confirm future coverage with the SQL check in that entry.
 
 ## Alert entries
 

@@ -83,12 +83,15 @@ The Compose file and `deploy/sync.yaml` are not applied automatically on startup
    spoke loads hub-owned tables through the snapshot load started by its
    first `/hello`.
 
-Current branch note: `admin apply` seeds `hs_table.pk_cols` as an empty array
-and no admin command populates it yet, while `capture install`, agent capture
-reconciliation and `admin backfill` require `hs_table.pk_cols` to equal the
-catalog primary key. Until that gap is closed, those commands report a
-`pk_cols` mismatch or `hs_table has no pk_cols` on a freshly applied config;
-this is an open item on this branch (see CHANGELOG.md and
-`docs/runbooks/sync-config.md`). The `admin init`, `admin plan` and
-`admin apply --confirm` steps above were run successfully on a fresh Compose
-stack; capture installation and backfill after `apply` were not.
+`admin apply` fills `hs_table.pk_cols` from the database catalog primary
+key (in index order) on insert and update, and `admin plan` reports a
+`none`-risk informational `pk_cols` change when the stored value differs from
+the catalog, so `admin capture install`, agent capture reconciliation and
+`admin backfill` work after a fresh apply (covered by
+`TestApply_FillsPKColsFromCatalog`,
+`TestApply_UpdatesPKColsWhenPKChanges`,
+`TestApply_ThenCaptureInstallWorksWithoutManualUpdate` and
+`TestApply_ThenBackfillWorks` in `internal/admin/syncapply_integration_test.go`).
+The `admin init`, `admin plan` and `admin apply --confirm` steps above were
+run successfully on a fresh Compose stack; capture installation and backfill
+after `apply` were not run by hand on Compose, only in the integration tests.
