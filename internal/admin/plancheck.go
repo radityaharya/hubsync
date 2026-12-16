@@ -201,6 +201,12 @@ func CheckDesired(ctx context.Context, q pgxQuerier, d syncconf.Desired) ([]Prob
 	}
 	problems = append(problems, uniqueProblems...)
 
+	explainProblems, err := checkPlanExplain(ctx, q, d, relations)
+	if err != nil {
+		return nil, err
+	}
+	problems = append(problems, explainProblems...)
+
 	sort.Slice(problems, func(i, j int) bool {
 		a, b := problems[i], problems[j]
 		if a.Table != b.Table {

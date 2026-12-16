@@ -81,8 +81,8 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.peerLastSeen != nil {
-		s.peerLastSeen.WithLabelValues(nodeID).Set(float64(now.UnixNano()) / 1e9)
+	if !req.Clock.IsZero() && s.clockSkew != nil {
+		s.clockSkew.WithLabelValues(nodeID).Set(req.Clock.Sub(now).Seconds())
 	}
 
 	directives := []string{}

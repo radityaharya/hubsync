@@ -20,6 +20,7 @@ import (
 	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/load"
+	"hubsync/internal/metrics"
 	"hubsync/internal/outbox"
 	"hubsync/internal/route"
 	"hubsync/internal/wire"
@@ -34,34 +35,32 @@ type Options struct {
 	Clock              clock.Clock
 	Logger             *slog.Logger
 	Version            string
-	Registry           *prometheus.Registry   // non-nil; caller creates; never the global default
-	ApplyWorkers       int                    // max concurrent applies; default 4
-	Applier            *apply.Applier         // optional; built from Pool/Clock/Logger when nil
-	Router             pullRouter             // optional; built from Pool when nil (tests)
-	Outbox             outbox.Cutter          // optional; built from Pool/Router when nil (tests)
-	MaxConcurrentLoads int                    // default 2
-	LoadTTL            time.Duration          // default 30 min
-	NewLoadID          func() (string, error) // optional; default load.NewRandomID
+	Registry           *prometheus.Registry       // non-nil; caller creates; never the global default
+	ApplyWorkers       int                        // max concurrent applies; default 16
+	Applier            *apply.Applier             // optional; built from Pool/Clock/Logger when nil
+	Channels           map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
+	Router             pullRouter                 // optional; built from Pool when nil (tests)
+	Outbox             outbox.Cutter              // optional; built from Pool/Router when nil (tests)
+	MaxConcurrentLoads int                        // default 2
+	LoadTTL            time.Duration              // default 30 min
+	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
 }
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID       string
-	pool         *pgxpool.Pool
-	clock        clock.Clock
-	log          *slog.Logger
-	version      string
-	registry     *prometheus.Registry
-	lookup       NodeLookup
-	peerLastSeen *prometheus.GaugeVec
-	handler      http.Handler
-	admin        http.Handler
+	nodeID    string
+	pool      *pgxpool.Pool
+	clock     clock.Clock
+	log       *slog.Logger
+	version   string
+	registry  *prometheus.Registry
+	lookup    NodeLookup
+	clockSkew *prometheus.GaugeVec
+	handler   http.Handler
+	admin     http.Handler
 
 	applier      batchApplier
-	applyWorkers int
-	applySem     chan struct{}
-	pushMu       sync.Mutex
-	pushActive   map[pushKey]struct{}
+	admission    *Admission
 	maxPushBody  int64
 	pushBatches  *prometheus.CounterVec
 	pushDuration *prometheus.HistogramVec
@@ -113,16 +112,30 @@ func New(o Options) (*Server, error) {
 	}
 	ap := o.Applier
 	if ap == nil {
-		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk})
+		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk, Relay: true})
 		if err != nil {
 			return nil, fmt.Errorf("hub: applier: %w", err)
 		}
 		ap = built
 	}
 	s.applier = ap
-	s.applyWorkers = workers
-	s.applySem = make(chan struct{}, workers)
-	s.pushActive = make(map[pushKey]struct{})
+	var loader ChannelSettingsLoader
+	if o.Channels != nil {
+		loader = staticChannelSettingsLoader{settings: o.Channels}
+	} else {
+		loader = pgChannelSettingsLoader{pool: o.Pool}
+	}
+	admission, err := NewAdmission(AdmissionOptions{
+		Workers:  workers,
+		Clock:    clk,
+		Logger:   log,
+		Loader:   loader,
+		Registry: o.Registry,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.admission = admission
 	s.maxPushBody = wire.MaxUncompressedBody
 
 	router := o.Router
@@ -150,29 +163,35 @@ func New(o Options) (*Server, error) {
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
+	if err := s.registry.Register(metrics.NewHubCollector(o.Pool, clk, log)); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if !errors.As(err, &are) {
+			return nil, fmt.Errorf("hub: register metrics collector: %w", err)
+		}
+	}
 	s.handler = s.buildHandler()
 	s.admin = s.buildAdminHandler()
 	return s, nil
 }
 
 func (s *Server) registerMetrics() error {
-	gauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "hubsync_peer_last_seen_timestamp",
-		Help: "Unix timestamp of the last successful /hello from a peer.",
+	clockSkew := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hubsync_clock_skew_seconds",
+		Help: "Peer clock minus hub clock in seconds, reported by /v1/hello.",
 	}, []string{"peer"})
-	if err := s.registry.Register(gauge); err != nil {
+	if err := s.registry.Register(clockSkew); err != nil {
 		var are prometheus.AlreadyRegisteredError
 		if errors.As(err, &are) {
 			existing, ok := are.ExistingCollector.(*prometheus.GaugeVec)
 			if !ok {
-				return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
+				return fmt.Errorf("hub: register clock_skew metric: %w", err)
 			}
-			gauge = existing
+			clockSkew = existing
 		} else {
-			return fmt.Errorf("hub: register peer_last_seen metric: %w", err)
+			return fmt.Errorf("hub: register clock_skew metric: %w", err)
 		}
 	}
-	s.peerLastSeen = gauge
+	s.clockSkew = clockSkew
 
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
