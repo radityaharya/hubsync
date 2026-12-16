@@ -16,7 +16,9 @@ Restore the hub after data loss using PostgreSQL PITR, bring the stateless hub p
 
 Status: `hubsync hub` — implemented; `hubsync admin rewind --node N --to TS` — implemented; `hubsync admin node reload --node N` — implemented; `hubsync admin verify` — implemented.
 
-The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:00Z`) and rejects future timestamps (exit 2). Because `hs_txn` has no timestamp column (F-002 still open), `rewind` uses `hs_batch.created_at` as the rewind point (spec sections 9 and 10).
+The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:00Z`) and rejects future timestamps (exit 2). `hs_txn.started_at` (migration 00005) is the rewind point: for each channel, `rewind` uses the smallest `commit_no` of a transaction with `started_at >= --to`, sets the cursor to `commit_no - 1` when lower, and deletes batches with `to_no >= commit_no` (spec sections 9 and 10).
+
+Verified by: `test/restore` `TestRestore1_RewindThenConverge` and `TestRestore2_SpokeRestoredFromBackup` on Postgres 18 (2026-12-16), using a same-server snapshot database (logical-restore rehearsal; PITR with WAL replay: not run).
 
 ## Steps
 
@@ -30,21 +32,29 @@ The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:0
 
    Run two or more hub processes as normal behind the load balancer (spec sections 2, 10). The hub ensures its own `hub` node row at startup.
 
-3. For each spoke that may have acked data the hub no longer holds, move its cursor back so it re-pushes recent changes, using the PITR restore target time as `TS` in RFC3339 (for example `--to 2026-12-16T02:00:00Z`; future times and unknown/non-store nodes exit 2) (spec sections 9, 10):
+3. For each spoke whose cursors on the hub must be moved back, using the PITR restore target time as `TS` in RFC3339 (for example `--to 2026-12-16T02:00:00Z`; future times and unknown/non-store nodes exit 2) (spec sections 9, 10):
 
    ```sh
    hubsync admin rewind --node store-017 --to TS
    ```
 
-   The alternative is to force a full snapshot load of hub-owned tables (spec sections 9, 10):
+   `rewind` runs against the hub database and moves the hub's sending cursor for that spoke back; it re-sends hub-origin transactions from `TS` onward. It does not move a spoke's own push cursor, so spoke-owned rows written after the snapshot (which the restored hub lacks) are re-emitted from the spoke that still holds them with `admin backfill` against that spoke's configuration (spec section 9; duplicates are harmless):
+
+   ```sh
+   hubsync admin backfill --table public.sale --node store-017
+   ```
+
+   Hub-origin changes made after the snapshot are lost by design in the restore; re-apply them on the restored hub and let agents pull them to the spokes.
+
+   To force a full snapshot load of hub-owned tables instead of rewinding the cursor (spec sections 9, 10):
 
    ```sh
    hubsync admin node reload --node store-017
    ```
 
-   `node reload` sets `needs_load`; the next `/hello` triggers the snapshot load. A node in `needs_load` or `loading` neither pushes nor pulls batches; its outbox keeps growing until the load finishes, bounded by `max_outbox_age`.
+   `node reload` sets `needs_load`; the next `/hello` triggers the snapshot load. A node in `needs_load` or `loading` neither pushes nor pulls batches; its outbox keeps growing until the load finishes, bounded by `max_outbox_age`. `node reload` replaces hub-owned tables on the spoke only; the hub keeps its spoke-owned history, and backfill re-sends the spoke-owned rows the spoke still has.
 
-4. Expect duplicates and do not suppress them. `rewind` causes spokes to re-push recent changes that the restored hub may already have; apply is idempotent: the `hs_applied_batch` insert and data changes commit together, and a duplicate batch id rolls back and replies `duplicate` (spec sections 7, 8). If a load is interrupted, the node stays `loading` and the next `/hello` restarts the load from the snapshot step (spec section 9).
+4. Expect duplicates and do not suppress them. Rewound hub-origin batches and backfilled rows may reach a node that already has them; apply is idempotent: the `hs_applied_batch` insert and data changes commit together, and a duplicate batch id rolls back and replies `duplicate` (spec sections 7, 8). If a load is interrupted, the node stays `loading` and the next `/hello` restarts the load from the snapshot step (spec section 9).
 
 5. Let agents reconnect with `/hello` and resume normal cycles. Confirm no node is left in `needs_load` or `loading` unless intended.
 
@@ -91,7 +101,7 @@ The CLI requires `--to` as an RFC3339 timestamp (for example `2026-12-16T02:00:0
 
 ## Rollback and failure modes
 
-- **Spokes acked data the hub lost:** that is the expected case; run `rewind` for each affected spoke (or `reload`). Duplicates are harmless (spec section 10).
+- **Spokes acked data the hub lost:** that is the expected case; run `rewind` for hub-origin cursors, and `backfill --table T` on each spoke for spoke-owned rows the restored hub lacks (or use `reload` for a full hub-owned snapshot load). Duplicates are harmless (spec sections 9, 10).
 - **Hub has data spokes did not ack:** normal resend behavior; the sender retains the unacked batch and resends the same commit-number range (spec section 5).
 - **Spoke stayed offline past `max_outbox_age`:** the hub sets it to `needs_load` and excludes it from purge minimums, so it must run an initial load when it returns (spec sections 5, 9). Use `admin node reload --node N` if needed.
 - **Load interrupted:** the node stays `loading`; the next `/hello` restarts the load from the snapshot step. During a load the hub holds a snapshot transaction open, which holds back vacuum and partition drops but not sync; `max_concurrent_loads` defaults to 2 (spec section 9).
