@@ -12,7 +12,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"hubsync/internal/clock"
 	"hubsync/internal/janitor"
+	"hubsync/internal/metrics"
 )
 
 type fakeJanitorRunner struct {
@@ -299,5 +301,29 @@ func TestJanitorWire_LogsResultAndRetainedReasons(t *testing.T) {
 	}
 	if strings.Contains(out, "2026-01-02") {
 		t.Errorf("logs mention too_recent day 2026-01-02:\n%s", out)
+	}
+}
+
+// TestJanitorWire_HubCollectorAndJanitorDoNotCollide: the hub registry already
+// carries metrics.HubCollector, which exports hubsync_outbox_partitions and
+// hubsync_default_partition_rows. The hub must start its janitor without
+// registering a second descriptor with the same name (a different help string
+// makes Register fail, and the hub then refuses to start).
+func TestJanitorWire_HubCollectorAndJanitorDoNotCollide(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(metrics.NewHubCollector(nil, nil, nil)); err != nil {
+		t.Fatalf("register hub collector: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := startJanitorLoop(ctx, func() (janitorRunner, error) {
+		return &fakeJanitorRunner{}, nil
+	}, time.Hour, clock.RealSleeper{}, discardLogger(), nil)
+	if err != nil {
+		t.Fatalf("startJanitorLoop with nil registry: %v", err)
+	}
+	stop()
+	if _, err := registerJanitorMetrics(reg); err == nil {
+		t.Fatal("expected a descriptor collision when registering janitor gauges next to HubCollector; the hub must pass a nil registry")
 	}
 }

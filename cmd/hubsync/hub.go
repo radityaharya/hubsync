@@ -152,7 +152,7 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	defer func() { _ = ls.public.Close() }()
 	defer func() { _ = ls.admin.Close() }()
 
-	janStop, err := startJanitor(ctx, pool, "hub", cfg.Hub.MaxOutboxAge, logger, reg)
+	janStop, err := startJanitor(ctx, pool, "hub", cfg.Hub.MaxOutboxAge, logger, nil) // hub gauges come from metrics.HubCollector
 	if err != nil {
 		return fmt.Errorf("hub: %w", err)
 	}

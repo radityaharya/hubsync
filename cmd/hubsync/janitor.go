@@ -162,9 +162,17 @@ func startJanitorLoop(parent context.Context, newRunner func() (janitorRunner, e
 	if err != nil {
 		return nil, err
 	}
-	metrics, err := registerJanitorMetrics(reg)
-	if err != nil {
-		return nil, err
+	// A nil registry means the process already exports these gauges through
+	// another collector (the hub's metrics.HubCollector), so the janitor must
+	// not register its own: the same fully-qualified names with a different
+	// help string make registration fail and the process refuse to start.
+	var metrics *janitorMetrics
+	if reg != nil {
+		var err error
+		metrics, err = registerJanitorMetrics(reg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if interval <= 0 {
 		interval = janitorInterval
