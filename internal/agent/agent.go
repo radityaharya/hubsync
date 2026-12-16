@@ -24,6 +24,7 @@ import (
 
 	"hubsync/internal/clock"
 	"hubsync/internal/logging"
+	"hubsync/internal/outbox"
 	"hubsync/internal/wire"
 	sqlfs "hubsync/sql"
 )
@@ -53,6 +54,10 @@ type Options struct {
 	Version      string
 	PollInterval time.Duration
 	Registry     *prometheus.Registry
+
+	Outbox              outbox.Cutter // default: outbox.New from Pool
+	MaxParallelChannels int           // default 2
+	Compression         string        // default "zstd"
 }
 
 // metaQuerier is the subset of *pgxpool.Pool used to read hs_meta.
@@ -75,6 +80,7 @@ type Agent struct {
 	registry     *prometheus.Registry
 	backoff      *Backoff
 	ready        atomic.Bool
+	push         *pushState
 
 	mu       sync.RWMutex
 	lastResp wire.HelloResponse
@@ -130,6 +136,10 @@ func New(o Options) (*Agent, error) {
 	if poll <= 0 {
 		poll = defaultPollInterval
 	}
+	push, err := buildPushState(o, clk, r, reg)
+	if err != nil {
+		return nil, err
+	}
 
 	a := &Agent{
 		nodeID:       o.NodeID,
@@ -143,6 +153,7 @@ func New(o Options) (*Agent, error) {
 		pollInterval: poll,
 		registry:     reg,
 		backoff:      NewBackoff(backoffMin, backoffMax, r),
+		push:         push,
 	}
 	if o.Pool != nil {
 		a.meta = o.Pool
@@ -248,10 +259,25 @@ func (a *Agent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		_, err := a.Hello(ctx)
+		resp, err := a.Hello(ctx)
 		var wait time.Duration
 		if err == nil {
 			a.backoff.Reset()
+			if resp != nil && resp.NodeStatus == "active" {
+				if perr := a.PushCycle(ctx); perr != nil {
+					a.logger.Warn("push cycle failed",
+						logging.KeyNodeID, a.nodeID,
+						logging.KeyPeer, hubPeer,
+						"error", perr,
+					)
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+				if a.pushMoved() {
+					continue
+				}
+			}
 			wait = a.pollInterval
 		} else {
 			if ctx.Err() != nil {
