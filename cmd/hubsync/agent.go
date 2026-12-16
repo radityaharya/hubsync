@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 
@@ -50,6 +51,29 @@ func newAgentCmd() *cobra.Command {
 	}
 }
 
+func agentOptions(
+	cfg *config.Config,
+	client *http.Client,
+	pool *pgxpool.Pool,
+	logger *slog.Logger,
+	reg *prometheus.Registry,
+) agent.Options {
+	return agent.Options{
+		NodeID:       cfg.NodeID,
+		HubURL:       cfg.Agent.HubURL,
+		Token:        cfg.Agent.Token,
+		HTTPClient:   client,
+		Pool:         pool,
+		Clock:        clock.Real{},
+		Sleeper:      clock.RealSleeper{},
+		Logger:       logger,
+		Version:      version,
+		PollInterval: cfg.Agent.PollInterval,
+		Registry:     reg,
+		DataDir:      cfg.Agent.DataDir,
+	}
+}
+
 // runAgent opens the database, ensures the agent's own hs_node row, starts the
 // admin listener, and runs the hello loop until ctx is done. When ls is nil
 // the admin listener is bound from cfg.Agent.AdminListen.
@@ -82,19 +106,7 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		return err
 	}
 	reg := prometheus.NewRegistry()
-	a, err := agent.New(agent.Options{
-		NodeID:       cfg.NodeID,
-		HubURL:       cfg.Agent.HubURL,
-		Token:        cfg.Agent.Token,
-		HTTPClient:   client,
-		Pool:         pool,
-		Clock:        clock.Real{},
-		Sleeper:      clock.RealSleeper{},
-		Logger:       logger,
-		Version:      version,
-		PollInterval: cfg.Agent.PollInterval,
-		Registry:     reg,
-	})
+	a, err := agent.New(agentOptions(cfg, client, pool, logger, reg))
 	if err != nil {
 		return err
 	}

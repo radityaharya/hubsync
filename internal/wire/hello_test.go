@@ -176,8 +176,7 @@ func TestD027_HelloTelemetry(t *testing.T) {
 			DBBytes:           &i,
 			OutboxRows:        &i,
 			OutboxOldestAgeS:  &i,
-			CaptureP99Ms:      &f,
-			CaptureP50Ms:      &f,
+			CaptureMeanMs:     &f,
 			MemoryBytes:       &i,
 			Goroutines:        &i,
 			OldestOpenTxnAgeS: &i,
@@ -196,8 +195,8 @@ func TestD027_HelloTelemetry(t *testing.T) {
 		}
 		assertExactKeys(t, b, []string{
 			"uptime_s", "disk_free_bytes", "disk_total_bytes", "db_bytes",
-			"outbox_rows", "outbox_oldest_age_s", "capture_p99_ms",
-			"capture_p50_ms", "memory_bytes", "goroutines",
+			"outbox_rows", "outbox_oldest_age_s", "capture_mean_ms",
+			"memory_bytes", "goroutines",
 			"oldest_open_txn_age_s", "compression", "rtt_ms", "retries",
 			"timeouts", "sent_today_rows", "received_today_rows",
 			"backlog_rows", "backlog_txns",

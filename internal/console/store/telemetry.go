@@ -24,26 +24,28 @@ const storeTelemetryKeyPrefix = "telemetry:"
 // Telemetry is the latest agent gauge report stored by the hub in hs_meta
 // under key telemetry:<node_id> (D-027). Absent pointer fields mean unknown.
 type Telemetry struct {
-	At                *time.Time `json:"at,omitempty"`
-	UptimeS           *int64     `json:"uptime_s,omitempty"`
-	DiskFreeBytes     *int64     `json:"disk_free_bytes,omitempty"`
-	DiskTotalBytes    *int64     `json:"disk_total_bytes,omitempty"`
-	DBBytes           *int64     `json:"db_bytes,omitempty"`
-	OutboxRows        *int64     `json:"outbox_rows,omitempty"`
-	OutboxOldestAgeS  *int64     `json:"outbox_oldest_age_s,omitempty"`
-	CaptureP99Ms      *float64   `json:"capture_p99_ms,omitempty"`
-	CaptureP50Ms      *float64   `json:"capture_p50_ms,omitempty"`
-	MemoryBytes       *int64     `json:"memory_bytes,omitempty"`
-	Goroutines        *int64     `json:"goroutines,omitempty"`
-	OldestOpenTxnAgeS *int64     `json:"oldest_open_txn_age_s,omitempty"`
-	Compression       string     `json:"compression,omitempty"`
-	RTTMs             *float64   `json:"rtt_ms,omitempty"`
-	Retries           *int64     `json:"retries,omitempty"`
-	Timeouts          *int64     `json:"timeouts,omitempty"`
-	SentTodayRows     *int64     `json:"sent_today_rows,omitempty"`
-	ReceivedTodayRows *int64     `json:"received_today_rows,omitempty"`
-	BacklogRows       *int64     `json:"backlog_rows,omitempty"`
-	BacklogTxns       *int64     `json:"backlog_txns,omitempty"`
+	At               *time.Time `json:"at,omitempty"`
+	UptimeS          *int64     `json:"uptime_s,omitempty"`
+	DiskFreeBytes    *int64     `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes   *int64     `json:"disk_total_bytes,omitempty"`
+	DBBytes          *int64     `json:"db_bytes,omitempty"`
+	OutboxRows       *int64     `json:"outbox_rows,omitempty"`
+	OutboxOldestAgeS *int64     `json:"outbox_oldest_age_s,omitempty"`
+	// CaptureMeanMs is the mean time per call of the capture functions
+	// since PostgreSQL last reset the function statistics, available when
+	// track_functions allows it; omitted otherwise. No percentiles exist.
+	CaptureMeanMs     *float64 `json:"capture_mean_ms,omitempty"`
+	MemoryBytes       *int64   `json:"memory_bytes,omitempty"`
+	Goroutines        *int64   `json:"goroutines,omitempty"`
+	OldestOpenTxnAgeS *int64   `json:"oldest_open_txn_age_s,omitempty"`
+	Compression       string   `json:"compression,omitempty"`
+	RTTMs             *float64 `json:"rtt_ms,omitempty"`
+	Retries           *int64   `json:"retries,omitempty"`
+	Timeouts          *int64   `json:"timeouts,omitempty"`
+	SentTodayRows     *int64   `json:"sent_today_rows,omitempty"`
+	ReceivedTodayRows *int64   `json:"received_today_rows,omitempty"`
+	BacklogRows       *int64   `json:"backlog_rows,omitempty"`
+	BacklogTxns       *int64   `json:"backlog_txns,omitempty"`
 }
 
 func decodeTelemetry(raw []byte) (Telemetry, error) {

@@ -219,9 +219,8 @@ func TestD027_AgentTelemetryCollector_AllFields(t *testing.T) {
 	if tel.OutboxOldestAgeS == nil || *tel.OutboxOldestAgeS != 7 {
 		t.Errorf("outbox_oldest_age_s = %v", tel.OutboxOldestAgeS)
 	}
-	if tel.CaptureP50Ms == nil || tel.CaptureP50Ms.String() != "1.25" ||
-		tel.CaptureP99Ms == nil || tel.CaptureP99Ms.String() != "1.25" {
-		t.Errorf("capture ms = %v/%v", tel.CaptureP50Ms, tel.CaptureP99Ms)
+	if tel.CaptureMeanMs == nil || tel.CaptureMeanMs.String() != "1.25" {
+		t.Errorf("capture_mean_ms = %v, want 1.25", tel.CaptureMeanMs)
 	}
 	if tel.OldestOpenTxnAgeS == nil || *tel.OldestOpenTxnAgeS != 3 {
 		t.Errorf("oldest_open_txn_age_s = %v", tel.OldestOpenTxnAgeS)
@@ -314,12 +313,8 @@ func TestD027_AgentTelemetryCollector_TimeoutOmitsFields(t *testing.T) {
 			t.Errorf("%s = %d, want absent on failure", name, *p)
 		}
 	}
-	for name, p := range map[string]*json.Number{
-		"capture_p50": tel.CaptureP50Ms, "capture_p99": tel.CaptureP99Ms,
-	} {
-		if p != nil {
-			t.Errorf("%s = %v, want absent on failure", name, *p)
-		}
+	if tel.CaptureMeanMs != nil {
+		t.Errorf("capture_mean_ms = %v, want absent on failure", *tel.CaptureMeanMs)
 	}
 	if tel.UptimeS == nil || *tel.UptimeS != 90 {
 		t.Errorf("uptime_s = %v, want 90", tel.UptimeS)

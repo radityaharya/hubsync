@@ -1,8 +1,7 @@
--- Average capture function call time in milliseconds from
--- pg_stat_user_functions when track_functions is pl or all; -1 when the
--- statistics are unavailable. pg_stat_user_functions exposes only calls and
--- total time, so the caller uses this mean for both p50 and p99 without adding
--- any instrumentation to the write path.
+-- Mean capture function call time in milliseconds per call since PostgreSQL
+-- last reset the function statistics, from pg_stat_user_functions when
+-- track_functions is pl or all; -1 when the statistics are unavailable.
+-- No percentiles exist; this adds no instrumentation to the write path.
 SELECT CASE
   WHEN current_setting('track_functions') IN ('pl', 'all') THEN (
     SELECT CASE WHEN sum(calls) > 0 THEN (sum(total_time) / sum(calls))::double precision ELSE -1 END

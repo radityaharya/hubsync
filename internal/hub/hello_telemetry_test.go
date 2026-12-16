@@ -21,10 +21,10 @@ func TestD027_PrepareTelemetry(t *testing.T) {
 
 	t.Run("valid adds hub time without changing values", func(t *testing.T) {
 		payload, ok := prepareTelemetry(&wire.Telemetry{
-			UptimeS:      i64p(90),
-			DBBytes:      i64p(4096),
-			CaptureP99Ms: nump("1.25"),
-			Compression:  "zstd",
+			UptimeS:       i64p(90),
+			DBBytes:       i64p(4096),
+			CaptureMeanMs: nump("1.25"),
+			Compression:   "zstd",
 		}, at)
 		if !ok {
 			t.Fatal("valid telemetry rejected")
@@ -34,7 +34,7 @@ func TestD027_PrepareTelemetry(t *testing.T) {
 			t.Fatalf("decode stored payload: %v (%s)", err, payload)
 		}
 		if string(got["uptime_s"]) != "90" || string(got["db_bytes"]) != "4096" ||
-			string(got["capture_p99_ms"]) != "1.25" || string(got["compression"]) != `"zstd"` {
+			string(got["capture_mean_ms"]) != "1.25" || string(got["compression"]) != `"zstd"` {
 			t.Fatalf("stored telemetry = %s", payload)
 		}
 		var atStr string
@@ -58,8 +58,8 @@ func TestD027_PrepareTelemetry(t *testing.T) {
 		{"negative", &wire.Telemetry{UptimeS: i64p(-1)}},
 		{"negative float", &wire.Telemetry{RTTMs: nump("-0.5")}},
 		{"too large int", &wire.Telemetry{DBBytes: i64p(math.MaxInt64)}},
-		{"too large float", &wire.Telemetry{CaptureP99Ms: nump("1e300")}},
-		{"bad number", &wire.Telemetry{CaptureP50Ms: nump("abc")}},
+		{"too large float", &wire.Telemetry{CaptureMeanMs: nump("1e300")}},
+		{"bad number", &wire.Telemetry{CaptureMeanMs: nump("abc")}},
 		{"bad compression", &wire.Telemetry{Compression: "lz4"}},
 	}
 	for _, tc := range cases {

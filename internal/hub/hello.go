@@ -138,7 +138,7 @@ func validTelemetry(t *wire.Telemetry) bool {
 			return false
 		}
 	}
-	numbers := []*json.Number{t.CaptureP99Ms, t.CaptureP50Ms, t.RTTMs}
+	numbers := []*json.Number{t.CaptureMeanMs, t.RTTMs}
 	for _, p := range numbers {
 		if p == nil {
 			continue

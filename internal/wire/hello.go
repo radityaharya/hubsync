@@ -23,14 +23,16 @@ type HelloRequest struct {
 // Every numeric field is optional; absent means unknown. The hub stores the
 // latest report per node and ignores invalid or oversized telemetry.
 type Telemetry struct {
-	UptimeS           *int64       `json:"uptime_s,omitempty"`
-	DiskFreeBytes     *int64       `json:"disk_free_bytes,omitempty"`
-	DiskTotalBytes    *int64       `json:"disk_total_bytes,omitempty"`
-	DBBytes           *int64       `json:"db_bytes,omitempty"`
-	OutboxRows        *int64       `json:"outbox_rows,omitempty"`
-	OutboxOldestAgeS  *int64       `json:"outbox_oldest_age_s,omitempty"`
-	CaptureP99Ms      *json.Number `json:"capture_p99_ms,omitempty"`
-	CaptureP50Ms      *json.Number `json:"capture_p50_ms,omitempty"`
+	UptimeS          *int64 `json:"uptime_s,omitempty"`
+	DiskFreeBytes    *int64 `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes   *int64 `json:"disk_total_bytes,omitempty"`
+	DBBytes          *int64 `json:"db_bytes,omitempty"`
+	OutboxRows       *int64 `json:"outbox_rows,omitempty"`
+	OutboxOldestAgeS *int64 `json:"outbox_oldest_age_s,omitempty"`
+	// CaptureMeanMs is the mean time per call of the capture functions
+	// since PostgreSQL last reset the function statistics, available when
+	// track_functions allows it; omitted otherwise. No percentiles exist.
+	CaptureMeanMs     *json.Number `json:"capture_mean_ms,omitempty"`
 	MemoryBytes       *int64       `json:"memory_bytes,omitempty"`
 	Goroutines        *int64       `json:"goroutines,omitempty"`
 	OldestOpenTxnAgeS *int64       `json:"oldest_open_txn_age_s,omitempty"`

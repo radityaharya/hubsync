@@ -188,10 +188,10 @@ func (c *dailyCounter) Load(now time.Time) int64 {
 }
 
 type telemetryExpensive struct {
-	dbBytes    int64
-	hasDBBytes bool
-	captureMs  float64
-	hasCapture bool
+	dbBytes       int64
+	hasDBBytes    bool
+	captureMeanMs float64
+	hasCapture    bool
 }
 
 type telemetryCollector struct {
@@ -359,8 +359,7 @@ func (c *telemetryCollector) collect(ctx context.Context) (map[string]wire.LagIn
 		tel.DBBytes = telemetryInt64Ptr(exp.dbBytes)
 	}
 	if exp.hasCapture {
-		tel.CaptureP50Ms = telemetryNumber(exp.captureMs)
-		tel.CaptureP99Ms = telemetryNumber(exp.captureMs)
+		tel.CaptureMeanMs = telemetryNumber(exp.captureMeanMs)
 	}
 	return lag, tel
 }
@@ -428,10 +427,10 @@ func (c *telemetryCollector) expensive(qctx context.Context, now time.Time) tele
 	var capture float64
 	if err := c.db.QueryRow(qctx, sqlAgentTelemetryCaptureStats).Scan(&capture); err == nil &&
 		!math.IsNaN(capture) && capture >= 0 {
-		out.captureMs = capture
+		out.captureMeanMs = capture
 		out.hasCapture = true
 	} else if err != nil {
-		c.logQueryError("capture", err)
+		c.logQueryError("capture_mean", err)
 	}
 	c.exp = out
 	c.expAt = now
