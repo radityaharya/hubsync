@@ -1,0 +1,173 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "id": 1,
+      "targets": [
+        {"expr": "max by (peer, channel) (hubsync_peer_lag_seconds)", "legendFormat": "{{peer}}/{{channel}}", "refId": "A"}
+      ],
+      "title": "Peer lag (seconds)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "id": 2,
+      "targets": [
+        {"expr": "sum by (peer, channel) (hubsync_peer_backlog_rows)", "legendFormat": "{{peer}}/{{channel}}", "refId": "A"}
+      ],
+      "title": "Peer backlog rows",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "id": 3,
+      "targets": [
+        {"expr": "time() - max by (peer) (hubsync_peer_last_seen_timestamp)", "legendFormat": "{{peer}}", "refId": "A"}
+      ],
+      "title": "Peer last seen age (seconds)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "id": 4,
+      "targets": [
+        {"expr": "sum by (channel) (hubsync_outbox_rows)", "legendFormat": "{{channel}}", "refId": "A"}
+      ],
+      "title": "Outbox rows",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 16},
+      "id": 5,
+      "targets": [
+        {"expr": "max(hubsync_outbox_partitions)", "legendFormat": "partitions", "refId": "A"},
+        {"expr": "max(hubsync_default_partition_rows)", "legendFormat": "default rows", "refId": "B"}
+      ],
+      "title": "Partitions and DEFAULT rows",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 16},
+      "id": 6,
+      "targets": [
+        {"expr": "max(hubsync_commit_ticket_waiters)", "legendFormat": "waiters", "refId": "A"}
+      ],
+      "title": "Commit ticket waiters",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 16},
+      "id": 7,
+      "targets": [
+        {"expr": "max by (peer) (abs(hubsync_clock_skew_seconds))", "legendFormat": "{{peer}}", "refId": "A"}
+      ],
+      "title": "Abs clock skew (seconds)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "id": 8,
+      "targets": [
+        {"expr": "sum by (channel, result) (rate(hubsync_push_batches_total[5m]))", "legendFormat": "push {{channel}}/{{result}}", "refId": "A"},
+        {"expr": "sum by (channel, result) (rate(hubsync_pull_batches_total[5m]))", "legendFormat": "pull {{channel}}/{{result}}", "refId": "B"}
+      ],
+      "title": "Batches by channel and result",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "id": 9,
+      "targets": [
+        {"expr": "histogram_quantile(0.95, sum by (le, channel) (rate(hubsync_push_duration_seconds_bucket[5m])))", "legendFormat": "p95 {{channel}}", "refId": "A"}
+      ],
+      "title": "Push apply duration p95",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 32},
+      "id": 10,
+      "targets": [
+        {"expr": "sum by (channel) (hubsync_apply_workers_in_use)", "legendFormat": "workers {{channel}}", "refId": "A"},
+        {"expr": "sum by (channel, result) (rate(hubsync_admission_total[5m]))", "legendFormat": "admission {{channel}}/{{result}}", "refId": "B"}
+      ],
+      "title": "Apply workers and admission",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 32},
+      "id": 11,
+      "targets": [
+        {"expr": "sum by (path) (rate(hubsync_apply_path_total[5m]))", "legendFormat": "{{path}}", "refId": "A"},
+        {"expr": "sum by (table, decision) (rate(hubsync_conflicts_total[5m]))", "legendFormat": "{{table}}/{{decision}}", "refId": "B"}
+      ],
+      "title": "Apply path and LWW conflicts",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 40},
+      "id": 12,
+      "targets": [
+        {"expr": "sum by (channel, table) (rate(hubsync_relay_rows_total[5m]))", "legendFormat": "relay {{channel}}/{{table}}", "refId": "A"},
+        {"expr": "sum by (channel) (rate(hubsync_push_rows_total[5m]))", "legendFormat": "pushed {{channel}}", "refId": "B"},
+        {"expr": "sum by (channel) (increase(hubsync_dead_letter_txns_total[5m]))", "legendFormat": "dead-letter {{channel}}", "refId": "C"}
+      ],
+      "title": "Relay, pushed and dead-letter rows",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 40},
+      "id": 13,
+      "targets": [
+        {"expr": "max by (table) (hubsync_capture_drift)", "legendFormat": "drift {{table}}", "refId": "A"},
+        {"expr": "sum by (table) (rate(hubsync_load_rows_total[5m]))", "legendFormat": "load rows {{table}}", "refId": "B"},
+        {"expr": "histogram_quantile(0.95, sum by (le) (rate(hubsync_load_seconds_bucket[5m])))", "legendFormat": "load p95", "refId": "C"}
+      ],
+      "title": "Capture drift and snapshot load",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["hubsync"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Hubsync",
+  "uid": "hubsync-overview",
+  "version": 1
+}

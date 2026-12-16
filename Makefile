@@ -4,7 +4,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha
 
 lint:
 	golangci-lint run ./...
@@ -84,6 +84,9 @@ version:
 docs-check:
 	scripts/gen-cli-docs.sh --check
 	scripts/docs-links-check.sh
+
+obs-check:
+	scripts/obs-check.sh
 
 image:
 	docker build -t hubsync:dev .
