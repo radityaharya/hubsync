@@ -20,7 +20,13 @@ case "${1:-}" in
         docker start "$name" >/dev/null
       fi
     else
+      # tmpfs for the data directory: the postgres image declares an anonymous
+      # volume for it, and one leaked per run (269 in a day). tmpfs also makes the
+      # throwaway database faster. The image's VOLUME is /var/lib/postgresql from
+      # PostgreSQL 18 on and /var/lib/postgresql/data before.
+      if [ "${version%%.*}" -ge 18 ] 2>/dev/null; then pgvol=/var/lib/postgresql; else pgvol=/var/lib/postgresql/data; fi
       docker run -d --name "$name" \
+        --tmpfs "${pgvol}:rw,size=2g" \
         -p "127.0.0.1:${port}:5432" \
         -e POSTGRES_USER=postgres \
         -e POSTGRES_PASSWORD=postgres \
@@ -45,7 +51,7 @@ case "${1:-}" in
     echo "$dsn"
     ;;
   down)
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker rm -f -v "$name" >/dev/null 2>&1 || true
     ;;
   *)
     echo "usage: $0 up|down" >&2

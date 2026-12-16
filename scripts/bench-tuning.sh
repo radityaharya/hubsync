@@ -19,7 +19,7 @@ dsn="postgres://postgres:postgres@127.0.0.1:${port}/postgres?sslmode=disable"
 
 down() {
   if [ "${KEEP:-}" != 1 ]; then
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker rm -f -v "$name" >/dev/null 2>&1 || true
   fi
 }
 trap down EXIT
@@ -39,7 +39,7 @@ run_variant() {
   local label="$1"
   local flags="$2"
   echo "bench-tuning: variant ${label} flags=[${flags}]" >&2
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker rm -f -v "$name" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086
   docker run -d --name "$name" \
     -p "127.0.0.1:${port}:5432" \

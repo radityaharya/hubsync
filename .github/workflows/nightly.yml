@@ -21,12 +21,23 @@ jobs:
           cache: true
       - name: Long simulation (200 seeds)
         run: make sim SEEDS=200
-      - name: Fuzz parsers and decoders (2 min per target)
-        run: make fuzz FUZZTIME=2m
       - name: Benchmarks
         run: make bench | tee bench.out
       - name: Compare benchmarks against baseline
         run: bash scripts/bench-compare.sh bench.out
+
+  fuzz:
+    name: Fuzz parsers and decoders (2 min per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fuzz every target
+        run: make fuzz FUZZTIME=2m
 
   sim-db:
     name: Real-Postgres simulation (20 seeds, 6 spokes)

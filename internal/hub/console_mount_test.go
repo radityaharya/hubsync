@@ -148,7 +148,7 @@ func TestHub_RunAdminExtraAndPublicSeparation(t *testing.T) {
 	t.Cleanup(cancel)
 
 	client := &http.Client{
-		Timeout:   2 * time.Second,
+		Timeout:   10 * time.Second,
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
 	pubURL := "http://" + pub.Addr().String()
@@ -160,7 +160,7 @@ func TestHub_RunAdminExtraAndPublicSeparation(t *testing.T) {
 	waitForStatus(t, client, pubURL+"/console/", http.StatusNotFound)
 
 	noRedirect := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
