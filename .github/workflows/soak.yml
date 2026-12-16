@@ -1,0 +1,27 @@
+name: Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Soak duration in hours
+        required: false
+        default: 72
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Soak (${{ inputs.hours }}h)
+    runs-on: ubuntu-latest
+    timeout-minutes: 4380
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Soak run
+        run: make soak HOURS="${{ inputs.hours }}"
