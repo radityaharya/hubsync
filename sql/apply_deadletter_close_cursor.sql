@@ -1,0 +1,1 @@
+CLOSE hs_apply_cursor
