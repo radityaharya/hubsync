@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/wire"
 )
@@ -25,12 +26,14 @@ const maxHeaderBytes = 64 << 10
 
 // Options configures a hub Server.
 type Options struct {
-	NodeID   string
-	Pool     *pgxpool.Pool
-	Clock    clock.Clock
-	Logger   *slog.Logger
-	Version  string
-	Registry *prometheus.Registry // non-nil; caller creates; never the global default
+	NodeID       string
+	Pool         *pgxpool.Pool
+	Clock        clock.Clock
+	Logger       *slog.Logger
+	Version      string
+	Registry     *prometheus.Registry // non-nil; caller creates; never the global default
+	ApplyWorkers int                  // max concurrent applies; default 4
+	Applier      *apply.Applier       // optional; built from Pool/Clock/Logger when nil
 }
 
 // Server is the hub HTTP server.
@@ -45,6 +48,16 @@ type Server struct {
 	peerLastSeen *prometheus.GaugeVec
 	handler      http.Handler
 	admin        http.Handler
+
+	applier      batchApplier
+	applyWorkers int
+	applySem     chan struct{}
+	pushMu       sync.Mutex
+	pushActive   map[pushKey]struct{}
+	maxPushBody  int64
+	pushBatches  *prometheus.CounterVec
+	pushDuration *prometheus.HistogramVec
+
 	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
 	shutdownGrace time.Duration
 }
@@ -78,6 +91,23 @@ func New(o Options) (*Server, error) {
 		registry: o.Registry,
 	}
 	s.lookup = NewPoolNodeLookup(o.Pool)
+	workers := o.ApplyWorkers
+	if workers <= 0 {
+		workers = defaultApplyWorkers
+	}
+	ap := o.Applier
+	if ap == nil {
+		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk})
+		if err != nil {
+			return nil, fmt.Errorf("hub: applier: %w", err)
+		}
+		ap = built
+	}
+	s.applier = ap
+	s.applyWorkers = workers
+	s.applySem = make(chan struct{}, workers)
+	s.pushActive = make(map[pushKey]struct{})
+	s.maxPushBody = wire.MaxUncompressedBody
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
@@ -104,6 +134,43 @@ func (s *Server) registerMetrics() error {
 		}
 	}
 	s.peerLastSeen = gauge
+
+	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "hubsync_push_batches_total",
+		Help: "Pushed batches handled by the hub, by channel and result.",
+	}, []string{"channel", "result"})
+	if err := s.registry.Register(batches); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+			if !ok {
+				return fmt.Errorf("hub: register push_batches metric: %w", err)
+			}
+			batches = existing
+		} else {
+			return fmt.Errorf("hub: register push_batches metric: %w", err)
+		}
+	}
+	s.pushBatches = batches
+
+	duration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "hubsync_push_duration_seconds",
+		Help:    "Time spent applying one pushed batch, by channel.",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"channel"})
+	if err := s.registry.Register(duration); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.HistogramVec)
+			if !ok {
+				return fmt.Errorf("hub: register push_duration metric: %w", err)
+			}
+			duration = existing
+		} else {
+			return fmt.Errorf("hub: register push_duration metric: %w", err)
+		}
+	}
+	s.pushDuration = duration
 
 	for _, c := range []prometheus.Collector{
 		collectors.NewGoCollector(),
@@ -135,6 +202,7 @@ func (s *Server) buildHandler() http.Handler {
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(Auth(s.lookup, s.log))
 		r.Post("/hello", s.handleHello)
+		r.Post("/push", s.handlePush)
 	})
 	return r
 }
