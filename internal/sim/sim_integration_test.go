@@ -3,6 +3,7 @@
 package sim
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -409,6 +410,143 @@ func hasI6Violation(t *testing.T, ctx context.Context, w *World, wantSubstrs ...
 	}
 	t.Fatalf("I6: no violation matching %v; got %+v", wantSubstrs, vs)
 	return false
+}
+
+func TestSimDB_MissedFaultReportedAndFailsPolicy(t *testing.T) {
+	t.Setenv("HS_SIM_STOCKTAKE_LINES", "2500")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	dsn := simTestDSN(t)
+	var out bytes.Buffer
+	env, err := newDBEnv(DBConfig{
+		Seed:          3,
+		Spokes:        3,
+		WorkloadOps:   12,
+		DSN:           dsn,
+		Out:           &out,
+		MinFiredRatio: 0.75,
+	})
+	if err != nil {
+		t.Fatalf("newDBEnv: %v", err)
+	}
+	// A fault armed against a path the agent never calls cannot fire when the
+	// pull fallback is disabled: both records must be reported missed and the
+	// 0/2 ratio must trip F0_fault_coverage.
+	env.faultWait = 150 * time.Millisecond
+	env.disableFaultFallback = true
+	env.faultPlanOverride = []faultPlan{
+		{AtOp: 2, Kind: faultDropResponse, Target: 0, Method: "POST", PathPrefix: "/v1/never"},
+		{AtOp: 4, Kind: faultDuplicateRequest, Target: 1, Method: "POST", PathPrefix: "/v1/never"},
+	}
+	res := runDBEnv(ctx, env, Result{Seed: 3})
+	if res.Err != nil {
+		t.Fatalf("runDBEnv: %v", res.Err)
+	}
+	var f0 []Violation
+	for _, v := range res.Violations {
+		if v.Invariant == "F0_fault_coverage" {
+			f0 = append(f0, v)
+			continue
+		}
+		t.Errorf("unexpected violation %s: %s", v.Invariant, v.Detail)
+	}
+	if len(f0) != 1 {
+		t.Fatalf("F0 violations = %+v, want 1 (all=%+v)", f0, res.Violations)
+	}
+	for _, want := range []string{"fired 0/2", "minimum 0.75", "missed kinds: [drop_response,duplicate_request]"} {
+		if !strings.Contains(f0[0].Detail, want) {
+			t.Errorf("F0 detail %q does not contain %q", f0[0].Detail, want)
+		}
+	}
+	if res.FaultsFired != 0 || res.FaultsPlanned != 2 {
+		t.Fatalf("faults fired/planned = %d/%d, want 0/2", res.FaultsFired, res.FaultsPlanned)
+	}
+	if got := strings.Join(res.FaultsMissed, ","); got != "drop_response,duplicate_request" {
+		t.Fatalf("FaultsMissed = %v, want [drop_response duplicate_request]", res.FaultsMissed)
+	}
+	if len(res.Faults) != 2 {
+		t.Fatalf("Faults = %+v, want 2 records", res.Faults)
+	}
+	for _, rec := range res.Faults {
+		if rec.Fired {
+			t.Errorf("fault %s at op %d reported fired, want missed", rec.Kind, rec.AtOp)
+		}
+		if !strings.Contains(rec.Detail, "no matching request within") {
+			t.Errorf("fault %s detail %q missing no-match text", rec.Kind, rec.Detail)
+		}
+		if !strings.Contains(rec.Detail, "fallback disabled") {
+			t.Errorf("fault %s detail %q missing fallback-disabled text", rec.Kind, rec.Detail)
+		}
+	}
+	wantSummary := "seed=3 faults fired=0/2 missed=[drop_response,duplicate_request]"
+	outStr := out.String()
+	failIdx := strings.Index(outStr, "FAIL seed=3 invariant=F0_fault_coverage:")
+	sumIdx := strings.Index(outStr, wantSummary)
+	if failIdx < 0 || sumIdx < 0 {
+		t.Fatalf("output %q missing F0 FAIL or summary %q", outStr, wantSummary)
+	}
+	if sumIdx < failIdx {
+		t.Fatalf("summary line appeared before F0 FAIL line in %q", outStr)
+	}
+}
+
+func TestSimDB_FaultsActuallyFire(t *testing.T) {
+	t.Setenv("HS_SIM_STOCKTAKE_LINES", "1500")
+	dsn := simTestDSN(t)
+	kinds := []faultKind{
+		faultDropResponse, faultDuplicateRequest, faultCutResponse,
+		faultKillRestart, faultPartition, faultRestartHub,
+		faultHoldTx, faultAbortAfterCapture,
+	}
+	fired := make(map[faultKind]int)
+	planned := make(map[faultKind]int)
+	for seed := Seed(1); seed <= 3; seed++ {
+		seed := seed
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			var out bytes.Buffer
+			res := RunDB(ctx, DBConfig{
+				Seed:        seed,
+				Spokes:      3,
+				WorkloadOps: 60,
+				DSN:         dsn,
+				Out:         &out,
+			})
+			if res.Err != nil {
+				t.Fatalf("RunDB seed %d: %v\n%s", seed, res.Err, out.String())
+			}
+			if len(res.Violations) != 0 {
+				t.Fatalf("RunDB seed %d violations: %+v\n%s", seed, res.Violations, out.String())
+			}
+			if res.FaultsPlanned != len(res.Faults) {
+				t.Fatalf("FaultsPlanned = %d, records = %d", res.FaultsPlanned, len(res.Faults))
+			}
+			for _, rec := range res.Faults {
+				planned[rec.Kind]++
+				if rec.Fired {
+					fired[rec.Kind]++
+				} else {
+					t.Logf("seed=%d missed %s at op %d target %d: %s", seed, rec.Kind, rec.AtOp, rec.Target, rec.Detail)
+				}
+			}
+			t.Logf("%s", strings.TrimSpace(out.String()))
+		})
+	}
+	var table strings.Builder
+	table.WriteString("\nfault kind              fired/planned\n")
+	for _, k := range kinds {
+		fmt.Fprintf(&table, "%-23s %d/%d\n", k, fired[k], planned[k])
+	}
+	t.Log(table.String())
+	for _, k := range kinds {
+		if planned[k] == 0 {
+			t.Errorf("fault kind %s was never planned across 3 seeds", k)
+		}
+		if fired[k] == 0 {
+			t.Errorf("fault kind %s never fired across 3 seeds (%d planned)", k, planned[k])
+		}
+	}
 }
 
 func TestSimDB_I4I6NegativeDetection(t *testing.T) {

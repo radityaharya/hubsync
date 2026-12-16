@@ -38,6 +38,7 @@ func runWithBoth(ctx context.Context, args []string, stdout, stderr io.Writer, r
 	ops := fs.Int("ops", 0, "workload operations per seed for -db (0 = default 20)")
 	dbMode := fs.Bool("db", false, "run the real-Postgres simulator (RunDB)")
 	dsn := fs.String("dsn", "", "Postgres server DSN for -db (default $HS_PG_DSN)")
+	minFired := fs.Float64("min-fired", sim.DefaultMinFiredRatio, "minimum fired/planned fault ratio for a green -db seed")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -66,12 +67,13 @@ func runWithBoth(ctx context.Context, args []string, stdout, stderr io.Writer, r
 		var res sim.Result
 		if *dbMode {
 			res = runDB(ctx, sim.DBConfig{
-				Seed:        s,
-				Spokes:      *spokes,
-				SimDuration: *duration,
-				WorkloadOps: *ops,
-				Out:         stdout,
-				DSN:         *dsn,
+				Seed:          s,
+				Spokes:        *spokes,
+				SimDuration:   *duration,
+				WorkloadOps:   *ops,
+				MinFiredRatio: *minFired,
+				Out:           stdout,
+				DSN:           *dsn,
 			})
 		} else {
 			res = runSim(ctx, sim.Config{

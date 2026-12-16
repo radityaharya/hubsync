@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 
 	"hubsync/internal/admin"
 	"hubsync/internal/agent"
+	"hubsync/internal/clock"
 	"hubsync/internal/db"
 	"hubsync/internal/hub"
 	"hubsync/internal/syncconf"
@@ -33,8 +35,12 @@ const (
 	simDefaultDuration = 10 * time.Minute
 	simPollInterval    = 25 * time.Millisecond
 	simQuiesceTimeout  = 60 * time.Second
-	simFaultWait       = 300 * time.Millisecond
-	simReadyTimeout    = 60 * time.Second
+	// An injected drop or a hub restart can leave the target agent in
+	// exponential full-jitter backoff (1s, then up to 2s, then up to 4s), during
+	// which its channel workers issue no requests. The window is wide enough
+	// for the triggered spoke write to reach the transport after that backoff.
+	simFaultWait    = 5 * time.Second
+	simReadyTimeout = 60 * time.Second
 )
 
 // DBConfig configures RunDB, the real-Postgres simulator.
@@ -44,6 +50,7 @@ type DBConfig struct {
 	SimDuration    time.Duration // simulated duration hint; default 10m
 	WorkloadOps    int           // generated operations; <= 0 means 20
 	QuiesceTimeout time.Duration // default 60s real time
+	MinFiredRatio  float64       // minimum fired/planned fault ratio; default 0.75
 	Out            io.Writer     // progress + failure report; default io.Discard
 	DSN            string        // server DSN; empty reads HS_PG_DSN
 }
@@ -60,6 +67,9 @@ func normalizeDBConfig(cfg DBConfig) (DBConfig, error) {
 	}
 	if cfg.QuiesceTimeout <= 0 {
 		cfg.QuiesceTimeout = simQuiesceTimeout
+	}
+	if cfg.MinFiredRatio <= 0 {
+		cfg.MinFiredRatio = DefaultMinFiredRatio
 	}
 	if cfg.Out == nil {
 		cfg.Out = io.Discard
@@ -86,6 +96,13 @@ type managedAgent struct {
 	done    chan error
 	client  *http.Client
 	running bool
+	runs    int
+}
+
+type partitionRestart struct {
+	target int
+	record int
+	ops    int
 }
 
 type dbEnv struct {
@@ -102,17 +119,25 @@ type dbEnv struct {
 	hubURL    string
 	agents    []*managedAgent
 
-	partitionRestarts map[int][]int
-	holdMu            sync.Mutex
-	heldTxs           []heldTx
-	asyncWG           sync.WaitGroup
-	asyncMu           sync.Mutex
-	asyncErrs         []error
+	partitionRestarts    map[int][]partitionRestart
+	holdMu               sync.Mutex
+	heldTxs              []heldTx
+	asyncWG              sync.WaitGroup
+	asyncMu              sync.Mutex
+	asyncErrs            []error
+	faults               FaultReport
+	faultWait            time.Duration
+	disableFaultFallback bool
+	faultPlanOverride    []faultPlan
+	triggerSeq           int
 }
 
 type heldTx struct {
 	tx        pgx.Tx
 	releaseAt int
+	recordIdx int
+	nodeID    string
+	xid       int64
 }
 
 func newDBEnv(cfg DBConfig) (*dbEnv, error) {
@@ -130,14 +155,16 @@ func newDBEnv(cfg DBConfig) (*dbEnv, error) {
 		cfg:               norm,
 		world:             w,
 		adminDSN:          norm.DSN,
-		partitionRestarts: make(map[int][]int),
+		partitionRestarts: make(map[int][]partitionRestart),
+		faultWait:         simFaultWait,
 	}, nil
 }
 
 // RunDB runs one seeded simulation against real Postgres: it provisions a hub
 // and cfg.Spokes spoke databases, installs capture and routes, starts an
 // in-process hub and agents, runs the seeded workload with injected faults,
-// waits for quiescence (bounded real time) and checks the invariants.
+// waits for quiescence (bounded real time), checks the invariants and reports
+// which planned faults actually fired.
 func RunDB(ctx context.Context, cfg DBConfig) Result {
 	if cfg.Out == nil {
 		cfg.Out = io.Discard
@@ -154,33 +181,56 @@ func RunDB(ctx context.Context, cfg DBConfig) Result {
 		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, err)
 		return res
 	}
+	return runDBEnv(ctx, env, res)
+}
+
+func runDBEnv(ctx context.Context, env *dbEnv, res Result) Result {
+	res.Seed = env.cfg.Seed
 	defer env.cleanup()
 
 	if err := env.prepare(ctx); err != nil {
-		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, err)
+		res.Err = fmt.Errorf("sim: seed %d: %w", env.cfg.Seed, err)
 		return res
 	}
 	if err := env.runWorkload(ctx); err != nil {
-		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, err)
+		res.Err = fmt.Errorf("sim: seed %d: %w", env.cfg.Seed, err)
 		return res
 	}
 	qv, qerr := env.quiesce(ctx, env.cfg.QuiesceTimeout)
 	if qerr != nil {
-		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, qerr)
+		res.Err = fmt.Errorf("sim: seed %d: %w", env.cfg.Seed, qerr)
 		return res
 	}
 	vs, verr := checkInvariants(ctx, env.world, Invariants())
 	if qv != nil {
 		vs = append([]Violation{*qv}, vs...)
 	}
+	vs = append(vs, env.faultViolations()...)
 	res.Violations = vs
 	if verr != nil {
-		res.Err = fmt.Errorf("sim: seed %d: %w", cfg.Seed, verr)
+		res.Err = fmt.Errorf("sim: seed %d: %w", env.cfg.Seed, verr)
 	}
+	env.fillFaultResult(&res)
 	for _, v := range vs {
-		_, _ = fmt.Fprintf(cfg.Out, "FAIL seed=%d invariant=%s: %s\n", cfg.Seed, v.Invariant, v.Detail)
+		_, _ = fmt.Fprintf(env.cfg.Out, "FAIL seed=%d invariant=%s: %s\n", env.cfg.Seed, v.Invariant, v.Detail)
 	}
+	_, _ = fmt.Fprintln(env.cfg.Out, env.faultSummaryLine())
 	return res
+}
+
+func (e *dbEnv) faultViolations() []Violation {
+	return e.faults.CoverageViolations(e.cfg.MinFiredRatio)
+}
+
+func (e *dbEnv) fillFaultResult(res *Result) {
+	res.FaultsFired = e.faults.Fired()
+	res.FaultsPlanned = e.faults.Planned()
+	res.FaultsMissed = e.faults.MissedKinds()
+	res.Faults = append([]FaultRecord(nil), e.faults.Records...)
+}
+
+func (e *dbEnv) faultSummaryLine() string {
+	return e.faults.SummaryLine(e.cfg.Seed)
 }
 
 func discardSimLogger() *slog.Logger {
@@ -548,7 +598,7 @@ func (e *dbEnv) startHubOn(pool *pgxpool.Pool, pubAddr, admAddr string) error {
 // fresh one on the same listener addresses so agents reconnect unchanged.
 func (e *dbEnv) restartHub(ctx context.Context) error {
 	if e.hubPub == nil || e.hubAdm == nil {
-		return nil
+		return errors.New("sim: restart hub: hub is not running")
 	}
 	pubAddr := e.hubPub.Addr().String()
 	admAddr := e.hubAdm.Addr().String()
@@ -564,7 +614,13 @@ func (e *dbEnv) restartHub(ctx context.Context) error {
 	}
 	// Drop any pool connections that the simulated process kill left broken.
 	e.world.Hub.Pool.Reset()
-	return e.startHubOn(e.world.Hub.Pool, pubAddr, admAddr)
+	if err := e.startHubOn(e.world.Hub.Pool, pubAddr, admAddr); err != nil {
+		return err
+	}
+	if err := e.waitReady(ctx, simReadyTimeout); err != nil {
+		return fmt.Errorf("hub not ready after restart: %w", err)
+	}
+	return nil
 }
 
 func (e *dbEnv) stopHub() error {
@@ -632,7 +688,20 @@ func (e *dbEnv) startAgent(m *managedAgent) error {
 	m.done = done
 	m.client = client
 	m.running = true
+	m.runs++
 	return nil
+}
+
+func (m *managedAgent) isRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running
+}
+
+func (m *managedAgent) runState() (running bool, runs int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running, m.runs
 }
 
 func (e *dbEnv) stopAgent(m *managedAgent) error {
@@ -777,10 +846,39 @@ func (e *dbEnv) readyState(ctx context.Context) (bool, string, error) {
 
 func (e *dbEnv) runWorkload(ctx context.Context) error {
 	ops := GenerateWorkload(e.world, e.cfg.WorkloadOps)
-	faults := generateFaultPlan(e.world, ops)
-	faultsAt := make(map[int][]faultPlan)
-	for _, f := range faults {
-		faultsAt[f.AtOp] = append(faultsAt[f.AtOp], f)
+	faults := e.faultPlanOverride
+	if faults == nil {
+		faults = generateFaultPlan(e.world, ops)
+	}
+	type scheduledFault struct {
+		plan  faultPlan
+		index int
+	}
+	e.faults = FaultReport{Records: make([]FaultRecord, len(faults))}
+	faultsAt := make(map[int][]scheduledFault)
+	for i, f := range faults {
+		e.faults.Records[i] = FaultRecord{
+			Kind:   f.Kind,
+			AtOp:   f.AtOp,
+			Target: f.Target,
+			Detail: "planned; not applied",
+		}
+		faultsAt[f.AtOp] = append(faultsAt[f.AtOp], scheduledFault{plan: f, index: i})
+	}
+	restartPartition := func(r partitionRestart) error {
+		a := e.agents[r.target]
+		if err := e.startAgent(a); err != nil {
+			return err
+		}
+		rec := &e.faults.Records[r.record]
+		if !a.isRunning() {
+			rec.Fired = false
+			rec.Detail = fmt.Sprintf("partition: agent %s did not restart", a.nodeID)
+			return nil
+		}
+		rec.Fired = true
+		rec.Detail = fmt.Sprintf("partition: agent %s stopped for %d ops then restarted", a.nodeID, r.ops)
+		return nil
 	}
 	var firstErr error
 loop:
@@ -789,9 +887,9 @@ loop:
 			firstErr = fmt.Errorf("workload: %w", err)
 			break
 		}
-		if targets, ok := e.partitionRestarts[i]; ok {
-			for _, target := range targets {
-				if err := e.startAgent(e.agents[target]); err != nil {
+		if restarts, ok := e.partitionRestarts[i]; ok {
+			for _, r := range restarts {
+				if err := restartPartition(r); err != nil {
 					firstErr = err
 					break loop
 				}
@@ -802,9 +900,11 @@ loop:
 			firstErr = fmt.Errorf("release held transaction at op %d: %w", i, err)
 			break
 		}
-		for _, f := range faultsAt[i] {
-			if err := e.applyFault(ctx, f); err != nil {
-				firstErr = fmt.Errorf("fault %s at op %d: %w", f.Kind, i, err)
+		for _, sf := range faultsAt[i] {
+			if err := e.applyFault(ctx, sf.plan, sf.index); err != nil {
+				rec := &e.faults.Records[sf.index]
+				rec.Detail = fmt.Sprintf("%s: failed: %v", sf.plan.Kind, err)
+				firstErr = fmt.Errorf("fault %s at op %d: %w", sf.plan.Kind, i, err)
 				break loop
 			}
 		}
@@ -823,13 +923,13 @@ loop:
 	}
 	sort.Ints(pending)
 	for _, idx := range pending {
-		for _, target := range e.partitionRestarts[idx] {
-			if err := e.startAgent(e.agents[target]); err != nil && firstErr == nil {
+		for _, r := range e.partitionRestarts[idx] {
+			if err := restartPartition(r); err != nil && firstErr == nil {
 				firstErr = fmt.Errorf("restart partition at %d: %w", idx, err)
 			}
 		}
 	}
-	e.partitionRestarts = make(map[int][]int)
+	e.partitionRestarts = make(map[int][]partitionRestart)
 	if err := e.releaseAllHolds(); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -843,91 +943,114 @@ loop:
 	return firstErr
 }
 
-func (e *dbEnv) applyFault(ctx context.Context, f faultPlan) error {
+func (e *dbEnv) applyFault(ctx context.Context, f faultPlan, recIdx int) error {
+	rec := &e.faults.Records[recIdx]
 	if f.Kind == faultRestartHub {
-		return e.restartHub(ctx)
+		start := clock.Real{}.Now()
+		if err := e.restartHub(ctx); err != nil {
+			return err
+		}
+		rec.Fired = true
+		rec.Detail = fmt.Sprintf("restart_hub: hub restarted, ready after %d ms", clock.Real{}.Now().Sub(start).Milliseconds())
+		return nil
 	}
 	if f.Target < 0 || f.Target >= len(e.agents) {
+		rec.Detail = fmt.Sprintf("%s: target %d out of range", f.Kind, f.Target)
 		return nil
+	}
+	wait := e.faultWait
+	if wait <= 0 {
+		wait = simFaultWait
 	}
 	switch f.Kind {
 	case faultPartition:
-		if err := e.stopAgent(e.agents[f.Target]); err != nil {
+		a := e.agents[f.Target]
+		if err := e.stopAgent(a); err != nil {
 			return err
 		}
-		e.partitionRestarts[f.AtOp+f.PartitionOps] = append(e.partitionRestarts[f.AtOp+f.PartitionOps], f.Target)
+		if a.isRunning() {
+			rec.Detail = fmt.Sprintf("partition: agent %s still running after stop", a.nodeID)
+			return nil
+		}
+		restartAt := f.AtOp + f.PartitionOps
+		e.partitionRestarts[restartAt] = append(e.partitionRestarts[restartAt],
+			partitionRestart{target: f.Target, record: recIdx, ops: f.PartitionOps})
+		rec.Detail = fmt.Sprintf("partition: agent %s stopped at op %d, restart scheduled at op %d",
+			a.nodeID, f.AtOp, restartAt)
 		if e.world.Clock != nil {
 			e.world.Clock.Advance(f.PartitionDuration)
 		}
 		return nil
 	case faultKillRestart:
-		return e.killAndRestart(f.Target)
+		return e.killAndRestart(ctx, f.Target, rec, wait)
 	case faultDropResponse:
-		return e.armAndWait(f.Target, armedFault{
+		return e.armAndWait(ctx, f.Target, armedFault{
 			mode:       faultModeDropResponse,
 			method:     f.Method,
 			pathPrefix: f.PathPrefix,
-		}, simFaultWait)
+		}, wait, rec)
 	case faultDuplicateRequest:
-		return e.armAndWait(f.Target, armedFault{
+		return e.armAndWait(ctx, f.Target, armedFault{
 			mode:       faultModeDuplicateRequest,
 			method:     f.Method,
 			pathPrefix: f.PathPrefix,
-		}, simFaultWait)
+		}, wait, rec)
 	case faultCutResponse:
-		return e.armAndWait(f.Target, armedFault{
+		return e.armAndWait(ctx, f.Target, armedFault{
 			mode:       faultModeCutResponse,
 			method:     f.Method,
 			pathPrefix: f.PathPrefix,
 			cutBytes:   f.CutBytes,
-		}, simFaultWait)
+		}, wait, rec)
 	case faultHoldTx:
-		return e.startHeldTx(ctx, f.Target, f.AtOp+f.HoldOps)
+		return e.startHeldTx(ctx, f.Target, f.AtOp+f.HoldOps, recIdx)
 	case faultAbortAfterCapture:
-		return e.abortAfterCapture(ctx, f.Target, f.KeyID)
+		return e.abortAfterCapture(ctx, f.Target, f.KeyID, rec)
 	default:
+		rec.Detail = fmt.Sprintf("%s: unknown fault kind", f.Kind)
 		return nil
 	}
 }
 
-func (e *dbEnv) startHeldTx(ctx context.Context, target, releaseAt int) error {
-	pool := e.agents[target].pool
-	tx, err := pool.Begin(ctx)
+func (e *dbEnv) startHeldTx(ctx context.Context, target, releaseAt, recordIdx int) error {
+	a := e.agents[target]
+	tx, err := a.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin held transaction on %s: %w", e.agents[target].nodeID, err)
+		return fmt.Errorf("begin held transaction on %s: %w", a.nodeID, err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT count(*) FROM public.hs_outbox`); err != nil {
+	var xid int64
+	if err := tx.QueryRow(ctx, `SELECT txid_current()`).Scan(&xid); err != nil {
 		_ = tx.Rollback(context.WithoutCancel(ctx))
-		return fmt.Errorf("open held transaction on %s: %w", e.agents[target].nodeID, err)
+		return fmt.Errorf("open held transaction on %s: %w", a.nodeID, err)
 	}
 	e.holdMu.Lock()
-	e.heldTxs = append(e.heldTxs, heldTx{tx: tx, releaseAt: releaseAt})
+	e.heldTxs = append(e.heldTxs, heldTx{
+		tx:        tx,
+		releaseAt: releaseAt,
+		recordIdx: recordIdx,
+		nodeID:    a.nodeID,
+		xid:       xid,
+	})
 	e.holdMu.Unlock()
+	rec := &e.faults.Records[recordIdx]
+	rec.Detail = fmt.Sprintf("held tx opened on %s (xid %d), release at op %d", a.nodeID, xid, releaseAt)
 	return nil
 }
 
 func (e *dbEnv) releaseHolds(beforeOp int) error {
 	e.holdMu.Lock()
-	var release []pgx.Tx
+	var release []heldTx
 	remaining := e.heldTxs[:0]
 	for _, h := range e.heldTxs {
 		if h.releaseAt <= beforeOp {
-			release = append(release, h.tx)
+			release = append(release, h)
 		} else {
 			remaining = append(remaining, h)
 		}
 	}
 	e.heldTxs = remaining
 	e.holdMu.Unlock()
-	for _, tx := range release {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := tx.Commit(ctx)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("commit held transaction: %w", err)
-		}
-	}
-	return nil
+	return e.releaseHoldsAt(release, beforeOp)
 }
 
 func (e *dbEnv) releaseAllHolds() error {
@@ -938,25 +1061,41 @@ func (e *dbEnv) releaseAllHolds() error {
 	if len(txs) == 0 {
 		return nil
 	}
-	return e.releaseHoldsAt(txs)
+	return e.releaseHoldsAt(txs, -1)
 }
 
-func (e *dbEnv) releaseHoldsAt(txs []heldTx) error {
+func (e *dbEnv) releaseHoldsAt(txs []heldTx, op int) error {
 	var firstErr error
 	for _, h := range txs {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := h.tx.Commit(ctx)
 		cancel()
-		if err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("commit held transaction: %w", err)
+		rec := &e.faults.Records[h.recordIdx]
+		if err != nil {
+			rec.Fired = false
+			rec.Detail = fmt.Sprintf("held tx on %s (xid %d) commit failed: %v", h.nodeID, h.xid, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("commit held transaction: %w", err)
+			}
+			continue
+		}
+		rec.Fired = true
+		if op >= 0 {
+			rec.Detail = fmt.Sprintf("held tx opened on %s (xid %d) and released at op %d", h.nodeID, h.xid, op)
+		} else {
+			rec.Detail = fmt.Sprintf("held tx opened on %s (xid %d) and released at end of workload", h.nodeID, h.xid)
 		}
 	}
 	return firstErr
 }
 
-func (e *dbEnv) abortAfterCapture(ctx context.Context, target int, keyID int64) error {
+func (e *dbEnv) abortAfterCapture(ctx context.Context, target int, keyID int64, rec *FaultRecord) error {
 	pool := e.agents[target].pool
 	storeID := e.agents[target].nodeID
+	var before int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.hs_outbox`).Scan(&before); err != nil {
+		return fmt.Errorf("abort_after_capture: count outbox on %s: %w", storeID, err)
+	}
 	// A trading transaction: capture runs, then the transaction rolls back.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -967,6 +1106,23 @@ func (e *dbEnv) abortAfterCapture(ctx context.Context, target int, keyID int64) 
 		storeID, keyID, 4242, 2); err != nil {
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 		return fmt.Errorf("capture abort sale on %s: %w", storeID, err)
+	}
+	var saleRows, saleTxOutbox int64
+	var saleXid string
+	if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&saleXid); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: read sale txid on %s: %w", storeID, err)
+	}
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM public.sale WHERE site_id = $1 AND sale_id = $2`,
+		storeID, keyID).Scan(&saleRows); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: read sale row on %s: %w", storeID, err)
+	}
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM public.hs_outbox WHERE txid = pg_current_xact_id()`).Scan(&saleTxOutbox); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: count sale outbox rows on %s: %w", storeID, err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		return fmt.Errorf("rollback abort sale on %s: %w", storeID, err)
@@ -983,8 +1139,63 @@ func (e *dbEnv) abortAfterCapture(ctx context.Context, target int, keyID int64) 
 		_ = tx2.Rollback(context.WithoutCancel(ctx))
 		return fmt.Errorf("capture abort customer on %s: %w", storeID, err)
 	}
+	var customerRows, customerTxOutbox int64
+	var customerXid string
+	if err := tx2.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&customerXid); err != nil {
+		_ = tx2.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: read customer txid on %s: %w", storeID, err)
+	}
+	if err := tx2.QueryRow(ctx,
+		`SELECT count(*) FROM public.customer WHERE customer_id = $1`, keyID).Scan(&customerRows); err != nil {
+		_ = tx2.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: read customer row on %s: %w", storeID, err)
+	}
+	if err := tx2.QueryRow(ctx,
+		`SELECT count(*) FROM public.hs_outbox WHERE txid = pg_current_xact_id()`).Scan(&customerTxOutbox); err != nil {
+		_ = tx2.Rollback(context.WithoutCancel(ctx))
+		return fmt.Errorf("abort_after_capture: count customer outbox rows on %s: %w", storeID, err)
+	}
 	if err := tx2.Rollback(ctx); err != nil {
 		return fmt.Errorf("rollback abort customer on %s: %w", storeID, err)
+	}
+	var after, saleLeft, customerLeft, saleTxLeft, customerTxLeft int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.hs_outbox`).Scan(&after); err != nil {
+		return fmt.Errorf("abort_after_capture: count outbox after rollback on %s: %w", storeID, err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM public.sale WHERE site_id = $1 AND sale_id = $2`,
+		storeID, keyID).Scan(&saleLeft); err != nil {
+		return fmt.Errorf("abort_after_capture: check sale rollback on %s: %w", storeID, err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM public.customer WHERE customer_id = $1`, keyID).Scan(&customerLeft); err != nil {
+		return fmt.Errorf("abort_after_capture: check customer rollback on %s: %w", storeID, err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM public.hs_outbox WHERE txid = $1::xid8`, saleXid).Scan(&saleTxLeft); err != nil {
+		return fmt.Errorf("abort_after_capture: check sale outbox rollback on %s: %w", storeID, err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM public.hs_outbox WHERE txid = $1::xid8`, customerXid).Scan(&customerTxLeft); err != nil {
+		return fmt.Errorf("abort_after_capture: check customer outbox rollback on %s: %w", storeID, err)
+	}
+	if saleRows != 1 || saleTxOutbox == 0 || customerRows != 1 || customerTxOutbox == 0 {
+		rec.Fired = false
+		rec.Detail = fmt.Sprintf("abort_after_capture: capture not observed on %s (sale rows=%d tx_outbox=%d customer rows=%d tx_outbox=%d)",
+			storeID, saleRows, saleTxOutbox, customerRows, customerTxOutbox)
+		return nil
+	}
+	if saleLeft != 0 || customerLeft != 0 || saleTxLeft != 0 || customerTxLeft != 0 {
+		rec.Fired = false
+		rec.Detail = fmt.Sprintf("abort_after_capture: rollback not observed on %s (sale_rows=%d customer_rows=%d sale_tx_outbox=%d customer_tx_outbox=%d)",
+			storeID, saleLeft, customerLeft, saleTxLeft, customerTxLeft)
+		return nil
+	}
+	rec.Fired = true
+	if after == before {
+		rec.Detail = fmt.Sprintf("abort_after_capture: captured rows rolled back, outbox row count unchanged (%d)", before)
+	} else {
+		rec.Detail = fmt.Sprintf("abort_after_capture: captured rows rolled back, outbox rows for aborted tx absent (count %d -> %d)", before, after)
 	}
 	return nil
 }
@@ -1000,13 +1211,69 @@ func waitTrigger(ch <-chan struct{}, d time.Duration) bool {
 	}
 }
 
-func (e *dbEnv) armAndWait(target int, spec armedFault, wait time.Duration) error {
+func faultModeName(m faultMode) string {
+	switch m {
+	case faultModeDropResponse:
+		return string(faultDropResponse)
+	case faultModeDuplicateRequest:
+		return string(faultDuplicateRequest)
+	case faultModeCutResponse:
+		return string(faultCutResponse)
+	default:
+		return "request_fault"
+	}
+}
+
+func faultRequestDesc(spec armedFault) string {
+	return spec.method + " " + spec.pathPrefix
+}
+
+func isPushRequestFault(spec armedFault) bool {
+	return spec.method == http.MethodPost && strings.HasPrefix(spec.pathPrefix, "/v1/push")
+}
+
+// triggerSpokeWrite inserts a small spoke-owned row so the target agent has
+// an outbox transaction to push while a /v1/push fault is armed.
+func (e *dbEnv) triggerSpokeWrite(ctx context.Context, target int) error {
+	if target < 0 || target >= len(e.agents) {
+		return nil
+	}
+	a := e.agents[target]
+	if !a.isRunning() {
+		return nil
+	}
+	e.triggerSeq++
+	saleID := int64(700000000) + int64(e.triggerSeq)
+	if _, err := a.pool.Exec(ctx,
+		`INSERT INTO public.sale (site_id, sale_id, total, qty) VALUES ($1, $2, 1, 1)`,
+		a.nodeID, saleID); err != nil {
+		return fmt.Errorf("trigger spoke write on %s: %w", a.nodeID, err)
+	}
+	return nil
+}
+
+func (e *dbEnv) armAndWait(ctx context.Context, target int, spec armedFault, wait time.Duration, rec *FaultRecord) error {
 	ft := e.agents[target].ft
+	desc := faultRequestDesc(spec)
+	name := faultModeName(spec.mode)
 	trigger := ft.arm(spec)
+	if isPushRequestFault(spec) {
+		if err := e.triggerSpokeWrite(ctx, target); err != nil {
+			ft.disarm()
+			rec.Detail = fmt.Sprintf("armed %s %s: trigger write failed: %v", name, desc, err)
+			return err
+		}
+	}
 	if waitTrigger(trigger, wait) {
+		rec.Fired = true
+		rec.Detail = fmt.Sprintf("armed %s %s: triggered", name, desc)
 		return nil
 	}
 	ft.disarm()
+	if e.disableFaultFallback {
+		rec.Detail = fmt.Sprintf("armed %s %s: no matching request within %s; pull fallback disabled", name, desc, wait)
+		return nil
+	}
 	// If the agent had no matching request in flight, apply the same fault to
 	// its next channel pull so the run still exercises the fault without
 	// disturbing the hello loop.
@@ -1017,14 +1284,20 @@ func (e *dbEnv) armAndWait(target int, spec armedFault, wait time.Duration) erro
 		cutBytes:   spec.cutBytes,
 	}
 	trigger = ft.arm(fallback)
-	if !waitTrigger(trigger, wait) {
-		ft.disarm()
+	if waitTrigger(trigger, wait) {
+		rec.Fired = true
+		rec.Detail = fmt.Sprintf("armed %s %s: no matching request within %s; pull fallback GET /v1/pull triggered", name, desc, wait)
+		return nil
 	}
+	ft.disarm()
+	rec.Detail = fmt.Sprintf("armed %s %s: no matching request within %s; pull fallback not triggered", name, desc, wait)
 	return nil
 }
 
-func (e *dbEnv) killAndRestart(target int) error {
-	ft := e.agents[target].ft
+func (e *dbEnv) killAndRestart(ctx context.Context, target int, rec *FaultRecord, wait time.Duration) error {
+	a := e.agents[target]
+	ft := a.ft
+	runningBefore, runsBefore := a.runState()
 	// Try to kill right after the hub applied a pushed batch but before the
 	// agent's local ack: drop the next /v1/push response, then restart.
 	trigger := ft.arm(armedFault{
@@ -1032,13 +1305,34 @@ func (e *dbEnv) killAndRestart(target int) error {
 		method:     http.MethodPost,
 		pathPrefix: "/v1/push",
 	})
-	if !waitTrigger(trigger, simFaultWait) {
+	if err := e.triggerSpokeWrite(ctx, target); err != nil {
 		ft.disarm()
-	}
-	if err := e.stopAgent(e.agents[target]); err != nil {
 		return err
 	}
-	return e.startAgent(e.agents[target])
+	dropFired := waitTrigger(trigger, wait)
+	if !dropFired {
+		ft.disarm()
+	}
+	if err := e.stopAgent(a); err != nil {
+		return err
+	}
+	stopped := !a.isRunning()
+	if err := e.startAgent(a); err != nil {
+		return err
+	}
+	runningAfter, runsAfter := a.runState()
+	dropDetail := "drop response POST /v1/push: triggered"
+	if !dropFired {
+		dropDetail = "drop response POST /v1/push: not triggered (best effort)"
+	}
+	if !runningBefore || !stopped || !runningAfter || runsAfter <= runsBefore {
+		rec.Fired = false
+		rec.Detail = fmt.Sprintf("kill_restart: agent %s did not stop and restart (%s)", a.nodeID, dropDetail)
+		return nil
+	}
+	rec.Fired = true
+	rec.Detail = fmt.Sprintf("kill_restart: agent %s stopped and restarted; %s", a.nodeID, dropDetail)
+	return nil
 }
 
 func (e *dbEnv) executeOp(ctx context.Context, op WorkloadOp) error {
