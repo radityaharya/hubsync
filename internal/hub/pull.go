@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,12 +24,15 @@ import (
 
 var (
 	hubPullSchemaVersionSQL = sqlfs.Must("hub_pull_schema_version.sql")
-	hubPullAckPeerSQL       = sqlfs.Must("hub_pull_ack_peer.sql")
+	hubPullAckBatchSQL      = sqlfs.Must("hub_pull_ack_batch.sql")
 )
 
 const (
 	maxPullEmptyIterations = 100
 	maxAckBodyBytes        = 64 << 10
+	defaultMaxAttempts     = 10
+	maxAckErrorRunes       = 500
+	pullWarnInterval       = time.Minute
 )
 
 type pullKey struct {
@@ -40,28 +46,38 @@ type pullRouter interface {
 	Predicate(peer, channel string) (string, []any, error)
 }
 
-// ackOwnerLookup finds the peer that owns a batch on the hub side.
+// ackBatchInfo is the hs_batch metadata the ack endpoint needs.
+type ackBatchInfo struct {
+	Peer     string
+	Channel  string
+	Status   string
+	Attempts int
+}
+
+// ackOwnerLookup finds the batch owner and state on the hub side.
 type ackOwnerLookup interface {
-	BatchPeer(ctx context.Context, id uuid.UUID) (string, error)
+	BatchInfo(ctx context.Context, id uuid.UUID) (ackBatchInfo, error)
 }
 
 type sqlAckOwner struct {
 	pool *pgxpool.Pool
 }
 
-func (o sqlAckOwner) BatchPeer(ctx context.Context, id uuid.UUID) (string, error) {
+func (o sqlAckOwner) BatchInfo(ctx context.Context, id uuid.UUID) (ackBatchInfo, error) {
 	if o.pool == nil {
-		return "", errors.New("hub: nil pool")
+		return ackBatchInfo{}, errors.New("hub: nil pool")
 	}
-	var peer string
-	err := o.pool.QueryRow(ctx, hubPullAckPeerSQL, id).Scan(&peer)
+	var info ackBatchInfo
+	err := o.pool.QueryRow(ctx, hubPullAckBatchSQL, id).Scan(
+		&info.Peer, &info.Channel, &info.Status, &info.Attempts,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
+		return ackBatchInfo{}, fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
 	}
 	if err != nil {
-		return "", fmt.Errorf("hub: ack read batch peer: %w", err)
+		return ackBatchInfo{}, fmt.Errorf("hub: ack read batch: %w", err)
 	}
-	return peer, nil
+	return info, nil
 }
 
 // pullRowCounter is implemented by test cutters; the concrete outbox cutter
@@ -131,6 +147,19 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if b == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// A failed batch whose attempts exceed max_attempts is blocked:
+		// serve nothing until an operator retries (resets attempts) or
+		// skips it. A failed batch within max_attempts is re-served so the
+		// agent can retry it.
+		maxAttempts := s.maxAttempts
+		if maxAttempts <= 0 {
+			maxAttempts = defaultMaxAttempts
+		}
+		if b.Status == "failed" && b.Attempts > maxAttempts {
+			s.warnPullBlocked(nodeID, channel, b)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -293,6 +322,7 @@ func pullWriteError(err error) error {
 type ackRequest struct {
 	BatchID string `json:"batch_id"`
 	Result  string `json:"result"`
+	Error   string `json:"error,omitempty"`
 }
 
 type ackResponse struct {
@@ -330,8 +360,12 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid ack body"))
 		return
 	}
-	if req.Result != "applied" && req.Result != "duplicate" {
+	if req.Result != "applied" && req.Result != "duplicate" && req.Result != "failed" {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid ack result"))
+		return
+	}
+	if req.Error != "" && req.Result != "failed" {
+		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "error is only allowed with failed"))
 		return
 	}
 	id, err := uuid.Parse(req.BatchID)
@@ -341,7 +375,7 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	peer, err := s.ackOwner.BatchPeer(ctx, id)
+	info, err := s.ackOwner.BatchInfo(ctx, id)
 	if err != nil {
 		if errors.Is(err, outbox.ErrBatchNotFound) || errors.Is(err, pgx.ErrNoRows) {
 			wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "not_found"))
@@ -352,10 +386,55 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, pullWriteError(err))
 		return
 	}
-	if peer != nodeID {
+	if info.Peer != nodeID {
 		wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "not_found"))
 		return
 	}
+
+	if req.Result == "failed" {
+		if info.Status == "acked" {
+			s.countPullAck(info.Channel, "ok")
+			s.log.Debug("failed ack for already acked batch",
+				logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+				logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+				"attempts", info.Attempts, "result", "ok")
+			s.writeAckResult(w, "ok")
+			return
+		}
+		// D-023: error text is truncated and stripped of control characters
+		// before it reaches outbox.Fail; it is never logged above DEBUG.
+		cause := errors.New(sanitizeAckError(req.Error))
+		ferr := s.pullOutbox.Fail(ctx, id, cause)
+		if errors.Is(ferr, outbox.ErrBatchBlocked) {
+			s.countPullAck(info.Channel, "blocked")
+			s.log.Debug("failed ack blocked batch",
+				logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+				logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+				"attempts", info.Attempts+1, "result", "blocked")
+			s.writeAckResult(w, "blocked")
+			return
+		}
+		if ferr != nil {
+			if errors.Is(ferr, outbox.ErrBatchNotFound) || errors.Is(ferr, pgx.ErrNoRows) {
+				wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "not_found"))
+				return
+			}
+			s.log.Error("failed ack fail batch failed",
+				logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+				logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+				"error", ferr)
+			wire.WriteError(w, pullWriteError(ferr))
+			return
+		}
+		s.countPullAck(info.Channel, "failed")
+		s.log.Debug("failed ack recorded",
+			logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+			logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+			"attempts", info.Attempts+1, "result", "failed")
+		s.writeAckResult(w, "failed")
+		return
+	}
+
 	if err := s.pullOutbox.Ack(ctx, id); err != nil {
 		if errors.Is(err, outbox.ErrBatchNotFound) || errors.Is(err, pgx.ErrNoRows) {
 			wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "not_found"))
@@ -367,15 +446,62 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, pullWriteError(err))
 		return
 	}
+	s.countPullAck(info.Channel, req.Result)
 	s.log.Debug("batch acked",
 		logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
-		logging.KeyBatchID, id.String(), "result", req.Result)
+		logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+		"attempts", info.Attempts, "result", req.Result)
+	s.writeAckResult(w, "ok")
+}
+
+func (s *Server) writeAckResult(w http.ResponseWriter, result string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(ackResponse{Result: "ok"}); err != nil {
-		s.log.Warn("write ack response failed",
-			logging.KeyNodeID, nodeID, logging.KeyBatchID, id.String(), "error", err)
+	if err := json.NewEncoder(w).Encode(ackResponse{Result: result}); err != nil {
+		s.log.Warn("write ack response failed", "error", err)
 	}
+}
+
+func (s *Server) countPullAck(channel, result string) {
+	if s.pullBatches != nil {
+		s.pullBatches.WithLabelValues(channel, result).Inc()
+	}
+}
+
+// sanitizeAckError strips control characters and truncates to 500 runes.
+func sanitizeAckError(msg string) string {
+	var b strings.Builder
+	b.Grow(len(msg))
+	for _, r := range msg {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if utf8.RuneCountInString(out) > maxAckErrorRunes {
+		out = string([]rune(out)[:maxAckErrorRunes])
+	}
+	return out
+}
+
+func (s *Server) warnPullBlocked(nodeID, channel string, b *outbox.Batch) {
+	key := pullKey{node: nodeID, channel: channel}
+	now := s.clock.Now()
+	s.pullWarnMu.Lock()
+	defer s.pullWarnMu.Unlock()
+	if s.pullWarnAt == nil {
+		s.pullWarnAt = make(map[pullKey]time.Time)
+	}
+	if last, ok := s.pullWarnAt[key]; ok && now.Sub(last) < pullWarnInterval {
+		return
+	}
+	s.pullWarnAt[key] = now
+	s.log.Warn("pull channel blocked by failed batch",
+		logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+		logging.KeyChannel, channel,
+		logging.KeyBatchID, b.ID.String(),
+		"attempts", b.Attempts)
 }
 
 func writeAckDecodeError(w http.ResponseWriter, err error) {

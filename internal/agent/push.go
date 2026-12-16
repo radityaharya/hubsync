@@ -578,31 +578,38 @@ func (a *Agent) channelWorker(ctx context.Context, channel string, priority int)
 			)
 			continue
 		}
-		a.resetChannelBackoff(channel)
+		if pushed {
+			a.resetChannelBackoff(channel)
+		}
 
-		// After a push attempt (or when there is nothing to push), pull once.
-		// Pull takes its own gate slot only for the duration of the pull.
-		if err := a.push.gate.acquire(ctx, priority); err != nil {
-			return
+		applied := 0
+		// After a push attempt (or when there is nothing to push), pull once
+		// unless this channel is blocked after a poison batch (D-023). Other
+		// channels have their own workers and keep pulling.
+		if !a.pullBlocked(channel) {
+			if err := a.push.gate.acquire(ctx, priority); err != nil {
+				return
+			}
+			var err error
+			applied, err = func() (int, error) {
+				defer a.push.gate.release()
+				return a.PullChannel(ctx, channel)
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				a.recordChannelError(channel, err)
+				a.logger.Warn("channel pull failed",
+					logging.KeyNodeID, a.nodeID,
+					logging.KeyPeer, hubPeer,
+					logging.KeyChannel, channel,
+					"error", err,
+				)
+				continue
+			}
+			a.resetChannelBackoff(channel)
 		}
-		applied, err := func() (int, error) {
-			defer a.push.gate.release()
-			return a.PullChannel(ctx, channel)
-		}()
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			a.recordChannelError(channel, err)
-			a.logger.Warn("channel pull failed",
-				logging.KeyNodeID, a.nodeID,
-				logging.KeyPeer, hubPeer,
-				logging.KeyChannel, channel,
-				"error", err,
-			)
-			continue
-		}
-		a.resetChannelBackoff(channel)
 		if pushed || applied > 0 {
 			continue
 		}
