@@ -12,7 +12,7 @@ channels:
     reserved_workers: 1
   stocktake:
     priority: 90
-    reserved_workers: 0
+    max_rows: 50000
 
 tables:
   public.product:
@@ -20,7 +20,7 @@ tables:
     capture: row
   public.price:
     channel: catalog
-    capture: statement
+    capture: row
   public.sale:
     channel: trading
     capture: row

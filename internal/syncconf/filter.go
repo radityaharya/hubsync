@@ -7,13 +7,14 @@ import (
 )
 
 type filterToken struct {
-	kind string // "ident", "param", "dot", "cast"
+	kind string // "ident", "param", "dot", "cast", "lparen", "rparen"
 	val  string
 }
 
 // validateFilter is the M0 lexical check for route filter expressions.
-// It rejects statement separators and SQL comments, and allows references
-// only to o.row_data, o.pk, o.op and :target.
+// It rejects statement separators, SQL comments and dollar-quoting, and allows
+// references only to o.row_data, o.pk, o.op and :target. Casts are allowed
+// (:: and CAST(... AS ...)) only to the primitive type allowlist.
 func validateFilter(expr string) error {
 	if strings.Contains(expr, ";") {
 		return errors.New("must not contain ';'")
@@ -24,6 +25,9 @@ func validateFilter(expr string) error {
 	if strings.Contains(expr, "/*") {
 		return errors.New("must not contain '/*'")
 	}
+	if strings.Contains(expr, "$") {
+		return errors.New("must not contain '$'")
+	}
 	tokens, err := lexFilter(expr)
 	if err != nil {
 		return err
@@ -31,6 +35,9 @@ func validateFilter(expr string) error {
 	if len(tokens) == 0 {
 		return errors.New("must not be empty")
 	}
+
+	pendingCast := false
+	var parenCast []bool
 	for i := 0; i < len(tokens); {
 		tok := tokens[i]
 		switch tok.kind {
@@ -49,26 +56,66 @@ func validateFilter(expr string) error {
 				}
 				return fmt.Errorf("may reference only o.row_data, o.pk, o.op and :target, got o.%s", tokens[i+2].val)
 			}
+			if lower == "cast" {
+				if i+1 >= len(tokens) || tokens[i+1].kind != "lparen" {
+					return errors.New("CAST must be followed by '('")
+				}
+				pendingCast = true
+				i++
+				continue
+			}
+			if lower == "as" {
+				inCast := false
+				for _, isCast := range parenCast {
+					if isCast {
+						inCast = true
+						break
+					}
+				}
+				if !inCast {
+					return errors.New("AS is only allowed inside CAST(... AS <type>)")
+				}
+				if i+1 >= len(tokens) || tokens[i+1].kind != "ident" || !isAllowedCastType(strings.ToLower(tokens[i+1].val)) {
+					return errors.New("cast target type is not in the allowlist")
+				}
+				i += 2
+				continue
+			}
 			if isFilterKeyword(lower) {
 				i++
 				continue
 			}
-			if i > 0 && tokens[i-1].kind == "cast" {
-				i++
-				continue
-			}
-			if i > 0 && tokens[i-1].kind == "ident" && strings.EqualFold(tokens[i-1].val, "as") {
-				i++
-				continue
-			}
 			return fmt.Errorf("may reference only o.row_data, o.pk, o.op and :target, got %q", tok.val)
-		case "dot", "cast":
+		case "cast":
+			if i+1 >= len(tokens) || tokens[i+1].kind != "ident" || !isAllowedCastType(strings.ToLower(tokens[i+1].val)) {
+				return errors.New("cast target type is not in the allowlist")
+			}
+			i += 2
+		case "lparen":
+			isCast := pendingCast
+			pendingCast = false
+			parenCast = append(parenCast, isCast)
+			i++
+		case "rparen":
+			if len(parenCast) > 0 {
+				parenCast = parenCast[:len(parenCast)-1]
+			}
+			i++
+		case "dot":
 			return fmt.Errorf("unexpected token %q", tok.val)
 		default:
 			i++
 		}
 	}
 	return nil
+}
+
+func isAllowedCastType(s string) bool {
+	switch s {
+	case "text", "int", "integer", "bigint", "numeric", "date", "timestamptz", "boolean", "uuid":
+		return true
+	}
+	return false
 }
 
 func lexFilter(s string) ([]filterToken, error) {
@@ -139,6 +186,12 @@ func lexFilter(s string) ([]filterToken, error) {
 		case c == '.':
 			toks = append(toks, filterToken{kind: "dot", val: "."})
 			i++
+		case c == '(':
+			toks = append(toks, filterToken{kind: "lparen", val: "("})
+			i++
+		case c == ')':
+			toks = append(toks, filterToken{kind: "rparen", val: ")"})
+			i++
 		case isIdentStart(c):
 			start := i
 			i++
@@ -152,7 +205,7 @@ func lexFilter(s string) ([]filterToken, error) {
 				i++
 			}
 		default:
-			// Operators and parentheses are not validated beyond the checks above.
+			// Operators are not validated beyond the checks above.
 			i++
 		}
 	}
@@ -171,7 +224,7 @@ func isFilterKeyword(s string) bool {
 	switch s {
 	case "and", "or", "not", "is", "null", "true", "false", "in", "between",
 		"like", "ilike", "similar", "to", "escape", "case", "when", "then",
-		"else", "end", "cast", "as", "coalesce", "nullif", "greatest", "least",
+		"else", "end", "coalesce", "nullif", "greatest", "least",
 		"lower", "upper", "trim", "btrim", "ltrim", "rtrim", "length",
 		"substring", "exists", "distinct", "any", "all", "some",
 		"current_date", "current_timestamp":

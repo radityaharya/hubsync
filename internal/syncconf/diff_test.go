@@ -1,6 +1,7 @@
 package syncconf_test
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"reflect"
@@ -535,6 +536,20 @@ func changeLess(a, b syncconf.Change) bool {
 		return a.Key < b.Key
 	}
 	return a.Field < b.Field
+}
+
+func TestSyncConf_HashCanonicalJSON(t *testing.T) {
+	d := syncconf.Desired{
+		Channels: []syncconf.ChannelRow{ch("c", 100, 20000, 33554432, 0, true)},
+		Tables:   []syncconf.TableRow{tbl("public.a", "c", "row")},
+		Routes:   []syncconf.RouteRow{rt("public.a", "store", "hub", "", false, true)},
+	}
+	wantJSON := `{"channels":[{"channel":"c","priority":100,"max_rows":20000,"max_bytes":33554432,"reserved_workers":0,"enabled":true}],"tables":[{"table":"public.a","channel":"c","capture":"row"}],"routes":[{"table":"public.a","from_group":"store","to_group":"hub","filter":"","lww":false,"enabled":true}]}`
+	sum := sha256.Sum256([]byte(wantJSON))
+	want := hex.EncodeToString(sum[:])
+	if got := d.Hash(); got != want {
+		t.Errorf("Hash() = %q, want sha256 of canonical snake_case JSON %q", got, want)
+	}
 }
 
 func TestSyncConf_HashStable(t *testing.T) {

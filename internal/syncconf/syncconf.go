@@ -73,6 +73,10 @@ func Parse(b []byte) (*File, error) {
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("syncconf: parse: %w", err)
 	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: multiple YAML documents", ErrInvalid)
+	}
 	if err := f.Validate(); err != nil {
 		return nil, err
 	}
@@ -244,8 +248,12 @@ func (f *File) Warnings() []string {
 
 // RouteRow is one hs_route row.
 type RouteRow struct {
-	Table, FromGroup, ToGroup, Filter string
-	LWW, Enabled                      bool
+	Table     string `json:"table"`
+	FromGroup string `json:"from_group"`
+	ToGroup   string `json:"to_group"`
+	Filter    string `json:"filter"`
+	LWW       bool   `json:"lww"`
+	Enabled   bool   `json:"enabled"`
 }
 
 // Expand expands tables × flows into hs_route rows, copying Filter, LWW and
@@ -308,21 +316,24 @@ func validGroup(g string) bool {
 
 // Desired is the normalised desired state with defaults applied.
 type Desired struct {
-	Channels []ChannelRow // sorted by name
-	Tables   []TableRow   // sorted by name
-	Routes   []RouteRow   // Expand()
+	Channels []ChannelRow `json:"channels"` // sorted by name
+	Tables   []TableRow   `json:"tables"`   // sorted by name
+	Routes   []RouteRow   `json:"routes"`   // Expand()
 }
 
 type ChannelRow struct {
-	Channel           string
-	Priority, MaxRows int
-	MaxBytes          int64
-	ReservedWorkers   int
-	Enabled           bool
+	Channel         string `json:"channel"`
+	Priority        int    `json:"priority"`
+	MaxRows         int    `json:"max_rows"`
+	MaxBytes        int64  `json:"max_bytes"`
+	ReservedWorkers int    `json:"reserved_workers"`
+	Enabled         bool   `json:"enabled"`
 }
 
 type TableRow struct {
-	Table, Channel, Capture string
+	Table   string `json:"table"`
+	Channel string `json:"channel"`
+	Capture string `json:"capture"`
 }
 
 // Normalize applies DDL defaults and sorts channels, tables and routes.

@@ -32,6 +32,11 @@ type Change struct {
 	Reason   string
 }
 
+// Risk rulings recorded here (contract §7.4, advisor review):
+//   - route lww change: confirm (kept as is)
+//   - channel enable false->true: none (kept as is)
+//   - table channel change: blocked (do not downgrade to confirm)
+//   - channel remove: blocked if a desired-file table still uses it, otherwise confirm
 const (
 	reasonChannelRemove        = "removing a channel can strand an undelivered backlog; plan checks hs_txn and hs_batch"
 	reasonChannelRemoveBlocked = "channel is referenced by a table"

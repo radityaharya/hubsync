@@ -110,7 +110,7 @@ func TestSyncConf_DeployFile(t *testing.T) {
 	wantChannels := []syncconf.ChannelRow{
 		{Channel: "catalog", Priority: 10, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 2, Enabled: true},
 		{Channel: "shared", Priority: 30, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 1, Enabled: true},
-		{Channel: "stocktake", Priority: 90, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 0, Enabled: true},
+		{Channel: "stocktake", Priority: 90, MaxRows: 50000, MaxBytes: 33554432, ReservedWorkers: 0, Enabled: true},
 		{Channel: "trading", Priority: 20, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 8, Enabled: true},
 	}
 	for i, want := range wantChannels {
@@ -118,10 +118,15 @@ func TestSyncConf_DeployFile(t *testing.T) {
 			t.Errorf("channel[%d] = %+v, want %+v", i, d.Channels[i], want)
 		}
 	}
+	for _, c := range d.Channels {
+		if c.Channel == "stocktake" && c.MaxRows != 50000 {
+			t.Errorf("stocktake channel max_rows = %d, want 50000", c.MaxRows)
+		}
+	}
 
 	wantCapture := map[string]string{
 		"public.product":          "row",
-		"public.price":            "statement",
+		"public.price":            "row",
 		"public.sale":             "row",
 		"public.sale_line":        "row",
 		"public.payment":          "row",

@@ -2,6 +2,7 @@ package syncconf_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -89,6 +90,75 @@ func TestSyncConf_Parse_Strict(t *testing.T) {
 			}
 			if tt.invalid && !errors.Is(err, syncconf.ErrInvalid) {
 				t.Errorf("Parse() error = %v, want errors.Is(err, ErrInvalid)", err)
+			}
+		})
+	}
+}
+
+func TestSyncConf_Parse_MultiDoc(t *testing.T) {
+	doc := minimalValid + "---\nversion: 2\nbogus: 1\n"
+	_, err := syncconf.Parse([]byte(doc))
+	if err == nil {
+		t.Fatal("Parse() error = nil, want multiple YAML documents error")
+	}
+	if !errors.Is(err, syncconf.ErrInvalid) {
+		t.Errorf("Parse() error = %v, want ErrInvalid", err)
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Errorf("Parse() error = %q, want multiple YAML documents", err)
+	}
+}
+
+func filterDoc(filter string) string {
+	return fmt.Sprintf("version: 1\nchannels:\n  c: {}\ntables:\n  public.a:\n    channel: c\nroutes:\n  - tables: [public.a]\n    flows: [hub->store]\n    filter: %q\n", filter)
+}
+
+func TestSyncConf_FilterCasts(t *testing.T) {
+	valid := []struct {
+		name   string
+		filter string
+	}{
+		{name: "cast to int with parens", filter: "(o.row_data->>'store_id')::int = :target"},
+		{name: "cast to text", filter: "(o.row_data->>'store_id')::text = 'x'"},
+		{name: "cast to integer", filter: "(o.row_data->>'n')::integer = 1"},
+		{name: "cast to bigint", filter: "(o.row_data->>'n')::bigint = 1"},
+		{name: "cast to numeric", filter: "(o.row_data->>'n')::numeric > 0"},
+		{name: "cast to date", filter: "(o.row_data->>'d')::date = current_date"},
+		{name: "cast to timestamptz", filter: "(o.row_data->>'t')::timestamptz > current_timestamp"},
+		{name: "cast to boolean", filter: "(o.row_data->>'b')::boolean = true"},
+		{name: "cast to uuid", filter: "(o.row_data->>'id')::uuid = :target"},
+		{name: "CAST AS text", filter: "CAST(o.row_data->>'store_id' AS text) = :target"},
+		{name: "CAST AS integer", filter: "CAST(o.row_data->>'store_id' AS integer) = :target"},
+	}
+	for _, tt := range valid {
+		t.Run("accept/"+tt.name, func(t *testing.T) {
+			if _, err := syncconf.Parse([]byte(filterDoc(tt.filter))); err != nil {
+				t.Errorf("Parse(filter %q) error = %v, want nil", tt.filter, err)
+			}
+		})
+	}
+	invalid := []struct {
+		name   string
+		filter string
+	}{
+		{name: "AS non-type identifier", filter: "o.row_data->>'a' = :target AS pg_sleep"},
+		{name: "CAST AS non-allowlisted type", filter: "CAST(o.row_data->>'a' AS jsonb) = :target"},
+		{name: "cast to non-allowlisted type", filter: "(o.row_data->>'a')::regclass = :target"},
+		{name: "dollar sign", filter: "o.row_data->>'a' = :target $"},
+		{name: "positional parameter", filter: "o.row_data->>'a' = $1"},
+		{name: "dollar quoting", filter: "o.row_data->>'a' = $$x$$"},
+	}
+	for _, tt := range invalid {
+		t.Run("reject/"+tt.name, func(t *testing.T) {
+			_, err := syncconf.Parse([]byte(filterDoc(tt.filter)))
+			if err == nil {
+				t.Fatalf("Parse(filter %q) error = nil, want error", tt.filter)
+			}
+			if !errors.Is(err, syncconf.ErrInvalid) {
+				t.Errorf("Parse(filter %q) error = %v, want ErrInvalid", tt.filter, err)
+			}
+			if !strings.Contains(err.Error(), "routes[0].filter") {
+				t.Errorf("Parse(filter %q) error = %q, want routes[0].filter path", tt.filter, err)
 			}
 		})
 	}
