@@ -204,6 +204,8 @@ func (s *Server) buildHandler() http.Handler {
 		r.Post("/hello", s.handleHello)
 		r.Get("/config", s.handleConfig)
 		r.Post("/push", s.handlePush)
+		s.registerPullRoutes(r)
+		s.registerLoadRoutes(r)
 	})
 	return r
 }
