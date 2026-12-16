@@ -113,6 +113,21 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 		})
 	}
 
+	// Spec section 8, "Apply transaction": step 1 runs the deletes of every
+	// table, step 2 the upserts. Interleaving them per table would let a
+	// later table's DELETE cascade (ON DELETE CASCADE) away rows an earlier
+	// table's upsert had just written.
+	for _, fp := range fastPlans {
+		if fp.lww || !fp.hasDelete {
+			continue
+		}
+		if _, err := tx.Exec(ctx, fp.deleteSQL, fp.name); err != nil {
+			if isFastConflict(err) {
+				return a.fallbackSequential(ctx, tx, tables)
+			}
+			return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+		}
+	}
 	for _, fp := range fastPlans {
 		if fp.lww {
 			if err := logLWWConflictsFast(ctx, tx, fp.name, fp.lwwConflictSQL, tally); err != nil {
@@ -130,14 +145,6 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx) (string, *con
 				}
 			}
 			continue
-		}
-		if fp.hasDelete {
-			if _, err := tx.Exec(ctx, fp.deleteSQL, fp.name); err != nil {
-				if isFastConflict(err) {
-					return a.fallbackSequential(ctx, tx, tables)
-				}
-				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
-			}
 		}
 		if fp.upsertSQL != "" {
 			if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {

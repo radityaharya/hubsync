@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -328,6 +329,13 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			return fmt.Errorf("apply: savepoint: %w", err)
 		}
 		p, t, err := a.applyStagedBatch(ctx, tx)
+		if isStaleCatalogError(err) {
+			// The cached column list or primary key no longer matches the
+			// local catalog. Drop the cache before anything else (including
+			// dead-letter bisection) reads it, so a redelivery or the
+			// bisection sees the current schema.
+			a.invalidateTables()
+		}
 
 		var mode string
 		modeRead := false
@@ -554,6 +562,23 @@ func (a *Applier) metaFor(ctx context.Context, tx pgx.Tx, tableName string) (*ta
 	a.tables[tableName] = m
 	a.mu.Unlock()
 	return m, nil
+}
+
+// isStaleCatalogError reports whether err is a PostgreSQL error that a stale
+// table metadata cache produces: undefined_column (a cached column was dropped
+// locally), invalid_column_reference (the cached primary key is no longer the
+// ON CONFLICT target) or undefined_table. Classification is unchanged; this
+// only decides whether the cache is dropped.
+func isStaleCatalogError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "42703", "42P10", "42P01":
+		return true
+	}
+	return false
 }
 
 func (a *Applier) invalidateTables() {
