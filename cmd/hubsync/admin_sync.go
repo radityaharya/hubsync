@@ -76,6 +76,15 @@ func newAdminApplyCmd() *cobra.Command {
 			}
 			res, err := runAdminApply(cmd.Context(), cfg, file, confirm)
 			if err != nil {
+				var planErr *admin.PlanError
+				if errors.As(err, &planErr) {
+					for _, p := range planErr.Problems {
+						if _, werr := fmt.Fprintln(cmd.ErrOrStderr(), p.String()); werr != nil {
+							return werr
+						}
+					}
+					os.Exit(2)
+				}
 				if applyExitCode(err) == 2 {
 					if _, werr := fmt.Fprintln(cmd.ErrOrStderr(), fmt.Errorf("admin apply: %w", err)); werr != nil {
 						return werr
@@ -151,6 +160,11 @@ func writePlan(w io.Writer, res admin.PlanResult) error {
 			return fmt.Errorf("admin plan: write output: %w", err)
 		}
 	}
+	for _, problem := range res.Problems {
+		if _, err := fmt.Fprintln(w, problem.String()); err != nil {
+			return fmt.Errorf("admin plan: write output: %w", err)
+		}
+	}
 	for _, warning := range res.Warnings {
 		if _, err := fmt.Fprintf(w, "warning: %s\n", warning); err != nil {
 			return fmt.Errorf("admin plan: write output: %w", err)
@@ -194,17 +208,26 @@ func planExitCode(res admin.PlanResult, err error) int {
 	if err != nil {
 		return 1
 	}
-	if res.Blocked {
+	if res.Blocked || hasPlanError(res.Problems) {
 		return 2
 	}
 	return 0
+}
+
+func hasPlanError(problems []admin.Problem) bool {
+	for _, p := range problems {
+		if p.Severity == admin.SeverityError {
+			return true
+		}
+	}
+	return false
 }
 
 func applyExitCode(err error) int {
 	switch {
 	case err == nil:
 		return 0
-	case errors.Is(err, admin.ErrBlocked):
+	case errors.Is(err, admin.ErrBlocked), errors.Is(err, admin.ErrPlanErrors):
 		return 2
 	default:
 		return 1

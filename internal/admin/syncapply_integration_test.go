@@ -78,6 +78,7 @@ func syncReadCurrent(t *testing.T, pool *pgxpool.Pool) syncconf.Desired {
 func TestAdminSync_Apply_DeployFile(t *testing.T) {
 	pool := syncPool(t)
 	ctx := context.Background()
+	plancheckLoadSQL(t, pool, "../../deploy/seed/schema_hub.sql")
 
 	raw, err := os.ReadFile("../../deploy/sync.yaml")
 	if err != nil {
@@ -179,6 +180,7 @@ func TestAdminSync_Apply_DeployFile(t *testing.T) {
 func TestAdminSync_Apply_RouteConfirmAndBackfill(t *testing.T) {
 	pool := syncPool(t)
 	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.a (id int PRIMARY KEY)`)
 
 	base := `version: 1
 channels:
@@ -253,6 +255,7 @@ routes:
 func TestAdminSync_Apply_TableChannelBlocked(t *testing.T) {
 	pool := syncPool(t)
 	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.t (id int PRIMARY KEY)`)
 
 	cfg1 := syncParse(t, `version: 1
 channels:
@@ -308,6 +311,7 @@ tables:
 func TestAdminSync_Apply_RemoveTableWithRoutesFKOrder(t *testing.T) {
 	pool := syncPool(t)
 	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.t (id int PRIMARY KEY)`)
 
 	cfg1 := syncParse(t, `version: 1
 channels:
@@ -449,6 +453,7 @@ channels:
 func TestAdminSync_Apply_MidTxFailureRollsBack(t *testing.T) {
 	pool := syncPool(t)
 	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.a (id int PRIMARY KEY); CREATE TABLE public.b (id int PRIMARY KEY)`)
 
 	baseline := syncParse(t, `version: 1
 channels:

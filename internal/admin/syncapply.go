@@ -48,6 +48,7 @@ type pgxQuerier interface {
 type PlanResult struct {
 	Changes      []syncconf.Change
 	Warnings     []string
+	Problems     []Problem
 	Hash         string
 	Blocked      bool
 	NeedsConfirm bool
@@ -145,8 +146,8 @@ func ReadCurrent(ctx context.Context, q pgxQuerier) (syncconf.Desired, error) {
 	return d, nil
 }
 
-// Plan validates file, reads the current state and diffs it against the
-// normalised file. No database checks beyond ReadCurrent run in M1.
+// Plan validates file, reads the current state, runs the catalog checks and
+// diffs the normalised file against the database.
 func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanResult, error) {
 	if file == nil {
 		return PlanResult{}, errors.New("admin: sync plan: nil file")
@@ -160,11 +161,16 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanRes
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
 	desired := file.Normalize()
+	problems, err := CheckDesired(ctx, pool, desired)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
 	changes := syncconf.Diff(current, desired)
 
 	res := PlanResult{
 		Changes:   changes,
 		Warnings:  warnings,
+		Problems:  problems,
 		Hash:      desired.Hash(),
 		Backfills: backfillCommands(changes),
 	}
@@ -218,6 +224,9 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if err := planProblemError(plan.Problems); err != nil {
+		return ApplyResult{}, err
+	}
 	if plan.Blocked {
 		return ApplyResult{}, blockedError(plan.Changes)
 	}
@@ -238,6 +247,13 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, adminSyncLockSQL); err != nil {
 			return fmt.Errorf("take sync config lock: %w", err)
+		}
+		problems, err := CheckDesired(ctx, tx, desired)
+		if err != nil {
+			return fmt.Errorf("check desired tables: %w", err)
+		}
+		if err := planProblemError(problems); err != nil {
+			return err
 		}
 		current, err := ReadCurrent(ctx, tx)
 		if err != nil {
@@ -278,7 +294,7 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrBlocked) || errors.Is(err, ErrNeedsConfirm) {
+		if errors.Is(err, ErrBlocked) || errors.Is(err, ErrNeedsConfirm) || errors.Is(err, ErrPlanErrors) {
 			return ApplyResult{}, err
 		}
 		return ApplyResult{}, fmt.Errorf("admin: apply: %w", err)

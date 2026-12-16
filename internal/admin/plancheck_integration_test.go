@@ -1,0 +1,454 @@
+//go:build integration
+
+package admin_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hubsync/internal/admin"
+	"hubsync/internal/syncconf"
+	"hubsync/internal/testutil"
+)
+
+func plancheckExec(t *testing.T, pool *pgxpool.Pool, query string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), query); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func plancheckLoadSQL(t *testing.T, pool *pgxpool.Pool, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire connection: %v", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Conn().PgConn().Exec(ctx, string(raw)).ReadAll(); err != nil {
+		t.Fatalf("exec %s: %v", path, err)
+	}
+}
+
+func plancheckDesired(t *testing.T, yaml string) syncconf.Desired {
+	t.Helper()
+	f, err := syncconf.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("syncconf.Parse: %v", err)
+	}
+	return f.Normalize()
+}
+
+type wantProblem struct {
+	severity string
+	code     string
+	table    string
+	contains []string
+}
+
+func assertProblems(t *testing.T, got []admin.Problem, want []wantProblem) {
+	t.Helper()
+	if len(got) != len(want) {
+		var lines []string
+		for _, p := range got {
+			lines = append(lines, p.String())
+		}
+		t.Fatalf("problems = %d (%s), want %d", len(got), strings.Join(lines, " | "), len(want))
+	}
+	used := make([]bool, len(got))
+	for _, w := range want {
+		var found bool
+		for i, p := range got {
+			if used[i] {
+				continue
+			}
+			if p.Severity != w.severity || p.Code != w.code || p.Table != w.table {
+				continue
+			}
+			ok := true
+			for _, sub := range w.contains {
+				if !strings.Contains(p.Message, sub) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			used[i] = true
+			found = true
+			break
+		}
+		if !found {
+			t.Errorf("missing problem severity=%s table=%s code=%s contains=%q; got: %+v",
+				w.severity, w.table, w.code, w.contains, got)
+		}
+	}
+}
+
+func TestM2Plancheck_CheckDesired(t *testing.T) {
+	tests := []struct {
+		name string
+		ddl  string
+		yaml string
+		want []wantProblem
+	}{
+		{
+			name: "missing table",
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.missing:
+    channel: c
+routes:
+  - tables: [public.missing]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "table_missing", table: "public.missing", contains: []string{"does not exist"}},
+			},
+		},
+		{
+			name: "partitioned table",
+			ddl:  `CREATE TABLE public.parted (id int PRIMARY KEY) PARTITION BY RANGE (id)`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parted:
+    channel: c
+routes:
+  - tables: [public.parted]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "table_partitioned", table: "public.parted", contains: []string{"partition"}},
+			},
+		},
+		{
+			name: "no primary key",
+			ddl:  `CREATE TABLE public.nopk (id int, name text)`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.nopk:
+    channel: c
+routes:
+  - tables: [public.nopk]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "pk_missing", table: "public.nopk", contains: []string{"primary key"}},
+			},
+		},
+		{
+			name: "wide primary key warning",
+			ddl:  `CREATE TABLE public.wide (c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int, c8 int, c9 int, PRIMARY KEY (c1,c2,c3,c4,c5,c6,c7,c8,c9))`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.wide:
+    channel: c
+routes:
+  - tables: [public.wide]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "pk_wide", table: "public.wide", contains: []string{"c1", "c9", "9"}},
+			},
+		},
+		{
+			name: "cross channel foreign key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int PRIMARY KEY,
+  parent_id int REFERENCES public.parent(id) DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  catalog: {}
+  trading: {}
+tables:
+  public.parent:
+    channel: catalog
+  public.child:
+    channel: trading
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "fk_cross_channel", table: "public.child", contains: []string{"public.parent", "public.child", "catalog", "trading"}},
+			},
+		},
+		{
+			name: "non-deferrable foreign key warning",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int PRIMARY KEY,
+  parent_id int REFERENCES public.parent(id)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "fk_not_deferrable", table: "public.child", contains: []string{"public.parent", "DEFERRABLE"}},
+			},
+		},
+		{
+			name: "deferrable initially immediate foreign key has no warning",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int PRIMARY KEY,
+  parent_id int REFERENCES public.parent(id) DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: nil,
+		},
+		{
+			name: "statement mode with incoming on update cascade",
+			ddl: `CREATE TABLE public.st (id int PRIMARY KEY);
+CREATE TABLE public.ref (
+  id int PRIMARY KEY,
+  st_id int REFERENCES public.st(id) ON UPDATE CASCADE DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.st:
+    channel: c
+    capture: statement
+  public.ref:
+    channel: c
+routes:
+  - tables: [public.st, public.ref]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.st", contains: []string{"public.ref"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.st", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode without cascade is warning only",
+			ddl: `CREATE TABLE public.st (id int PRIMARY KEY);
+CREATE TABLE public.ref (
+  id int PRIMARY KEY,
+  st_id int REFERENCES public.st(id) DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.st:
+    channel: c
+    capture: statement
+  public.ref:
+    channel: c
+routes:
+  - tables: [public.st, public.ref]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.st", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "secondary unique constraint warning",
+			ddl:  `CREATE TABLE public.uq (id int PRIMARY KEY, code text UNIQUE)`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.uq:
+    channel: c
+routes:
+  - tables: [public.uq]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "unique_secondary", table: "public.uq", contains: []string{"unique"}},
+			},
+		},
+		{
+			name: "table without enabled route warning",
+			ddl:  `CREATE TABLE public.nr (id int PRIMARY KEY)`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.nr:
+    channel: c
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "table_no_route", table: "public.nr", contains: []string{"route"}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testutil.NewMigratedDB(t, "hub")
+			ctx := context.Background()
+			if tc.ddl != "" {
+				plancheckExec(t, pool, tc.ddl)
+			}
+			desired := plancheckDesired(t, tc.yaml)
+			got, err := admin.CheckDesired(ctx, pool, desired)
+			if err != nil {
+				t.Fatalf("CheckDesired: %v", err)
+			}
+			assertProblems(t, got, tc.want)
+			isSorted := sort.SliceIsSorted(got, func(i, j int) bool {
+				if got[i].Table != got[j].Table {
+					return got[i].Table < got[j].Table
+				}
+				if got[i].Code != got[j].Code {
+					return got[i].Code < got[j].Code
+				}
+				return got[i].Message < got[j].Message
+			})
+			if !isSorted {
+				t.Errorf("problems are not sorted: %+v", got)
+			}
+		})
+	}
+}
+
+func TestM2Plancheck_DeploySchemaClean(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckLoadSQL(t, pool, "../../deploy/seed/schema_hub.sql")
+
+	raw, err := os.ReadFile("../../deploy/sync.yaml")
+	if err != nil {
+		t.Fatalf("read deploy/sync.yaml: %v", err)
+	}
+	f, err := syncconf.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse deploy/sync.yaml: %v", err)
+	}
+
+	problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+	if err != nil {
+		t.Fatalf("CheckDesired: %v", err)
+	}
+	for _, p := range problems {
+		t.Logf("problem on clean demo schema: %s", p.String())
+		if p.Severity == admin.SeverityError {
+			t.Errorf("unexpected error problem on clean demo schema: %s", p.String())
+		}
+	}
+}
+
+func TestM2Plancheck_ApplyRefusesErrorProblems(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+
+	f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.missing:
+    channel: c
+routes:
+  - tables: [public.missing]
+    flows: [store->hub]
+`))
+	if err != nil {
+		t.Fatalf("syncconf.Parse: %v", err)
+	}
+	_, err = admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+	if err == nil {
+		t.Fatal("Apply with error problem = nil error, want refusal")
+	}
+	if !errors.Is(err, admin.ErrPlanErrors) {
+		t.Errorf("Apply error = %v, want errors.Is(err, admin.ErrPlanErrors)", err)
+	}
+	if ch, tb, rt := syncCounts(t, pool); ch != 0 || tb != 0 || rt != 0 {
+		t.Errorf("counts after refused apply = %d/%d/%d, want 0/0/0", ch, tb, rt)
+	}
+	if v := syncVersion(t, pool); v != 0 {
+		t.Errorf("config_version after refused apply = %d, want 0", v)
+	}
+	if h := syncHash(t, pool); h != "" {
+		t.Errorf("config_hash after refused apply = %q, want empty", h)
+	}
+}
+
+func TestM2Plancheck_ApplyRefusesDroppedTable(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.a (id int PRIMARY KEY)`)
+
+	f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.a:
+    channel: c
+routes:
+  - tables: [public.a]
+    flows: [store->hub]
+`))
+	if err != nil {
+		t.Fatalf("syncconf.Parse: %v", err)
+	}
+	res, err := admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+	if err != nil {
+		t.Fatalf("Apply baseline: %v", err)
+	}
+	if res.ConfigVersion != 1 {
+		t.Fatalf("baseline ConfigVersion = %d, want 1", res.ConfigVersion)
+	}
+	plancheckExec(t, pool, `DROP TABLE public.a`)
+
+	_, err = admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+	if err == nil {
+		t.Fatal("Apply after table drop = nil error, want refusal")
+	}
+	if !errors.Is(err, admin.ErrPlanErrors) {
+		t.Errorf("Apply after table drop error = %v, want errors.Is(err, admin.ErrPlanErrors)", err)
+	}
+	if v := syncVersion(t, pool); v != 1 {
+		t.Errorf("config_version after refused re-apply = %d, want 1", v)
+	}
+	if ch, tb, rt := syncCounts(t, pool); ch != 1 || tb != 1 || rt != 1 {
+		t.Errorf("counts after refused re-apply = %d/%d/%d, want 1/1/1", ch, tb, rt)
+	}
+}

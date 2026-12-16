@@ -113,6 +113,24 @@ func TestAdminSync_FormatPlan_Golden(t *testing.T) {
 			res:  admin.PlanResult{Hash: "def456"},
 			want: "config hash: def456\nno changes\n",
 		},
+		{
+			name: "problems printed one per line",
+			res: admin.PlanResult{
+				Problems: []admin.Problem{
+					{Severity: admin.SeverityError, Code: "table_missing", Table: "public.missing",
+						Message: "table does not exist in the database"},
+					{Severity: admin.SeverityWarning, Code: "unique_secondary", Table: "public.uq",
+						Message: `unique constraint "uq_code_key" is not the primary key`},
+				},
+				Warnings: []string{`channel "unused" is not used by any table`},
+				Hash:     "abc123",
+			},
+			want: "error public.missing table_missing: table does not exist in the database\n" +
+				"warning public.uq unique_secondary: unique constraint \"uq_code_key\" is not the primary key\n" +
+				"warning: channel \"unused\" is not used by any table\n" +
+				"config hash: abc123\n" +
+				"no changes\n",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,6 +191,12 @@ func TestAdminSync_ExitCodes(t *testing.T) {
 		{name: "invalid file", err: otherErr, want: 1},
 		{name: "blocked", res: admin.PlanResult{Blocked: true}, want: 2},
 		{name: "blocked with error still 1", res: admin.PlanResult{Blocked: true}, err: otherErr, want: 1},
+		{name: "error problem", res: admin.PlanResult{Problems: []admin.Problem{
+			{Severity: admin.SeverityError, Code: "table_missing", Table: "public.missing", Message: "missing"},
+		}}, want: 2},
+		{name: "warning problem only", res: admin.PlanResult{Problems: []admin.Problem{
+			{Severity: admin.SeverityWarning, Code: "table_no_route", Table: "public.t", Message: "no route"},
+		}}, want: 0},
 	}
 	for _, tc := range planTests {
 		t.Run("plan/"+tc.name, func(t *testing.T) {
@@ -191,6 +215,7 @@ func TestAdminSync_ExitCodes(t *testing.T) {
 		{name: "needs confirm", err: needsConfirmErr, want: 1},
 		{name: "invalid file", err: otherErr, want: 1},
 		{name: "blocked", err: blockedErr, want: 2},
+		{name: "plan error problems", err: fmt.Errorf("apply: %w", admin.ErrPlanErrors), want: 2},
 	}
 	for _, tc := range applyTests {
 		t.Run("apply/"+tc.name, func(t *testing.T) {
