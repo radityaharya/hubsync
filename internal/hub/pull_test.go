@@ -1,0 +1,803 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"hubsync/internal/clock"
+	"hubsync/internal/outbox"
+	"hubsync/internal/wire"
+)
+
+const (
+	pullTestNode   = "store1"
+	pullTestToken  = "pull-test-token-0123456789abcdef"
+	pullTestChan   = "catalog"
+	pullOtherToken = "other-test-token-0123456789abcdef"
+)
+
+type fakePullRouter struct {
+	mu           sync.Mutex
+	refreshErr   error
+	refreshCalls int
+	predErr      error
+}
+
+func (f *fakePullRouter) Refresh(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshCalls++
+	return f.refreshErr
+}
+
+func (f *fakePullRouter) Predicate(peer, channel string) (string, []any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.predErr != nil {
+		return "", nil, f.predErr
+	}
+	return "AND true", nil, nil
+}
+
+func (f *fakePullRouter) refreshCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.refreshCalls
+}
+
+type fakePullBatch struct {
+	batch       *outbox.Batch
+	rows        []wire.Row
+	count       int
+	countSet    bool
+	countErr    error
+	streamErr   error
+	streamAfter int
+	streamHook  func(context.Context, *outbox.Batch, wire.RowWriter) (int, error)
+}
+
+type fakePullOutbox struct {
+	mu          sync.Mutex
+	queues      map[string][]*fakePullBatch
+	open        map[string]*fakePullBatch
+	byID        map[uuid.UUID]*fakePullBatch
+	nextCalls   int
+	acked       []uuid.UUID
+	markSentIDs []uuid.UUID
+	nextErr     error
+	markSentErr error
+	ackErr      error
+}
+
+func newFakePullOutbox() *fakePullOutbox {
+	return &fakePullOutbox{
+		queues: make(map[string][]*fakePullBatch),
+		open:   make(map[string]*fakePullBatch),
+		byID:   make(map[uuid.UUID]*fakePullBatch),
+	}
+}
+
+func pullKeyOf(peer, channel string) string { return peer + "\x00" + channel }
+
+func (f *fakePullOutbox) add(fb *fakePullBatch) *outbox.Batch {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fb.batch == nil {
+		fb.batch = &outbox.Batch{
+			ID:       uuid.New(),
+			Peer:     pullTestNode,
+			Channel:  pullTestChan,
+			FromNo:   0,
+			ToNo:     1,
+			TxnCount: 1,
+			RowCount: len(fb.rows),
+			Status:   "ready",
+		}
+	}
+	if !fb.countSet {
+		fb.count = len(fb.rows)
+	}
+	f.byID[fb.batch.ID] = fb
+	key := pullKeyOf(fb.batch.Peer, fb.batch.Channel)
+	f.queues[key] = append(f.queues[key], fb)
+	return fb.batch
+}
+
+func (f *fakePullOutbox) Next(ctx context.Context, peer, channel string) (*outbox.Batch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextCalls++
+	if f.nextErr != nil {
+		return nil, f.nextErr
+	}
+	key := pullKeyOf(peer, channel)
+	if fb := f.open[key]; fb != nil {
+		return fb.batch, nil
+	}
+	q := f.queues[key]
+	if len(q) == 0 {
+		return nil, nil
+	}
+	fb := q[0]
+	f.queues[key] = q[1:]
+	f.open[key] = fb
+	return fb.batch, nil
+}
+
+func (f *fakePullOutbox) Stream(ctx context.Context, b *outbox.Batch, w wire.RowWriter) (int, error) {
+	f.mu.Lock()
+	fb := f.byID[b.ID]
+	f.mu.Unlock()
+	if fb == nil {
+		return 0, fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, b.ID)
+	}
+	if fb.streamHook != nil {
+		return fb.streamHook(ctx, b, w)
+	}
+	limit := len(fb.rows)
+	if fb.streamErr != nil && fb.streamAfter < limit {
+		limit = fb.streamAfter
+	}
+	n := 0
+	for i := 0; i < limit; i++ {
+		r := fb.rows[i]
+		if err := w.WriteRow(&r); err != nil {
+			return n, err
+		}
+		n++
+	}
+	if fb.streamErr != nil {
+		return n, fb.streamErr
+	}
+	return n, nil
+}
+
+func (f *fakePullOutbox) CountRows(ctx context.Context, b *outbox.Batch) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fb := f.byID[b.ID]
+	if fb == nil {
+		return 0, fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, b.ID)
+	}
+	if fb.countErr != nil {
+		return 0, fb.countErr
+	}
+	return fb.count, nil
+}
+
+func (f *fakePullOutbox) MarkSent(ctx context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markSentIDs = append(f.markSentIDs, id)
+	return f.markSentErr
+}
+
+func (f *fakePullOutbox) Ack(ctx context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ackErr != nil {
+		return f.ackErr
+	}
+	fb := f.byID[id]
+	if fb == nil {
+		return fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
+	}
+	f.acked = append(f.acked, id)
+	key := pullKeyOf(fb.batch.Peer, fb.batch.Channel)
+	if open := f.open[key]; open != nil && open.batch.ID == id {
+		delete(f.open, key)
+	}
+	return nil
+}
+
+func (f *fakePullOutbox) Fail(ctx context.Context, id uuid.UUID, cause error) error {
+	return nil
+}
+
+// BatchPeer implements ackOwnerLookup for unit tests.
+func (f *fakePullOutbox) BatchPeer(ctx context.Context, id uuid.UUID) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fb := f.byID[id]
+	if fb == nil {
+		return "", fmt.Errorf("%w: %s", outbox.ErrBatchNotFound, id)
+	}
+	return fb.batch.Peer, nil
+}
+
+func (f *fakePullOutbox) ackedIDs() []uuid.UUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uuid.UUID(nil), f.acked...)
+}
+
+func (f *fakePullOutbox) markSentIDsCopy() []uuid.UUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uuid.UUID(nil), f.markSentIDs...)
+}
+
+func (f *fakePullOutbox) totalNextCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nextCalls
+}
+
+func newPullTestServer(t *testing.T, cutter *fakePullOutbox, status string) (*Server, *fakePullRouter) {
+	t.Helper()
+	if status == "" {
+		status = "active"
+	}
+	if cutter == nil {
+		cutter = newFakePullOutbox()
+	}
+	router := &fakePullRouter{}
+	s, err := New(Options{
+		NodeID:   "hub",
+		Pool:     &pgxpool.Pool{},
+		Clock:    &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Registry: prometheus.NewRegistry(),
+		Router:   router,
+		Outbox:   cutter,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	s.lookup = fakeLookup{nodes: map[string]fakeNode{
+		pullTestNode: {hash: HashToken(pullTestToken), status: status},
+		"store2":     {hash: HashToken(pullOtherToken), status: status},
+	}}
+	s.ackOwner = cutter
+	s.schemaVersionFunc = func(context.Context) (int64, error) { return 7, nil }
+	s.handler = s.buildHandler()
+	s.admin = s.buildAdminHandler()
+	return s, router
+}
+
+func doPull(handler http.Handler, node, token, query, acceptEncoding string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/pull"+query, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", node)
+	if acceptEncoding != "" {
+		req.Header.Set("Accept-Encoding", acceptEncoding)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func doAck(handler http.Handler, node, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/ack", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", node)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func pullTestRow(id int) wire.Row {
+	return wire.Row{
+		C:      1,
+		Seq:    int64(id),
+		Origin: "hub",
+		T:      "public.product",
+		Op:     "I",
+		PK:     json.RawMessage(fmt.Sprintf(`{"id":%d}`, id)),
+		Row:    json.RawMessage(fmt.Sprintf(`{"id":%d,"name":"p%d"}`, id, id)),
+	}
+}
+
+func decodePullResponse(t *testing.T, rec *httptest.ResponseRecorder) (*wire.Header, []wire.Row) {
+	t.Helper()
+	body := rec.Body.Bytes()
+	enc, err := wire.ParseEncoding(rec.Header().Get("Content-Encoding"))
+	if err != nil {
+		t.Fatalf("Content-Encoding %q: %v", rec.Header().Get("Content-Encoding"), err)
+	}
+	dr, err := wire.NewDecompressReader(bytes.NewReader(body), enc)
+	if err != nil {
+		t.Fatalf("decompress response: %v", err)
+	}
+	defer func() { _ = dr.Close() }()
+	dec := wire.NewDecoder(dr)
+	hdr, err := dec.Header()
+	if err != nil {
+		t.Fatalf("decode header: %v", err)
+	}
+	var rows []wire.Row
+	for {
+		r, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode row: %v", err)
+		}
+		rows = append(rows, *r)
+	}
+	return hdr, rows
+}
+
+func pullEnvelope(t *testing.T, rec *httptest.ResponseRecorder) wire.Envelope {
+	t.Helper()
+	var env wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope %q: %v", rec.Body.String(), err)
+	}
+	return env
+}
+
+func assertPullError(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) wire.Envelope {
+	t.Helper()
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, wantStatus, rec.Body.String())
+	}
+	env := pullEnvelope(t, rec)
+	if env.Error.Code != wantCode {
+		t.Fatalf("error code = %q, want %q (body: %s)", env.Error.Code, wantCode, rec.Body.String())
+	}
+	return env
+}
+
+func TestPull_NoBatchReturns204(t *testing.T) {
+	s, router := newPullTestServer(t, nil, "active")
+	rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "zstd, gzip")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("204 body = %q, want empty", rec.Body.String())
+	}
+	if got := router.refreshCount(); got != 1 {
+		t.Fatalf("Refresh calls = %d, want 1", got)
+	}
+}
+
+func TestPull_InvalidChannel400(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{name: "missing", query: ""},
+		{name: "empty", query: "?channel="},
+		{name: "uppercase", query: "?channel=Catalog"},
+		{name: "starts digit", query: "?channel=1catalog"},
+		{name: "hyphen", query: "?channel=cat-alog"},
+		{name: "too long", query: "?channel=" + strings.Repeat("a", 32)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			s, _ := newPullTestServer(t, cutter, "active")
+			rec := doPull(s.Handler(), pullTestNode, pullTestToken, tc.query, "")
+			assertPullError(t, rec, http.StatusBadRequest, "bad_batch")
+			if got := cutter.totalNextCalls(); got != 0 {
+				t.Fatalf("Next calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestPull_NodeStatusGate(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "needs_load", status: "needs_load", wantStatus: http.StatusConflict, wantCode: "reload_required"},
+		{name: "loading", status: "loading", wantStatus: http.StatusConflict, wantCode: "reload_required"},
+		{name: "blocked", status: "blocked", wantStatus: http.StatusForbidden, wantCode: "node_blocked"},
+		{name: "disabled", status: "disabled", wantStatus: http.StatusForbidden, wantCode: "node_blocked"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			cutter.add(&fakePullBatch{rows: []wire.Row{pullTestRow(1)}})
+			s, router := newPullTestServer(t, cutter, tc.status)
+			rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+			assertPullError(t, rec, tc.wantStatus, tc.wantCode)
+			if got := router.refreshCount(); got != 0 {
+				t.Fatalf("Refresh calls = %d, want 0", got)
+			}
+			if got := cutter.totalNextCalls(); got != 0 {
+				t.Fatalf("Next calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestPull_Streams200WithNegotiatedEncoding(t *testing.T) {
+	cases := []struct {
+		name   string
+		accept string
+		want   wire.Encoding
+	}{
+		{name: "prefers zstd", accept: "gzip, zstd", want: wire.EncZstd},
+		{name: "gzip fallback", accept: "gzip", want: wire.EncGzip},
+		{name: "identity", accept: "", want: wire.EncIdentity},
+		{name: "refuses unknown", accept: "br", want: wire.EncIdentity},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			b := &outbox.Batch{
+				ID:       uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"),
+				Peer:     pullTestNode,
+				Channel:  pullTestChan,
+				FromNo:   10,
+				ToNo:     12,
+				TxnCount: 2,
+				RowCount: 2,
+			}
+			rows := []wire.Row{
+				{C: 11, Seq: 1, Origin: "hub", T: "public.product", Op: "I",
+					PK: json.RawMessage(`{"id":1}`), Row: json.RawMessage(`{"id":1,"name":"p1"}`)},
+				{C: 12, Seq: 2, Origin: "hub", T: "public.product", Op: "U",
+					PK: json.RawMessage(`{"id":2}`), Row: json.RawMessage(`{"id":2,"name":"p2"}`)},
+			}
+			cutter.add(&fakePullBatch{batch: b, rows: rows})
+			s, _ := newPullTestServer(t, cutter, "active")
+			rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, tc.accept)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+				t.Errorf("Content-Type = %q, want application/x-ndjson", ct)
+			}
+			if ce := rec.Header().Get("Content-Encoding"); ce != string(tc.want) {
+				t.Errorf("Content-Encoding = %q, want %q", ce, tc.want)
+			}
+			hdr, gotRows := decodePullResponse(t, rec)
+			if hdr.BatchID != b.ID {
+				t.Errorf("header batch_id = %s, want %s", hdr.BatchID, b.ID)
+			}
+			if hdr.Node != "hub" {
+				t.Errorf("header node = %q, want hub", hdr.Node)
+			}
+			if hdr.Channel != pullTestChan {
+				t.Errorf("header channel = %q, want %q", hdr.Channel, pullTestChan)
+			}
+			if hdr.SchemaVersion != 7 {
+				t.Errorf("header schema_version = %d, want 7", hdr.SchemaVersion)
+			}
+			if hdr.FromNo != 10 || hdr.ToNo != 12 || hdr.TxnCount != 2 || hdr.RowCount != 2 {
+				t.Errorf("header = %+v, want from=10 to=12 txn=2 row=2", hdr)
+			}
+			if len(gotRows) != 2 || gotRows[0].C != 11 || gotRows[1].C != 12 {
+				t.Fatalf("rows = %+v, want c=11,12", gotRows)
+			}
+			sent := cutter.markSentIDsCopy()
+			if len(sent) != 1 || sent[0] != b.ID {
+				t.Errorf("MarkSent ids = %v, want [%s]", sent, b.ID)
+			}
+		})
+	}
+}
+
+func TestPull_EmptyAfterRoutingAckedAndSkipped(t *testing.T) {
+	cutter := newFakePullOutbox()
+	empty := cutter.add(&fakePullBatch{count: 0, countSet: true})
+	full := cutter.add(&fakePullBatch{rows: []wire.Row{pullTestRow(1)}})
+	s, _ := newPullTestServer(t, cutter, "active")
+	rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	hdr, rows := decodePullResponse(t, rec)
+	if hdr.BatchID != full.ID {
+		t.Fatalf("batch id = %s, want second batch %s", hdr.BatchID, full.ID)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	acked := cutter.ackedIDs()
+	if len(acked) != 1 || acked[0] != empty.ID {
+		t.Fatalf("acked = %v, want [%s]", acked, empty.ID)
+	}
+	if strings.Contains(fmt.Sprint(cutter.markSentIDsCopy()), empty.ID.String()) {
+		t.Fatalf("empty batch was marked sent: %v", cutter.markSentIDsCopy())
+	}
+}
+
+func TestPull_EmptyLoopCappedAt100Then204(t *testing.T) {
+	cutter := newFakePullOutbox()
+	for i := 0; i < 101; i++ {
+		cutter.add(&fakePullBatch{count: 0, countSet: true})
+	}
+	s, _ := newPullTestServer(t, cutter, "active")
+	rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if got := len(cutter.ackedIDs()); got != 100 {
+		t.Fatalf("acked empty batches = %d, want 100", got)
+	}
+}
+
+func TestPull_RepeatGETReturnsSameBatch(t *testing.T) {
+	cutter := newFakePullOutbox()
+	b := cutter.add(&fakePullBatch{rows: []wire.Row{pullTestRow(1)}})
+	s, _ := newPullTestServer(t, cutter, "active")
+
+	rec1 := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	rec2 := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK {
+		t.Fatalf("statuses = %d,%d, want 200,200", rec1.Code, rec2.Code)
+	}
+	hdr1, rows1 := decodePullResponse(t, rec1)
+	hdr2, rows2 := decodePullResponse(t, rec2)
+	if hdr1.BatchID != b.ID || hdr2.BatchID != b.ID {
+		t.Fatalf("batch ids = %s,%s, want %s", hdr1.BatchID, hdr2.BatchID, b.ID)
+	}
+	if len(rows1) != len(rows2) || len(rows1) != 1 {
+		t.Fatalf("rows = %d,%d, want 1,1", len(rows1), len(rows2))
+	}
+
+	ackBody := fmt.Sprintf(`{"batch_id":%q,"result":"applied"}`, b.ID)
+	rec := doAck(s.Handler(), pullTestNode, pullTestToken, ackBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	next := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	if next.Code != http.StatusNoContent {
+		t.Fatalf("pull after ack status = %d, want 204", next.Code)
+	}
+}
+
+func TestPull_ConcurrentSameNodeChannel429(t *testing.T) {
+	cutter := newFakePullOutbox()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	cutter.add(&fakePullBatch{
+		rows: []wire.Row{pullTestRow(1)},
+		streamHook: func(ctx context.Context, _ *outbox.Batch, w wire.RowWriter) (int, error) {
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+			r := pullTestRow(1)
+			if err := w.WriteRow(&r); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		},
+	})
+	s, _ := newPullTestServer(t, cutter, "active")
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first pull did not reach stream")
+	}
+
+	rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+	env := assertPullError(t, rec, http.StatusTooManyRequests, "channel_busy")
+	if env.Error.RetryAfterS != 1 {
+		t.Fatalf("retry_after_s = %d, want 1", env.Error.RetryAfterS)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	close(release)
+	select {
+	case first := <-firstDone:
+		if first.Code != http.StatusOK {
+			t.Fatalf("first pull status = %d, want 200: %s", first.Code, first.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first pull did not finish")
+	}
+}
+
+func TestPull_AckEndpoints(t *testing.T) {
+	cutter := newFakePullOutbox()
+	own := cutter.add(&fakePullBatch{batch: &outbox.Batch{
+		ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1, TxnCount: 1, RowCount: 1,
+	}, rows: []wire.Row{pullTestRow(1)}})
+	other := cutter.add(&fakePullBatch{batch: &outbox.Batch{
+		ID: uuid.New(), Peer: "store2", Channel: pullTestChan, FromNo: 0, ToNo: 1, TxnCount: 1, RowCount: 1,
+	}, rows: []wire.Row{pullTestRow(2)}})
+	s, _ := newPullTestServer(t, cutter, "active")
+
+	rec := doAck(s.Handler(), pullTestNode, pullTestToken,
+		fmt.Sprintf(`{"batch_id":%q,"result":"applied"}`, own.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("ack Content-Type = %q, want application/json", ct)
+	}
+	var resp struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode ack response %q: %v", rec.Body.String(), err)
+	}
+	if resp.Result != "ok" {
+		t.Errorf("ack result = %q, want ok", resp.Result)
+	}
+	if acked := cutter.ackedIDs(); len(acked) != 1 || acked[0] != own.ID {
+		t.Fatalf("acked = %v, want [%s]", acked, own.ID)
+	}
+
+	// Already acked is idempotent.
+	rec = doAck(s.Handler(), pullTestNode, pullTestToken,
+		fmt.Sprintf(`{"batch_id":%q,"result":"duplicate"}`, own.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("idempotent ack status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	// Unknown id is 404.
+	unknown := uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f")
+	rec = doAck(s.Handler(), pullTestNode, pullTestToken,
+		fmt.Sprintf(`{"batch_id":%q,"result":"applied"}`, unknown))
+	assertPullError(t, rec, http.StatusNotFound, "not_found")
+
+	// Another node's batch is 404 and not acked by this node.
+	rec = doAck(s.Handler(), pullTestNode, pullTestToken,
+		fmt.Sprintf(`{"batch_id":%q,"result":"applied"}`, other.ID))
+	assertPullError(t, rec, http.StatusNotFound, "not_found")
+	for _, id := range cutter.ackedIDs() {
+		if id == other.ID {
+			t.Fatal("other node's batch was acked")
+		}
+	}
+	// The owner can ack it.
+	rec = doAck(s.Handler(), "store2", pullOtherToken,
+		fmt.Sprintf(`{"batch_id":%q,"result":"applied"}`, other.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner ack status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPull_AckStrictJSONAndSize(t *testing.T) {
+	validID := uuid.New()
+	cases := []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "unknown field", body: fmt.Sprintf(`{"batch_id":%q,"result":"applied","extra":1}`, validID),
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "missing batch_id", body: `{"result":"applied"}`,
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "missing result", body: fmt.Sprintf(`{"batch_id":%q}`, validID),
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "invalid uuid", body: `{"batch_id":"not-a-uuid","result":"applied"}`,
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "invalid result", body: fmt.Sprintf(`{"batch_id":%q,"result":"ok"}`, validID),
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "trailing data", body: fmt.Sprintf(`{"batch_id":%q,"result":"applied"} {}`, validID),
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "malformed", body: `{"batch_id":`,
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "wrong type", body: `{"batch_id":123,"result":"applied"}`,
+			wantStatus: http.StatusBadRequest, wantCode: "bad_batch"},
+		{name: "too large", body: `{"batch_id":"` + strings.Repeat("a", 70<<10) + `","result":"applied"}`,
+			wantStatus: http.StatusRequestEntityTooLarge, wantCode: "too_large"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			s, _ := newPullTestServer(t, cutter, "active")
+			rec := doAck(s.Handler(), pullTestNode, pullTestToken, tc.body)
+			assertPullError(t, rec, tc.wantStatus, tc.wantCode)
+			if len(cutter.ackedIDs()) != 0 {
+				t.Fatalf("acked %v, want none", cutter.ackedIDs())
+			}
+		})
+	}
+}
+
+func TestPull_StreamErrorAbortsConnection(t *testing.T) {
+	cutter := newFakePullOutbox()
+	cutter.add(&fakePullBatch{
+		rows:        []wire.Row{pullTestRow(1), pullTestRow(2)},
+		streamErr:   errors.New("db connection lost"),
+		streamAfter: 1,
+	})
+	s, _ := newPullTestServer(t, cutter, "active")
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/v1/pull?channel="+url.QueryEscape(pullTestChan), nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+pullTestToken)
+	req.Header.Set("X-Node-Id", pullTestNode)
+	req.Header.Set("Accept-Encoding", "identity")
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET pull: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	if readErr == nil {
+		t.Fatal("body read error = nil; want transport error on stream failure (D-018)")
+	}
+	if errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("body read error = %v; want unexpected EOF/transport error (D-018)", readErr)
+	}
+}
+
+func TestPull_DBErrorBeforeHeadersIsEnvelope(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(*fakePullOutbox)
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "refresh error",
+			setup:      func(*fakePullOutbox) {},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "internal",
+		},
+		{
+			name: "next unavailable",
+			setup: func(c *fakePullOutbox) {
+				c.nextErr = fmt.Errorf("db: %w", io.ErrUnexpectedEOF)
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "unavailable",
+		},
+		{
+			name: "count unavailable",
+			setup: func(c *fakePullOutbox) {
+				b := c.add(&fakePullBatch{rows: []wire.Row{pullTestRow(1)}})
+				_ = b
+				c.mu.Lock()
+				for _, fb := range c.byID {
+					fb.countErr = context.Canceled
+				}
+				c.mu.Unlock()
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "unavailable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			tc.setup(cutter)
+			s, router := newPullTestServer(t, cutter, "active")
+			if tc.name == "refresh error" {
+				router.refreshErr = errors.New("db down")
+			}
+			rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "")
+			assertPullError(t, rec, tc.wantStatus, tc.wantCode)
+		})
+	}
+}

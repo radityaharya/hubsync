@@ -19,6 +19,8 @@ import (
 
 	"hubsync/internal/apply"
 	"hubsync/internal/clock"
+	"hubsync/internal/outbox"
+	"hubsync/internal/route"
 	"hubsync/internal/wire"
 )
 
@@ -34,6 +36,8 @@ type Options struct {
 	Registry     *prometheus.Registry // non-nil; caller creates; never the global default
 	ApplyWorkers int                  // max concurrent applies; default 4
 	Applier      *apply.Applier       // optional; built from Pool/Clock/Logger when nil
+	Router       pullRouter           // optional; built from Pool when nil (tests)
+	Outbox       outbox.Cutter        // optional; built from Pool/Router when nil (tests)
 }
 
 // Server is the hub HTTP server.
@@ -57,6 +61,13 @@ type Server struct {
 	maxPushBody  int64
 	pushBatches  *prometheus.CounterVec
 	pushDuration *prometheus.HistogramVec
+
+	router            pullRouter
+	pullOutbox        outbox.Cutter
+	ackOwner          ackOwnerLookup
+	schemaVersionFunc func(context.Context) (int64, error)
+	pullMu            sync.Mutex
+	pullActive        map[pullKey]struct{}
 
 	// shutdownGrace overrides the default 10 s graceful shutdown period in Run.
 	shutdownGrace time.Duration
@@ -108,6 +119,23 @@ func New(o Options) (*Server, error) {
 	s.applySem = make(chan struct{}, workers)
 	s.pushActive = make(map[pushKey]struct{})
 	s.maxPushBody = wire.MaxUncompressedBody
+
+	router := o.Router
+	if router == nil {
+		router = route.NewRouter(o.Pool)
+	}
+	s.router = router
+	oc := o.Outbox
+	if oc == nil {
+		oc = outbox.New(outbox.Options{
+			Pool:    o.Pool,
+			Clock:   clk,
+			Routing: router.Predicate,
+		})
+	}
+	s.pullOutbox = oc
+	s.ackOwner = sqlAckOwner{pool: o.Pool}
+	s.pullActive = make(map[pullKey]struct{})
 	if err := s.registerMetrics(); err != nil {
 		return nil, err
 	}
