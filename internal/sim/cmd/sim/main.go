@@ -35,6 +35,7 @@ func runWithBoth(ctx context.Context, args []string, stdout, stderr io.Writer, r
 	hours := fs.Int("hours", 72, "soak duration in hours")
 	spokes := fs.Int("spokes", 0, "spoke count override (0 = derived from seed)")
 	duration := fs.Duration("duration", 0, "simulated duration override")
+	ops := fs.Int("ops", 0, "workload operations per seed for -db (0 = default 20)")
 	dbMode := fs.Bool("db", false, "run the real-Postgres simulator (RunDB)")
 	dsn := fs.String("dsn", "", "Postgres server DSN for -db (default $HS_PG_DSN)")
 	if err := fs.Parse(args); err != nil {
@@ -68,6 +69,7 @@ func runWithBoth(ctx context.Context, args []string, stdout, stderr io.Writer, r
 				Seed:        s,
 				Spokes:      *spokes,
 				SimDuration: *duration,
+				WorkloadOps: *ops,
 				Out:         stdout,
 				DSN:         *dsn,
 			})
