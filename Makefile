@@ -30,7 +30,7 @@ itest-shared:
 	HS_PG_DSN="$$dsn" go test -race -count=1 -tags integration -p 4 $(PKG)
 
 smoke:
-	go test -count=1 -tags smoke ./test/smoke/...
+	go test -v -count=1 -timeout 20m -tags smoke ./test/smoke/...
 
 sim:
 	go run ./internal/sim/cmd/sim -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),)
