@@ -1,6 +1,8 @@
--- Age in seconds of the oldest committed transaction not acked by each active
--- peer, per channel. hs_txn has no timestamp column; its day partition key
--- (UTC midnight) is the oldest time available.
+-- Age in seconds of the oldest open batch (ready, sent or failed) for each
+-- active peer and channel. hs_txn has no timestamp column (spec gap F-002);
+-- the interim metric uses hs_batch.created_at because a batch is cut on every
+-- pull. When backlog rows exist but no batch has been cut yet, lag is 0 and
+-- under-reports until the next cut.
 WITH peers AS (
   SELECT node_id
   FROM hs_node
@@ -20,19 +22,16 @@ SELECT g.peer,
        g.channel,
        coalesce(
          GREATEST(
-           EXTRACT(EPOCH FROM (
-             $1::timestamptz - (min(t.day)::timestamp AT TIME ZONE 'UTC')
-           )),
+           EXTRACT(EPOCH FROM ($1::timestamptz - min(b.created_at))),
            0
          ),
          0
        )::double precision AS lag_seconds
 FROM grid g
-LEFT JOIN hs_cursor c ON c.peer = g.peer AND c.channel = g.channel
-LEFT JOIN hs_txn t
-  ON t.channel = g.channel
- AND t.commit_no IS NOT NULL
- AND t.commit_no > coalesce(c.acked_no, 0)
+LEFT JOIN hs_batch b
+  ON b.peer = g.peer
+ AND b.channel = g.channel
+ AND b.status IN ('ready', 'sent', 'failed')
 GROUP BY g.peer, g.channel
 ORDER BY g.peer, g.channel
 LIMIT 2001

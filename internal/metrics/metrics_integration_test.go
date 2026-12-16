@@ -3,10 +3,15 @@
 package metrics_test
 
 import (
+	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +24,7 @@ import (
 	"hubsync/internal/clock"
 	"hubsync/internal/metrics"
 	"hubsync/internal/testutil"
+	"hubsync/internal/wire"
 )
 
 func discardLogger() *slog.Logger {
@@ -114,22 +120,40 @@ func TestMetrics_PeerLagAndBacklogReflectUnackedRows(t *testing.T) {
 		t.Fatalf("seeded unacked row_count sum = %d, want 3", unacked)
 	}
 
-	fc := &clock.Fake{T: time.Now().UTC().Add(time.Hour)}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	fc := &clock.Fake{T: t0}
 	c := newCollector(pool, fc)
-	fc.Advance(time.Hour)
 
 	labels := map[string]string{"peer": "store1", "channel": "trading"}
+	// Backlog rows exist but no batch has been cut yet: backlog reports the
+	// sum and lag reports 0 until the next cut (documented under-report).
 	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); int64(got) != unacked {
 		t.Fatalf("backlog = %v, want %d", got, unacked)
 	}
-	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); got <= 0 {
-		t.Fatalf("lag = %v, want > 0", got)
+	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); got != 0 {
+		t.Fatalf("lag with no open batch = %v, want 0", got)
 	}
 
-	// Ack every transaction: backlog and lag drop to 0.
+	// An open batch created 30 s before the hub clock sets the lag.
+	batchID := "0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"
+	createdAt := t0.Add(-30 * time.Second)
+	exec(t, pool, `INSERT INTO hs_batch
+		(batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, created_at)
+		VALUES ($1, 'store1', 'trading', 0, 2, 2, 3, 'sent', $2)`, batchID, createdAt)
+	fc.Advance(6 * time.Second)
+	if got := mustGauge(t, c, "hubsync_peer_lag_seconds", labels); got <= 0 || math.Abs(got-36) > 0.001 {
+		t.Fatalf("lag with open batch = %v, want 36", got)
+	}
+	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); int64(got) != unacked {
+		t.Fatalf("backlog with open batch = %v, want %d", got, unacked)
+	}
+
+	// Ack every transaction and close the batch: backlog and lag drop to 0.
 	exec(t, pool, `UPDATE hs_cursor
 		SET acked_no = (SELECT max(commit_no) FROM hs_txn WHERE channel = 'trading')
 		WHERE peer = 'store1' AND channel = 'trading'`)
+	exec(t, pool, `UPDATE hs_batch SET status = 'acked', acked_at = $1 WHERE batch_id = $2`,
+		t0.Add(36*time.Second), batchID)
 	fc.Advance(6 * time.Second)
 	if got := mustGauge(t, c, "hubsync_peer_backlog_rows", labels); got != 0 {
 		t.Fatalf("backlog after ack = %v, want 0", got)
@@ -278,5 +302,108 @@ func TestMetrics_HubMetricsEndpointContainsNewFamilies(t *testing.T) {
 		if !strings.Contains(text, family) {
 			t.Errorf("/metrics output missing family %s", family)
 		}
+	}
+}
+
+func scrapeMetricsText(t *testing.T, adminURL string) string {
+	t.Helper()
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(adminURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	return string(body)
+}
+
+func metricFromText(t *testing.T, text, series string) (float64, bool) {
+	t.Helper()
+	prefix := series + " "
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, prefix)), 64)
+		if err != nil {
+			t.Fatalf("parse metric %q: %v", line, err)
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+func TestMetrics_ClockSkewFromHello(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	fc := &clock.Fake{T: t0}
+	h := testutil.StartHub(t, testutil.WithHubClock(fc))
+
+	token1, err := admin.RegisterNode(ctx, h.Pool, "store1", "store", crand.Reader)
+	if err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	token2, err := admin.RegisterNode(ctx, h.Pool, "store2", "store", crand.Reader)
+	if err != nil {
+		t.Fatalf("register store2: %v", err)
+	}
+	exec(t, h.Pool, `UPDATE hs_node SET status = 'active' WHERE node_id IN ('store1', 'store2')`)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	hello := func(nodeID, token string, clock time.Time) {
+		t.Helper()
+		body, err := json.Marshal(wire.HelloRequest{
+			NodeID:        nodeID,
+			AgentVersion:  "test",
+			SchemaVersion: 1,
+			ConfigVersion: 0,
+			Clock:         clock,
+			Lag:           map[string]wire.LagInfo{},
+		})
+		if err != nil {
+			t.Fatalf("marshal hello: %v", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL+"/v1/hello", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new hello request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Node-Id", nodeID)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/hello: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("/v1/hello %s status = %d, want 200: %s", nodeID, resp.StatusCode, b)
+		}
+	}
+
+	hello("store1", token1, t0.Add(5*time.Second))
+	text := scrapeMetricsText(t, h.AdminURL)
+	got, ok := metricFromText(t, text, `hubsync_clock_skew_seconds{peer="store1"}`)
+	if !ok || math.Abs(got-5) > 1e-6 {
+		t.Fatalf("clock skew gauge = %v (found=%v), want 5", got, ok)
+	}
+
+	hello("store1", token1, t0.Add(-5*time.Second))
+	text = scrapeMetricsText(t, h.AdminURL)
+	got, ok = metricFromText(t, text, `hubsync_clock_skew_seconds{peer="store1"}`)
+	if !ok || math.Abs(got-(-5)) > 1e-6 {
+		t.Fatalf("clock skew gauge = %v (found=%v), want -5", got, ok)
+	}
+
+	hello("store2", token2, time.Time{})
+	text = scrapeMetricsText(t, h.AdminURL)
+	if _, ok := metricFromText(t, text, `hubsync_clock_skew_seconds{peer="store2"}`); ok {
+		t.Fatal("zero hello clock emitted a clock skew sample")
 	}
 }

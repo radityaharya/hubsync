@@ -47,16 +47,16 @@ type Options struct {
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID       string
-	pool         *pgxpool.Pool
-	clock        clock.Clock
-	log          *slog.Logger
-	version      string
-	registry     *prometheus.Registry
-	lookup       NodeLookup
-	peerLastSeen *prometheus.GaugeVec
-	handler      http.Handler
-	admin        http.Handler
+	nodeID    string
+	pool      *pgxpool.Pool
+	clock     clock.Clock
+	log       *slog.Logger
+	version   string
+	registry  *prometheus.Registry
+	lookup    NodeLookup
+	clockSkew *prometheus.GaugeVec
+	handler   http.Handler
+	admin     http.Handler
 
 	applier      batchApplier
 	applyWorkers int
@@ -163,6 +163,24 @@ func New(o Options) (*Server, error) {
 }
 
 func (s *Server) registerMetrics() error {
+	clockSkew := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hubsync_clock_skew_seconds",
+		Help: "Peer clock minus hub clock in seconds, reported by /v1/hello.",
+	}, []string{"peer"})
+	if err := s.registry.Register(clockSkew); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.GaugeVec)
+			if !ok {
+				return fmt.Errorf("hub: register clock_skew metric: %w", err)
+			}
+			clockSkew = existing
+		} else {
+			return fmt.Errorf("hub: register clock_skew metric: %w", err)
+		}
+	}
+	s.clockSkew = clockSkew
+
 	batches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_push_batches_total",
 		Help: "Pushed batches handled by the hub, by channel and result.",

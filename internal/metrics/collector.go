@@ -2,6 +2,12 @@
 // section 10. Queries run on scrape, each with a 2 s timeout, and the result
 // is cached for 5 s using the injected Clock so frequent scrapes never hammer
 // the database.
+//
+// Interim peer lag: hs_txn has no timestamp column (spec gap F-002), so
+// hubsync_peer_lag_seconds is the age of the oldest open hs_batch
+// (ready/sent/failed) created_at. It is 0 when there is no open batch,
+// including while backlog rows exist before the next cut; the cutter runs on
+// every pull, so that under-report lasts at most one poll interval.
 package metrics
 
 import (
@@ -61,7 +67,7 @@ var (
 		nil, nil)
 	descPeerLag = prometheus.NewDesc(
 		"hubsync_peer_lag_seconds",
-		"Age in seconds of the oldest transaction not acked by the peer.",
+		"Age in seconds of the oldest open batch for the peer; 0 when no open batch exists (under-reports backlog until the next cut).",
 		[]string{"peer", "channel"}, nil)
 	descPeerBacklog = prometheus.NewDesc(
 		"hubsync_peer_backlog_rows",

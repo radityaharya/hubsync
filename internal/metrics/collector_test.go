@@ -366,8 +366,8 @@ type expectedMetric struct {
 
 // specHubMetrics mirrors the hub-side gauge rows of the metrics table in
 // docs/spec.md section 10 that this collector owns. Agent-side counters and
-// histograms are registered elsewhere; hubsync_clock_skew_seconds is omitted
-// because no agent clock offset is stored yet (see the task report).
+// histograms are registered elsewhere; hubsync_clock_skew_seconds is an
+// in-process GaugeVec registered by the hub server on /v1/hello.
 var specHubMetrics = []expectedMetric{
 	{name: "hubsync_outbox_rows", labels: []string{"channel"}},
 	{name: "hubsync_outbox_partitions"},
