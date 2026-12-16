@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"hubsync/internal/console/dto"
@@ -153,5 +154,19 @@ func (s *server) decodeError(err error, required bool) error {
 		}
 		return nil
 	}
-	return &badRequestError{msg: "invalid JSON: " + err.Error()}
+	// encoding/json messages name Go types and echo attacker-chosen keys, so
+	// the client only ever gets a fixed message (plus the JSON field name,
+	// which comes from our own struct tags).
+	var ute *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &ute):
+		if ute.Field != "" && len(ute.Field) <= 64 {
+			return &badRequestError{msg: fmt.Sprintf("invalid JSON: field %q has the wrong type", ute.Field)}
+		}
+		return &badRequestError{msg: "invalid JSON: wrong type"}
+	case strings.HasPrefix(err.Error(), "json: unknown field"):
+		return &badRequestError{msg: "invalid JSON: unknown field"}
+	default:
+		return &badRequestError{msg: "invalid JSON"}
+	}
 }

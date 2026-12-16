@@ -176,3 +176,22 @@ func TestM4Security_PreviousValid(t *testing.T) {
 		})
 	}
 }
+
+// TestSec_TokenNotMalleable pins that the token is hashed as text and never
+// base64-decoded: every one of the 64 possible last characters yields a
+// different hash, so the unused trailing bits of the 43rd character cannot
+// produce a second valid spelling of one token.
+func TestSec_TokenNotMalleable(t *testing.T) {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	plain, hash, err := NewToken(bytes.NewReader(bytes.Repeat([]byte{0x5a}, TokenBytes)))
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	for i := 0; i < len(alphabet); i++ {
+		variant := plain[:len(plain)-1] + string(alphabet[i])
+		same := bytes.Equal(HashToken(variant), hash)
+		if (variant == plain) != same {
+			t.Errorf("variant %q: hash equal = %v, want %v", variant, same, variant == plain)
+		}
+	}
+}

@@ -42,6 +42,21 @@ func signSession(key []byte, p sessionPayload) (string, error) {
 		base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
+// decodeCanonicalB64 decodes unpadded base64url and accepts only the canonical
+// encoding of the bytes. The strict decoder rejects non-zero trailing bits, CR
+// and LF; the re-encode comparison is a second guard so that exactly one cookie
+// string is valid per session (no malleability).
+func decodeCanonicalB64(s string) ([]byte, error) {
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	if base64.RawURLEncoding.EncodeToString(b) != s {
+		return nil, errors.New("non-canonical base64")
+	}
+	return b, nil
+}
+
 // parseSession verifies the cookie signature and decodes the payload. It does
 // not check expiry, epoch or the stored user; Require does those against the
 // database and clock.
@@ -51,11 +66,11 @@ func parseSession(key []byte, value string) (sessionPayload, error) {
 	if !ok || payloadPart == "" || sigPart == "" || strings.Contains(sigPart, ".") {
 		return p, errors.New("console auth: malformed session cookie")
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(payloadPart)
+	payload, err := decodeCanonicalB64(payloadPart)
 	if err != nil {
 		return p, fmt.Errorf("console auth: session payload: %w", err)
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(sigPart)
+	sig, err := decodeCanonicalB64(sigPart)
 	if err != nil {
 		return p, fmt.Errorf("console auth: session signature: %w", err)
 	}

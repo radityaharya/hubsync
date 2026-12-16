@@ -2,11 +2,31 @@ package console
 
 import (
 	"net/http"
+	"regexp"
 
 	"github.com/go-chi/chi/v5"
 
 	"hubsync/internal/console/dto"
 )
+
+// hostPattern is hostname, IPv4 or [IPv6] with an optional numeric port. The
+// Host header ends up in shell, systemd and PowerShell install snippets that
+// also contain the node token, so nothing else may pass.
+var hostPattern = regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?$`)
+
+// requestPublicURL returns https://<host> for a well-formed Host header and ""
+// otherwise (the writer then falls back to hub.console.public_url or the
+// placeholder).
+func requestPublicURL(r *http.Request) string {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+	if !hostPattern.MatchString(host) {
+		return ""
+	}
+	return "https://" + host
+}
 
 func (s *server) requireActor(w http.ResponseWriter, r *http.Request) (string, bool) {
 	user, _, ok := s.deps.Auth.Current(r)
@@ -120,10 +140,7 @@ func (s *server) handleCreateSpoke(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	publicURL := "https://" + r.Host
-	if r.Host == "" {
-		publicURL = "https://" + r.URL.Host
-	}
+	publicURL := requestPublicURL(r)
 	res, err := s.deps.Writer.CreateSpoke(r.Context(), actor, req, publicURL)
 	if err != nil {
 		s.writeError(w, r, err)
