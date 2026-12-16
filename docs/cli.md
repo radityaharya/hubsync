@@ -196,7 +196,15 @@ Use "hubsync admin capture [command] --help" for more information about a comman
 ## `hubsync admin capture install --help`
 
 ```text
-Install capture triggers for a registered table or all registered tables
+Install capture triggers for one registered table (--table) or every table in
+hs_table (--all). Install is idempotent.
+
+Before installing, the tables are checked for things hubsync replicates badly
+and one warning line per finding goes to stderr: UNLOGGED tables, inheritance
+parents and children, and primary-key columns of a type whose text form differs
+between nodes (timestamp, timestamptz, float4, float8, json, money, and domains
+over them). Warnings never stop the install and never change the exit code.
+With --strict any warning stops before anything is installed and exits 1.
 
 Usage:
   hubsync admin capture install [flags]
@@ -204,6 +212,7 @@ Usage:
 Flags:
       --all            install capture on every table in hs_table
   -h, --help           help for install
+      --strict         exit 1 without installing when any table has a warning
       --table string   schema-qualified table name (default schema public)
 
 Global Flags:
@@ -521,7 +530,14 @@ Global Flags:
 ## `hubsync admin plan --help`
 
 ```text
-Show the diff between sync.yaml and the database
+Show the diff between sync.yaml and the database and run the catalog checks.
+
+Errors (a missing table, no primary key, a partitioned parent, a foreign key
+across channels) exit 2. Warnings go to stderr, one line each, and do not change
+the exit code: besides the config warnings they name UNLOGGED tables,
+inheritance parents and children, and primary-key columns of a type whose text
+form differs between nodes (timestamp, timestamptz, float4, float8, json, money,
+and domains over them). With --strict any warning exits 1.
 
 Usage:
   hubsync admin plan [flags]
@@ -529,6 +545,7 @@ Usage:
 Flags:
   -f, --file string   sync config file
   -h, --help          help for plan
+      --strict        exit 1 when there is any warning
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

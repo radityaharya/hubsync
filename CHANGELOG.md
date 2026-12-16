@@ -152,6 +152,14 @@ CHANGELOG.md (the human can reverse the maintainer's
   rejected by `admin plan`/`apply`, `capture install` and the generator with an
   error naming the table. Outbox rows already captured under the quoted
   spelling are not rewritten. See `docs/runbooks/schema-migration.md`.
+- D-035 (table eligibility warnings): `admin plan` and `admin capture install`
+  warn on stderr, one line per finding, never reject: UNLOGGED tables,
+  inheritance parents and children, and primary-key columns of type
+  `timestamp`/`timestamptz`/`float4`/`float8`/`json`/`money` or a domain over
+  them (column and type are named). Exit code stays 0; `--strict` exits 1 on any
+  warning (`capture install --strict` stops before installing). Partitioned
+  parents, partitions and tables without a primary key are rejected as before.
+  `admin plan` has no `--json` output, so no `warnings` array was added.
 - F-001: row-mode capture target is at most 3x the bare single-row insert
   (amended from under 15%); measured 1.9x-2.9x on a shared loaded host and
   2.443x in the M4 full run (`docs/benchmarks/RESULTS.md`). The commit ticket

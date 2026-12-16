@@ -22,10 +22,19 @@ type syncFileFlag struct {
 
 func newAdminPlanCmd() *cobra.Command {
 	var f syncFileFlag
+	var strict bool
 	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Show the diff between sync.yaml and the database",
-		Args:  cobra.NoArgs,
+		Long: `Show the diff between sync.yaml and the database and run the catalog checks.
+
+Errors (a missing table, no primary key, a partitioned parent, a foreign key
+across channels) exit 2. Warnings go to stderr, one line each, and do not change
+the exit code: besides the config warnings they name UNLOGGED tables,
+inheritance parents and children, and primary-key columns of a type whose text
+form differs between nodes (timestamp, timestamptz, float4, float8, json, money,
+and domains over them). With --strict any warning exits 1.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if f.file == "" {
 				return errors.New("admin plan: --file (-f) is required")
@@ -38,20 +47,24 @@ func newAdminPlanCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("admin plan: %w", err)
 			}
-			res, err := runAdminPlan(cmd.Context(), cfg, file)
+			res, tableWarnings, err := runAdminPlan(cmd.Context(), cfg, file)
 			if err != nil {
 				return fmt.Errorf("admin plan: %w", err)
 			}
 			if err := writePlan(cmd.OutOrStdout(), res); err != nil {
 				return err
 			}
+			if err := writeTableWarnings(cmd.ErrOrStderr(), tableWarnings); err != nil {
+				return fmt.Errorf("admin plan: write output: %w", err)
+			}
 			if planExitCode(res, nil) == 2 {
 				os.Exit(2)
 			}
-			return nil
+			return planStrictError(res, tableWarnings, strict)
 		},
 	}
 	cmd.Flags().StringVarP(&f.file, "file", "f", "", "sync config file")
+	cmd.Flags().BoolVar(&strict, "strict", false, "exit 1 when there is any warning")
 	return cmd
 }
 
@@ -116,13 +129,55 @@ func loadSyncFile(path string) (*syncconf.File, error) {
 	return f, nil
 }
 
-func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) (admin.PlanResult, error) {
+// runAdminPlan returns the plan and the D-035 table eligibility warnings for
+// the tables of file.
+func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) (admin.PlanResult, []admin.Problem, error) {
 	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 	if err != nil {
-		return admin.PlanResult{}, fmt.Errorf("open database: %w", err)
+		return admin.PlanResult{}, nil, fmt.Errorf("open database: %w", err)
 	}
 	defer pool.Close()
-	return admin.Plan(ctx, pool, file)
+	res, err := admin.Plan(ctx, pool, file)
+	if err != nil {
+		return admin.PlanResult{}, nil, err
+	}
+	desired := file.Normalize()
+	tables := make([]string, len(desired.Tables))
+	for i, t := range desired.Tables {
+		tables[i] = t.Table
+	}
+	warnings, err := admin.CheckEligibility(ctx, pool, tables)
+	if err != nil {
+		return admin.PlanResult{}, nil, err
+	}
+	return res, warnings, nil
+}
+
+// writeTableWarnings prints one line per warning: "warning <table> <code>: <text>".
+func writeTableWarnings(w io.Writer, warnings []admin.Problem) error {
+	for _, p := range warnings {
+		if _, err := fmt.Fprintln(w, p.String()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// planStrictError is the --strict rule: any warning of any kind fails the run.
+func planStrictError(res admin.PlanResult, tableWarnings []admin.Problem, strict bool) error {
+	if !strict {
+		return nil
+	}
+	n := len(res.Warnings) + len(tableWarnings)
+	for _, p := range res.Problems {
+		if p.Severity == admin.SeverityWarning {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	return fmt.Errorf("admin plan: --strict: %d warning(s)", n)
 }
 
 func runAdminApply(ctx context.Context, cfg *config.Config, file *syncconf.File, confirm bool) (admin.ApplyResult, error) {

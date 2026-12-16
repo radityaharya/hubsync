@@ -52,6 +52,11 @@ func TestAdminSyncCmd_Flags(t *testing.T) {
 		t.Errorf("plan --file = %q, %v; want sync.yaml", got, err)
 	}
 
+	strict := plan.Flags().Lookup("strict")
+	if strict == nil || strict.DefValue != "false" {
+		t.Fatalf("plan --strict flag = %+v, want defined with false default", strict)
+	}
+
 	apply := newAdminApplyCmd()
 	applyFile := apply.Flags().Lookup("file")
 	if applyFile == nil || applyFile.Shorthand != "f" || applyFile.DefValue != "" {
@@ -255,6 +260,47 @@ func TestAdminSync_LoadFile(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
 		if _, err := loadSyncFile("../../deploy/does-not-exist.yaml"); err == nil {
 			t.Fatal("loadSyncFile missing = nil error, want error")
+		}
+	})
+}
+
+func TestD035_PlanWarnings(t *testing.T) {
+	unlogged := admin.Problem{Severity: admin.SeverityWarning, Code: "table_unlogged", Table: "public.cache", Message: "UNLOGGED table; fix: ALTER TABLE public.cache SET LOGGED"}
+	t.Run("one stderr line per warning", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := writeTableWarnings(&buf, []admin.Problem{unlogged}); err != nil {
+			t.Fatal(err)
+		}
+		want := "warning public.cache table_unlogged: UNLOGGED table; fix: ALTER TABLE public.cache SET LOGGED\n"
+		if buf.String() != want {
+			t.Errorf("stderr = %q, want %q", buf.String(), want)
+		}
+	})
+	t.Run("--strict", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			res    admin.PlanResult
+			tw     []admin.Problem
+			strict bool
+			want   bool
+		}{
+			{name: "table warning, strict", tw: []admin.Problem{unlogged}, strict: true, want: true},
+			{name: "table warning, not strict", tw: []admin.Problem{unlogged}},
+			{name: "clean, strict", strict: true},
+			{name: "existing problem warning, strict", res: admin.PlanResult{Problems: []admin.Problem{
+				{Severity: admin.SeverityWarning, Code: "table_no_route", Table: "public.t", Message: "no route"}}}, strict: true, want: true},
+			{name: "sync.yaml warning, strict", res: admin.PlanResult{Warnings: []string{"unused channel"}}, strict: true, want: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				err := planStrictError(tc.res, tc.tw, tc.strict)
+				if (err != nil) != tc.want {
+					t.Errorf("planStrictError = %v, want failure %v", err, tc.want)
+				}
+				if err != nil && !strings.Contains(err.Error(), "--strict") {
+					t.Errorf("error %q does not mention --strict", err)
+				}
+			})
 		}
 	})
 }

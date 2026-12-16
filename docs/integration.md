@@ -23,24 +23,44 @@ under `tables` with one channel and declared in `hs_table` by
   primary-key column types; it requires a primary key whose values are unique
   across writers. Capture builds the key as `jsonb_build_object(...)` and the
   wire carries `pk` as JSON (spec §3 `hs_outbox`, §4, §7), so key columns must
-  have a stable JSON rendering on every node. Timestamp primary keys are
-  compared by their spelling and can differ between origins that set
-  different session time zones (`+00:00` versus `+01:00`); this is an accepted
-  limitation (D-028 item 4). Prefer integer, UUID or text keys. The current
-  `admin plan` warns `pk_wide` when a primary key has more than 8 columns
+  have a stable JSON rendering on every node. Prefer integer, UUID, text or
+  numeric keys. `admin plan` and `admin capture install` print a
+  `pk_type_not_canonical` warning (never an error) naming the column and its
+  declared type when a key column is `timestamp`, `timestamptz`, `float4`,
+  `float8`, `json` or `money`, or a domain over one of them (D-035). Measured:
+  the same `timestamptz` instant is captured as `...T10:00:00+00:00` in a UTC
+  session and `...T19:00:00+09:00` in an `Asia/Tokyo` session, so two nodes (or
+  two sessions) can spell one key two ways (D-028 item 4); `float8`
+  `0.1234567890123456789` renders as `0.123456789012346` with
+  `extra_float_digits = 0` and `0.12345678901234568` with `3`; `money` output
+  follows `lc_monetary` per the PostgreSQL documentation (not reproduced here:
+  the test image has only the C and en_US locales). `json` cannot
+  be a PostgreSQL primary key (no btree operator class), so that case can only
+  appear through a domain over a different type; it is listed for completeness.
+  `admin plan` also warns `pk_wide` when a primary key has more than 8 columns
   (implementation check, not a spec limit).
 - **Partitioned tables.** Partitioned tables and individual partitions are out
   of scope for v1 (spec §1 "Non-goals for v1"; spec §4: transition tables are
   not allowed on individual partitions or with column lists). `admin plan`
   reports `table_partitioned` as an error and `capture install` refuses a
   relkind of `p` or a partition.
-- **UNLOGGED tables and inheritance.** The spec does not state a rule for
-  UNLOGGED tables or table inheritance, and the current `admin plan` /
-  `capture install` checks do not reject them (both are ordinary relkind `r`
-  relations). Do not use either without an advisor ruling; in particular,
-  PostgreSQL does not propagate row triggers to inherited child tables, so
-  every table that writes changes must be registered and have capture
-  installed under its own canonical name.
+- **UNLOGGED tables and inheritance (warnings, D-035).** The spec does not
+  reject them and neither do `admin plan` or `capture install`; both print one
+  warning line per table to stderr and carry on (exit code 0, or 1 with
+  `--strict`). `table_unlogged`: crash recovery empties an UNLOGGED table on
+  that node while the `hs_outbox` rows the trigger wrote survive (verified by hand on
+  PostgreSQL 18 with an AFTER INSERT trigger copying each row to a logged table:
+  after `kill -9` of the checkpointer, which forces crash recovery, the UNLOGGED
+  table went from 3 rows to 0 while the 3 copied rows and a logged table stayed). Fix:
+  `ALTER TABLE t SET LOGGED`. `table_inheritance_parent`: a row trigger on the
+  parent does not fire for rows stored in a child, also when the statement
+  names the parent (verified: an `UPDATE parent` that touched one parent row and
+  one child row captured only the parent's). `table_inheritance_child`: the
+  parent's trigger does not cover the child, and the primary key is per table,
+  so the same key can exist in the parent and the child. Fix: register and
+  capture each table of the family on its own, or stop using inheritance.
+  Partitioned parents and partitions are unchanged: `admin plan` and
+  `capture install` reject them and print no eligibility warning for them.
 - **Foreign keys.** Foreign keys between synced tables stay inside one
   channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer
   them per batch. `admin plan` rejects a foreign key that crosses channels
