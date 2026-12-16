@@ -561,7 +561,7 @@ func (a *Agent) channelWorker(ctx context.Context, channel string, priority int)
 		if err := a.push.gate.acquire(ctx, priority); err != nil {
 			return
 		}
-		ok, err := func() (bool, error) {
+		pushed, err := func() (bool, error) {
 			defer a.push.gate.release()
 			return a.pushOne(ctx, channel)
 		}()
@@ -579,7 +579,31 @@ func (a *Agent) channelWorker(ctx context.Context, channel string, priority int)
 			continue
 		}
 		a.resetChannelBackoff(channel)
-		if ok {
+
+		// After a push attempt (or when there is nothing to push), pull once.
+		// Pull takes its own gate slot only for the duration of the pull.
+		if err := a.push.gate.acquire(ctx, priority); err != nil {
+			return
+		}
+		applied, err := func() (int, error) {
+			defer a.push.gate.release()
+			return a.PullChannel(ctx, channel)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.recordChannelError(channel, err)
+			a.logger.Warn("channel pull failed",
+				logging.KeyNodeID, a.nodeID,
+				logging.KeyPeer, hubPeer,
+				logging.KeyChannel, channel,
+				"error", err,
+			)
+			continue
+		}
+		a.resetChannelBackoff(channel)
+		if pushed || applied > 0 {
 			continue
 		}
 		if err := a.sleeper.Sleep(ctx, a.pollInterval); err != nil {

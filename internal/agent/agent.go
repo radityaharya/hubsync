@@ -57,6 +57,7 @@ type Options struct {
 
 	Outbox  outbox.Cutter     // default: outbox.New from Pool
 	Capture captureReconciler // default: admin.NewCaptureInstaller(Pool) when Pool is set
+	Applier BatchApplier      // default: apply.New from Pool when Pool is set
 	// MaxParallelChannels bounds concurrent in-flight channel batches and is
 	// also the number of persistent per-channel workers that can push at once
 	// (default 2). Each worker holds one slot for one batch. With 1, channels
@@ -86,6 +87,7 @@ type Agent struct {
 	backoff      *Backoff
 	ready        atomic.Bool
 	push         *pushState
+	pull         *pullState
 	config       *configState
 
 	mu       sync.RWMutex
@@ -153,6 +155,10 @@ func New(o Options) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	pullState, err := buildPullState(o, log, clk, reg)
+	if err != nil {
+		return nil, err
+	}
 
 	a := &Agent{
 		nodeID:       o.NodeID,
@@ -167,6 +173,7 @@ func New(o Options) (*Agent, error) {
 		registry:     reg,
 		backoff:      NewBackoff(backoffMin, backoffMax, r),
 		push:         push,
+		pull:         pullState,
 		config:       cfgState,
 	}
 	if o.Pool != nil {
