@@ -122,6 +122,7 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 
 	resp, err := a.client.Do(req)
 	if err != nil {
+		a.recordHubFailure(err)
 		a.countPullResult(channel, "error")
 		return 0, false, fmt.Errorf("agent: pull %s: get: %w", channel, err)
 	}
@@ -136,6 +137,7 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 		if perr == nil {
 			perr = wire.Errorf(wire.ErrUnavailable, 0, "unexpected status %d", resp.StatusCode)
 		}
+		a.recordHubFailure(perr)
 		a.countPullResult(channel, "error")
 		return 0, false, fmt.Errorf("agent: pull %s: %w", channel, perr)
 	}
@@ -171,6 +173,7 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 	switch res {
 	case apply.Applied:
 		result = "applied"
+		a.addReceivedRows(int64(hdr.RowCount))
 	case apply.Duplicate:
 		result = "duplicate"
 	default:
@@ -309,6 +312,7 @@ func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, 
 
 	resp, err := a.client.Do(req)
 	if err != nil {
+		a.recordHubFailure(err)
 		return "", fmt.Errorf("agent: pull %s: ack %s: post: %w", channel, batchID, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -317,6 +321,7 @@ func (a *Agent) sendAck(ctx context.Context, channel string, batchID uuid.UUID, 
 		if perr == nil {
 			perr = wire.Errorf(wire.ErrUnavailable, 0, "unexpected status %d", resp.StatusCode)
 		}
+		a.recordHubFailure(perr)
 		return "", fmt.Errorf("agent: pull %s: ack %s: %w", channel, batchID, perr)
 	}
 	var out struct {

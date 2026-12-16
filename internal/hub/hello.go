@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -17,9 +18,18 @@ import (
 	sqlfs "hubsync/sql"
 )
 
-var hubHelloSQL = sqlfs.Must("hub_hello.sql")
+var (
+	hubHelloSQL           = sqlfs.Must("hub_hello.sql")
+	hubTelemetryUpsertSQL = sqlfs.Must("hub_telemetry_upsert.sql")
+)
 
-const maxHelloBody = 64 << 10
+const (
+	maxHelloBody       = 64 << 10
+	maxTelemetryBytes  = 4 << 10
+	maxTelemetryInt    = int64(1) << 60
+	maxTelemetryFloat  = 1e12
+	telemetryKeyPrefix = "telemetry:"
+)
 
 func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	nodeID, ok := NodeFromContext(r.Context())
@@ -85,6 +95,17 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		s.clockSkew.WithLabelValues(nodeID).Set(req.Clock.Sub(now).Seconds())
 	}
 
+	// Telemetry is best effort: invalid or oversized reports are ignored and a
+	// storage failure never fails the hello (D-027).
+	if req.Telemetry != nil {
+		payload, ok := prepareTelemetry(req.Telemetry, now)
+		if !ok {
+			s.log.Debug("ignoring invalid hello telemetry", logging.KeyNodeID, nodeID)
+		} else if _, err := s.pool.Exec(r.Context(), hubTelemetryUpsertSQL, telemetryKeyPrefix+nodeID, payload); err != nil {
+			s.log.Debug("store hello telemetry failed", logging.KeyNodeID, nodeID, "error", err)
+		}
+	}
+
 	directives := []string{}
 	if req.ConfigVersion < cfgVersion {
 		directives = append(directives, "config_changed")
@@ -103,6 +124,62 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		s.log.Warn("write hello response failed", logging.KeyNodeID, nodeID, "error", err)
 	}
+}
+
+func validTelemetry(t *wire.Telemetry) bool {
+	ints := []*int64{
+		t.UptimeS, t.DiskFreeBytes, t.DiskTotalBytes, t.DBBytes, t.OutboxRows,
+		t.OutboxOldestAgeS, t.MemoryBytes, t.Goroutines, t.OldestOpenTxnAgeS,
+		t.Retries, t.Timeouts, t.SentTodayRows, t.ReceivedTodayRows,
+		t.BacklogRows, t.BacklogTxns,
+	}
+	for _, p := range ints {
+		if p != nil && (*p < 0 || *p > maxTelemetryInt) {
+			return false
+		}
+	}
+	numbers := []*json.Number{t.CaptureMeanMs, t.RTTMs}
+	for _, p := range numbers {
+		if p == nil {
+			continue
+		}
+		v, err := strconv.ParseFloat(p.String(), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxTelemetryFloat {
+			return false
+		}
+	}
+	switch t.Compression {
+	case "", "zstd", "gzip":
+	default:
+		return false
+	}
+	return true
+}
+
+// prepareTelemetry validates t and encodes it for hs_meta with the hub's
+// receive time added as "at". ok is false when the telemetry must be ignored.
+func prepareTelemetry(t *wire.Telemetry, at time.Time) (payload string, ok bool) {
+	if t == nil || !validTelemetry(t) {
+		return "", false
+	}
+	raw, err := json.Marshal(t)
+	if err != nil || len(raw) > maxTelemetryBytes {
+		return "", false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", false
+	}
+	atRaw, err := json.Marshal(at.UTC())
+	if err != nil {
+		return "", false
+	}
+	obj["at"] = atRaw
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
 }
 
 func writeHelloDecodeError(w http.ResponseWriter, err error) {

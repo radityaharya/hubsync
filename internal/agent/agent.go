@@ -64,6 +64,7 @@ type Options struct {
 	// share a single slot, so a slow batch on one channel delays the others.
 	MaxParallelChannels int    // default 2
 	Compression         string // default "zstd"
+	DataDir             string // optional Postgres data dir for disk telemetry
 }
 
 // metaQuerier is the subset of *pgxpool.Pool used to read hs_meta.
@@ -89,6 +90,7 @@ type Agent struct {
 	push         *pushState
 	pull         *pullState
 	config       *configState
+	telemetry    *telemetryState
 
 	mu       sync.RWMutex
 	lastResp wire.HelloResponse
@@ -175,6 +177,7 @@ func New(o Options) (*Agent, error) {
 		push:         push,
 		pull:         pullState,
 		config:       cfgState,
+		telemetry:    newTelemetryState(o, clk, log),
 	}
 	if o.Pool != nil {
 		a.meta = o.Pool
@@ -222,13 +225,15 @@ func (a *Agent) Hello(ctx context.Context) (*wire.HelloResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	lag, tel := a.collectHelloTelemetry(ctx)
 	body := wire.HelloRequest{
 		NodeID:        a.nodeID,
 		AgentVersion:  a.version,
 		SchemaVersion: schemaVersion,
 		ConfigVersion: configVersion,
 		Clock:         a.clock.Now().UTC(),
-		Lag:           map[string]wire.LagInfo{},
+		Lag:           lag,
+		Telemetry:     tel,
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -243,20 +248,26 @@ func (a *Agent) Hello(ctx context.Context) (*wire.HelloResponse, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "hubsync/"+a.version)
 
+	start := a.clock.Now()
 	resp, err := a.client.Do(req)
 	if err != nil {
+		a.recordHubFailure(err)
 		return nil, fmt.Errorf("agent: hello: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, wire.DecodeError(resp)
+		derr := wire.DecodeError(resp)
+		a.recordHubFailure(derr)
+		return nil, derr
 	}
 
 	var out wire.HelloResponse
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxHelloResponse))
 	if err := dec.Decode(&out); err != nil {
+		a.recordHubFailure(err)
 		return nil, fmt.Errorf("agent: decode hello response: %w", err)
 	}
+	a.observeHelloRTT(a.clock.Now().Sub(start))
 
 	at := a.clock.Now().UTC()
 	a.mu.Lock()

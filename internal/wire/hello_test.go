@@ -1,8 +1,10 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,6 +141,115 @@ func TestWire_Hello(t *testing.T) {
 		want := `{"server_time":"2026-12-16T02:11:10Z","config_version":0,"node_status":"active","retry_after_s":{},"directives":[]}`
 		if string(b) != want {
 			t.Fatalf("json = %s\nwant %s", b, want)
+		}
+	})
+}
+
+func TestD027_HelloTelemetry(t *testing.T) {
+	t.Run("old request without telemetry still decodes", func(t *testing.T) {
+		raw := `{"node_id":"store-017","agent_version":"1.2.3","schema_version":12,"config_version":4,"clock":"2026-12-16T02:11:09Z","lag":{}}`
+		var req HelloRequest
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			t.Fatalf("decode old hello: %v", err)
+		}
+		if req.Telemetry != nil {
+			t.Fatalf("telemetry = %+v, want nil", req.Telemetry)
+		}
+		b, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if bytes.Contains(b, []byte("telemetry")) {
+			t.Fatalf("telemetry field emitted when nil: %s", b)
+		}
+	})
+
+	t.Run("telemetry json names and round trip", func(t *testing.T) {
+		i := int64(7)
+		f := json.Number("1.25")
+		tel := Telemetry{
+			UptimeS:           &i,
+			DiskFreeBytes:     &i,
+			DiskTotalBytes:    &i,
+			DBBytes:           &i,
+			OutboxRows:        &i,
+			OutboxOldestAgeS:  &i,
+			CaptureMeanMs:     &f,
+			MemoryBytes:       &i,
+			Goroutines:        &i,
+			OldestOpenTxnAgeS: &i,
+			Compression:       "zstd",
+			RTTMs:             &f,
+			Retries:           &i,
+			Timeouts:          &i,
+			SentTodayRows:     &i,
+			ReceivedTodayRows: &i,
+			BacklogRows:       &i,
+			BacklogTxns:       &i,
+		}
+		b, err := json.Marshal(tel)
+		if err != nil {
+			t.Fatalf("marshal telemetry: %v", err)
+		}
+		assertExactKeys(t, b, []string{
+			"uptime_s", "disk_free_bytes", "disk_total_bytes", "db_bytes",
+			"outbox_rows", "outbox_oldest_age_s", "capture_mean_ms",
+			"memory_bytes", "goroutines",
+			"oldest_open_txn_age_s", "compression", "rtt_ms", "retries",
+			"timeouts", "sent_today_rows", "received_today_rows",
+			"backlog_rows", "backlog_txns",
+		})
+		var got Telemetry
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal telemetry: %v", err)
+		}
+		if !reflect.DeepEqual(got, tel) {
+			t.Fatalf("round trip mismatch: got %+v want %+v", got, tel)
+		}
+		req := HelloRequest{NodeID: "store-017", Telemetry: &tel}
+		rb, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal hello: %v", err)
+		}
+		if !bytes.Contains(rb, []byte(`"telemetry":{`)) {
+			t.Fatalf("hello request missing telemetry: %s", rb)
+		}
+	})
+
+	t.Run("strict top level lenient telemetry", func(t *testing.T) {
+		body := `{"node_id":"store-017","agent_version":"1","schema_version":1,"config_version":0,"clock":"2026-12-16T02:11:09Z","lag":{},"telemetry":{"uptime_s":5,"future_gauge":99}}`
+		var req HelloRequest
+		dec := json.NewDecoder(strings.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			t.Fatalf("decode hello with unknown telemetry field: %v", err)
+		}
+		if req.Telemetry == nil || req.Telemetry.UptimeS == nil ||
+			*req.Telemetry.UptimeS != 5 {
+			t.Fatalf("telemetry = %+v, want uptime_s=5", req.Telemetry)
+		}
+
+		topUnknown := `{"node_id":"store-017","agent_version":"1","schema_version":1,"config_version":0,"clock":"2026-12-16T02:11:09Z","lag":{},"bogus":1}`
+		var other HelloRequest
+		dec = json.NewDecoder(strings.NewReader(topUnknown))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&other); err == nil {
+			t.Fatal("top-level unknown field was accepted")
+		}
+	})
+
+	t.Run("malformed telemetry does not fail decode", func(t *testing.T) {
+		body := `{"node_id":"store-017","agent_version":"1","schema_version":1,"config_version":0,"clock":"2026-12-16T02:11:09Z","lag":{},"telemetry":{"uptime_s":"lots"}}`
+		var req HelloRequest
+		dec := json.NewDecoder(strings.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			t.Fatalf("decode hello with malformed telemetry: %v", err)
+		}
+		if req.Telemetry != nil {
+			t.Fatalf("telemetry = %+v, want nil for malformed telemetry", req.Telemetry)
 		}
 	})
 }

@@ -56,6 +56,7 @@ type AgentConfig struct {
 	PollInterval        time.Duration `yaml:"poll_interval"`
 	MaxParallelChannels int           `yaml:"max_parallel_channels"`
 	MaxAttempts         int           `yaml:"max_attempts"`
+	DataDir             string        `yaml:"data_dir"` // optional Postgres data dir for free-disk telemetry
 }
 
 type HubConfig struct {

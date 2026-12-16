@@ -623,7 +623,7 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 | Method and path | Caller | Purpose |
 | --- | --- | --- |
-| `POST /v1/hello` | agent | Heartbeat and handshake. Sends `schema_version`, `config_version`, agent version, clock, per-channel outbox lag. Returns server time, current `config_version`, node status, per-channel `retry_after_s` hints, and directives such as `reload_required` |
+| `POST /v1/hello` | agent | Heartbeat and handshake. Sends `schema_version`, `config_version`, agent version, clock, per-channel outbox lag, and an optional `telemetry` object of agent gauges (D-027). Returns server time, current `config_version`, node status, per-channel `retry_after_s` hints, and directives such as `reload_required` |
 | `GET /v1/config?since=N` | agent | Channels, tables, routes and settings; `304` when unchanged |
 | `POST /v1/push?channel=C` | agent | Send one batch of channel C to the hub (header line plus row lines) |
 | `GET /v1/pull?channel=C` | agent | Receive the next batch of channel C for this node, or `204` when nothing is pending. Without `channel`, the hub picks the highest-priority channel with pending data |
@@ -633,6 +633,12 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 | `POST /v1/load/finish` | agent | `{"load_id"}`: the hub sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
 | `GET /healthz`, `GET /readyz` | probes | Liveness and readiness (hub: database reachable) |
 | `GET /metrics` | monitoring | Prometheus metrics, on the admin listener only |
+
+### Hello telemetry (D-027)
+
+`POST /v1/hello` accepts an optional top-level `telemetry` object of agent gauges. Old agents omit it. The hub decodes `/v1/hello` strictly, so an old hub rejects the unknown `telemetry` field: rollout order is hub first, then agents (also the schema-migration rule). The hub stores the latest report per node in `hs_meta` key `telemetry:<node_id>` as JSON with the hub's receive time added as `at` (RFC 3339 UTC), overwritten on every hello. There is no history, no new table and no migration. Telemetry over 4 KiB, malformed, negative, out of sane bounds, or with an unknown `compression` is ignored and logged at debug; it never fails the hello and does not overwrite the stored report. Top-level unknown fields are still rejected, but fields inside `telemetry` are decoded leniently so a newer agent's extra gauges do not break an older hub.
+
+All numeric fields are optional and absent means unknown: `uptime_s` (agent process uptime), `disk_free_bytes` and `disk_total_bytes` (filesystem holding the Postgres data directory, only when the agent config sets `data_dir`), `db_bytes` (`pg_database_size(current_database())`), `outbox_rows` (estimated rows in the local `hs_outbox` partitions), `outbox_oldest_age_s` (age of the oldest retained `hs_txn`), `capture_mean_ms` (mean time per call of the capture functions since PostgreSQL last reset the function statistics, from `pg_stat_user_functions` when `track_functions` is `pl` or `all`; absent otherwise, no percentiles and no write-path instrumentation), `memory_bytes` (Go runtime `Sys`), `goroutines`, `oldest_open_txn_age_s` (oldest non-idle transaction in `pg_stat_activity` for this database), `compression` (`zstd` or `gzip`), `rtt_ms` (EWMA of the agent's previous hello round trip), `retries` and `timeouts` (failed and timed-out hub requests since process start), `sent_today_rows` and `received_today_rows` (rows pushed and applied since 00:00 UTC, kept in memory and reset at midnight UTC), `backlog_rows` and `backlog_txns` (local `hs_txn` rows above `hs_cursor.acked_no` for peer `hub`). The per-channel `lag` object (existing `pending_txns`, `oldest_age_s`) is now filled from the local `hs_txn` and `hs_cursor` rows.
 
 ### Batch wire format
 

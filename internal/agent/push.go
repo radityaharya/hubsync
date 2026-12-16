@@ -253,6 +253,7 @@ func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err err
 		}
 		a.countBatchResult(channel, pushResultAcked)
 		a.push.rows.WithLabelValues(channel).Add(float64(rows))
+		a.addSentRows(int64(rows))
 		a.logger.Info("batch pushed",
 			logging.KeyNodeID, a.nodeID,
 			logging.KeyPeer, hubPeer,
@@ -313,6 +314,7 @@ func (a *Agent) sendBatch(ctx context.Context, channel string, b *outbox.Batch, 
 
 	resp, err := a.client.Do(req)
 	if err != nil {
+		a.recordHubFailure(err)
 		_ = finish()
 		return pushResultRetry, fmt.Errorf("agent: push %s: post: %w", channel, err)
 	}
@@ -329,6 +331,7 @@ func (a *Agent) sendBatch(ctx context.Context, channel string, b *outbox.Batch, 
 	if perr == nil {
 		perr = wire.Errorf(wire.ErrUnavailable, 0, "unexpected status %d", resp.StatusCode)
 	}
+	a.recordHubFailure(perr)
 	return a.handlePushError(ctx, channel, b, perr)
 }
 
