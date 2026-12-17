@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,6 +94,7 @@ func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
 
 	outcomes := make([]spokeOutcome, len(spokeList))
 	var busyTotal atomic.Int64
+	var firstFail atomic.Pointer[spokeFailure]
 	startCh := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range spokeList {
@@ -104,7 +106,10 @@ func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
 			res := postSpokeBatch(runCtx, client, hub.URL, sb)
 			outcomes[idx] = res
 			busyTotal.Add(res.busyCount)
-			if res.err != nil {
+			if res.err != nil && !errors.Is(res.err, context.Canceled) {
+				// Record the spoke that failed first: the others then fail
+				// with "context canceled", which hides the cause.
+				firstFail.CompareAndSwap(nil, &spokeFailure{node: res.node, err: res.err})
 				cancelRun()
 			}
 		}(i)
@@ -119,6 +124,9 @@ func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
 	}
 
 	var firstErr error
+	if f := firstFail.Load(); f != nil {
+		firstErr = fmt.Errorf("spoke %s: %w", f.node, f.err)
+	}
 	reqDur := make([]time.Duration, 0, len(outcomes))
 	spokeDur := make([]time.Duration, 0, len(outcomes))
 	for _, o := range outcomes {
@@ -441,4 +449,9 @@ func verifyHubApplyRows(ctx context.Context, pool *pgxpool.Pool, want int64) err
 		return fmt.Errorf("stocktake_line rows = %d, want %d", got, want)
 	}
 	return nil
+}
+
+type spokeFailure struct {
+	node string
+	err  error
 }
