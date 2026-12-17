@@ -18,6 +18,13 @@ function detailWithNulls() {
   detail.retries = null
   detail.timeouts = null
   detail.telemetry_at = null
+  detail.push_mean_ms = null
+  detail.pull_mean_ms = null
+  detail.apply_mean_ms = null
+  detail.retry_rate = null
+  detail.paced_seconds = null
+  detail.push_error = null
+  detail.clock_offset_seconds = null
   detail.agent = {
     uptime_seconds: null,
     disk_free_bytes: null,
@@ -51,6 +58,36 @@ describe("spoke detail", () => {
     expect(screen.getByText("retries reported").parentElement).toHaveTextContent("9")
     expect(screen.getByText("goroutines").parentElement).toHaveTextContent("42")
     expect(screen.getByText("rtt 38ms")).toBeInTheDocument()
+    expect(screen.getByText("push latency").parentElement).toHaveTextContent("182ms")
+    expect(screen.getByText("pull latency").parentElement).toHaveTextContent("51ms")
+    expect(screen.getByText("apply latency").parentElement).toHaveTextContent("96ms")
+    expect(screen.getByText("retry rate").parentElement).toHaveTextContent("4.5%")
+    expect(screen.getByText("paced time (last 5m)").parentElement).toHaveTextContent("14s")
+    expect(screen.getByText("hub rejected push")).toBeInTheDocument()
+    expect(screen.getByText("apply: postgres 23514 constraint customer_email_key")).toBeInTheDocument()
+  })
+
+  it("colours the clock offset amber above the limit and leaves it plain within the limit", async () => {
+    const fixtures = schemaFixtures()
+    const rawDetail = JSON.parse(JSON.stringify(fixtures.spokeDetail)) as Record<string, unknown>
+    installFetch((url) => {
+      if (url.pathname === "/console/api/me") return jsonResponse(fixtures.me)
+      if (url.pathname === "/console/api/spokes/spoke-102") return jsonResponse(rawDetail)
+      return errorResponse(404, "not_found", `unhandled ${url.pathname}`)
+    })
+    const first = renderApp("/console/spokes/spoke-102")
+    expect(await screen.findByRole("heading", { name: "spoke-102" }, { timeout: 4000 })).toBeInTheDocument()
+    const within = screen.getByText("clock offset").closest("section") as HTMLElement
+    expect(within).toHaveTextContent("within 2s limit")
+    expect(within.querySelector(".m")).not.toHaveStyle({ color: "#FBBF24" })
+    first.unmount()
+
+    rawDetail.clock_offset_seconds = 3.5
+    renderApp("/console/spokes/spoke-102")
+    expect(await screen.findByRole("heading", { name: "spoke-102" }, { timeout: 4000 })).toBeInTheDocument()
+    const over = screen.getByText("clock offset").closest("section") as HTMLElement
+    expect(over).toHaveTextContent("over 2s limit")
+    expect(over.querySelector(".m")).toHaveStyle({ color: "#FBBF24" })
   })
 
   it("shows 'not collected' for null gauges and the invisible local row, and confirms skip", async () => {
@@ -88,6 +125,11 @@ describe("spoke detail", () => {
     expect(within(waitingTile as HTMLElement).queryByText("0")).not.toBeInTheDocument()
 
     expect(screen.getAllByText("not collected").length).toBeGreaterThanOrEqual(4)
+    for (const label of ["push latency", "pull latency", "apply latency", "retry rate", "paced time (last 5m)"]) {
+      expect(screen.getByText(label).parentElement).toHaveTextContent("not collected")
+    }
+    expect(screen.getByText("clock offset").closest("section")).toHaveTextContent("not collected")
+    expect(screen.queryByText("hub rejected push")).not.toBeInTheDocument()
     // When no column is known the explanation is said once under the table, not
     // repeated in every row.
     expect(screen.getAllByText("this spoke's row is not visible to the hub for every column above")).toHaveLength(1)

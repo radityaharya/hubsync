@@ -32,6 +32,8 @@ import {
   fmtDuration,
   fmtDurationParts,
   fmtInt,
+  fmtLatencyMs,
+  fmtPct,
 } from "@/lib/format"
 import { stateColors, stateLabel, stateTone } from "@/lib/state"
 
@@ -101,6 +103,7 @@ export default function SpokeDetailPage() {
   const paused = row.state === "disabled"
   const lagParts = fmtDurationParts(row.lag_seconds)
   const clockOffset = detail.clock_offset_seconds
+  const clockOverLimit = clockOffset !== null && Math.abs(clockOffset) > detail.clock_limit_seconds
   const lastSeenParts =
     row.last_seen_seconds !== null ? fmtDurationParts(row.last_seen_seconds) : null
 
@@ -187,6 +190,36 @@ export default function SpokeDetailPage() {
       value:
         agent.capture_mean_ms !== null ? `${Number(agent.capture_mean_ms.toFixed(1))}ms mean` : <NullValue />,
       pct: agent.capture_mean_ms !== null ? 15 : 0,
+    },
+    {
+      name: "push latency",
+      value: detail.push_mean_ms !== null ? fmtLatencyMs(detail.push_mean_ms) : <NullValue />,
+      pct: detail.push_mean_ms !== null ? 25 : 0,
+    },
+    {
+      name: "pull latency",
+      value: detail.pull_mean_ms !== null ? fmtLatencyMs(detail.pull_mean_ms) : <NullValue />,
+      pct: detail.pull_mean_ms !== null ? 20 : 0,
+    },
+    {
+      name: "apply latency",
+      value: detail.apply_mean_ms !== null ? fmtLatencyMs(detail.apply_mean_ms) : <NullValue />,
+      pct: detail.apply_mean_ms !== null ? 30 : 0,
+    },
+    {
+      name: "retry rate",
+      value: detail.retry_rate !== null ? fmtPct(detail.retry_rate) : <NullValue />,
+      pct: detail.retry_rate !== null ? detail.retry_rate * 100 : 0,
+    },
+    {
+      name: "paced time (last 5m)",
+      value:
+        detail.paced_seconds !== null ? (
+          `${Number(detail.paced_seconds.toFixed(1))}s`
+        ) : (
+          <NullValue />
+        ),
+      pct: detail.paced_seconds !== null ? Math.min(100, detail.paced_seconds * 2) : 0,
     },
     {
       name: "agent memory",
@@ -284,6 +317,24 @@ export default function SpokeDetailPage() {
       </header>
 
       <div className="grid12">
+        {detail.push_error !== null && (
+          <Panel style={{ gridColumn: "span 12" }}>
+            <PanelHead
+              title="hub rejected push"
+              right={[detail.push_error.code, detail.push_error.channel].filter(Boolean).join(" · ")}
+            />
+            <div className="flex flex-col gap-2 p-3.5">
+              <pre className="m-0 border border-[#4A2226] bg-[#1A0F11] p-3 font-mono text-xs leading-[1.7] whitespace-pre-wrap text-[#FFB8B8]">
+                {detail.push_error.message || "The hub rejected this spoke's last push."}
+              </pre>
+              <div className="lbl">
+                {detail.push_error.at !== null
+                  ? `rejected ${fmtDateTime(detail.push_error.at)}`
+                  : "rejection time not recorded"}
+              </div>
+            </div>
+          </Panel>
+        )}
         <DetailTile
           label="lag"
           color={colors.lag}
@@ -344,6 +395,7 @@ export default function SpokeDetailPage() {
         />
         <DetailTile
           label="clock offset"
+          color={clockOverLimit ? "#FBBF24" : undefined}
           value={
             clockOffset === null ? (
               <NullValue />

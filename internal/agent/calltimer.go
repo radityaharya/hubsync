@@ -149,10 +149,10 @@ func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.stats.retries.inc()
 	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices:
 		ms := float64(end.Sub(start)) / float64(time.Millisecond)
-		switch {
-		case req.URL.Path == "/v1/push":
+		switch req.URL.Path {
+		case "/v1/push":
 			t.stats.push.add(end, ms)
-		case req.URL.Path == "/v1/pull":
+		case "/v1/pull":
 			t.stats.pull.add(end, ms)
 		}
 	}

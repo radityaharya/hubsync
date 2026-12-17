@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { schemaFixtures } from "../../../mock/data.mjs"
+import { buildSpokesPage, matchFilter, schemaFixtures } from "../../../mock/data.mjs"
 import { MeSchema, NewSpokeResultSchema, SpokesPageSchema } from "@/api/schema"
 import { renderApp } from "@/test/app"
 import { errorResponse, installFetch, jsonResponse, requestBody } from "@/test/http"
@@ -17,6 +17,15 @@ function spokeFixtures() {
 }
 
 describe("spokes page", () => {
+  it("counts and filters paced spokes under behind", () => {
+    const all = buildSpokesPage({ filter: "all", limit: 500 })
+    const behind = buildSpokesPage({ filter: "behind", limit: 500 })
+    const pacedRows = behind.rows.filter((r: { state: string }) => r.state === "paced")
+    expect(pacedRows.length).toBeGreaterThan(0)
+    expect(all.counts.behind).toBe(behind.total)
+    expect(matchFilter({ state: "paced" }, "behind")).toBe(true)
+  })
+
   it("focuses the search on '/' and opens the spoke finder on ctrl+k", { timeout: 15000 }, async () => {
     const { raw, page } = spokeFixtures()
     installFetch((url, init) => {

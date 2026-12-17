@@ -1075,6 +1075,21 @@ export function buildSpokeDetail(id) {
   const retries = reported ? (is102 ? 9 : h % 4) : null
   const timeouts = reported ? (is102 ? 0 : h % 13 === 0 ? 1 : 0) : null
   const changesSent = reported ? (is102 ? 41000 : Math.max(1, (h * 37) % 50000)) : null
+  const attemptsTotal = reported ? (is102 ? 200 : 60 + (h % 140)) : null
+  const retriesTotal = reported ? (is102 ? 9 : h % 4) : null
+  const retryRate = reported && attemptsTotal > 0 ? Number((retriesTotal / attemptsTotal).toFixed(4)) : null
+  const pushMeanMs = reported ? (is102 ? 182 : 42 + (h % 35)) : null
+  const pullMeanMs = reported ? (is102 ? 51 : 12 + (h % 18)) : null
+  const applyMeanMs = reported ? (is102 ? 96 : 8 + (h % 22)) : null
+  const pacedSeconds = reported ? (is102 ? 14 : row.state === "paced" ? 12.5 : 0) : null
+  const pushError = is102
+    ? {
+        at: iso(9 * 60),
+        code: "apply_failed",
+        message: "apply: postgres 23514 constraint customer_email_key",
+        channel: "default",
+      }
+    : null
   const reportedAgent = {
     uptime_seconds: is102 ? 41 * 86400 + 3 * 3600 : 3600 * (12 + (h % 60)),
     disk_free_bytes: is102 ? 71_000_000_000 : (60 + (h % 40)) * 1_000_000_000,
@@ -1113,6 +1128,12 @@ export function buildSpokeDetail(id) {
     retries,
     timeouts,
     telemetry_at: telemetryAt,
+    push_mean_ms: pushMeanMs,
+    pull_mean_ms: pullMeanMs,
+    apply_mean_ms: applyMeanMs,
+    retry_rate: retryRate,
+    paced_seconds: pacedSeconds,
+    push_error: pushError,
     failing,
     agent: reported ? reportedAgent : emptyAgent,
     lag_send: pointSeries(sendVals),
@@ -1147,6 +1168,18 @@ export function buildErrors() {
         first: iso(38 * 60),
         last: iso(4 * 60),
         count: 4,
+      },
+      {
+        kind: "push_rejected",
+        title: "hub rejected push (apply_failed)",
+        detail: "apply: postgres 23514 constraint customer_email_key",
+        channel: "default",
+        table: "",
+        spokes: ["spoke-102"],
+        batches: [],
+        first: iso(9 * 60),
+        last: iso(9 * 60),
+        count: 1,
       },
       {
         kind: "schema_behind",

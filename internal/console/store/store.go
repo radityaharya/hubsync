@@ -972,7 +972,7 @@ func computeCounts(rows []dto.SpokeRow, latestAgent string) map[string]int {
 		switch r.State {
 		case dto.StateFailing:
 			counts["failing"]++
-		case dto.StateBehind:
+		case dto.StateBehind, dto.StatePaced:
 			counts["behind"]++
 		case dto.StateDisconnected:
 			counts["disconnected"]++
@@ -991,7 +991,7 @@ func matchesFilter(r dto.SpokeRow, filter, latestAgent string) bool {
 	case "failing":
 		return r.State == dto.StateFailing
 	case "behind":
-		return r.State == dto.StateBehind
+		return r.State == dto.StateBehind || r.State == dto.StatePaced
 	case "disconnected":
 		return r.State == dto.StateDisconnected
 	case "old_agent":
