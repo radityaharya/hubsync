@@ -93,10 +93,16 @@ tokens.
 - TLS 1.0 and 1.1 are refused; of the TLS 1.2 suites only ECDHE ones are
   accepted (no RC4, 3DES or static-RSA key exchange). Verified by
   `test/tlscheck`.
-- Certificate and key files (hub) and the CA file (agent) are read once at
-  process start. There is no reload: replacing a file or sending `SIGHUP` does
-  not change what a running process uses (`SIGHUP` terminates the hub). Rotate
-  by restarting; see [TLS runbook](runbooks/tls.md).
+- Certificate and key files (hub) and the CA file (agent) are read at start and
+  again on `SIGHUP`, with no restart (D-037 item 5). The hub serves the
+  certificate through `GetCertificate` backed by an atomic pointer: a pair that
+  loads and matches is used by new handshakes (the console listener included),
+  anything else is refused with an ERROR log and the old pair keeps serving;
+  established connections are not dropped. The agent swaps its trusted pool for
+  new connections and closes idle ones; an unreadable or invalid CA file is
+  refused and the old pool stays. Neither process exits on `SIGHUP`; `SIGTERM`
+  and `SIGINT` still stop gracefully. Replacing a file without `SIGHUP` changes
+  nothing. See [TLS runbook](runbooks/tls.md).
 - `hubsync doctor` checks the key pair, leaf expiry (warning under 14 days,
   failure when expired), SAN coverage, key file mode, the agent CA file and
   `agent.hub_url` scheme. Keep the hub key file mode `0600`.

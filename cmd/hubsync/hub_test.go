@@ -70,7 +70,7 @@ func TestBuildTLSConfig(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := buildTLSConfig(tc.certFile, tc.keyFile, tc.insecure)
+			got, rl, err := buildTLSConfig(tc.certFile, tc.keyFile, tc.insecure, discardLogger())
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("buildTLSConfig = (%v, nil), want error", got)
@@ -92,8 +92,11 @@ func TestBuildTLSConfig(t *testing.T) {
 			if got.MinVersion != tls.VersionTLS12 {
 				t.Errorf("MinVersion = %d, want %d", got.MinVersion, tls.VersionTLS12)
 			}
-			if len(got.Certificates) != 1 {
-				t.Errorf("Certificates = %d, want 1", len(got.Certificates))
+			if got.GetCertificate == nil || rl == nil {
+				t.Fatal("GetCertificate/reloader not set: the certificate must be reloadable")
+			}
+			if c, err := got.GetCertificate(nil); err != nil || c == nil {
+				t.Errorf("GetCertificate = (%v, %v), want the loaded pair", c, err)
 			}
 		})
 	}

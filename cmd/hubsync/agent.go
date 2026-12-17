@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -48,7 +49,12 @@ func newAgentCmd() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			return runAgent(ctx, cfg, logger, nil)
+			// SIGHUP re-reads agent.tls_ca_file and never stops the agent
+			// (D-037 item 5).
+			hup := make(chan os.Signal, 1)
+			signal.Notify(hup, syscall.SIGHUP)
+			defer signal.Stop(hup)
+			return serveAgent(ctx, cfg, logger, nil, hup)
 		},
 	}
 }
@@ -111,6 +117,12 @@ func agentApplier(
 // admin listener, and runs the hello loop until ctx is done. When ls is nil
 // the admin listener is bound from cfg.Agent.AdminListen.
 func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *agentListeners) error {
+	return serveAgent(ctx, cfg, logger, ls, nil)
+}
+
+// serveAgent is runAgent plus the SIGHUP channel (nil in tests that do not
+// send one): each value re-reads agent.tls_ca_file.
+func serveAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *agentListeners, hup <-chan os.Signal) error {
 	if cfg == nil {
 		return errors.New("agent: nil config")
 	}
@@ -134,9 +146,12 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		return fmt.Errorf("agent: ensure self node row: %w", err)
 	}
 
-	client, err := agent.NewHTTPClient(cfg.Agent.TLSCAFile)
+	client, caReload, err := agent.NewHTTPClientReloadable(cfg.Agent.TLSCAFile, logger)
 	if err != nil {
 		return err
+	}
+	if hup != nil {
+		go caReload.ReloadOnSignal(ctx, hup)
 	}
 	reg := prometheus.NewRegistry()
 	opts := agentOptions(cfg, client, pool, logger, reg)

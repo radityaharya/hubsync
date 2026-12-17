@@ -49,7 +49,13 @@ func newHubCmd() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			return runHub(ctx, cfg, logger, nil)
+			// SIGHUP reloads the TLS certificate and never stops the hub
+			// (D-037 item 5). It is registered before startup so an early
+			// SIGHUP is held, not fatal.
+			hup := make(chan os.Signal, 1)
+			signal.Notify(hup, syscall.SIGHUP)
+			defer signal.Stop(hup)
+			return serveHub(ctx, cfg, logger, nil, hup)
 		},
 	}
 }
@@ -63,24 +69,23 @@ func loadConfig(cmd *cobra.Command) (*config.Config, error) {
 	return cfg, nil
 }
 
-func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool) (*tls.Config, error) {
+// buildTLSConfig returns the hub's server tls.Config and the reloader behind
+// its GetCertificate. Both are nil when the hub serves plaintext.
+func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool, logger *slog.Logger) (*tls.Config, *hub.CertReloader, error) {
 	if certFile == "" && keyFile == "" {
 		if insecurePlaintext {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, errors.New("hub: tls_cert_file and tls_key_file are required unless insecure_plaintext is set")
+		return nil, nil, errors.New("hub: tls_cert_file and tls_key_file are required unless insecure_plaintext is set")
 	}
 	if certFile == "" || keyFile == "" {
-		return nil, errors.New("hub: tls_cert_file and tls_key_file must both be set")
+		return nil, nil, errors.New("hub: tls_cert_file and tls_key_file must both be set")
 	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	rl, err := hub.NewCertReloader(certFile, keyFile, logger)
 	if err != nil {
-		return nil, fmt.Errorf("hub: load TLS key pair: %w", err)
+		return nil, nil, fmt.Errorf("hub: load TLS key pair: %w", err)
 	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}, nil
+	return rl.Config(), rl, nil
 }
 
 // applyOnRowError writes hub.on_row_error to hs_meta on_row_error (D-029), the
@@ -106,6 +111,12 @@ func applyOnRowError(ctx context.Context, q hub.RowQuerier, cfg *config.Config, 
 // public and admin listeners until ctx is done. When ls is nil the listeners
 // are bound from cfg.Hub.Listen and cfg.Hub.AdminListen.
 func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hubListeners) error {
+	return serveHub(ctx, cfg, logger, ls, nil)
+}
+
+// serveHub is runHub plus the SIGHUP channel (nil in tests that do not send
+// one): each value reloads the TLS certificate.
+func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hubListeners, hup <-chan os.Signal) error {
 	if cfg == nil {
 		return errors.New("hub: nil config")
 	}
@@ -115,9 +126,25 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	if logger == nil {
 		logger = slog.Default()
 	}
-	tlsConf, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.InsecurePlaintext)
+	tlsConf, certs, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.InsecurePlaintext, logger)
 	if err != nil {
 		return err
+	}
+	if hup != nil {
+		go func() {
+			if certs != nil {
+				certs.ReloadOnSignal(ctx, hup)
+				return
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hup:
+					logger.Info("hub: SIGHUP received; the hub serves plaintext, there is no TLS certificate to reload")
+				}
+			}
+		}()
 	}
 
 	maxConns := cfg.Hub.ApplyWorkers + 8
