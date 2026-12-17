@@ -22,11 +22,13 @@ case "${1:-}" in
     else
       # tmpfs for the data directory: the postgres image declares an anonymous
       # volume for it, and one leaked per run (269 in a day). tmpfs also makes the
-      # throwaway database faster. The image's VOLUME is /var/lib/postgresql from
+      # throwaway database faster. HS_PG_TMPFS_SIZE (default 2g, RAM-backed)
+      # raises the cap for large runs such as the hub apply benchmark.
+      # The image's VOLUME is /var/lib/postgresql from
       # PostgreSQL 18 on and /var/lib/postgresql/data before.
       if [ "${version%%.*}" -ge 18 ] 2>/dev/null; then pgvol=/var/lib/postgresql; else pgvol=/var/lib/postgresql/data; fi
       docker run -d --name "$name" \
-        --tmpfs "${pgvol}:rw,size=2g" \
+        --tmpfs "${pgvol}:rw,size=${HS_PG_TMPFS_SIZE:-2g}" \
         -p "127.0.0.1:${port}:5432" \
         -e POSTGRES_USER=postgres \
         -e POSTGRES_PASSWORD=postgres \

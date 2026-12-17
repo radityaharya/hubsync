@@ -10,6 +10,8 @@ cd "$(dirname "$0")/.."
 port="${HS_PG_PORT:-55814}"
 export HS_PG_PORT="$port"
 export HS_BENCH_FULL=1
+# 13M hub-apply rows plus a 10M-row outbox exceed the 2g default tmpfs.
+export HS_PG_TMPFS_SIZE="${HS_PG_TMPFS_SIZE:-12g}"
 
 tmp_results=""
 if [ -z "${HS_BENCH_RESULTS_JSON:-}" ]; then
