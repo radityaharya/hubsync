@@ -186,6 +186,7 @@ func New(o Options) (*Agent, error) {
 	if o.Pool != nil {
 		a.meta = o.Pool
 	}
+	a.instrumentCalls()
 	return a, nil
 }
 

@@ -44,6 +44,21 @@ type Telemetry struct {
 	ReceivedTodayRows *int64       `json:"received_today_rows,omitempty"`
 	BacklogRows       *int64       `json:"backlog_rows,omitempty"`
 	BacklogTxns       *int64       `json:"backlog_txns,omitempty"`
+	// PushMeanMs, PullMeanMs and ApplyMeanMs are agent-side means over the
+	// agent's rolling telemetry window (5 minutes): the round trip of
+	// POST /v1/push and GET /v1/pull up to the response headers, and the
+	// local apply of a pulled batch. Absent when the window holds no sample.
+	PushMeanMs  *json.Number `json:"push_mean_ms,omitempty"`
+	PullMeanMs  *json.Number `json:"pull_mean_ms,omitempty"`
+	ApplyMeanMs *json.Number `json:"apply_mean_ms,omitempty"`
+	// AttemptsTotal counts hub requests since process start and RetriesTotal
+	// those that ended in a transport error, timeout, 429 or 5xx (the ones
+	// the agent repeats), so retries_total/attempts_total is a retry rate.
+	AttemptsTotal *int64 `json:"attempts_total,omitempty"`
+	RetriesTotal  *int64 `json:"retries_total,omitempty"`
+	// PacedSeconds is the wait the hub imposed with 429 channel_busy answers
+	// (Retry-After, at least 1 s each) inside the telemetry window.
+	PacedSeconds *json.Number `json:"paced_seconds,omitempty"`
 }
 
 // helloRequestWire is the strict top-level shape of HelloRequest with

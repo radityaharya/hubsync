@@ -188,6 +188,12 @@ func TestD027_HelloTelemetry(t *testing.T) {
 			ReceivedTodayRows: &i,
 			BacklogRows:       &i,
 			BacklogTxns:       &i,
+			PushMeanMs:        &f,
+			PullMeanMs:        &f,
+			ApplyMeanMs:       &f,
+			AttemptsTotal:     &i,
+			RetriesTotal:      &i,
+			PacedSeconds:      &f,
 		}
 		b, err := json.Marshal(tel)
 		if err != nil {
@@ -200,6 +206,8 @@ func TestD027_HelloTelemetry(t *testing.T) {
 			"oldest_open_txn_age_s", "compression", "rtt_ms", "retries",
 			"timeouts", "sent_today_rows", "received_today_rows",
 			"backlog_rows", "backlog_txns",
+			"push_mean_ms", "pull_mean_ms", "apply_mean_ms",
+			"attempts_total", "retries_total", "paced_seconds",
 		})
 		var got Telemetry
 		if err := json.Unmarshal(b, &got); err != nil {

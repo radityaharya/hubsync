@@ -205,6 +205,7 @@ func TestD026_StoreStateRankAndMatching(t *testing.T) {
 		dto.StateLoading,
 		dto.StateDisconnected,
 		dto.StateSlowLink,
+		dto.StatePaced,
 		dto.StateBehind,
 		dto.StateInSync,
 	}

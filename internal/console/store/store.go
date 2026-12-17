@@ -183,6 +183,7 @@ type spokeInfo struct {
 	lag            float64
 	waitingToSpoke int64
 	telemetry      *Telemetry // fresh report only; nil when absent or stale
+	pushError      *pushErrorRecord
 }
 
 type storeData struct {
@@ -291,6 +292,15 @@ func (s *Store) loadData(ctx context.Context) (*storeData, error) {
 		}
 		fresh := tel
 		si.telemetry = &fresh
+	}
+	pushErrors, err := readPushErrors(ctx, s.pool)
+	if err != nil {
+		return nil, err
+	}
+	for id, rec := range pushErrors {
+		if si := data.spokes[id]; si != nil {
+			si.pushError = rec
+		}
 	}
 	ensureChannel := func(spokeID, channel string, priority int, enabled bool) *channelState {
 		si := data.spokes[spokeID]
@@ -660,10 +670,11 @@ func (s *Store) historySpokeLag(id string) (total, send, receive []dto.Point) {
 }
 
 func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeRow {
-	var rtt *float64
+	var rtt, paced *float64
 	var waitingToHub *int64
 	if si.telemetry != nil {
 		rtt = copyFloat64(si.telemetry.RTTMs)
+		paced = copyFloat64(si.telemetry.PacedSeconds)
 		waitingToHub = copyInt64(si.telemetry.BacklogRows)
 	}
 	in := classifyInput{
@@ -677,6 +688,8 @@ func (s *Store) buildRow(si *spokeInfo, now time.Time, hubSchema int) dto.SpokeR
 		LagSeconds:        si.lag,
 		LagTarget:         s.lagTarget,
 		RTTMs:             rtt,
+		PacedSeconds:      paced,
+		PushError:         si.pushError,
 	}
 	for _, b := range si.failing {
 		in.FailingChanges += b.RowCount
@@ -797,10 +810,12 @@ func stateRank(state string) int {
 		return 6
 	case dto.StateSlowLink:
 		return 7
-	case dto.StateBehind:
+	case dto.StatePaced:
 		return 8
-	default:
+	case dto.StateBehind:
 		return 9
+	default:
+		return 10
 	}
 }
 
@@ -1392,6 +1407,10 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		})
 	}
 
+	var pushErrDTO *dto.PushError
+	if si.pushError != nil {
+		pushErrDTO = si.pushError.dto()
+	}
 	var failing *dto.FailingChange
 	if len(si.failing) > 0 {
 		b := si.failing[0]
@@ -1438,7 +1457,7 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 	if err != nil {
 		return dto.SpokeDetail{}, err
 	}
-	var rttMs *float64
+	var rttMs, pushMs, pullMs, applyMs, retryPct, pacedSec, clockOffset *float64
 	var sentToday, retriesCount, timeoutsCount *int64
 	var telemetryAt *time.Time
 	agent := dto.AgentHealth{}
@@ -1447,6 +1466,13 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		sentToday = copyInt64(tel.SentTodayRows)
 		retriesCount = copyInt64(tel.Retries)
 		timeoutsCount = copyInt64(tel.Timeouts)
+		pushMs, pullMs, applyMs = copyFloat64(tel.PushMeanMs), copyFloat64(tel.PullMeanMs), copyFloat64(tel.ApplyMeanMs)
+		retryPct = retryRate(tel.AttemptsTotal, tel.RetriesTotal)
+		pacedSec = copyFloat64(tel.PacedSeconds)
+		if tel.ClockOffsetMs != nil {
+			v := float64(*tel.ClockOffsetMs) / 1000
+			clockOffset = &v
+		}
 		if tel.At != nil {
 			at := tel.At.UTC()
 			telemetryAt = &at
@@ -1458,13 +1484,19 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		LagSince:           lagSince,
 		LagTrend:           lagTrend(total),
 		RTTMs:              rttMs,
-		ClockOffsetSeconds: nil, // hub clock-skew metric is not readable from the store
+		ClockOffsetSeconds: clockOffset, // clock_offset_ms in the telemetry report, measured by the hub at hello
 		ClockLimitSeconds:  clockLimitSeconds,
 		ChangesSentToday:   sentToday,
 		ChangesRecvToday:   recvToday,
 		Retries:            retriesCount,
 		Timeouts:           timeoutsCount,
 		TelemetryAt:        telemetryAt,
+		PushMeanMs:         pushMs,
+		PullMeanMs:         pullMs,
+		ApplyMeanMs:        applyMs,
+		RetryRate:          retryPct,
+		PacedSeconds:       pacedSec,
+		PushError:          pushErrDTO,
 		Failing:            failing,
 		Agent:              agent,
 		LagSend:            send,
@@ -1528,8 +1560,14 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	if err := deadRows.Err(); err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read dead letters rows: %w", err)
 	}
+	pushErrs, err := readPushErrors(ctx, s.pool)
+	if err != nil {
+		return dto.ErrorsPage{}, err
+	}
+	groups := append(groupFailedBatches(failed), pushErrorGroups(pushErrs)...)
+	sort.SliceStable(groups, func(i, j int) bool { return groups[i].First.After(groups[j].First) })
 	return dto.ErrorsPage{
-		Groups:      groupFailedBatches(failed),
+		Groups:      groups,
 		DeadLetters: dead,
 	}, nil
 }
