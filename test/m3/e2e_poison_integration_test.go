@@ -66,13 +66,26 @@ func TestM3E2E_AdminRetryUnblocks(t *testing.T) {
 	if n := m3Count(t, a.Pool, `SELECT count(*) FROM public.product WHERE id IN (666, 670)`); n != 2 {
 		t.Fatalf("poison transaction rows applied = %d, want 2 (whole transaction)", n)
 	}
-	if n := m3Count(t, h.Pool,
-		`SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, a.NodeID); n != 0 {
-		t.Fatalf("unacked catalog batches = %d, want 0", n)
+	// The ack follows the spoke's commit: wait for it instead of reading once.
+	var unacked int64
+	m3WaitFor(t, 15*time.Second, "every catalog batch acked", func() bool {
+		unacked = m3Count(t, h.Pool,
+			`SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, a.NodeID)
+		return unacked == 0
+	})
+	if unacked != 0 {
+		t.Fatalf("unacked catalog batches = %d, want 0", unacked)
 	}
+	// The spoke commits a batch before it sends the ack, so a row can be
+	// visible a moment before the hub cursor moves: wait for the ack.
 	maxCommit := m3MaxCommit(t, h, "catalog")
-	if acked := m3Count(t, h.Pool,
-		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID); acked < maxCommit {
+	var acked int64
+	m3WaitFor(t, 15*time.Second, "hub catalog cursor acks the last batch", func() bool {
+		acked = m3Count(t, h.Pool,
+			`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
+		return acked >= maxCommit
+	})
+	if acked < maxCommit {
 		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
 	}
 }
@@ -113,9 +126,16 @@ func TestM3E2E_AdminSkipUnblocks(t *testing.T) {
 	if n := m3Count(t, a.Pool, `SELECT count(*) FROM public.product`); n != 1 {
 		t.Fatalf("spoke product rows = %d, want 1 (skipped data absent)", n)
 	}
+	// The spoke commits a batch before it sends the ack, so a row can be
+	// visible a moment before the hub cursor moves: wait for the ack.
 	maxCommit := m3MaxCommit(t, h, "catalog")
-	if acked := m3Count(t, h.Pool,
-		`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID); acked < maxCommit {
+	var acked int64
+	m3WaitFor(t, 15*time.Second, "hub catalog cursor acks the last batch", func() bool {
+		acked = m3Count(t, h.Pool,
+			`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
+		return acked >= maxCommit
+	})
+	if acked < maxCommit {
 		t.Fatalf("hub catalog cursor acked_no = %d, want >= %d", acked, maxCommit)
 	}
 }

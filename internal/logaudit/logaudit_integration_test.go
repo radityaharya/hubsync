@@ -233,6 +233,13 @@ func registerTable(t *testing.T, pool *pgxpool.Pool, table, channel string) {
 		VALUES ($1, $2, 'row', ARRAY['id']) ON CONFLICT (table_name) DO NOTHING`, table, channel)
 }
 
+// routeToHub adds the store->hub route a spoke push needs: the hub applies only
+// tables routed from the pushing group to hub (D-037.1).
+func routeToHub(t *testing.T, hubPool *pgxpool.Pool, table string) {
+	t.Helper()
+	execSQL(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES ($1, 'store', 'hub')`, table)
+}
+
 func TestM4Security_LogAudit_Push(t *testing.T) {
 	hubPool := newCanaryDB(t, "hub")
 	spokePool := newCanaryDB(t, "store1")
@@ -243,6 +250,7 @@ func TestM4Security_LogAudit_Push(t *testing.T) {
 	execSQL(t, hubPool, saleDDL)
 	registerTable(t, hubPool, "public.sale", "trading")
 	registerTable(t, spokePool, "public.sale", "trading")
+	routeToHub(t, hubPool, "public.sale")
 	if err := admin.NewCaptureInstaller(spokePool).Install(context.Background(), "public.sale"); err != nil {
 		t.Fatalf("install spoke capture: %v", err)
 	}
@@ -353,6 +361,7 @@ func TestM4Security_LogAudit_ApplyFailureCheckViolation(t *testing.T) {
 	execSQL(t, hubPool, `CREATE TABLE public.sale (id int PRIMARY KEY, note text NOT NULL CHECK (note <> '`+canaryRow+`'))`)
 	registerTable(t, hubPool, "public.sale", "trading")
 	registerTable(t, spokePool, "public.sale", "trading")
+	routeToHub(t, hubPool, "public.sale")
 	if err := admin.NewCaptureInstaller(spokePool).Install(ctx, "public.sale"); err != nil {
 		t.Fatalf("install spoke capture: %v", err)
 	}
