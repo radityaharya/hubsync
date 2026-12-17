@@ -79,6 +79,21 @@ func eligibilityProblems(r eligibilityRow) []Problem {
 	return out
 }
 
+// IsEligibilityWarning reports whether p is one of the D-035 table eligibility
+// warnings that admin.Plan carries in PlanResult.Problems. Callers that print
+// those warnings on a separate channel (admin plan prints them to stderr) use
+// this to avoid printing them twice.
+func IsEligibilityWarning(p Problem) bool {
+	if p.Severity != SeverityWarning {
+		return false
+	}
+	switch p.Code {
+	case "table_unlogged", "table_inheritance_child", "table_inheritance_parent", "pk_type_not_canonical":
+		return true
+	}
+	return false
+}
+
 // CheckEligibility returns the D-035 warnings for tables (spelled schema.table,
 // or table for schema public): UNLOGGED tables, inheritance parents and
 // children, and primary-key columns whose type has no canonical text form. It

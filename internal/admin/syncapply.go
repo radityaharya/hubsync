@@ -296,6 +296,25 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanRes
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
+	tables := make([]string, len(desired.Tables))
+	for i, t := range desired.Tables {
+		tables[i] = t.Table
+	}
+	eligibility, err := CheckEligibility(ctx, pool, tables)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
+	problems = append(problems, eligibility...)
+	sort.SliceStable(problems, func(i, j int) bool {
+		a, b := problems[i], problems[j]
+		if a.Table != b.Table {
+			return a.Table < b.Table
+		}
+		if a.Code != b.Code {
+			return a.Code < b.Code
+		}
+		return a.Message < b.Message
+	})
 	changes, err := planChanges(ctx, pool, current, desired, problems)
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)

@@ -129,8 +129,8 @@ func loadSyncFile(path string) (*syncconf.File, error) {
 	return f, nil
 }
 
-// runAdminPlan returns the plan and the D-035 table eligibility warnings for
-// the tables of file.
+// runAdminPlan returns the plan and the D-035 table eligibility warnings that
+// admin.Plan now carries in PlanResult.Problems, split out for stderr.
 func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) (admin.PlanResult, []admin.Problem, error) {
 	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 	if err != nil {
@@ -141,14 +141,11 @@ func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) 
 	if err != nil {
 		return admin.PlanResult{}, nil, err
 	}
-	desired := file.Normalize()
-	tables := make([]string, len(desired.Tables))
-	for i, t := range desired.Tables {
-		tables[i] = t.Table
-	}
-	warnings, err := admin.CheckEligibility(ctx, pool, tables)
-	if err != nil {
-		return admin.PlanResult{}, nil, err
+	var warnings []admin.Problem
+	for _, p := range res.Problems {
+		if admin.IsEligibilityWarning(p) {
+			warnings = append(warnings, p)
+		}
 	}
 	return res, warnings, nil
 }
@@ -168,11 +165,19 @@ func planStrictError(res admin.PlanResult, tableWarnings []admin.Problem, strict
 	if !strict {
 		return nil
 	}
-	n := len(res.Warnings) + len(tableWarnings)
+	n := len(res.Warnings)
+	seen := make(map[admin.Problem]bool, len(res.Problems))
 	for _, p := range res.Problems {
 		if p.Severity == admin.SeverityWarning {
 			n++
+			seen[p] = true
 		}
+	}
+	for _, p := range tableWarnings {
+		if seen[p] {
+			continue
+		}
+		n++
 	}
 	if n == 0 {
 		return nil
@@ -216,6 +221,9 @@ func writePlan(w io.Writer, res admin.PlanResult) error {
 		}
 	}
 	for _, problem := range res.Problems {
+		if admin.IsEligibilityWarning(problem) {
+			continue
+		}
 		if _, err := fmt.Fprintln(w, problem.String()); err != nil {
 			return fmt.Errorf("admin plan: write output: %w", err)
 		}

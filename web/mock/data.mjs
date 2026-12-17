@@ -12,7 +12,7 @@ export const baseConfig = {
     { name: "customer", channel: "default", capture: "row", key: ["id"], sync: true },
     { name: "loyalty_card", channel: "default", capture: "row", key: ["id"], sync: true },
     { name: "invoice", channel: "default", capture: "row", key: ["id"], sync: true },
-    { name: "invoice_line", channel: "default", capture: "row", key: ["id", "line"], sync: true },
+    { name: "invoice_line", channel: "default", capture: "row", key: ["tenant_id", "invoice_id", "line_no"], sync: true },
     { name: "payment", channel: "default", capture: "row", key: ["id"], sync: true },
     { name: "session", channel: "priority", capture: "row", key: ["id"], sync: true },
     { name: "inventory_movement", channel: "bulk", capture: "row", key: ["id"], sync: true },

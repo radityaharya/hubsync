@@ -304,3 +304,50 @@ func TestD035_PlanWarnings(t *testing.T) {
 		}
 	})
 }
+
+func TestD035_PlanWarningsAppearOnceInOutput(t *testing.T) {
+	unlogged := admin.Problem{Severity: admin.SeverityWarning, Code: "table_unlogged", Table: "public.cache", Message: "UNLOGGED table; fix: ALTER TABLE public.cache SET LOGGED"}
+	other := admin.Problem{Severity: admin.SeverityWarning, Code: "unique_secondary", Table: "public.uq", Message: "unique constraint is not the primary key"}
+	t.Run("writePlan leaves eligibility warnings to stderr", func(t *testing.T) {
+		var buf bytes.Buffer
+		res := admin.PlanResult{Problems: []admin.Problem{unlogged, other}, Hash: "abc123"}
+		if err := writePlan(&buf, res); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(buf.String(), "table_unlogged") {
+			t.Errorf("stdout includes eligibility warning:\n%s", buf.String())
+		}
+		if !strings.Contains(buf.String(), "unique_secondary") {
+			t.Errorf("stdout lost the non-eligibility problem:\n%s", buf.String())
+		}
+	})
+	t.Run("stderr stays one line per warning", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := writeTableWarnings(&buf, []admin.Problem{unlogged}); err != nil {
+			t.Fatal(err)
+		}
+		want := "warning public.cache table_unlogged: UNLOGGED table; fix: ALTER TABLE public.cache SET LOGGED\n"
+		if buf.String() != want {
+			t.Errorf("stderr = %q, want %q", buf.String(), want)
+		}
+	})
+	t.Run("--strict counts an eligibility warning once", func(t *testing.T) {
+		res := admin.PlanResult{Problems: []admin.Problem{unlogged}}
+		err := planStrictError(res, []admin.Problem{unlogged}, true)
+		if err == nil {
+			t.Fatal("planStrictError = nil, want failure")
+		}
+		if !strings.Contains(err.Error(), "--strict: 1 warning(s)") {
+			t.Errorf("error = %q, want one warning counted once", err)
+		}
+	})
+	t.Run("warning-only plan exits 0 without strict", func(t *testing.T) {
+		res := admin.PlanResult{Problems: []admin.Problem{unlogged}}
+		if got := planExitCode(res, nil); got != 0 {
+			t.Errorf("planExitCode = %d, want 0", got)
+		}
+		if err := planStrictError(res, []admin.Problem{unlogged}, false); err != nil {
+			t.Errorf("planStrictError without --strict = %v, want nil", err)
+		}
+	})
+}
