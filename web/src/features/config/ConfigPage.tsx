@@ -222,8 +222,9 @@ function ConfigEditor({
         color: c.severity === "pass" ? "#8BF0C4" : c.severity === "warning" ? "#FBBF24" : "#FF6B6B",
         text: c.text,
         severity: c.severity,
+        code: c.code,
       }))
-    : localChecks
+    : localChecks.map((c) => ({ ...c, code: "" }))
   const errorChecks = checks.filter((c) => c.severity === "error").length
   const warnChecks = checks.filter((c) => c.severity === "warning").length
   const checkLabel = errorChecks > 0 ? `${errorChecks} must fix` : warnChecks > 0 ? `${warnChecks} to review` : "all pass"
@@ -560,8 +561,17 @@ function ConfigEditor({
                 <div className="lbl">fix the YAML error above to run checks</div>
               ) : (
                 checks.map((check, i) => (
-                  <div key={`${check.glyph}-${i}-${check.text}`} className="flex gap-2.5">
-                    <span className="m w-3.5 flex-none font-mono" style={{ color: check.color }}>
+                  <div
+                    key={`${check.glyph}-${i}-${check.text}`}
+                    className="flex gap-2.5"
+                    data-check-severity={check.severity}
+                    data-check-code={check.code}
+                  >
+                    <span
+                      className="m w-3.5 flex-none font-mono"
+                      style={{ color: check.color }}
+                      data-testid="check-glyph"
+                    >
                       {check.glyph}
                     </span>
                     <span>{check.text}</span>

@@ -121,9 +121,17 @@ export function configTableColumns({
     }),
     tableHelper.accessor("key", {
       header: "key",
-      cell: (info) => (
-        <span className="font-mono text-xs text-[#7F8B87]">{info.getValue().join(", ")}</span>
-      ),
+      cell: (info) => {
+        const key = info.getValue().join(", ")
+        return (
+          <span
+            className="block max-w-[160px] truncate font-mono text-xs text-[#7F8B87]"
+            title={key}
+          >
+            {key}
+          </span>
+        )
+      },
       sortFn: (a, b) => a.original.key.join(",").localeCompare(b.original.key.join(",")),
     }),
   ]

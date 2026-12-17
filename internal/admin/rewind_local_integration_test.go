@@ -112,7 +112,9 @@ func TestRewindLocal_IdempotentAndForwardRefused(t *testing.T) {
 	rewindLocalAddSpokeSelf(t, pool, "store1")
 	rewindLocalExec(t, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`)
 
-	day := rewindLocalDay(t, pool)
+	// Yesterday, not today: "today 01:00" is in the future between 00:00 and
+	// 01:00 UTC and RewindLocal rightly refuses a future target.
+	day := rewindLocalDay(t, pool).AddDate(0, 0, -1)
 	base := day.Add(1 * time.Hour)
 	rewindLocalSeedTxn(t, ctx, pool, "trading", 1, 1, base)
 	rewindLocalSeedTxn(t, ctx, pool, "trading", 2, 2, base.Add(time.Minute))
@@ -214,8 +216,9 @@ func TestRewindLocal_TruncatedWarning(t *testing.T) {
 	oldDay := today.AddDate(0, 0, -5)
 	oldStartedA := oldDay.Add(10 * time.Hour)
 	oldStartedB := oldDay.Add(11 * time.Hour)
-	todayStartedA := today.Add(1 * time.Hour)
-	todayStartedB := today.Add(2 * time.Hour)
+	// Recent rows: yesterday, so they are never in the future (see above).
+	todayStartedA := today.AddDate(0, 0, -1).Add(1 * time.Hour)
+	todayStartedB := today.AddDate(0, 0, -1).Add(2 * time.Hour)
 
 	rewindLocalSeedTxn(t, ctx, pool, "trading", 1, 1, oldStartedA)
 	rewindLocalSeedTxn(t, ctx, pool, "trading", 2, 2, oldStartedB)

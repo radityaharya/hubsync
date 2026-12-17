@@ -115,4 +115,90 @@ describe("config editor", () => {
     expect(String(applyBodies[1]?.yaml)).toContain("inventory_movement: { channel: bulk, capture: statement }")
     },
   )
+
+  it(
+    "lists D-035 eligibility warnings as amber checks and shows a three-column key in full",
+    { timeout: 20000 },
+    async () => {
+    const user = userEvent.setup()
+    const { raw, configState } = parseConfigFixtures()
+    const state = JSON.parse(JSON.stringify(configState)) as Record<string, unknown>
+    const tables = state.tables as Record<string, unknown>[]
+    tables.push({
+      name: "tenant_order_line",
+      channel: "default",
+      capture: "row",
+      key: ["tenant_id", "order_id", "line_no"],
+      sync: true,
+    })
+
+    const serverPlan = PlanResultSchema.parse({
+      valid: true,
+      error: "",
+      changes: [],
+      checks: [
+        { severity: "pass", code: "reserved_workers_ok", table: "", text: "Reserved workers fit the hub: 11 of 16" },
+        {
+          severity: "error",
+          code: "fk_cross_channel",
+          table: "public.invoice_line",
+          text: "foreign key crosses channels",
+        },
+        {
+          severity: "warning",
+          code: "table_unlogged",
+          table: "public.audit_log",
+          text: "UNLOGGED table: crash recovery empties it on that node while its hs_outbox rows survive; fix: ALTER TABLE public.audit_log SET LOGGED",
+        },
+        {
+          severity: "warning",
+          code: "pk_type_not_canonical",
+          table: "public.session",
+          text: "primary-key column at (timestamp with time zone) has a text form that differs between nodes; fix: add a surrogate key",
+        },
+      ],
+      blocked: true,
+      needs_confirm: false,
+      backfills: [],
+      hash: "hash",
+      new_version: 0,
+      applied: false,
+    })
+
+    installFetch((url, init) => {
+      if (url.pathname === "/console/api/me") return jsonResponse(raw.me)
+      if (url.pathname === "/console/api/config") return jsonResponse(state)
+      if (url.pathname === "/console/api/config/plan" && init?.method === "POST") return jsonResponse(serverPlan)
+      if (url.pathname === "/console/api/overview") return jsonResponse(JSON.parse(JSON.stringify(raw.overview)))
+      return errorResponse(404, "not_found", `unhandled ${url.pathname}`)
+    })
+
+    renderApp("/console/config")
+    expect(await screen.findByRole("heading", { name: "Config" })).toBeInTheDocument()
+
+    const keyCell = await screen.findByTitle("tenant_id, order_id, line_no")
+    expect(keyCell).toBeInTheDocument()
+    expect(keyCell).toHaveTextContent("tenant_id, order_id, line_no")
+    expect(keyCell.closest("td")).not.toBeNull()
+    expect(keyCell.className).toMatch(/truncate|whitespace-normal|break-words/)
+
+    const captureGroup = screen.getByRole("group", { name: "Capture mode for inventory_movement" })
+    await user.click(within(captureGroup).getByRole("button", { name: "statement" }))
+
+    const unlogged = await screen.findByText(/UNLOGGED table: crash recovery empties it/, {}, { timeout: 4000 })
+    const rows = Array.from(document.querySelectorAll('[data-check-severity="warning"]'))
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(row.textContent).toContain("!")
+      const glyph = row.querySelector('[data-testid="check-glyph"]') as HTMLElement | null
+      expect(glyph).not.toBeNull()
+      expect(glyph).toHaveStyle({ color: "#FBBF24" })
+      expect(glyph).not.toHaveStyle({ color: "#FF6B6B" })
+    }
+    expect(unlogged.closest('[data-check-severity="warning"]')).not.toBeNull()
+    const mustFixLabel = screen.getByText("1 must fix")
+    expect(mustFixLabel).toHaveStyle({ color: "#FF6B6B" })
+    expect(screen.queryByText(/3 must fix/)).not.toBeInTheDocument()
+    },
+  )
 })

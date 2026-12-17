@@ -169,7 +169,54 @@ routes:
 	}
 }
 
-// The claims in the warning texts, checked against a real database with real
+// admin.Plan carries the D-035 eligibility warnings in PlanResult.Problems,
+// once each, as SeverityWarning, so every caller (CLI and console) gets them.
+func TestD035_PlanCarriesEligibilityWarningsOnce(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool, `
+CREATE UNLOGGED TABLE public.plan_u (id int PRIMARY KEY);
+CREATE TABLE public.plan_ev (at timestamptz PRIMARY KEY);`)
+	f := syncParse(t, `version: 1
+channels:
+  c: {}
+tables:
+  public.plan_u:
+    channel: c
+  public.plan_ev:
+    channel: c
+routes:
+  - tables: [public.plan_u, public.plan_ev]
+    flows: [store->hub]
+`)
+	res, err := admin.Plan(ctx, pool, f)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	counts := map[string]int{}
+	for _, p := range res.Problems {
+		key := p.Table + " " + p.Code
+		counts[key]++
+		if p.Severity != admin.SeverityWarning {
+			t.Errorf("%s: severity %q, want warning", key, p.Severity)
+		}
+	}
+	for _, want := range []string{"public.plan_u table_unlogged", "public.plan_ev pk_type_not_canonical"} {
+		if counts[want] != 1 {
+			t.Errorf("%s: count = %d, want 1 (problems %v)", want, counts[want], res.Problems)
+		}
+	}
+	for _, p := range res.Problems {
+		if p.Severity == admin.SeverityError {
+			t.Errorf("unexpected error problem: %s", p)
+		}
+	}
+}
+
+// The warnings never replace or hide the existing rejections: a partitioned
+// parent and a partition child still get CheckDesired's table_partitioned
+// error and no eligibility warning; an inheritance child without its own key
+// still gets pk_missing.
 // capture triggers. UNLOGGED is not covered here: its claim (the table is
 // emptied by crash recovery while hs_outbox survives) needs a server crash; the
 // manual run is recorded in docs/integration.md.
