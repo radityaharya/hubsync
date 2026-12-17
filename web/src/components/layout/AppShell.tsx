@@ -54,7 +54,7 @@ export function AppShell({ me, children }: { me: Me; children: ReactNode }) {
     <div className="flex min-h-screen bg-[#0C100F] text-[#E8EEEC]">
       <nav
         aria-label="Main"
-        className="flex w-[228px] shrink-0 flex-col gap-0.5 border-r border-[#1E2624] py-[18px] max-[1100px]:w-[54px]"
+        className="sticky top-0 flex h-screen w-[228px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-[#1E2624] py-[18px] max-[1100px]:w-[54px]"
       >
         <div className="flex items-center gap-2.5 px-3.5 pb-[22px] max-[1100px]:justify-center max-[1100px]:px-0">
           <span className="grid grid-cols-2 gap-0.5" aria-hidden="true">
@@ -121,7 +121,7 @@ export function AppShell({ me, children }: { me: Me; children: ReactNode }) {
           </div>
         </div>
       </nav>
-      <main className="flex min-w-0 flex-1 flex-col gap-3 px-5 pt-4 pb-7">
+      <main className="flex min-w-0 flex-1 flex-col gap-3 px-5 pb-7">
         {children}
       </main>
       {commandOpen && (

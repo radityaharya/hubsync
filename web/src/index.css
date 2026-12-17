@@ -332,6 +332,19 @@
   border: 1px solid var(--border);
 }
 
+/* Page header: title, state and actions stay at the top while the page
+   scrolls. It carries the main column's top padding so content scrolls
+   under an opaque bar, not through a gap above it. */
+.page-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #0c100f;
+  margin: 0 -20px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid #1e2624;
+}
+
 /* YAML code viewer */
 .ln {
   display: flex;

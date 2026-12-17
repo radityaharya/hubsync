@@ -177,7 +177,7 @@ export default function OverviewPage() {
 
   return (
     <div className="flex flex-col gap-3">
-      <header className="flex flex-wrap items-center gap-3">
+      <header className="page-header flex flex-wrap items-center gap-3">
         <h1 className="m-0 text-xl font-medium">Overview</h1>
         <span className="lbl">updated {updatedSeconds}s ago</span>
         <button

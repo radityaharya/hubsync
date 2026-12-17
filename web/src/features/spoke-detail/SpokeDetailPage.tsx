@@ -267,7 +267,7 @@ export default function SpokeDetailPage() {
 
   return (
     <div className="flex flex-col gap-3">
-      <header className="flex flex-wrap items-center gap-3">
+      <header className="page-header flex flex-wrap items-center gap-3">
         <Link to="/spokes" search={{ filter: "all", q: "", zone: "", offset: 0 }} className="m-0 font-mono text-[13px]">
           spokes
         </Link>
