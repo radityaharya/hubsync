@@ -408,7 +408,7 @@ function ConfigEditor({
                         <label className="lbl flex items-center gap-1.5">
                           from
                           <Select
-                            items={["hub", "spokes", "everyone"].map((v) => ({ label: v, value: v }))}
+                            items={["hub", "store"].map((v) => ({ label: v, value: v }))}
                             value={route.from}
                             onValueChange={(value) => {
                               if (typeof value === "string") updateRoute(i, { from: value })
@@ -421,7 +421,7 @@ function ConfigEditor({
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              {["hub", "spokes", "everyone"].map((v) => (
+                              {["hub", "store"].map((v) => (
                                 <SelectItem key={v} value={v} className="font-mono text-xs">
                                   {v}
                                 </SelectItem>
@@ -435,7 +435,7 @@ function ConfigEditor({
                         <label className="lbl flex items-center gap-1.5">
                           to
                           <Select
-                            items={["hub", "spokes", "everyone"].map((v) => ({ label: v, value: v }))}
+                            items={["hub", "store"].map((v) => ({ label: v, value: v }))}
                             value={route.to}
                             onValueChange={(value) => {
                               if (typeof value === "string") updateRoute(i, { to: value })
@@ -448,7 +448,7 @@ function ConfigEditor({
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              {["hub", "spokes", "everyone"].map((v) => (
+                              {["hub", "store"].map((v) => (
                                 <SelectItem key={v} value={v} className="font-mono text-xs">
                                   {v}
                                 </SelectItem>

@@ -90,11 +90,11 @@ export const editorConfigSchema = z
     })
     const tableNames = new Set(cfg.tables.map((t) => t.name))
     cfg.routes.forEach((r, i) => {
-      if (r.from !== r.from.trim() || !["hub", "spokes", "everyone"].includes(r.from)) {
-        ctx.addIssue({ code: "custom", path: ["routes", i, "from"], message: "Choose hub, spokes or everyone" })
+      if (r.from !== r.from.trim() || !["hub", "store"].includes(r.from)) {
+        ctx.addIssue({ code: "custom", path: ["routes", i, "from"], message: "Choose hub or store" })
       }
-      if (r.to !== r.to.trim() || !["hub", "spokes", "everyone"].includes(r.to)) {
-        ctx.addIssue({ code: "custom", path: ["routes", i, "to"], message: "Choose hub, spokes or everyone" })
+      if (r.to !== r.to.trim() || !["hub", "store"].includes(r.to)) {
+        ctx.addIssue({ code: "custom", path: ["routes", i, "to"], message: "Choose hub or store" })
       }
       r.tables.forEach((name) => {
         if (!tableNames.has(name)) {

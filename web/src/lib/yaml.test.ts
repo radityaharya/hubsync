@@ -39,16 +39,13 @@ tables:
   audit_log: { channel: bulk, capture: row }
 routes:
   - tables: [product_price]
-    from: hub
-    to: spokes
+    flows: [hub->store]
     filter: "row.spoke_id = :target"
   - tables: [invoice, invoice_line, payment, session, inventory_movement, audit_log]
-    from: spokes
-    to: hub
+    flows: [store->hub]
   - tables: [customer, loyalty_card]
-    from: everyone
-    to: everyone
-    last_write_wins: true`
+    flows: [store->hub, hub->store, store->store]
+    lww: true`
 
 describe("sync.yaml builder (design ConfigV2 logic)", () => {
   it("produces the design's generated YAML for the design sample state", () => {
@@ -60,7 +57,7 @@ describe("sync.yaml builder (design ConfigV2 logic)", () => {
     const { base, draft } = designConfigs()
     const annotated = annotateYaml(draft, base)
     expect(annotated.changed).toBe(2)
-    expect(annotated.lines).toHaveLength(29)
+    expect(annotated.lines).toHaveLength(26)
     const added = annotated.lines.filter((l) => l.cls === "add").map((l) => l.n)
     expect(added).toEqual([7, 15])
     expect(annotated.lines.find((l) => l.n === 7)?.k).toBe("  bulk")
@@ -105,9 +102,7 @@ describe("sync.yaml builder (design ConfigV2 logic)", () => {
     const invoice = draft.tables.find((t) => t.name === "invoice")
     if (!invoice) throw new Error("missing invoice")
     invoice.channel = "priority"
-    const route = draft.routes[1]
-    route.from = "everyone"
-    route.to = "everyone"
+    const route = draft.routes[4]
     route.lww = false
     const checks = previewChecks(draft)
     expect(checks.some((c) => c.severity === "error" && c.text.includes("exceed the hub's 16"))).toBe(true)

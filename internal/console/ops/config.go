@@ -218,7 +218,13 @@ func (o *Ops) PlanConfig(ctx context.Context, req dto.PlanRequest) (dto.PlanResu
 }
 
 func invalidConfigResult(err error) dto.PlanResult {
-	return dto.PlanResult{Valid: false, Error: sanitizeConfigError(err)}
+	return dto.PlanResult{
+		Valid:     false,
+		Error:     sanitizeConfigError(err),
+		Changes:   []dto.PlanChange{},
+		Checks:    []dto.PlanCheck{},
+		Backfills: []string{},
+	}
 }
 
 func sanitizeConfigError(err error) string {

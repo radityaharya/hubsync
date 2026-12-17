@@ -44,13 +44,37 @@ export function buildYamlLines(cfg: EditorConfig): YamlLine[] {
     ),
   )
   add("h4", "routes:")
-  cfg.routes.forEach((r, i) => {
-    add("r" + i + ".t", "  - tables: [" + r.tables.join(", ") + "]")
-    add("r" + i + ".f", "    from: " + r.from)
-    add("r" + i + ".to", "    to: " + r.to)
-    if (r.filter) add("r" + i + ".fi", '    filter: "' + r.filter + '"')
-    if (r.lww) add("r" + i + ".l", "    last_write_wins: true")
-  })
+  // The server stores one row per table and flow; sync.yaml groups tables that
+  // share the same flows, filter and lww setting into one route.
+  const perTable = new Map<string, { flows: string[]; filter: string; lww: boolean }>()
+  for (const r of cfg.routes) {
+    for (const t of r.tables) {
+      const e = perTable.get(t + "\u0000" + (r.filter ?? "") + "\u0000" + r.lww) ?? {
+        flows: [],
+        filter: r.filter ?? "",
+        lww: !!r.lww,
+      }
+      const flow = r.from + "->" + r.to
+      if (!e.flows.includes(flow)) e.flows.push(flow)
+      perTable.set(t + "\u0000" + (r.filter ?? "") + "\u0000" + r.lww, e)
+    }
+  }
+  const groups = new Map<string, { tables: string[]; flows: string[]; filter: string; lww: boolean }>()
+  for (const [k, e] of perTable) {
+    const table = k.split("\u0000")[0]
+    const gk = e.flows.join(",") + "|" + e.filter + "|" + e.lww
+    const g = groups.get(gk) ?? { tables: [], flows: e.flows, filter: e.filter, lww: e.lww }
+    g.tables.push(table)
+    groups.set(gk, g)
+  }
+  let i = 0
+  for (const g of groups.values()) {
+    add("r" + i + ".t", "  - tables: [" + g.tables.join(", ") + "]")
+    add("r" + i + ".f", "    flows: [" + g.flows.join(", ") + "]")
+    if (g.filter) add("r" + i + ".fi", '    filter: "' + g.filter + '"')
+    if (g.lww) add("r" + i + ".l", "    lww: true")
+    i++
+  }
   return L
 }
 
@@ -219,11 +243,11 @@ export function previewChecks(cfg: EditorConfig): PreviewCheck[] {
     if (t.sync && !routed.has(t.name)) warn(t.name + " is synced but no route sends it anywhere.")
   }
   for (const r of cfg.routes) {
-    if (r.from === "everyone" && !r.lww) {
+    if (r.from === "store" && r.to === "store" && !r.lww) {
       warn(r.tables.join(", ") + " accept writes everywhere without last write wins; conflicts will block spokes.")
     }
-    if (r.from === r.to && r.from !== "everyone") {
-      fail(r.tables.join(", ") + " route goes from " + r.from + " to " + r.from + ".")
+    if (r.from === "hub" && r.to === "hub") {
+      fail(r.tables.join(", ") + " route goes from hub to hub.")
     }
   }
   pass("Every table has a primary key.")

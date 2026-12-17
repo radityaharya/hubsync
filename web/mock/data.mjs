@@ -20,15 +20,17 @@ export const baseConfig = {
     { name: "audit_log", channel: "bulk", capture: "row", key: ["id"], sync: true },
   ],
   routes: [
-    { tables: ["product_price"], from: "hub", to: "spokes", filter: "row.spoke_id = :target", lww: false },
+    { tables: ["product_price"], from: "hub", to: "store", filter: "row.spoke_id = :target", lww: false },
     {
       tables: ["invoice", "invoice_line", "payment", "session", "inventory_movement", "audit_log"],
-      from: "spokes",
+      from: "store",
       to: "hub",
       filter: "",
       lww: false,
     },
-    { tables: ["customer", "loyalty_card"], from: "everyone", to: "everyone", filter: "", lww: true },
+    { tables: ["customer", "loyalty_card"], from: "store", to: "hub", filter: "", lww: true },
+    { tables: ["customer", "loyalty_card"], from: "hub", to: "store", filter: "", lww: true },
+    { tables: ["customer", "loyalty_card"], from: "store", to: "store", filter: "", lww: true },
   ],
   known: [
     { name: "warehouse_stock", key: ["id"] },
@@ -70,13 +72,31 @@ export function configYamlLines(cfg) {
     ),
   )
   add("h4", "routes:")
-  cfg.routes.forEach((r, i) => {
-    add("r" + i + ".t", "  - tables: [" + r.tables.join(", ") + "]")
-    add("r" + i + ".f", "    from: " + r.from)
-    add("r" + i + ".to", "    to: " + r.to)
-    if (r.filter) add("r" + i + ".fi", '    filter: "' + r.filter + '"')
-    if (r.lww) add("r" + i + ".l", "    last_write_wins: true")
-  })
+  const groups = new Map()
+  for (const r of cfg.routes) {
+    for (const t of r.tables) {
+      const k = t + "|" + (r.filter || "") + "|" + !!r.lww
+      const e = groups.get(k) || { table: t, flows: [], filter: r.filter || "", lww: !!r.lww }
+      const f = r.from + "->" + r.to
+      if (!e.flows.includes(f)) e.flows.push(f)
+      groups.set(k, e)
+    }
+  }
+  const merged = new Map()
+  for (const e of groups.values()) {
+    const k = e.flows.join(",") + "|" + e.filter + "|" + e.lww
+    const g = merged.get(k) || { tables: [], flows: e.flows, filter: e.filter, lww: e.lww }
+    g.tables.push(e.table)
+    merged.set(k, g)
+  }
+  let ri = 0
+  for (const g of merged.values()) {
+    add("r" + ri + ".t", "  - tables: [" + g.tables.join(", ") + "]")
+    add("r" + ri + ".f", "    flows: [" + g.flows.join(", ") + "]")
+    if (g.filter) add("r" + ri + ".fi", '    filter: "' + g.filter + '"')
+    if (g.lww) add("r" + ri + ".l", "    lww: true")
+    ri++
+  }
   return L
 }
 
@@ -148,17 +168,15 @@ export function parseConfigYaml(text, currentConfig) {
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean)
-        currentRoute = { tables, from: "", to: "", filter: "", lww: false }
+        currentRoute = { tables, flows: [], filter: "", lww: false }
         routesByYaml.push(currentRoute)
         continue
       }
       if (!currentRoute) return null
-      if (trimmed.startsWith("from:")) {
-        currentRoute.from = trimmed.slice(5).trim()
-        continue
-      }
-      if (trimmed.startsWith("to:")) {
-        currentRoute.to = trimmed.slice(3).trim()
+      if (trimmed.startsWith("flows:")) {
+        const m = trimmed.match(/^flows:\s*\[(.*)\]$/)
+        if (!m) return null
+        currentRoute.flows = m[1].split(",").map((x) => x.trim()).filter(Boolean)
         continue
       }
       if (trimmed.startsWith("filter:")) {
@@ -167,7 +185,7 @@ export function parseConfigYaml(text, currentConfig) {
         currentRoute.filter = v
         continue
       }
-      if (trimmed === "last_write_wins: true") {
+      if (trimmed === "lww: true") {
         currentRoute.lww = true
         continue
       }
@@ -176,7 +194,7 @@ export function parseConfigYaml(text, currentConfig) {
     return null
   }
   if (!versionSeen || !channelsByYaml.length || !tablesByYaml.length) return null
-  if (routesByYaml.some((r) => !r.from || !r.to)) return null
+  if (routesByYaml.some((r) => !r.flows.length)) return null
   const knownChannels = new Set(channelsByYaml.map((c) => c.name))
   if (channelsByYaml.some((c) => c.priority < 0 || c.max_rows <= 0 || c.reserved_workers < 0)) return null
   if (tablesByYaml.some((t) => !knownChannels.has(t.channel))) return null
@@ -210,13 +228,12 @@ export function parseConfigYaml(text, currentConfig) {
   for (const r of routesByYaml) {
     if (r.tables.some((name) => !allowedRouteTables.has(name))) return null
   }
-  cfg.routes = routesByYaml.map((r) => ({
-    tables: r.tables,
-    from: r.from,
-    to: r.to,
-    filter: r.filter,
-    lww: r.lww,
-  }))
+  cfg.routes = routesByYaml.flatMap((r) =>
+    r.flows.map((f) => {
+      const [from, to] = f.split("->")
+      return { tables: r.tables, from, to, filter: r.filter, lww: r.lww }
+    }),
+  )
   return cfg
 }
 
@@ -409,10 +426,10 @@ export function planConfig(cfg, currentConfig, version, confirm = false) {
     .filter((t) => t.sync && !routed.has(t.name))
     .forEach((t) => check("warning", "table_no_route", t.name, t.name + " is synced but no route sends it anywhere."))
   cfg.routes.forEach((r) => {
-    if (r.from === "everyone" && !r.lww) {
+    if (r.from === "store" && r.to === "store" && !r.lww) {
       check("warning", "everyone_no_lww", r.tables[0] ?? "", r.tables.join(", ") + " accept writes everywhere without last write wins; conflicts will block spokes.")
     }
-    if (r.from === r.to && r.from !== "everyone") {
+    if (r.from === "hub" && r.to === "hub") {
       check("error", "route_same_ends", r.tables[0] ?? "", r.tables.join(", ") + " route goes from " + r.from + " to " + r.from + ".")
     }
   })
