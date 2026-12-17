@@ -12,7 +12,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
 # Operator docs. Frozen design snapshots (docs/spec.md, docs/security.md,
-# docs/architecture.md, docs/benchmarks/ and docs/spec.md) are owned
+# docs/architecture.md, and docs/benchmarks/) are owned
 # by other documents and are not checked here.
 mapfile -t files < <(
   find docs -type f -name '*.md' \
@@ -20,7 +20,6 @@ mapfile -t files < <(
     ! -path 'docs/security.md' \
     ! -path 'docs/architecture.md' \
     ! -path 'docs/benchmarks/*' \
-    ! -path 'docs/spec.md*' \
     | sort
   printf '%s\n' README.md deploy/seed/README.md CHANGELOG.md
 )

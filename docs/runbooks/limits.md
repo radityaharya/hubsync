@@ -11,7 +11,7 @@ What Hubsync does at its edges, as measured by the chaos suite (`test/chaos`) ag
 
 ## Status
 
-Status: measured on branch this branch. Items marked **bug** are open: they fail today and have a skipped reproduction in `test/chaos`.
+Status: measured on the chaos suite. Items marked **bug** are open: they fail today and have a skipped reproduction in `test/chaos`.
 
 ## Transaction and row limits
 

@@ -9,10 +9,14 @@ VERSION ?= dev
 lint:
 	golangci-lint run ./...
 
-test:
+.PHONY: dev-secrets
+dev-secrets:
+	scripts/dev-secrets.sh
+
+test: dev-secrets
 	go test -race -count=1 ./...
 
-itest:
+itest: dev-secrets
 	go test -race -count=1 -tags integration $(PKG)
 
 itest-pg-up:
@@ -45,7 +49,7 @@ itest-versions:
 restore-rehearsal:
 	$(MAKE) itest-shared PKG=./test/restore/...
 
-smoke:
+smoke: dev-secrets
 	go test -v -count=1 -timeout 20m -tags smoke ./test/smoke/...
 
 sim:
@@ -120,7 +124,7 @@ image:
 migrate-up:
 	go run ./cmd/hubsync admin migrate up
 
-up:
+up: dev-secrets
 	docker compose -f deploy/docker-compose.yml up -d --wait
 
 down:

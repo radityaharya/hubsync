@@ -57,9 +57,8 @@ latency. (The operator web console is an additive UI, D-026.) Design targets (up
 10,000 rows/s aggregate hub apply, p95 trading latency under 30 s including
 stocktake nights, 7-day spoke outage tolerance) are assumptions in spec §1;
 measured results and approved deviations are recorded in
-CHANGELOG.md and
 [`docs/benchmarks/`](docs/benchmarks/README.md). Open decisions and deviations
-are tracked there and in [`CHANGELOG.md`](CHANGELOG.md).
+are tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Architecture at a glance
 
@@ -184,10 +183,7 @@ Documentation:
   [sync configuration](docs/runbooks/sync-config.md),
   [alerts](docs/runbooks/alerts.md), [web console](docs/runbooks/console.md),
   [soak](docs/runbooks/soak.md)
-- Process and history: [CHANGELOG.md](CHANGELOG.md),
-  [DECISIONS.md](CHANGELOG.md),
-  [TASKS.md](CHANGELOG.md), [AGENTS.md](AGENTS.md),
-  [PLAYBOOK.md](CHANGELOG.md)
+- History: [CHANGELOG.md](CHANGELOG.md)
 
 ## Development
 

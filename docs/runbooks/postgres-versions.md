@@ -33,8 +33,7 @@ one port per version. The container is removed after each run unless
 ## Results
 
 Run date: 2026-12-17 (UTC log timestamps 2026-12-16 19:17 to 19:34). Each run
-used the package list in the `Run` section, in a fresh worktree of branch
-this branch (from `m0`), with `golangci-lint`/`go vet` unaffected
+used the package list in the `Run` section, in a fresh worktree, with `golangci-lint`/`go vet` unaffected
 (no Go changes). Logs: `/tmp/hubsync/pgv-<version>.log` on the machine that
 ran the sweep.
 

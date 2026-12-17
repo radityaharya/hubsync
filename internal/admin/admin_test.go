@@ -42,9 +42,9 @@ func TestAdmin_GenerateToken_ShortReader(t *testing.T) {
 }
 
 func TestAdmin_HashToken(t *testing.T) {
-	const tok = "REDACTED_DEV_TOKEN"
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	got := hex.EncodeToString(hashToken(tok))
-	const want = "REDACTED_DEV_TOKEN_HASH"
+	const want = "a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e"
 	if got != want {
 		t.Errorf("hash = %s, want %s", got, want)
 	}

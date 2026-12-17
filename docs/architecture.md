@@ -168,8 +168,8 @@ are excluded from that minimum and marked `needs_load` (spec §5 "Purge";
 | §8 Apply and conflicts | Staging, fast/sequential apply, relay, LWW, failed batches, hub capacity | `internal/apply/`, `sql/apply_*.sql`, `internal/hub/admission.go` |
 | §9 Initial load and resync | Snapshot load, backfill, reload, rewind, verify | `internal/hub/load.go`, `internal/agent/load.go`, `internal/load/`, `internal/admin/backfill.go`, `reload.go`, `rewind.go`, `rewind_local.go`, `internal/verify/` |
 | §10 Operations | Config, PostgreSQL tuning, metrics, alerts, janitor, HA/backup, migrations, security | `internal/config/`, `internal/metrics/`, `internal/janitor/`, `internal/admin/`, `internal/console/`, `deploy/`, `docs/runbooks/`, `docs/security.md` |
-| §11 Go layout and conventions | Package layout, libraries, conventions | `AGENTS.md`, `cmd/hubsync/`, `internal/`, `sql/`, `migrations/` |
+| §11 Go layout and conventions | Package layout, libraries, conventions | `cmd/hubsync/`, `internal/`, `sql/`, `migrations/` |
 | §12 Testing strategy | Unit, integration, property, smoke, simulator, soak, benchmarks | `test/`, `internal/sim/`, `test/smoke/`, `Makefile`, `docs/benchmarks/` |
-| §13 Milestones and tasks | M0-M4 scope and gates | CHANGELOG.md, CHANGELOG.md, `CHANGELOG.md` |
+| §13 Milestones and tasks | M0-M4 scope and gates | `CHANGELOG.md` |
 | §14 Stocktake workloads | Bulk tables, channels, throughput budget, controls | `deploy/sync.yaml`, `deploy/seed/schema_hub.sql`, `docs/runbooks/stocktake-night.md` |
-| §15 Risks and open questions | Risks and decisions | CHANGELOG.md, CHANGELOG.md |
+| §15 Risks and open questions | Risks and decisions | `docs/spec.md` |

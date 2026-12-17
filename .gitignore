@@ -1,6 +1,8 @@
 bin/
 cover.out
 test/smoke/out/
+deploy/secrets/*
+!deploy/secrets/README.md
 *.log
 .env
 

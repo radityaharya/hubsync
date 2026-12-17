@@ -6,18 +6,18 @@ All notable changes to Hubsync. Generated from git history by `scripts/gen-chang
 
 ### M0 — Foundations and test harness
 
-- M0-00: scaffold, agents, playbook, task board
+- M0-00: scaffold
 - M0-05: CI pipeline
 - M0-04: Dockerfile, compose stack, demo POS seed
 - M0-01: internal/config
-- M0-02: migrations and db.Migrate (advisor approved); go.mod conflict resolved as union, go mod tidy
-- M0-11: internal/syncconf pure part (advisor approved); go.mod conflict resolved as union, go mod tidy
+- M0-02: migrations and db.Migrate; go.mod conflict resolved as union, go mod tidy
+- M0-11: internal/syncconf pure part; go.mod conflict resolved as union, go mod tidy
 - M0-10: internal/sim skeleton
 - M0-06: db pool, InTx, logging
-- M0-03: internal/wire (advisor approved after 3 review rounds)
+- M0-03: internal/wire
 - M0-08b: internal/agent hello loop, backoff, HTTP client
 - M0-08c: internal/admin, config path, admin CLI
-- M0-08a: internal/hub (advisor reviewed, findings fixed)
+- M0-08a: internal/hub
 - M0-08d: hub and agent subcommands
 - M0-07: in-process harness and M0 gate test
 - M0-09: smoke suite skeleton
@@ -73,8 +73,8 @@ All notable changes to Hubsync. Generated from git history by `scripts/gen-chang
 ### Other first-parent commits
 
 - M0 pre-wave: frozen contract, clock Sleeper/Rand, sqlfs, testutil pg helper
-- db: roll back on runtime.Goexit, skip tx-closed rollback noise, document no pgx tracing (advisor review of M0-06)
-- db: set finished after Commit and Rollback so a panic there still releases the connection (advisor)
+- db: roll back on runtime.Goexit, skip tx-closed rollback noise, document no pgx tracing
+- db: set finished after Commit and Rollback so a panic there still releases the connection
 - spec amendments A1, A2, S1-S5 (human approved 2026-12-16)
 - go mod tidy after M0-03 merge
 - go mod tidy after M0-08b/c merges
@@ -90,7 +90,6 @@ All notable changes to Hubsync. Generated from git history by `scripts/gen-chang
 - gate: coverage script uses integration tests and pinned toolchain; itest-shared readiness checks TCP
 - hub: route registration hooks for pull and load (M2 wave 2)
 - docs: D-022 load begin/finish endpoints
-- playbook: worker cap 10
 - itest-shared: one container per port so parallel workers do not share or remove each other's server
 - go mod tidy
 - admin: drop duplicate ErrNodeNotFound after ownership/rewind merge
@@ -102,8 +101,7 @@ All notable changes to Hubsync. Generated from git history by `scripts/gen-chang
 ## Known limitations
 
 Approved deviations, added behaviour and measured limits are recorded in
-CHANGELOG.md (the human can reverse the maintainer's
-2026-12-16 rulings):
+the notes below:
 
 - D-021: the agent HTTP client waits up to 10 minutes for the hub's response
   header instead of the spec's 60 s idle read, kept as headroom for large

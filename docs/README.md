@@ -51,6 +51,5 @@ the CLI differ, check `hubsync <command> --help` and `docs/cli.md`.
 
 - [`deploy/`](../deploy/) — Compose stack, hub/agent configs (`config/`), `sync.yaml` example, dev secrets note, HAProxy, toxiproxy, seed schemas, observability configs.
 - [`Makefile`](../Makefile) targets: `lint`, `test`, `itest PKG=...`, `itest-shared PKG=...`, `smoke`, `sim SEEDS=...`, `sim-db SEEDS=...`, `bench`, `bench-full`, `soak`, `ha`, `restore-rehearsal`, `build`, `release`, `version`, `docs-check`, `image`, `web`, `migrate-up`, `up`, `down`, `logs`, `psql`, `reset`, `cover`, `ci`.
-- [`AGENTS.md`](../AGENTS.md) — repository conventions and process rules.
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml) — tag-triggered release workflow (static binaries, GitHub release, multi-arch GHCR image).
 - [`docs/benchmarks/`](benchmarks/README.md) — capture, commit-ticket, apply and tuning measurements and results.

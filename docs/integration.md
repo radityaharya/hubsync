@@ -2,8 +2,7 @@
 
 This is the guide an application team reads before putting a schema on
 Hubsync. Every rule below cites the normative section of
-[`docs/spec.md`](spec.md) (and the decision log
-CHANGELOG.md where a ruling adds detail).
+[`docs/spec.md`](spec.md).
 The declarative config reference is [`docs/sync.schema.json`](sync.schema.json)
 and the operator procedures are in [`docs/runbooks/`](runbooks/).
 

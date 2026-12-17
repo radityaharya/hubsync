@@ -81,7 +81,7 @@ EOF
   cat <<'EOF'
 ## Known limitations
 
-Open items copied from CHANGELOG.md (each needs human sign-off before release):
+Open items (each needs sign-off before release):
 
 - D-021: the agent HTTP client's response-header timeout is 10 minutes instead of the spec's 60 s idle read, kept as headroom for large batches queued behind other spokes on a stocktake night (pending human approval).
 - D-022: snapshot load adds the additive `POST /v1/load/begin` and `POST /v1/load/finish` endpoints beyond the spec's `GET /v1/load/{table}`, with `load_ttl` (default 30 min) and `max_concurrent_loads` (default 2) (pending human approval).

@@ -19,7 +19,7 @@ Three statement shapes are measured, all on 30,000 rows:
 
 - Host: shared 12-vCPU KVM guest, load average 8-16 during the quoted runs
   (earlier reps at load 26-48 were discarded and re-run; the host is shared with
-  other parallel containers and individual reps occasionally spike 2-5x even at
+  other containers and individual reps occasionally spike 2-5x even at
   low load).
 - PostgreSQL: `postgres:18-alpine`, `shared_buffers=256MB`, `fsync=off`,
   `synchronous_commit=off`, `full_page_writes=off`, `jit=on`

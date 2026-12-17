@@ -165,10 +165,8 @@ NODE_DSN` (or `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`). It
 compares row counts and per-key-range checksums; exit codes are 0 equal, 3
 differences found, 1 error (spec §9; `internal/verify/`).
 
-### Where do I find known limitations and decisions?
+### Where do I find known limitations?
 
-CHANGELOG.md records decisions, spec amendments and approved
-deviations (for example D-021 response-header wait, D-022 load begin/finish
-endpoints, D-023 ack `failed`, F-001/F-003 amended capture benchmarks,
-F-002 `started_at`). The task board is CHANGELOG.md; milestone history
-and limitations are in [`CHANGELOG.md`](../CHANGELOG.md).
+Milestone history and limitations are in [`CHANGELOG.md`](../CHANGELOG.md);
+measured limits are in [`runbooks/limits.md`](runbooks/limits.md).
+
