@@ -164,6 +164,9 @@ func rowErrSetup(t *testing.T) (*pgxpool.Pool, string) {
 		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
 			('public.dl_parent', 'trading', 'row', ARRAY['id']),
 			('public.dl_child', 'trading', 'row', ARRAY['id'])`,
+		// The hub applies only tables routed from the pushing group to hub (D-037.1).
+		`INSERT INTO hs_route (table_name, from_group, to_group) VALUES
+			('public.dl_parent', 'store', 'hub'), ('public.dl_child', 'store', 'hub')`,
 	} {
 		if _, err := pool.Exec(ctx, q); err != nil {
 			t.Fatalf("setup %q: %v", q, err)
