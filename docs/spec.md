@@ -284,6 +284,8 @@ BEGIN
 END $$;
 
 -- Row mode. TG_ARGV[0] = channel; TG_ARGV[1..] = primary key column names.
+-- Migration 00007 adds hs_fx_marker/hs_fx_merge so values that to_jsonb cannot
+-- represent (float -0, an XML declaration, jsonb null) keep their exact form.
 CREATE FUNCTION hs_capture_row() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   ch  text := TG_ARGV[0];
@@ -294,7 +296,8 @@ BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
   IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
   IF TG_OP <> 'INSERT' THEN jo := to_jsonb(OLD); END IF;
-  IF TG_OP = 'UPDATE' AND jo = jn THEN RETURN NULL; END IF;          -- no-op update
+  IF TG_OP = 'UPDATE' AND jo = jn
+     AND hs_fx_marker(OLD, jo) IS NOT DISTINCT FROM hs_fx_marker(NEW, jn) THEN RETURN NULL; END IF;  -- no-op update
   IF pg_column_size(coalesce(jn, jo)) > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', tbl;
   END IF;
@@ -302,6 +305,7 @@ BEGIN
     IF jn IS NOT NULL THEN new_pk := new_pk || jsonb_build_object(TG_ARGV[i], jn -> TG_ARGV[i]); END IF;
     IF jo IS NOT NULL THEN old_pk := old_pk || jsonb_build_object(TG_ARGV[i], jo -> TG_ARGV[i]); END IF;
   END LOOP;
+  IF TG_OP <> 'DELETE' THEN jn := hs_fx_merge(NEW, jn); END IF;
   IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
@@ -318,41 +322,63 @@ END $$;
 -- Statement mode, generated per table by
 --   hubsync admin capture install --table public.stocktake_line --mode statement
 -- (primary key: store_id, stocktake_id, line_no)
+-- Every generated identifier is prefixed hs__ and every column is qualified, so
+-- a user column named n, o, row, pk, tg_op or hs__* cannot shadow an alias. The
+-- shown UPDATE filter is the to_jsonb fallback (used when a column type lacks
+-- a safe btree equality operator); otherwise ROW(hs__n.*) IS DISTINCT FROM
+-- ROW(hs__o.*). hs_fx_has/hs_fx_marker/hs_fx_key/hs_fx_text and hs_fx_col come
+-- from migration 00007.
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE cnt bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
-  INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'I',
-         jsonb_build_object('store_id', n.store_id, 'stocktake_id', n.stocktake_id, 'line_no', n.line_no),
-         to_jsonb(n)
-  FROM new_rows n;
-  GET DIAGNOSTICS cnt = ROW_COUNT;
-  IF cnt > 0 THEN PERFORM hs_register('stocktake', cnt); END IF;
+  WITH hs__src AS MATERIALIZED (
+    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
+  ), hs__ins AS (
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'I', hs__src.hs__pk, hs__src.hs__row
+    FROM hs__src
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  IF hs__max > 1048576 THEN
+    RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
+  END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE cnt bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
-  IF EXISTS (SELECT 1 FROM old_rows o WHERE NOT EXISTS (
-               SELECT 1 FROM new_rows n
-               WHERE (n.store_id, n.stocktake_id, n.line_no) = (o.store_id, o.stocktake_id, o.line_no))) THEN
+  IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
+               SELECT 1 FROM new_rows hs__n
+               WHERE (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no) = (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no))) THEN
     RAISE EXCEPTION 'hubsync: primary key of public.stocktake_line cannot change in statement mode';
   END IF;
-  INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'U',
-         jsonb_build_object('store_id', n.store_id, 'stocktake_id', n.stocktake_id, 'line_no', n.line_no),
-         to_jsonb(n)
-  FROM new_rows n
-  JOIN old_rows o ON (o.store_id, o.stocktake_id, o.line_no) = (n.store_id, n.stocktake_id, n.line_no)
-  WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);                     -- skip unchanged rows
-  GET DIAGNOSTICS cnt = ROW_COUNT;
-  IF cnt > 0 THEN PERFORM hs_register('stocktake', cnt); END IF;
+  WITH hs__src AS MATERIALIZED (
+    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    FROM new_rows hs__n
+    JOIN old_rows hs__o ON (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no) = (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no),
+    LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
+    WHERE (hs__j.hs__j0 IS DISTINCT FROM to_jsonb(hs__o.*) OR hs__j.hs__m IS DISTINCT FROM (CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__o.*::public.stocktake_line, to_jsonb(hs__o.*)) END))
+  ), hs__ins AS (
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'U', hs__src.hs__pk, hs__src.hs__row
+    FROM hs__src
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  IF hs__max > 1048576 THEN
+    RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
+  END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
   RETURN NULL;
 END $$;
--- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'.
+-- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'; it applies
+-- the same row-size check and payload without a fidelity merge.
 
 -- PostgreSQL allows transition tables only on single-event triggers, so one trigger per event.
 CREATE TRIGGER hs_cap_ins AFTER INSERT ON public.stocktake_line
@@ -382,6 +408,8 @@ This is a reference implementation. It must pass the capture tests in section 12
 - Loop prevention: while the applier runs it sets `hubsync.applying = on`, so no capture trigger fires; the router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
+- Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
+- Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it.
 - Statement mode needs three triggers per table and an immutable primary key. Transition tables are not allowed on individual partitions or with column lists, so partitioned application tables are out of scope (section 1).
 - `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. Capture fails closed: until `admin init` has set them, every capturing statement raises. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
 - `hs_outbox_seq` may cache values because `seq` orders rows only inside one transaction; order between transactions comes from commit numbers.
@@ -656,6 +684,7 @@ The first line is the header. Each following line is one outbox row, ordered by 
 
 - `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
+- When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
 - Batch ids are UUIDv7 generated by the sender.
 
 ### Error envelope and behaviour
@@ -737,6 +766,8 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
   SET item_id = EXCLUDED.item_id, counted_qty = EXCLUDED.counted_qty, counted_at = EXCLUDED.counted_at;
 -- the delete step uses the same CTE with l.op = 'D' and DELETE ... USING
 ```
+
+For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. Batches without the marker key apply unchanged.
 
 The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. `GENERATED ALWAYS AS IDENTITY` columns are not excluded: the origin's value is data, so an `INSERT` that lists one uses `OVERRIDING SYSTEM VALUE` on both paths, and an existing row keeps its local identity value on conflict. `GENERATED ALWAYS AS (expr) STORED` columns stay excluded. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
 
