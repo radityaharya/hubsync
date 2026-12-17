@@ -284,7 +284,7 @@ const rowLimitBytes = 1048576
 // introduces. Tests build a table whose columns are all of them.
 func GeneratorAliases() []string {
 	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax,
-		hsPrefix + "pk", hsPrefix + "row", hsPrefix + "j0", hsPrefix + "m", hsPrefix + "mo", hsPrefix + "sz", hsPrefix + "fx",
+		hsPrefix + "pk", hsPrefix + "row", hsPrefix + "j0", hsPrefix + "m", hsPrefix + "sz",
 		"new_rows", "old_rows"}
 }
 
@@ -302,9 +302,11 @@ func rowJSON(t Table, alias, lat string) string {
 		alias, fxExpr(t), hsPrefix, lat, qualifiedTable(t))
 }
 
-// payload is the final row_data: j0 plus the marker key when there is one.
+// payload is the final row_data: j0 with the marker's inline replacements
+// merged into their columns, and only the scalar jsonb columns under the
+// marker key (the same shape hs_fx_merge gives row mode).
 func payload(lat string) string {
-	return fmt.Sprintf("CASE WHEN %[1]s.%[2]sm IS NULL THEN %[1]s.%[2]sj0 ELSE %[1]s.%[2]sj0 || jsonb_build_object(hs_fx_key(), %[1]s.%[2]sm) END", lat, hsPrefix)
+	return fmt.Sprintf("CASE WHEN %[1]s.%[2]sm IS NULL THEN %[1]s.%[2]sj0 ELSE %[1]s.%[2]sj0 || (%[1]s.%[2]sm -> 'i') || CASE WHEN %[1]s.%[2]sm -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), %[1]s.%[2]sm -> 's') END END", lat, hsPrefix)
 }
 
 func oversizeCheck(t Table) string {

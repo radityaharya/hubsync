@@ -12,10 +12,13 @@
 -- encoding (a JSON string would become a jsonb string), so those columns are
 -- listed under ONE extra key, hs_fx_key() => {"<column>": "null"}, which is
 -- longer than 63 bytes so no column can have that name. The receiver
--- (internal/apply, fidelity.go) strips the key and sets those columns after the
--- normal apply. A receiver without that rule rejects such a row with
--- schema_mismatch (unknown column) and holds the batch (roll out the hub first);
--- every other row, and every batch from an old agent, applies unchanged.
+-- (internal/apply/fidelity.go, sql/apply_columns.sql, sql/apply_keysets.sql)
+-- accepts the key as a non-column, strips it from keysets, and passes each
+-- upsert column through hs_fx_col(), which yields the JSON null literal for a
+-- marked scalar jsonb column. A receiver without that rule rejects such a row
+-- with schema_mismatch (unknown column) and holds the batch (roll out the hub
+-- first); every other row, and every batch from an old agent, applies
+-- unchanged.
 
 -- +goose StatementBegin
 CREATE FUNCTION hs_fx_key() RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
@@ -38,10 +41,12 @@ DECLARE
   q text;
 BEGIN
   IF c IS NOT NULL AND c <> '' THEN RETURN substr(c, 3); END IF;
-  SELECT coalesce('SELECT jsonb_build_object(''i'', jsonb_strip_nulls(jsonb_build_object(' ||
-           coalesce(string_agg(f, ', ' ORDER BY n) FILTER (WHERE NOT scalar), '') ||
-           ')), ''s'', jsonb_strip_nulls(jsonb_build_object(' ||
-           coalesce(string_agg(f, ', ' ORDER BY n) FILTER (WHERE scalar), '') || ')))', '')
+  SELECT CASE WHEN count(*) = 0 THEN ''
+              ELSE 'SELECT jsonb_build_object(''i'', jsonb_strip_nulls(jsonb_build_object(' ||
+                   coalesce(string_agg(f, ', ' ORDER BY n) FILTER (WHERE NOT scalar), '') ||
+                   ')), ''s'', jsonb_strip_nulls(jsonb_build_object(' ||
+                   coalesce(string_agg(f, ', ' ORDER BY n) FILTER (WHERE scalar), '') || ')))'
+         END
     INTO q
     FROM (
       SELECT a.attnum AS n,
@@ -55,8 +60,25 @@ BEGIN
          AND (CASE WHEN ct.typtype = 'd' THEN ct.typbasetype ELSE ct.oid END)
              IN (700, 701, 3802, 1021, 1022, 142, 3807)
     ) cols;
+  q := coalesce(q, '');
   PERFORM set_config(k, 'q:' || q, true);
   RETURN q;
+END $$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+-- The value of column p_col for an apply upsert: when p_row carries the
+-- fidelity marker for p_col (a scalar jsonb column holding JSON null), the
+-- marker's text is parsed as jsonb (the JSON null literal); otherwise p_val
+-- is returned unchanged. p_val keeps the column's type.
+CREATE FUNCTION hs_fx_col(p_val anyelement, p_row jsonb, p_col text) RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  m jsonb;
+BEGIN
+  IF NOT (p_row ? hs_fx_key()) THEN RETURN p_val; END IF;
+  m := p_row -> hs_fx_key();
+  IF NOT (m ? p_col) OR pg_typeof(p_val) <> 'jsonb'::regtype THEN RETURN p_val; END IF;
+  RETURN (m ->> p_col)::jsonb;
 END $$;
 -- +goose StatementEnd
 
@@ -203,5 +225,6 @@ DROP FUNCTION IF EXISTS hs_fx_text(anyelement);
 DROP FUNCTION IF EXISTS hs_fx_merge(anyelement, jsonb);
 DROP FUNCTION IF EXISTS hs_fx_marker(anyelement, jsonb);
 DROP FUNCTION IF EXISTS hs_fx_has(regclass);
+DROP FUNCTION IF EXISTS hs_fx_col(anyelement, jsonb, text);
 DROP FUNCTION IF EXISTS hs_fx_sql(oid);
 DROP FUNCTION IF EXISTS hs_fx_key();

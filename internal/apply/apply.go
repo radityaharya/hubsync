@@ -750,7 +750,7 @@ func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error
 	for i, c := range cols {
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
-		selectExprs[i] = "r." + q
+		selectExprs[i] = fidelityColExpr("r", c, "$1::jsonb")
 		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}

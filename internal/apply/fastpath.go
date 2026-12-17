@@ -335,7 +335,7 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 	for i, c := range cols {
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
-		selectExprs[i] = "r." + q
+		selectExprs[i] = fidelityColExpr("r", c, "l.row_data")
 		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}

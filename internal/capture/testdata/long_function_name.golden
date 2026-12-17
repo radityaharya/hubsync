@@ -4,8 +4,8 @@ DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('id', hs__n."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || jsonb_build_object(hs_fx_key(), hs__j.hs__m) END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
-    FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__n.*, to_jsonb(hs__n.*)) END AS hs__m) hs__j
+    SELECT jsonb_build_object('id', hs__n."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__n.*::"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes", to_jsonb(hs__n.*)) END AS hs__m) hs__j
   ), hs__ins AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'trading', current_setting('hubsync.node_id'), 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes', 'I', hs__src.hs__pk, hs__src.hs__row
@@ -30,11 +30,11 @@ BEGIN
     RAISE EXCEPTION 'hubsync: primary key of public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes cannot change in statement mode';
   END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('id', hs__n."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || jsonb_build_object(hs_fx_key(), hs__j.hs__m) END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    SELECT jsonb_build_object('id', hs__n."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
     FROM new_rows hs__n
     JOIN old_rows hs__o ON (hs__o."id") = (hs__n."id"),
-    LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__n.*, to_jsonb(hs__n.*)) END AS hs__m) hs__j
-    WHERE (ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*) OR hs__j.hs__m IS DISTINCT FROM (CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__o.*, to_jsonb(hs__o.*)) END))
+    LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__n.*::"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes", to_jsonb(hs__n.*)) END AS hs__m) hs__j
+    WHERE (ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*) OR hs__j.hs__m IS DISTINCT FROM (CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__o.*::"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes", to_jsonb(hs__o.*)) END))
   ), hs__ins AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'trading', current_setting('hubsync.node_id'), 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes', 'U', hs__src.hs__pk, hs__src.hs__row

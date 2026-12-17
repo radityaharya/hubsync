@@ -1,9 +1,10 @@
 SELECT pk_text, row_md5
   FROM (
     SELECT pk::text AS pk_text,
-           md5(row_json::text) AS row_md5
+           md5(row_json::text || coalesce(fx_text, '')) AS row_md5
       FROM (
         SELECT to_jsonb(t) AS row_json,
+               hs_fx_text(t)::text AS fx_text,
                (/*pk_expr*/) AS pk
           FROM /*table*/ AS t
           /*where*/

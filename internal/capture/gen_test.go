@@ -108,11 +108,16 @@ func TestTCAP4_StatementFunctionsUseRowCompareAndDisableJIT(t *testing.T) {
 		}
 	}
 	upd := script.Functions[1]
-	if !strings.Contains(upd, "WHERE n IS DISTINCT FROM o;") {
+	if !strings.Contains(upd, "ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*)") {
 		t.Errorf("UPDATE function does not use the row comparison filter:\n%s", upd)
 	}
-	if strings.Contains(upd, "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)") {
+	if strings.Contains(upd, "to_jsonb(hs__n.*) IS DISTINCT FROM to_jsonb(hs__o.*)") {
 		t.Errorf("UPDATE function still uses the JSONB comparison:\n%s", upd)
+	}
+	for _, alias := range GeneratorAliases() {
+		if !strings.Contains(upd+script.Functions[0]+script.Functions[2], alias) {
+			t.Errorf("statement-mode SQL does not use generator alias %q", alias)
+		}
 	}
 }
 
@@ -133,10 +138,10 @@ func TestTCAP4_StatementUpdateFunctionCanKeepJSONBCompare(t *testing.T) {
 		t.Fatalf("Functions = %d, want 3", len(script.Functions))
 	}
 	upd := script.Functions[1]
-	if !strings.Contains(upd, "WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);") {
+	if !strings.Contains(upd, "hs__j.hs__j0 IS DISTINCT FROM to_jsonb(hs__o.*)") {
 		t.Errorf("UPDATE function does not use the JSONB comparison:\n%s", upd)
 	}
-	if strings.Contains(upd, "WHERE n IS DISTINCT FROM o") {
+	if strings.Contains(upd, "ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*)") {
 		t.Errorf("UPDATE function uses the row comparison despite JSONCompare:\n%s", upd)
 	}
 	if !strings.Contains(upd, "LANGUAGE plpgsql SET jit = off AS $$") {
@@ -549,7 +554,7 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 				if !strings.Contains(fn, "current_setting('hubsync.applying', true)") {
 					t.Errorf("Functions[%d] lacks applying guard", i)
 				}
-				if strings.Count(fn, "hs_register(") != 1 || !strings.Contains(fn, "IF cnt > 0 THEN") {
+				if strings.Count(fn, "hs_register(") != 1 || !strings.Contains(fn, "IF hs__cnt > 0 THEN") {
 					t.Errorf("Functions[%d] does not call hs_register only when cnt > 0", i)
 				}
 				if !strings.Contains(fn, "current_setting('hubsync.node_id')") {
