@@ -468,3 +468,51 @@ func TestAuth_FailedLogsOnlyNodeIDAndReason(t *testing.T) {
 		t.Fatalf("logs mention hash: %s", logged)
 	}
 }
+
+// countingStatusLookup counts TokenHash calls so a test can assert how many
+// hs_node reads one request costs.
+type countingStatusLookup struct {
+	hash   []byte
+	status string
+	calls  int
+}
+
+func (c *countingStatusLookup) TokenHash(_ context.Context, _ string) ([]byte, string, error) {
+	c.calls++
+	return c.hash, c.status, nil
+}
+
+// The status that authentication read is reused by the push and pull
+// handlers: one request costs exactly one hs_node lookup.
+func TestAuth_StatusReusedOneLookupPerRequest(t *testing.T) {
+	cases := []struct {
+		name, status string
+		wantCode     int
+	}{
+		{"active", "active", http.StatusNoContent},
+		{"disabled is blocked", "disabled", http.StatusForbidden},
+		{"needs_load must reload", "needs_load", http.StatusConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPushServer(t, nil, 1, tc.status)
+			lookup := &countingStatusLookup{hash: HashToken(pushTestToken), status: tc.status}
+			s.lookup = lookup
+			s.handler = s.buildHandler()
+			req := httptest.NewRequest(http.MethodGet, "/v1/pull?channel=trading", nil)
+			req.Header.Set("Authorization", "Bearer "+pushTestToken)
+			req.Header.Set("X-Node-Id", pushTestNode)
+			rec := httptest.NewRecorder()
+			func() {
+				defer func() { _ = recover() }() // no router or outbox is configured for an active node
+				s.handler.ServeHTTP(rec, req)
+			}()
+			if lookup.calls != 1 {
+				t.Fatalf("hs_node lookups per request = %d, want 1", lookup.calls)
+			}
+			if tc.status != "active" && rec.Code != tc.wantCode {
+				t.Fatalf("status %q: code = %d, want %d (%s)", tc.status, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}

@@ -18,10 +18,9 @@ import (
 var ErrUnknownPeer = errors.New("route: unknown peer")
 
 var (
-	sqlConfigVersion = sqlfs.Must("route_config_version.sql")
-	sqlLoadRoutes    = sqlfs.Must("route_load_routes.sql")
-	sqlLoadTables    = sqlfs.Must("route_load_tables.sql")
-	sqlLoadNodes     = sqlfs.Must("route_load_nodes.sql")
+	sqlLoadRoutes = sqlfs.Must("route_load_routes.sql")
+	sqlLoadTables = sqlfs.Must("route_load_tables.sql")
+	sqlRefresh    = sqlfs.Must("route_refresh.sql")
 )
 
 type querier interface {
@@ -55,12 +54,9 @@ func (r *Router) Refresh(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var version int64
-	if err := r.pool.QueryRow(ctx, sqlConfigVersion).Scan(&version); err != nil {
-		return fmt.Errorf("route: read config_version: %w", err)
-	}
-
-	nodes, err := loadNodes(ctx, r.pool)
+	// config_version and hs_node come back in one statement
+	// (sql/route_refresh.sql): Refresh runs on every pull.
+	version, nodes, err := loadVersionAndNodes(ctx, r.pool)
 	if err != nil {
 		return err
 	}
@@ -115,24 +111,27 @@ func (r *Router) Predicate(peer, channel string) (sql string, args []any, err er
 	return pred, []any{peer}, nil
 }
 
-func loadNodes(ctx context.Context, q querier) (map[string]string, error) {
-	rows, err := q.Query(ctx, sqlLoadNodes)
+func loadVersionAndNodes(ctx context.Context, q querier) (int64, map[string]string, error) {
+	rows, err := q.Query(ctx, sqlRefresh)
 	if err != nil {
-		return nil, fmt.Errorf("route: load hs_node: %w", err)
+		return 0, nil, fmt.Errorf("route: load config_version and hs_node: %w", err)
 	}
 	defer rows.Close()
+	var version int64
 	nodes := make(map[string]string)
 	for rows.Next() {
-		var nodeID, group string
-		if err := rows.Scan(&nodeID, &group); err != nil {
-			return nil, fmt.Errorf("route: scan hs_node: %w", err)
+		var nodeID, group *string
+		if err := rows.Scan(&version, &nodeID, &group); err != nil {
+			return 0, nil, fmt.Errorf("route: scan hs_node: %w", err)
 		}
-		nodes[nodeID] = group
+		if nodeID != nil && group != nil {
+			nodes[*nodeID] = *group
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("route: read hs_node: %w", err)
+		return 0, nil, fmt.Errorf("route: read hs_node: %w", err)
 	}
-	return nodes, nil
+	return version, nodes, nil
 }
 
 func loadRoutes(ctx context.Context, q querier) ([]Rule, error) {

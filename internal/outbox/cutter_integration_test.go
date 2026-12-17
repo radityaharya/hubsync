@@ -1307,3 +1307,46 @@ func TestNew_CustomOptions(t *testing.T) {
 		t.Fatalf("created_at not from injected Clock (matching=%d)", got)
 	}
 }
+
+// The single-statement cut must behave like the three reads it replaced:
+// nothing to send on an empty channel, the 20000-row default when the channel
+// has no hs_channel row, and a fresh batch starting at the acked cursor.
+func TestNext_SingleStatementCutEdges(t *testing.T) {
+	pool, ctx := setup(t)
+	c := outbox.New(outbox.Options{Pool: pool})
+
+	if b, err := c.Next(ctx, "hub", testChannel); err != nil || b != nil {
+		t.Fatalf("empty channel: Next = (%+v, %v), want (nil, nil)", b, err)
+	}
+
+	// No hs_channel row: default max_rows 20000 takes all three transactions.
+	for i, rows := range []int{7000, 7000, 5000} {
+		seedTxn(t, ctx, pool, testChannel, int64(i+1), int64(rows))
+	}
+	b, err := c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("default max_rows: Next = (%+v, %v)", b, err)
+	}
+	if b.FromNo != 0 || b.ToNo != 3 || b.TxnCount != 3 || b.RowCount != 19000 {
+		t.Fatalf("default max_rows batch = %+v, want from=0 to=3 txns=3 rows=19000", b)
+	}
+	if err := c.Ack(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cursor in the middle: the next batch starts at acked_no 3.
+	seedTxn(t, ctx, pool, testChannel, 4, 2)
+	b, err = c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("after ack: Next = (%+v, %v)", b, err)
+	}
+	if b.FromNo != 3 || b.ToNo != 4 || b.TxnCount != 1 || b.RowCount != 2 {
+		t.Fatalf("after ack batch = %+v, want from=3 to=4 txns=1 rows=2", b)
+	}
+	if err := c.Ack(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.Next(ctx, "hub", testChannel); err != nil || b != nil {
+		t.Fatalf("drained after cursor: Next = (%+v, %v), want (nil, nil)", b, err)
+	}
+}

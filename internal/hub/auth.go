@@ -64,10 +64,21 @@ func validNodeID(s string) bool { return nodeIDPattern.MatchString(s) }
 
 type nodeContextKey struct{}
 
+type nodeStatusContextKey struct{}
+
 // NodeFromContext returns the authenticated node id placed in ctx by Auth.
 func NodeFromContext(ctx context.Context) (nodeID string, ok bool) {
 	nodeID, ok = ctx.Value(nodeContextKey{}).(string)
 	return nodeID, ok && nodeID != ""
+}
+
+// nodeStatusFromContext returns the hs_node.status that Auth read while
+// authenticating this request. Handlers use it instead of reading hs_node a
+// second time: the lookup was the most frequent hub statement, run twice per
+// push and pull. The value is as fresh as the token check it came with.
+func nodeStatusFromContext(ctx context.Context) (string, bool) {
+	status, ok := ctx.Value(nodeStatusContextKey{}).(string)
+	return status, ok
 }
 
 // HashToken returns the sha256 hash stored in hs_node.token_hash.
@@ -114,7 +125,7 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 				return
 			}
 
-			hash, _, err := l.TokenHash(r.Context(), nodeID)
+			hash, status, err := l.TokenHash(r.Context(), nodeID)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					fail(nodeID, "unknown node")
@@ -153,6 +164,7 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 			}
 
 			ctx := context.WithValue(r.Context(), nodeContextKey{}, nodeID)
+			ctx = context.WithValue(ctx, nodeStatusContextKey{}, status)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

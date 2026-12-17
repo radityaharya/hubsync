@@ -50,19 +50,17 @@ var (
 )
 
 var (
-	sqlOpenBatch      = sqlfs.Must("outbox_open_batch.sql")
-	sqlCursorAckedNo  = sqlfs.Must("outbox_cursor_acked_no.sql")
-	sqlChannelMaxRows = sqlfs.Must("outbox_channel_max_rows.sql")
-	sqlCandidates     = sqlfs.Must("outbox_candidates.sql")
-	sqlInsertBatch    = sqlfs.Must("outbox_insert_batch.sql")
-	sqlBatchContent   = sqlfs.Must("outbox_batch_content.sql")
-	sqlBatchCount     = sqlfs.Must("outbox_batch_count.sql")
-	sqlMarkSent       = sqlfs.Must("outbox_mark_sent.sql")
-	sqlBatchForAck    = sqlfs.Must("outbox_batch_for_ack.sql")
-	sqlMarkAcked      = sqlfs.Must("outbox_mark_acked.sql")
-	sqlCursorUpsert   = sqlfs.Must("outbox_cursor_upsert.sql")
-	sqlFailBatch      = sqlfs.Must("outbox_fail_batch.sql")
-	sqlBatchStatus    = sqlfs.Must("outbox_batch_status.sql")
+	sqlOpenBatch     = sqlfs.Must("outbox_open_batch.sql")
+	sqlCutCandidates = sqlfs.Must("outbox_cut_candidates.sql")
+	sqlInsertBatch   = sqlfs.Must("outbox_insert_batch.sql")
+	sqlBatchContent  = sqlfs.Must("outbox_batch_content.sql")
+	sqlBatchCount    = sqlfs.Must("outbox_batch_count.sql")
+	sqlMarkSent      = sqlfs.Must("outbox_mark_sent.sql")
+	sqlBatchForAck   = sqlfs.Must("outbox_batch_for_ack.sql")
+	sqlMarkAcked     = sqlfs.Must("outbox_mark_acked.sql")
+	sqlCursorUpsert  = sqlfs.Must("outbox_cursor_upsert.sql")
+	sqlFailBatch     = sqlfs.Must("outbox_fail_batch.sql")
+	sqlBatchStatus   = sqlfs.Must("outbox_batch_status.sql")
 )
 
 // Batch is one hs_batch row.
@@ -184,36 +182,36 @@ func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, e
 func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) {
 	var out *Batch
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-		var ackedNo int64
-		if err := tx.QueryRow(ctx, sqlCursorAckedNo, peer, channel).Scan(&ackedNo); err != nil {
-			return fmt.Errorf("outbox: read cursor: %w", err)
-		}
-
-		maxRows := defaultMaxRows
-		err := tx.QueryRow(ctx, sqlChannelMaxRows, channel).Scan(&maxRows)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("outbox: read channel max_rows: %w", err)
-		}
-
-		rows, err := tx.Query(ctx, sqlCandidates, channel, ackedNo)
+		// One statement returns the cursor, the channel's max_rows and the
+		// candidates (sql/outbox_cut_candidates.sql). It replaced three
+		// sequential reads; Next runs on every pull and push poll, so the
+		// round trips dominated the hub's statement count.
+		rows, err := tx.Query(ctx, sqlCutCandidates, peer, channel)
 		if err != nil {
 			return fmt.Errorf("outbox: candidate query: %w", err)
 		}
 		defer rows.Close()
 
-		var lastNo, lastRows int64
+		var ackedNo, lastNo, lastRows int64
+		maxRows := defaultMaxRows
 		count := 0
 		for rows.Next() {
-			var commitNo, rowsSoFar int64
-			if err := rows.Scan(&commitNo, &rowsSoFar); err != nil {
+			var chMaxRows, commitNo, rowsSoFar *int64
+			if err := rows.Scan(&ackedNo, &chMaxRows, &commitNo, &rowsSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
-			// Always take at least the first transaction, however large.
-			if count > 0 && rowsSoFar > maxRows {
+			if chMaxRows != nil {
+				maxRows = *chMaxRows
+			}
+			if commitNo == nil { // no candidate after the cursor
 				break
 			}
-			lastNo = commitNo
-			lastRows = rowsSoFar
+			// Always take at least the first transaction, however large.
+			if count > 0 && *rowsSoFar > maxRows {
+				break
+			}
+			lastNo = *commitNo
+			lastRows = *rowsSoFar
 			count++
 		}
 		if err := rows.Err(); err != nil {

@@ -466,3 +466,25 @@ func TestTROUTE_SpokeDefaultPredicate(t *testing.T) {
 		}
 	}
 }
+
+// Refresh reads config_version and hs_node in one statement; it must still
+// work with no hs_node rows and must not drop a node whose group is set.
+func TestTROUTE_RefreshEmptyAndSingleStatement(t *testing.T) {
+	pool, ctx := newCatalogHub(t)
+	execSQL(t, ctx, pool, `DELETE FROM hs_node`)
+	router := route.NewRouter(pool)
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh with empty hs_node: %v", err)
+	}
+	if _, _, err := router.Predicate("store1", "catalog"); !errors.Is(err, route.ErrUnknownPeer) {
+		t.Fatalf("Predicate on empty hs_node: err = %v, want ErrUnknownPeer", err)
+	}
+	execSQL(t, ctx, pool, `INSERT INTO hs_node (node_id, node_group, token_hash, status)
+		VALUES ('store9', 'store', NULL, 'active')`)
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh after insert: %v", err)
+	}
+	if _, _, err := router.Predicate("store9", "catalog"); err != nil {
+		t.Fatalf("Predicate(store9): %v", err)
+	}
+}

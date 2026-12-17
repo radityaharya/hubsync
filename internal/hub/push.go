@@ -143,20 +143,34 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkPushNode maps the node's status to a wire error. It uses the status
+// Auth already read for this request and only queries hs_node when called
+// outside the Auth middleware.
 func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
-	if s.lookup == nil {
-		return fmt.Errorf("hub: push: no node lookup")
-	}
-	_, status, err := s.lookup.TokenHash(ctx, nodeID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized")
+	status, ok := nodeStatusFromContext(ctx)
+	if !ok {
+		if s.lookup == nil {
+			return fmt.Errorf("hub: push: no node lookup")
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return wire.Errorf(wire.ErrUnavailable, 0, "unavailable")
+		var err error
+		if _, status, err = s.lookup.TokenHash(ctx, nodeID); err != nil {
+			return pushLookupError(err)
 		}
-		return fmt.Errorf("hub: push status lookup: %w", err)
 	}
+	return pushStatusError(status)
+}
+
+func pushLookupError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return wire.Errorf(wire.ErrUnavailable, 0, "unavailable")
+	}
+	return fmt.Errorf("hub: push status lookup: %w", err)
+}
+
+func pushStatusError(status string) error {
 	switch status {
 	case "active":
 		return nil
