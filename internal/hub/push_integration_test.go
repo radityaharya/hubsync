@@ -47,6 +47,8 @@ func newPushIntegrationEnv(t *testing.T) *pushIntegrationEnv {
 	pushExec(t, h, `CREATE TABLE public.items (id bigint PRIMARY KEY, name text)`)
 	pushExec(t, h, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
 		VALUES ('public.items', $1, 'row', ARRAY['id'])`, pushChannel)
+	// D-037.1: the hub applies a pushed row only for a table routed store->hub.
+	pushExec(t, h, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES ('public.items', 'store', 'hub')`)
 	return &pushIntegrationEnv{hub: h, token: pushToken}
 }
 

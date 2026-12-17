@@ -57,6 +57,7 @@ func RegisterBatchesTotal(reg *prometheus.Registry) (*prometheus.CounterVec, err
 type specMetrics struct {
 	batches  *prometheus.CounterVec
 	rows     *prometheus.CounterVec
+	skipped  *prometheus.CounterVec
 	duration *prometheus.HistogramVec
 
 	mu       sync.Mutex
@@ -92,6 +93,13 @@ func newSpecMetrics(reg *prometheus.Registry) (*specMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
+	skipped, err := registerOrExisting(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "hubsync_rows_skipped_total",
+		Help: "Rows of a pushed batch the hub skipped, by channel, table and reason. no_route: the table has no enabled route from the pushing node's group to hub. Skipped rows are neither applied nor relayed, and the batch is still acknowledged.",
+	}, []string{"channel", "table", "reason"}), "rows skipped")
+	if err != nil {
+		return nil, err
+	}
 	dur, err := registerOrExisting(reg, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "hubsync_apply_duration_seconds",
 		Help:    "Time to apply one batch, by channel.",
@@ -100,7 +108,7 @@ func newSpecMetrics(reg *prometheus.Registry) (*specMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &specMetrics{batches: batches, rows: rows, duration: dur, channels: make(map[string]struct{})}, nil
+	return &specMetrics{batches: batches, rows: rows, skipped: skipped, duration: dur, channels: make(map[string]struct{})}, nil
 }
 
 // channel bounds a header-supplied channel name for use as a label value.

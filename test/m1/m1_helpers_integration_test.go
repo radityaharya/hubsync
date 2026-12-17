@@ -95,6 +95,11 @@ func setupM1Schema(t testing.TB, pool *pgxpool.Pool) {
 		('public.sale', 'trading', 'row', ARRAY['site_id','sale_id']),
 		('public.sale_line', 'trading', 'row', ARRAY['site_id','sale_id','line_no']),
 		('public.stocktake_line', 'stocktake', 'statement', ARRAY['store_id','stocktake_id','line_no'])`)
+	// D-037.1: the hub applies a pushed row only for a table routed store->hub.
+	execSQL(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES
+		('public.sale', 'store', 'hub'),
+		('public.sale_line', 'store', 'hub'),
+		('public.stocktake_line', 'store', 'hub')`)
 }
 
 // setupSpokeAndHub creates the schema on both nodes and installs capture on

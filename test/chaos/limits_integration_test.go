@@ -436,10 +436,10 @@ routes:
 
 // Spec section 6: "On an agent the predicate is ... every row of the channel
 // whose table has a route from the agent's group to hub". A table of the same
-// channel without such a route must stay on the spoke.
+// channel without such a route must stay on the spoke (D-037.1: the agent does
+// not push it, and the hub would skip it anyway).
 func TestChaosSpokePushesOnlyRoutedTables(t *testing.T) {
 	t.Parallel()
-	bug(t, "the agent's outbox has no routing predicate (outbox.New default: every row of the channel), so rows of a table with NO route to the hub are pushed and applied on the hub: after a spoke wrote 5 rows into public.unrouted (same channel as the routed table, flows only store->hub for public.routed) the hub held 5 rows of public.unrouted and had applied 1 batch from store1; spec section 6 says the agent sends only tables with a route from its group to hub")
 	r := newRig(t, 1)
 	r.ddl(`CREATE TABLE public.routed (id int PRIMARY KEY, v int)`, `CREATE TABLE public.unrouted (id int PRIMARY KEY, v int)`)
 	r.applySync(`version: 1
