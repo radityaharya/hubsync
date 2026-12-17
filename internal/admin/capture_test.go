@@ -2,6 +2,7 @@ package admin
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,8 @@ func TestParseTableName(t *testing.T) {
 		{name: "missing table", raw: "public.", wantErr: true},
 		{name: "missing schema", raw: ".items", wantErr: true},
 		{name: "too many parts", raw: "a.b.c", wantErr: true},
+		{name: "control character in table", raw: "public.tab\tname", wantErr: true},
+		{name: "control character in unqualified", raw: "tab\tname", wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,6 +41,21 @@ func TestParseTableName(t *testing.T) {
 					tc.raw, schema, table, tc.wantSchema, tc.wantTable)
 			}
 		})
+	}
+}
+
+// TestParseTableName_D037_ControlCharacterMatchesSyncConf: D-037 item 2. A
+// table name with a control character (a tab included) is rejected by capture
+// install with the same rule and text as sync.yaml validation.
+func TestParseTableName_D037_ControlCharacterMatchesSyncConf(t *testing.T) {
+	for _, raw := range []string{"public.tab\tname", "tab\tname", "public.bad\x01name"} {
+		_, _, err := parseTableName(raw)
+		if err == nil {
+			t.Fatalf("parseTableName(%q) = nil error, want control character rejection", raw)
+		}
+		if !strings.Contains(err.Error(), "contains a control character") {
+			t.Errorf("parseTableName(%q) error = %q, want the sync.yaml control character text", raw, err)
+		}
 	}
 }
 

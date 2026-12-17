@@ -13,6 +13,7 @@ import (
 
 	"hubsync/internal/capture"
 	"hubsync/internal/db"
+	"hubsync/internal/syncconf"
 	sqlfs "hubsync/sql"
 )
 
@@ -43,23 +44,17 @@ func parseTableName(raw string) (schema, name string, err error) {
 	if raw == "" {
 		return "", "", errors.New("table name is empty")
 	}
-	// The canonical spelling is the unquoted <schema>.<relname> (D-028 item 5);
-	// a dot or a double quote inside a part makes it ambiguous. Reject, do not guess.
-	if strings.ContainsRune(raw, '"') {
-		return "", "", fmt.Errorf("table name %q contains a double quote; schema and table names containing a double quote are not supported", raw)
+	// An unqualified name is a table in public. Validate the canonical spelling
+	// with the sync.yaml rule so capture install and sync.yaml reject the same
+	// names (control characters, double quotes, dots) with the same text.
+	candidate := raw
+	if !strings.Contains(raw, ".") {
+		candidate = "public." + raw
 	}
-	parts := strings.Split(raw, ".")
-	switch len(parts) {
-	case 1:
-		schema, name = "public", parts[0]
-	case 2:
-		schema, name = parts[0], parts[1]
-	default:
-		return "", "", fmt.Errorf("table name %q is not schema.table (names containing a dot in the schema or table part are not supported)", raw)
+	if err := syncconf.ValidateTableName(candidate); err != nil {
+		return "", "", err
 	}
-	if schema == "" || name == "" {
-		return "", "", fmt.Errorf("table name %q is not schema.table", raw)
-	}
+	schema, name, _ = strings.Cut(candidate, ".")
 	return schema, name, nil
 }
 

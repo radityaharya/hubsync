@@ -95,15 +95,11 @@ type valueCase struct {
 	update string // optional statement run after the first convergence
 	del    string // optional statement run after the update
 	strict bool   // also compare the text form (skip for types where text differs by design)
-	bug    string // non-empty: reproduction of a failing product bug (see bug())
 }
 
 func runValueCase(t *testing.T, c valueCase) {
 	for _, mode := range []string{"row", "statement"} {
 		t.Run(mode, func(t *testing.T) {
-			if c.bug != "" {
-				bug(t, c.bug)
-			}
 			r := newRig(t, 1)
 			r.ddl(c.pre...)
 			r.ddl(c.table)
@@ -371,24 +367,21 @@ func TestChaosValues(t *testing.T) {
 			del:    `DELETE FROM public.hv WHERE v = 20`,
 		},
 		{
-			name: "BUG_jsonb_null_literal_becomes_sql_null", pk: "id", strict: true,
-			bug:   "a jsonb column holding the JSON value null arrives on the hub as SQL NULL (hub row (0,) vs spoke (0,null)); jsonb[] elements 'null'::jsonb arrive as NULL; admin verify cannot see it because to_jsonb renders both as null",
+			name: "jsonb_null_literal", pk: "id", strict: true,
 			table: `CREATE TABLE public.hv (id int PRIMARY KEY, j jsonb, ja jsonb[])`,
 			insert: func(t *testing.T, r *rig) {
 				mustExec(t, r.spoke().Pool, `INSERT INTO public.hv VALUES (0, 'null'::jsonb, ARRAY['null'::jsonb]), (1, NULL, NULL)`)
 			},
 		},
 		{
-			name: "BUG_float_negative_zero_loses_sign", pk: "id", strict: true,
-			bug:   "float8 and float4 -0 arrive on the hub as 0 (hub (3,0,) vs spoke (3,-0,))",
+			name: "float_negative_zero", pk: "id", strict: true,
 			table: `CREATE TABLE public.hv (id int PRIMARY KEY, f8 float8, f4 float4)`,
 			insert: func(t *testing.T, r *rig) {
 				mustExec(t, r.spoke().Pool, `INSERT INTO public.hv VALUES (3, '-0', '-0')`)
 			},
 		},
 		{
-			name: "BUG_xml_declaration_dropped", pk: "id", strict: true,
-			bug:   "an xml value with an XML declaration arrives without it (hub <r>&amp;</r> vs spoke <?xml version=\"1.0\"?><r>&amp;</r>)",
+			name: "xml_declaration", pk: "id", strict: true,
 			table: `CREATE TABLE public.hv (id int PRIMARY KEY, x xml)`,
 			insert: func(t *testing.T, r *rig) {
 				mustExec(t, r.spoke().Pool, `INSERT INTO public.hv VALUES (1, '<?xml version="1.0"?><r>&amp;</r>')`)

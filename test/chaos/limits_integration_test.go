@@ -208,8 +208,9 @@ func TestChaosLimitSingleRowSizes(t *testing.T) {
 		r.assertNothingStuck()
 	})
 
-	// Statement mode has no per-row size check in the trigger; the wire limit
-	// (4 MiB per NDJSON line) is what stops a big row.
+	// Statement mode enforces the same 1 MiB row limit at write time as row
+	// mode, with the same error text; an over-limit row is rejected and never
+	// reaches the outbox.
 	for _, size := range []int{2 * mib, 3 * mib, 5 * mib, 10 * mib} {
 		t.Run(fmt.Sprintf("statement_mode_%dMiB", size/mib), func(t *testing.T) {
 			t.Parallel()
@@ -245,12 +246,10 @@ func TestChaosLimitSingleRowSizes(t *testing.T) {
 	}
 }
 
-// Spec section 3/7: a row is at most 1 MiB. Row mode enforces it in the
-// trigger; statement mode (the reference trigger in section 4 has no check)
-// lets a bigger row commit and then poisons the channel at the wire limit.
+// Spec section 3/7: a row is at most 1 MiB. Both modes reject an oversize row
+// at write time with the same error text.
 func TestChaosStatementModeOversizeRowRejectedAtWrite(t *testing.T) {
 	t.Parallel()
-	bug(t, "statement-mode capture has no row-size check: a 5 MiB row commits on the spoke, then every push of its batch fails on the hub with 'apply: copy rows: too_large: line exceeds 4194304 bytes' (413 too_large); the spoke batch goes failed/attempts=6 within 25 s and, at max_attempts, the whole channel blocks behind it; row mode rejects the same row at write time with 'hubsync: row in public.hv exceeds 1 MiB'")
 	r := newRig(t, 1)
 	r.ddl(`CREATE TABLE public.hv (id int PRIMARY KEY, v text)`)
 	r.applySync(syncYAML("statement", "public.hv"))

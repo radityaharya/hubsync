@@ -91,22 +91,14 @@ func TestChaosHostileIdentifiers(t *testing.T) {
 	}
 }
 
-// A column named like the statement-mode transition alias (n on insert and
-// update, o on update and delete): the generated trigger runs to_jsonb(n),
-// which PostgreSQL resolves to the column, not the row.
+// A column named like the old statement-mode transition alias (n or o):
+// generated SQL must not collide with any user column name.
 func TestChaosColumnNamedLikeTransitionAlias(t *testing.T) {
 	t.Parallel()
 	for _, col := range []string{"n", "o"} {
 		for _, mode := range []string{"row", "statement"} {
 			t.Run(mode+"/column_"+col, func(t *testing.T) {
 				t.Parallel()
-				if mode == "statement" {
-					if col == "n" {
-						bug(t, "statement-mode capture of a table with a column named n: the INSERT trigger runs to_jsonb(n), which binds the column and not the transition row, so hs_outbox.row_data holds a scalar; the push then loops forever with 'wire: row payload must be a JSON object', the batch stays 'sent' with attempts=0 (never failed, never blocked), nothing reaches the hub, and 'capture install' does not reject the table")
-					} else {
-						bug(t, "statement-mode capture of a table with a column named o: the INSERT syncs, but the application's own UPDATE is rejected by the capture trigger with 'column reference \"o\" is ambiguous (SQLSTATE 42702)' (JOIN old_rows o clashes with the column), and 'capture install' does not reject the table")
-					}
-				}
 				r := newRig(t, 1)
 				r.ddl(`CREATE TABLE public.hv (id int PRIMARY KEY, ` + col + ` int, v text)`)
 				r.applySync(syncYAML(mode, "public.hv"))
@@ -129,16 +121,15 @@ func TestChaosRejectedIdentifiers(t *testing.T) {
 	type rej struct {
 		desc, schema, rel string
 		wantParts         []string // substrings every error must contain
-		noInstall         bool     // capture install has no rule for it (only sync.yaml rejects)
 	}
 	cases := []rej{
-		{"dot in table", "public", "a.b", []string{"dot"}, false},
-		{"dot in schema", "my.schema", "t", []string{"dot"}, false},
-		{"double quote in table", "public", `a"b`, []string{"double quote"}, false},
-		{"double quote in schema", `s"q`, "t", []string{"double quote"}, false},
-		{"only a quote", "public", `"`, []string{"double quote"}, false},
-		{"dot and quote", "public", `a."b`, []string{"double quote"}, false},
-		{"control character in table", "public", "tab\tname", []string{"control character"}, true},
+		{"dot in table", "public", "a.b", []string{"dot"}},
+		{"dot in schema", "my.schema", "t", []string{"dot"}},
+		{"double quote in table", "public", `a"b`, []string{"double quote"}},
+		{"double quote in schema", `s"q`, "t", []string{"double quote"}},
+		{"only a quote", "public", `"`, []string{"double quote"}},
+		{"dot and quote", "public", `a."b`, []string{"double quote"}},
+		{"control character in table", "public", "tab\tname", []string{"control character"}},
 	}
 	r := newRig(t, 1)
 	for _, c := range cases {
@@ -168,13 +159,6 @@ func TestChaosRejectedIdentifiers(t *testing.T) {
 			mustExec(t, r.spoke().Pool, `INSERT INTO hs_channel (channel) VALUES ('trading') ON CONFLICT DO NOTHING`)
 			mustExec(t, r.spoke().Pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES ($1, 'trading', 'row', ARRAY['id'])`, canon)
 			err = admin.NewCaptureInstaller(r.spoke().Pool).Install(ctxBG(), canon)
-			if c.noInstall {
-				t.Logf("Parse: %v", firstLine(syncErr(canon)))
-				t.Logf("capture install of %q (no rule, not rejected): %v", canon, err)
-				_ = admin.NewCaptureInstaller(r.spoke().Pool).Remove(ctxBG(), canon)
-				mustExec(t, r.spoke().Pool, `DELETE FROM hs_table WHERE table_name = $1`, canon)
-				return
-			}
 			if err == nil {
 				t.Fatalf("capture install accepted %q", canon)
 			}

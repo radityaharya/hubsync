@@ -205,6 +205,9 @@ parents and children, and primary-key columns of a type whose text form differs
 between nodes (timestamp, timestamptz, float4, float8, json, money, and domains
 over them). Warnings never stop the install and never change the exit code.
 With --strict any warning stops before anything is installed and exits 1.
+The database schema is migrated up first (as the hub and the agent do at
+start), because the generated capture functions call helpers that ship
+with this binary's migrations.
 
 Usage:
   hubsync admin capture install [flags]

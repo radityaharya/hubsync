@@ -259,78 +259,151 @@ func noTruncateSQL(t Table) string {
 			quoteIdent("hs_no_truncate"), qualifiedTable(t))
 }
 
+// Every identifier the generated statement-mode SQL introduces (transition
+// table aliases, CTE names, PL/pgSQL variables) starts with hsPrefix, and every
+// column reference is qualified with one of those aliases, so no user column
+// name (n, o, row, op, pk, tg_op, cnt, or hs__n itself) can capture or shadow
+// them. Whole rows are written alias.*, which PostgreSQL never resolves to a
+// column of that name.
+const (
+	hsPrefix = "hs__"
+	aliasNew = hsPrefix + "n"
+	aliasOld = hsPrefix + "o"
+	aliasJ   = hsPrefix + "j"
+	cteSrc   = hsPrefix + "src"
+	cteIns   = hsPrefix + "ins"
+	varCnt   = hsPrefix + "cnt"
+	varMax   = hsPrefix + "max"
+)
+
+// rowLimitBytes is what hs_capture_row measures (pg_column_size of the row as
+// jsonb) and its limit.
+const rowLimitBytes = 1048576
+
+// GeneratorAliases lists every identifier the generated statement-mode SQL
+// introduces. Tests build a table whose columns are all of them.
+func GeneratorAliases() []string {
+	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax,
+		hsPrefix + "pk", hsPrefix + "row", hsPrefix + "j0", hsPrefix + "m", hsPrefix + "sz",
+		"new_rows", "old_rows"}
+}
+
+// fxExpr is true when the table has a column whose to_jsonb form is lossy (see
+// migration 00007). It is a scalar subquery so PostgreSQL evaluates it once.
+func fxExpr(t Table) string {
+	return "(SELECT hs_fx_has(" + sqlLiteral(qualifiedTable(t)) + "::regclass))"
+}
+
+// rowJSON is the lateral that computes the row payload once per row: j0 is
+// to_jsonb(alias.*), m the fidelity marker (NULL when the table has no such
+// column or the row round-trips).
+func rowJSON(t Table, alias, lat string) string {
+	return fmt.Sprintf("LATERAL (SELECT to_jsonb(%[1]s.*) AS %[3]sj0, CASE WHEN %[2]s THEN hs_fx_marker(%[1]s.*::%[5]s, to_jsonb(%[1]s.*)) END AS %[3]sm) %[4]s",
+		alias, fxExpr(t), hsPrefix, lat, qualifiedTable(t))
+}
+
+// payload is the final row_data: j0 with the marker's inline replacements
+// merged into their columns, and only the scalar jsonb columns under the
+// marker key (the same shape hs_fx_merge gives row mode).
+func payload(lat string) string {
+	return fmt.Sprintf("CASE WHEN %[1]s.%[2]sm IS NULL THEN %[1]s.%[2]sj0 ELSE %[1]s.%[2]sj0 || (%[1]s.%[2]sm -> 'i') || CASE WHEN %[1]s.%[2]sm -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), %[1]s.%[2]sm -> 's') END END", lat, hsPrefix)
+}
+
+func oversizeCheck(t Table) string {
+	return fmt.Sprintf("  IF %s > %d THEN\n    RAISE EXCEPTION 'hubsync: row in %% exceeds 1 MiB', %s;\n  END IF;\n",
+		varMax, rowLimitBytes, sqlLiteral(canonicalTableName(t)))
+}
+
 func statementInsertFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE cnt bigint;
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
-  INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT %s, current_setting('hubsync.node_id'), %s, 'I',
-         %s,
-         to_jsonb(n)
-  FROM new_rows n;
-  GET DIAGNOSTICS cnt = ROW_COUNT;
-  IF cnt > 0 THEN PERFORM hs_register(%s, cnt); END IF;
+  WITH %[10]s AS MATERIALIZED (
+    SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
+    FROM new_rows %[2]s, %[3]s
+  ), %[11]s AS (
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'I', %[10]s.%[7]spk, %[10]s.%[7]srow
+    FROM %[10]s
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
-		quoteIdent(FunctionName(t, "ins")),
-		channelLit, tableLit, pkObjectExpr("n", t.PKCols), channelLit)
+		quoteIdent(FunctionName(t, "ins")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
+		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
+		channelLit, tableLit, oversizeCheck(t))
 }
 
 func statementUpdateFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	newPK := pkTuple("n", t.PKCols)
-	oldPK := pkTuple("o", t.PKCols)
+	newPK := pkTuple(aliasNew, t.PKCols)
+	oldPK := pkTuple(aliasOld, t.PKCols)
 	errMsg := sqlLiteral("hubsync: primary key of " + canonicalTableName(t) + " cannot change in statement mode")
-	filter := "n IS DISTINCT FROM o"
+	filter := fmt.Sprintf("ROW(%s.*) IS DISTINCT FROM ROW(%s.*)", aliasNew, aliasOld)
 	if t.JSONCompare {
-		filter = "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)"
+		filter = fmt.Sprintf("%s.%sj0 IS DISTINCT FROM to_jsonb(%s.*)", aliasJ, hsPrefix, aliasOld)
 	}
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE cnt bigint;
+	// A change that only the marker can see (0 to -0, jsonb null to SQL NULL, an
+	// XML declaration added) is still a change.
+	filter = fmt.Sprintf("(%s OR %s.%sm IS DISTINCT FROM (CASE WHEN %s THEN hs_fx_marker(%s.*::%s, to_jsonb(%s.*)) END))",
+		filter, aliasJ, hsPrefix, fxExpr(t), aliasOld, qualifiedTable(t), aliasOld)
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
-  IF EXISTS (SELECT 1 FROM old_rows o WHERE NOT EXISTS (
-               SELECT 1 FROM new_rows n
-               WHERE %s = %s)) THEN
-    RAISE EXCEPTION %s;
+  IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
+               SELECT 1 FROM new_rows %[2]s
+               WHERE %[16]s = %[17]s)) THEN
+    RAISE EXCEPTION %[18]s;
   END IF;
-  INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT %s, current_setting('hubsync.node_id'), %s, 'U',
-         %s,
-         to_jsonb(n)
-  FROM new_rows n
-  JOIN old_rows o ON %s = %s
-  WHERE %s;
-  GET DIAGNOSTICS cnt = ROW_COUNT;
-  IF cnt > 0 THEN PERFORM hs_register(%s, cnt); END IF;
+  WITH %[10]s AS MATERIALIZED (
+    SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
+    FROM new_rows %[2]s
+    JOIN old_rows %[15]s ON %[17]s = %[16]s,
+    %[3]s
+    WHERE %[19]s
+  ), %[11]s AS (
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'U', %[10]s.%[7]spk, %[10]s.%[7]srow
+    FROM %[10]s
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
-		quoteIdent(FunctionName(t, "upd")),
-		newPK, oldPK, errMsg,
-		channelLit, tableLit, pkObjectExpr("n", t.PKCols),
-		oldPK, newPK, filter, channelLit)
+		quoteIdent(FunctionName(t, "upd")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
+		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
+		channelLit, tableLit, oversizeCheck(t), aliasOld, newPK, oldPK, errMsg, filter)
 }
 
 func statementDeleteFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE cnt bigint;
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
-  INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-  SELECT %s, current_setting('hubsync.node_id'), %s, 'D',
-         %s,
-         to_jsonb(o)
-  FROM old_rows o;
-  GET DIAGNOSTICS cnt = ROW_COUNT;
-  IF cnt > 0 THEN PERFORM hs_register(%s, cnt); END IF;
+  WITH %[10]s AS MATERIALIZED (
+    SELECT %[5]s AS %[7]spk, to_jsonb(%[2]s.*) AS %[7]srow, pg_column_size(to_jsonb(%[2]s.*)) AS %[7]ssz
+    FROM old_rows %[2]s
+  ), %[11]s AS (
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'D', %[10]s.%[7]spk, %[10]s.%[7]srow
+    FROM %[10]s
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
-		quoteIdent(FunctionName(t, "del")),
-		channelLit, tableLit, pkObjectExpr("o", t.PKCols), channelLit)
+		quoteIdent(FunctionName(t, "del")), aliasOld, "", "",
+		pkObjectExpr(aliasOld, t.PKCols), "", hsPrefix, varCnt, varMax, cteSrc, cteIns,
+		channelLit, tableLit, oversizeCheck(t))
 }

@@ -147,6 +147,39 @@ func TestBackfill_RowsEqualCaptureOutput(t *testing.T) {
 	}
 }
 
+// TestBackfill_D037_FidelityEqualsCapture: backfill writes the same outbox row
+// as capture for values to_jsonb alone would change (jsonb null literal, float
+// -0, XML declaration), so a backfilled row arrives unchanged (D-037.3).
+func TestBackfill_D037_FidelityEqualsCapture(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	ddl := `(id int PRIMARY KEY, j jsonb, f float8, x xml)`
+	bfExec(t, pool, `CREATE TABLE public.bf_fx_src `+ddl)
+	bfExec(t, pool, `CREATE TABLE public.bf_fx_ref `+ddl)
+	vals := `(1, 'null'::jsonb, '-0'::float8, '<?xml version="1.0"?><a>1</a>'::xml)`
+	bfExec(t, pool, `INSERT INTO public.bf_fx_src VALUES `+vals)
+	bfRegisterTable(t, pool, "public.bf_fx_src", "trading", "row", []string{"id"})
+	bfRegisterTable(t, pool, "public.bf_fx_ref", "trading", "row", []string{"id"})
+	inst := admin.NewCaptureInstaller(pool)
+	for _, tb := range []string{"public.bf_fx_src", "public.bf_fx_ref"} {
+		if err := inst.Install(ctx, tb); err != nil {
+			t.Fatalf("install capture %s: %v", tb, err)
+		}
+	}
+	bfExec(t, pool, `INSERT INTO public.bf_fx_ref VALUES `+vals)
+	if _, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: "public.bf_fx_src"}); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	src := bfReadOutbox(t, pool, "public.bf_fx_src")
+	ref := bfReadOutbox(t, pool, "public.bf_fx_ref")
+	if len(src) != 1 || len(ref) != 1 {
+		t.Fatalf("outbox rows src=%d ref=%d, want 1 each", len(src), len(ref))
+	}
+	if src[0].rowData != ref[0].rowData {
+		t.Fatalf("backfill row_data differs from capture:\nbackfill %s\ncapture  %s", src[0].rowData, ref[0].rowData)
+	}
+}
+
 func TestBackfill_ChunksAndCommitNumbers(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "store-017")
 	ctx := context.Background()

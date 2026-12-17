@@ -44,7 +44,10 @@ and one warning line per finding goes to stderr: UNLOGGED tables, inheritance
 parents and children, and primary-key columns of a type whose text form differs
 between nodes (timestamp, timestamptz, float4, float8, json, money, and domains
 over them). Warnings never stop the install and never change the exit code.
-With --strict any warning stops before anything is installed and exits 1.`,
+With --strict any warning stops before anything is installed and exits 1.
+The database schema is migrated up first (as the hub and the agent do at
+start), because the generated capture functions call helpers that ship
+with this binary's migrations.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := validateCaptureInstallFlags(table, all); err != nil {
@@ -56,6 +59,14 @@ With --strict any warning stops before anything is installed and exits 1.`,
 				return err
 			}
 			defer pool.Close()
+			// The generated capture SQL calls helper functions shipped in this
+			// binary's migrations (00007 hs_fx_*). Bring the schema up first so
+			// a rolling upgrade (capture install before the new agent starts)
+			// never installs a trigger that calls a missing function and fails
+			// every write. Idempotent; hub and agent run the same step at start.
+			if err := db.Migrate(ctx, pool, "up"); err != nil {
+				return fmt.Errorf("admin capture install: migrate up: %w", err)
+			}
 			inst := admin.NewCaptureInstaller(pool)
 			return runCaptureInstall(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), inst, func(listCtx context.Context) ([]string, error) {
 				return listCaptureTables(listCtx, pool)

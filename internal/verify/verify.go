@@ -41,12 +41,13 @@ const (
 )
 
 var (
-	sqlTables      = sqlfs.Must("verify_tables.sql")
-	sqlHSTablePK   = sqlfs.Must("verify_hs_table_pk.sql")
-	sqlRelation    = sqlfs.Must("verify_relation.sql")
-	sqlCatalogPK   = sqlfs.Must("verify_catalog_pk.sql")
-	sqlBucketsTmpl = sqlfs.Must("verify_buckets.sql")
-	sqlKeysTmpl    = sqlfs.Must("verify_bucket_keys.sql")
+	sqlTables          = sqlfs.Must("verify_tables.sql")
+	sqlHSTablePK       = sqlfs.Must("verify_hs_table_pk.sql")
+	sqlRelation        = sqlfs.Must("verify_relation.sql")
+	sqlCatalogPK       = sqlfs.Must("verify_catalog_pk.sql")
+	sqlBucketsTmpl     = sqlfs.Must("verify_buckets.sql")
+	sqlKeysTmpl        = sqlfs.Must("verify_bucket_keys.sql")
+	sqlHasFidelityText = sqlfs.Must("verify_has_fx_text.sql")
 )
 
 // Options configures Compare.
@@ -294,7 +295,21 @@ func compareTable(ctx context.Context, txA, txB pgx.Tx, schema, name, key string
 	}
 
 	pkExpr := buildPKExpr(pkA)
-	bucketSQL := buildTableSQL(sqlBucketsTmpl, schema, name, pkExpr, o.Where)
+	// hs_fx_text (migration 00007) adds the exact text of values to_jsonb
+	// changes (float -0, jsonb null, XML declaration). During a rolling upgrade
+	// one side may not have it yet: then both sides compare without it, which
+	// is the pre-00007 comparison, rather than failing the whole table.
+	fxA, errFA := hasFidelityText(ctx, txA)
+	fxB, errFB := hasFidelityText(ctx, txB)
+	if errFA != nil || errFB != nil {
+		return tr, fmt.Errorf("verify: %s: probe hs_fx_text: %w", key, errors.Join(errFA, errFB))
+	}
+	bucketsTmpl, keysTmpl := sqlBucketsTmpl, sqlKeysTmpl
+	if !fxA || !fxB {
+		bucketsTmpl = withoutFidelityText(bucketsTmpl)
+		keysTmpl = withoutFidelityText(keysTmpl)
+	}
+	bucketSQL := buildTableSQL(bucketsTmpl, schema, name, pkExpr, o.Where)
 	aggA, rowsA, err := queryBuckets(ctx, txA, bucketSQL, o.Ranges)
 	if err != nil {
 		return tr, fmt.Errorf("verify: %s on hub: %w", key, err)
@@ -332,7 +347,7 @@ func compareTable(ctx context.Context, txA, txB pgx.Tx, schema, name, key string
 	}
 
 	if len(tr.Ranges) > 0 {
-		keysSQL := buildTableSQL(sqlKeysTmpl, schema, name, pkExpr, o.Where)
+		keysSQL := buildTableSQL(keysTmpl, schema, name, pkExpr, o.Where)
 		for _, rm := range tr.Ranges {
 			if len(tr.Keys) >= MaxDifferingKeys {
 				break
@@ -395,6 +410,20 @@ func buildPKExpr(pkCols []string) string {
 	}
 	b.WriteByte(')')
 	return b.String()
+}
+
+// hasFidelityText reports whether the database has hs_fx_text (migration 00007).
+func hasFidelityText(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var ok bool
+	if err := tx.QueryRow(ctx, sqlHasFidelityText).Scan(&ok); err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+// withoutFidelityText drops the hs_fx_text column from a verify template.
+func withoutFidelityText(tmpl string) string {
+	return strings.ReplaceAll(tmpl, "hs_fx_text(t)::text AS fx_text", "NULL::text AS fx_text")
 }
 
 func buildTableSQL(tmpl, schema, name, pkExpr, where string) string {

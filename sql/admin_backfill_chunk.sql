@@ -1,5 +1,5 @@
 WITH chunk AS MATERIALIZED (
-  SELECT {{pk_select}}, to_jsonb(t) AS row_data
+  SELECT {{pk_select}}, hs_fx_merge(t, to_jsonb(t)) AS row_data  -- D-037.3: keep jsonb null, -0 and XML declarations
     FROM {{table}} AS t
     CROSS JOIN hs_backfill_cursor AS c
    WHERE NOT c.has_cursor

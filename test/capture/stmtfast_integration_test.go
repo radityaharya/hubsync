@@ -57,13 +57,21 @@ func statementFunctionDef(t testing.TB, pool *pgxpool.Pool, schema, table, suffi
 	return def
 }
 
+// The two UPDATE filters the statement-mode generator chooses between.
+const (
+	rowCompareFilter   = "ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*)"
+	jsonbCompareFilter = "hs__j.hs__j0 IS DISTINCT FROM to_jsonb(hs__o.*)"
+)
+
 func assertFunctionUsesRowCompare(t testing.TB, pool *pgxpool.Pool, schema, table string) {
 	t.Helper()
 	def := statementFunctionDef(t, pool, schema, table, "upd")
-	if !strings.Contains(def, "WHERE n IS DISTINCT FROM o;") {
-		t.Errorf("%s.%s UPDATE function does not use n IS DISTINCT FROM o:\n%s", schema, table, def)
+	// Generator aliases are hs__n / hs__o (D-037.2) and the filter also ORs in
+	// the fidelity marker (D-037.3); the decision under test is row compare.
+	if !strings.Contains(def, rowCompareFilter) {
+		t.Errorf("%s.%s UPDATE function does not use the row comparison %q:\n%s", schema, table, rowCompareFilter, def)
 	}
-	if strings.Contains(def, "to_jsonb(n) IS DISTINCT FROM to_jsonb(o)") {
+	if strings.Contains(def, jsonbCompareFilter) {
 		t.Errorf("%s.%s UPDATE function still uses the to_jsonb filter:\n%s", schema, table, def)
 	}
 }
@@ -71,10 +79,10 @@ func assertFunctionUsesRowCompare(t testing.TB, pool *pgxpool.Pool, schema, tabl
 func assertFunctionUsesJSONBCompare(t testing.TB, pool *pgxpool.Pool, schema, table string) {
 	t.Helper()
 	def := statementFunctionDef(t, pool, schema, table, "upd")
-	if !strings.Contains(def, "WHERE to_jsonb(n) IS DISTINCT FROM to_jsonb(o);") {
-		t.Errorf("%s.%s UPDATE function does not fall back to the to_jsonb filter:\n%s", schema, table, def)
+	if !strings.Contains(def, jsonbCompareFilter) {
+		t.Errorf("%s.%s UPDATE function does not fall back to the to_jsonb filter %q:\n%s", schema, table, jsonbCompareFilter, def)
 	}
-	if strings.Contains(def, "WHERE n IS DISTINCT FROM o;") {
+	if strings.Contains(def, rowCompareFilter) {
 		t.Errorf("%s.%s UPDATE function uses the row comparison:\n%s", schema, table, def)
 	}
 }
@@ -249,8 +257,9 @@ func TestTCAP7_StatementRowCompareEquivalence(t *testing.T) {
 	//     although the numeric display scale differs.
 	//   numeric NaN -> NaN and float8 NaN -> NaN: NaN equals NaN in
 	//     PostgreSQL and in JSONB; neither captures.
-	//   float8 -0 -> 0: SQL equality and to_jsonb both treat them equal (both
-	//     serialise as 0); neither captures despite different float8 bits.
+	//   float8 0 -> -0: SQL equality and to_jsonb both treat them equal, but
+	//     the fidelity marker of migration 00007 (D-037.3) sees the change, so
+	//     both comparisons capture it and -0 arrives unchanged.
 	//   jsonb {"a":1.0} -> {"a":1.00}: JSONB numeric equality ignores scale;
 	//     neither captures.
 	//   timestamptz same instant with different offsets: both comparisons
@@ -272,8 +281,8 @@ func TestTCAP7_StatementRowCompareEquivalence(t *testing.T) {
 		{name: "numeric NaN to NaN", column: "c_num", oldExpr: `'NaN'::numeric`, newExpr: `'NaN'::numeric`, wantCaptured: 0,
 			note: "NaN equals NaN in numeric and JSONB"},
 		{name: "numeric NaN to value", column: "c_num", oldExpr: `'NaN'::numeric`, newExpr: "1", wantCaptured: 1},
-		{name: "float8 0 to -0", column: "c_f8", oldExpr: `'0'::float8`, newExpr: `'-0'::float8`, wantCaptured: 0,
-			note: "SQL equality and to_jsonb treat -0 and 0 equal; destination float8 bits differ but neither generator captures it"},
+		{name: "float8 0 to -0", column: "c_f8", oldExpr: `'0'::float8`, newExpr: `'-0'::float8`, wantCaptured: 1,
+			note: "SQL equality and to_jsonb treat -0 and 0 equal, but the fidelity marker (D-037.3) sees the change, so both generators capture it"},
 		{name: "float8 NaN to NaN", column: "c_f8", oldExpr: `'NaN'::float8`, newExpr: `'NaN'::float8`, wantCaptured: 0,
 			note: "NaN equals NaN in float8 and JSONB"},
 		{name: "float8 NaN to value", column: "c_f8", oldExpr: `'NaN'::float8`, newExpr: "1.0", wantCaptured: 1},

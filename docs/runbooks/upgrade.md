@@ -55,7 +55,7 @@ Check before touching any agent:
 For each agent:
 
 1. Stop the old agent (SIGTERM; it exits 0).
-2. With the new binary, regenerate and verify capture on the spoke database:
+2. With the new binary, regenerate and verify capture on the spoke database. `capture install` first runs `migrate up` on that database, because the generated capture functions call helpers that ship with the new migrations (00007 adds `hs_fx_*`):
 
    ```sh
    hubsync admin capture install --all --config /etc/hubsync/agent.yaml

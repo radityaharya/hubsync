@@ -152,6 +152,23 @@ CHANGELOG.md (the human can reverse the maintainer's
   rejected by `admin plan`/`apply`, `capture install` and the generator with an
   error naming the table. Outbox rows already captured under the quoted
   spelling are not rewritten. See `docs/runbooks/schema-migration.md`.
+- D-037 items 2 and 3 (capture fidelity and statement-mode limits, migration
+  `00007_capture_fidelity.sql`, **operators must act on upgrade**): migration
+  adds `hs_fx_key`, `hs_fx_col`, `hs_fx_has`, `hs_fx_sql`, `hs_fx_marker`,
+  `hs_fx_merge`, `hs_fx_text` and updates `hs_capture_row` (row mode gets value
+  fidelity by migrating). Statement-mode generated SQL now enforces the 1 MiB
+  row limit at write time with the same error text as row mode, uses only
+  `hs__`-prefixed qualified aliases so no column name can shadow them, and
+  writes value fidelity markers; re-run `hubsync admin capture install --all`
+  on every node after upgrading (idempotent). The fidelity marker is an extra
+  top-level key in `row_data` (spec sections 4, 7, 8): the hub must be upgraded
+  before spokes because an old receiver rejects a marker row with
+  `schema_mismatch` and holds the batch, while a new hub applies old batches
+  unchanged. `admin verify` now folds `hs_fx_text(t)` into checksums so a
+  jsonb JSON null vs SQL NULL, float `-0` vs `0` and an XML declaration
+  difference are visible. `capture install` now rejects a table name with a
+  control character using the same rule and text as `sync.yaml`. Remaining
+  limit: `xml[]` drops an XML declaration.
 - D-035 (table eligibility warnings): `admin plan` and `admin capture install`
   warn on stderr, one line per finding, never reject: UNLOGGED tables,
   inheritance parents and children, and primary-key columns of type
