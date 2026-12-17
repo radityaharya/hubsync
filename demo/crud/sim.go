@@ -18,6 +18,13 @@ type simulator struct {
 	n    atomic.Int64 // writes done
 }
 
+// simIntN returns a pseudo-random int in [0, n). It only picks fake demo
+// data (which row to touch, a made-up price or phone number), so a fast,
+// non-cryptographic generator is the right tool.
+func simIntN(n int) int {
+	return rand.IntN(n) //nolint:gosec // G404: fake demo data, not security sensitive
+}
+
 func (a *app) runSim(ctx context.Context) {
 	for ctx.Err() == nil {
 		rate := a.sim.rate.Load()
@@ -36,7 +43,7 @@ func (a *app) runSim(ctx context.Context) {
 
 func (a *app) simOnce(ctx context.Context) error {
 	// One in four writes touches a shared customer, the rest are node-owned.
-	if rand.IntN(4) == 0 {
+	if simIntN(4) == 0 {
 		return a.simCustomer(ctx)
 	}
 	if a.isHub() {
@@ -46,17 +53,17 @@ func (a *app) simOnce(ctx context.Context) error {
 }
 
 func (a *app) simProduct(ctx context.Context) error {
-	if rand.IntN(3) == 0 {
+	if simIntN(3) == 0 {
 		_, err := a.pool.Exec(ctx,
 			`INSERT INTO product (product_id, sku, name, category)
 			 VALUES (gen_random_uuid(), $1, $2, 'sim')`,
-			fmt.Sprintf("SIM-%d", time.Now().UnixMicro()), fmt.Sprintf("Sim item %d", rand.IntN(1000)))
+			fmt.Sprintf("SIM-%d", time.Now().UnixMicro()), fmt.Sprintf("Sim item %d", simIntN(1000)))
 		return err
 	}
 	_, err := a.pool.Exec(ctx,
 		`UPDATE product SET name = $1
 		 WHERE product_id = (SELECT product_id FROM product WHERE category = 'sim' ORDER BY random() LIMIT 1)`,
-		fmt.Sprintf("Sim item %d", rand.IntN(1000)))
+		fmt.Sprintf("Sim item %d", simIntN(1000)))
 	return err
 }
 
@@ -67,7 +74,7 @@ func (a *app) simSale(ctx context.Context) error {
 		return err
 	}
 	id := time.Now().UnixMicro()
-	price := float64(5000 + rand.IntN(40)*500)
+	price := float64(5000 + simIntN(40)*500)
 	tx, err := a.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -87,18 +94,18 @@ func (a *app) simSale(ctx context.Context) error {
 }
 
 func (a *app) simCustomer(ctx context.Context) error {
-	if rand.IntN(3) == 0 {
+	if simIntN(3) == 0 {
 		_, err := a.pool.Exec(ctx,
 			`INSERT INTO customer (customer_id, name, updated_at, updated_by)
 			 VALUES (gen_random_uuid(), $1, now(), $2)`,
-			fmt.Sprintf("Sim customer %d", rand.IntN(10000)), a.node)
+			fmt.Sprintf("Sim customer %d", simIntN(10000)), a.node)
 		return err
 	}
 	_, err := a.pool.Exec(ctx,
 		`UPDATE customer SET phone = $1
 		 WHERE customer_id = (SELECT customer_id FROM customer
 		                       WHERE deleted_at IS NULL AND name LIKE 'Sim customer%' ORDER BY random() LIMIT 1)`,
-		fmt.Sprintf("08%09d", rand.IntN(1000000000)))
+		fmt.Sprintf("08%09d", simIntN(1000000000)))
 	return err
 }
 

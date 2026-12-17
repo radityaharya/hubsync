@@ -19,7 +19,9 @@ func startPprof() {
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
-		log.Printf("crud: pprof disabled: PPROF_ADDR must be a loopback host:port, got %q", addr)
+		// The value is not echoed: it comes from the environment and would let
+		// a caller inject text into the log (gosec G706).
+		log.Print("crud: pprof disabled: PPROF_ADDR must be a loopback host:port")
 		return
 	}
 	ln, err := net.Listen("tcp", addr)
