@@ -220,12 +220,19 @@ type hubProc struct {
 	adminPort int
 	certFile  string
 	keyFile   string
+	// consolePort, when non-zero, serves the console on its own listener
+	// (it uses the hub TLS configuration).
+	consolePort int
 }
 
 func (h *hubProc) addr() string { return fmt.Sprintf("127.0.0.1:%d", h.port) }
 func (h *hubProc) url() string  { return "https://" + h.addr() }
 
 func hubConfigYAML(h *hubProc) string {
+	console := "  console:\n    enabled: false\n"
+	if h.consolePort != 0 {
+		console = fmt.Sprintf("  console:\n    enabled: true\n    listen: 127.0.0.1:%d\n", h.consolePort)
+	}
 	return fmt.Sprintf(`node_id: hub
 role: hub
 database_url: %s
@@ -235,9 +242,7 @@ hub:
   admin_listen: 127.0.0.1:%d
   tls_cert_file: %s
   tls_key_file: %s
-  console:
-    enabled: false
-`, h.dsn, h.addr(), h.adminPort, h.certFile, h.keyFile)
+%s`, h.dsn, h.addr(), h.adminPort, h.certFile, h.keyFile, console)
 }
 
 func newHubProc(t testing.TB, dir, dsn, certFile, keyFile string) *hubProc {

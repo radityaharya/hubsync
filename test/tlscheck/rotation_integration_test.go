@@ -3,9 +3,13 @@
 package tlscheck
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptrace"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -28,17 +32,43 @@ func servedSerial(t testing.TB, addr string) string {
 	return c.ConnectionState().PeerCertificates[0].SerialNumber.Text(16)
 }
 
-// TestTTLS5_RotationNeedsAHubRestart runs a real `hubsync hub` process with
-// certificate files on disk and rotates them:
+// keepAliveClient returns an HTTP/1.1 client that holds one TLS connection
+// open between requests and reports whether the last request reused it.
+func keepAliveClient(ca *authority) (*http.Client, *bool) {
+	reused := new(bool)
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509Pool(ca), MinVersion: tls.VersionTLS12}}
+	return &http.Client{Transport: tr, Timeout: 10 * time.Second}, reused
+}
+
+func getReused(t testing.TB, c *http.Client, reused *bool, url string) {
+	t.Helper()
+	*reused = false
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { *reused = i.Reused }})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
+// TestTTLS5_RotationWithSIGHUP runs a real `hubsync hub` process (public
+// listener and a console listener, both on the hub TLS configuration) and a
+// real `hubsync agent` and rotates the certificate with SIGHUP (D-037 item 5):
 //
-//  1. replacing the files changes nothing for the running hub (files are read once at start);
-//  2. SIGHUP is not handled: the hub dies from it (it does not reload);
-//  3. a restart serves the new certificate.
-//
-// The agent in this test is a real `hubsync agent` process that trusts the CA of
-// both certificates through agent.tls_ca_file, so it keeps working across the
-// rotation once the hub is back.
-func TestTTLS5_RotationNeedsAHubRestart(t *testing.T) {
+//  1. replacing the files changes nothing until SIGHUP;
+//  2. SIGHUP serves the new certificate on new handshakes (public and console),
+//     logs the serial, NotAfter and SANs, keeps an established connection open
+//     and never exits;
+//  3. a bad new pair (key of another certificate) is refused with an ERROR log
+//     naming the cause, the previous certificate keeps serving, the hub stays up;
+//  4. the agent, never restarted, keeps syncing;
+//  5. SIGTERM still stops the hub gracefully (exit 0).
+func TestTTLS5_RotationWithSIGHUP(t *testing.T) {
 	hubPool, hubDSN := hubDB(t)
 	tok := registerNode(t, hubPool, "store1")
 	spoke := newSpokeDB(t, "store1")
@@ -50,10 +80,14 @@ func TestTTLS5_RotationNeedsAHubRestart(t *testing.T) {
 	certFile, keyFile := writeBundle(t, dir, old, true)
 
 	h := newHubProc(t, dir, hubDSN, certFile, keyFile)
+	h.consolePort = freePort(t)
 	h.start(t, "hub-1", true)
+	consoleAddr := fmt.Sprintf("127.0.0.1:%d", h.consolePort)
 	oldSerial := old.serial.Text(16)
-	if got := servedSerial(t, h.addr()); got != oldSerial {
-		t.Fatalf("hub serves serial %s, want the first certificate %s", got, oldSerial)
+	for _, addr := range []string{h.addr(), consoleAddr} {
+		if got := servedSerial(t, addr); got != oldSerial {
+			t.Fatalf("%s serves serial %s, want the first certificate %s", addr, got, oldSerial)
+		}
 	}
 
 	a := &agentProc{dir: dir, nodeID: "store1", dsn: testutil.DSN(t, spoke), hubURL: h.url(), caFile: rootFile, adminPort: freePort(t),
@@ -63,52 +97,91 @@ func TestTTLS5_RotationNeedsAHubRestart(t *testing.T) {
 		return !lastSeen(t, hubPool, "store1").IsZero(), "no hello yet\n" + tailLines(a.logText(), 8)
 	})
 
+	// An established connection that must survive the reload.
+	kc, reused := keepAliveClient(root)
+	getReused(t, kc, reused, h.url()+"/healthz")
+
 	// 1. Replace the files on disk. Nothing changes for the running hub.
 	renewed := root.issue(t, leafSpec{})
 	writeBundle(t, dir, renewed, true)
 	newSerial := renewed.serial.Text(16)
 	time.Sleep(500 * time.Millisecond)
 	if got := servedSerial(t, h.addr()); got != oldSerial {
-		t.Errorf("after replacing the files the running hub serves %s, want it to keep %s (files are read at start only)", got, oldSerial)
+		t.Errorf("before SIGHUP the running hub serves %s, want it to keep %s", got, oldSerial)
 	}
 
-	// 2. SIGHUP: the hub installs no handler, so the default action terminates it.
+	// 2. SIGHUP: the new certificate is served, the process lives.
 	if err := h.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
-	err := h.waitExit(t, 30*time.Second)
-	if !isExitedBySignal(err, syscall.SIGHUP) {
-		t.Errorf("hub after SIGHUP: exit = %v, want terminated by SIGHUP (it has no reload)", err)
+	waitFor(t, 15*time.Second, "reload INFO line", func() (bool, string) {
+		return strings.Contains(h.logText(), "TLS certificate reloaded"), tailLines(h.logText(), 8)
+	})
+	for _, addr := range []string{h.addr(), consoleAddr} {
+		if got := servedSerial(t, addr); got != newSerial {
+			t.Errorf("after SIGHUP %s serves %s, want the renewed certificate %s", addr, got, newSerial)
+		}
 	}
-	if c := httpStatus(fmt.Sprintf("http://127.0.0.1:%d/readyz", h.adminPort)); c != 0 {
-		t.Errorf("admin /readyz still answers %d after SIGHUP", c)
+	mustContain(t, "hub log after a good reload", h.logText(), "serial="+newSerial, "not_after=", "sans=")
+	if ok, err := h.exited(); ok {
+		t.Fatalf("hub exited on SIGHUP: %v\n%s", err, tailLines(h.logText(), 10))
 	}
-	beforeRestart := lastSeen(t, hubPool, "store1")
+	getReused(t, kc, reused, h.url()+"/healthz")
+	if !*reused {
+		t.Error("the established connection was dropped by the reload (the request had to open a new one)")
+	}
+	if c := httpStatus(fmt.Sprintf("http://127.0.0.1:%d/readyz", h.adminPort)); c != 200 {
+		t.Errorf("admin /readyz = %d after SIGHUP, want 200", c)
+	}
 
-	// 3. Restart: the new certificate is served and the agent (never restarted)
-	// reconnects, because it trusts the same CA.
-	h.start(t, "hub-2", true)
-	if got := servedSerial(t, h.addr()); got != newSerial {
-		t.Errorf("after the restart the hub serves %s, want the renewed certificate %s", got, newSerial)
+	// 3. A bad new pair is refused; the previous one keeps serving.
+	stranger := root.issue(t, leafSpec{})
+	writeFile(t, dir, "tls.key", stranger.keyPEM(t), 0o600) // key of another certificate
+	if err := h.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
 	}
-	waitFor(t, 60*time.Second, "agent hello after the hub restart", func() (bool, string) {
-		return lastSeen(t, hubPool, "store1").After(beforeRestart), "no new hello\n" + tailLines(a.logText(), 8)
+	waitFor(t, 15*time.Second, "reload ERROR line", func() (bool, string) {
+		return strings.Contains(h.logText(), "reload refused"), tailLines(h.logText(), 8)
+	})
+	mustContain(t, "hub log after a bad reload", h.logText(), "level=ERROR", "private key does not match public key")
+	for _, addr := range []string{h.addr(), consoleAddr} {
+		if got := servedSerial(t, addr); got != newSerial {
+			t.Errorf("after a refused reload %s serves %s, want the previous certificate %s", addr, got, newSerial)
+		}
+	}
+	if ok, err := h.exited(); ok {
+		t.Fatalf("hub exited after a refused reload: %v", err)
+	}
+
+	// 4. The agent was never restarted and still talks to the hub.
+	before := lastSeen(t, hubPool, "store1")
+	waitFor(t, 60*time.Second, "agent hello after the rotation", func() (bool, string) {
+		return lastSeen(t, hubPool, "store1").After(before), "no new hello\n" + tailLines(a.logText(), 8)
 	})
 	if ok, _ := a.exited(); ok {
-		t.Errorf("agent exited during the hub restart:\n%s", tailLines(a.logText(), 10))
+		t.Errorf("agent exited during the rotation:\n%s", tailLines(a.logText(), 10))
 	}
 	if strings.Contains(a.logText(), "x509") {
 		t.Errorf("agent logged an x509 error although the CA did not change:\n%s", tailLines(a.logText(), 10))
 	}
-	h.stop(t)
+
+	// 5. SIGTERM is still a graceful stop.
+	if err := h.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.waitExit(t, 30*time.Second); err != nil {
+		t.Errorf("hub exit after SIGTERM = %v, want a clean exit 0\n%s", err, tailLines(h.logText(), 8))
+	}
+	a.stop(t)
 }
 
-// TestTTLS5b_CARotationNeedsAnAgentRestart: the hub's new certificate comes
-// from a new CA. The agent reads agent.tls_ca_file once at start, so replacing
-// the file does not help the running agent; restarting it does. While the agent
-// fails, it stays up, keeps its database and the captured rows, and pushes them
-// after the restart.
-func TestTTLS5b_CARotationNeedsAnAgentRestart(t *testing.T) {
+// TestTTLS5b_CAReloadWithSIGHUP: the hub's new certificate comes from a new CA.
+// The agent re-reads agent.tls_ca_file on SIGHUP (D-037 item 5): replacing the
+// file alone changes nothing, a bad file is refused with an ERROR and the old
+// pool stays, a good file makes the agent reconnect without a restart. While
+// the agent fails it stays up, keeps its captured rows, and pushes them after
+// the reload. SIGINT and SIGTERM stop it gracefully.
+func TestTTLS5b_CAReloadWithSIGHUP(t *testing.T) {
 	hubPool, hubDSN := hubDB(t)
 	tok := registerNode(t, hubPool, "store1")
 	spoke := newSpokeDB(t, "store1")
@@ -131,7 +204,8 @@ func TestTTLS5b_CARotationNeedsAnAgentRestart(t *testing.T) {
 		return !lastSeen(t, hubPool, "store1").IsZero(), tailLines(a.logText(), 8)
 	})
 
-	// The hub moves to a certificate from a different CA.
+	// The hub moves to a certificate from a different CA (hub restart: its
+	// own reload is covered by TestTTLS5_RotationWithSIGHUP).
 	h.stop(t)
 	rootB := newRoot(t, "root B")
 	writeBundle(t, dir, rootB.issue(t, leafSpec{}), true)
@@ -143,31 +217,93 @@ func TestTTLS5b_CARotationNeedsAnAgentRestart(t *testing.T) {
 	})
 	mustExec(t, spoke, `INSERT INTO public.sale VALUES (7, 1, 1.5, 'kept'), (7, 2, 2.5, 'kept')`)
 
-	// Replacing the CA file while the agent runs is not enough.
+	// Replacing the CA file alone is not enough: the agent re-reads it on SIGHUP.
 	writeFile(t, dir, "ca.pem", append(rootA.certPEM(), rootB.certPEM()...), 0o644)
 	time.Sleep(2 * time.Second)
 	if lastSeen(t, hubPool, "store1").After(beforeFail) {
-		t.Fatal("agent recovered from a replaced tls_ca_file without a restart: update runbook and doctor hints")
-	}
-	if ok, _ := a.exited(); ok {
-		t.Fatalf("agent exited while the hub certificate was untrusted:\n%s", tailLines(a.logText(), 10))
+		t.Fatal("agent recovered from a replaced tls_ca_file without SIGHUP")
 	}
 	if n := countRows(t, spoke, `SELECT count(*) FROM hs_outbox`); n == 0 {
 		t.Fatal("spoke outbox is empty: captured rows were not kept while the agent could not reach the hub")
 	}
 
-	// Restart the agent: it reads the new CA file, reconnects and drains the outbox.
-	a.stop(t)
-	a.start(t, "agent-B")
-	waitFor(t, 60*time.Second, "agent hello with the new CA file", func() (bool, string) {
+	// A bad file is refused: ERROR in the log, old pool stays, agent alive.
+	writeFile(t, dir, "ca.pem", []byte("not a certificate\n"), 0o644)
+	if err := a.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 15*time.Second, "reload ERROR line", func() (bool, string) {
+		return strings.Contains(a.logText(), "reload refused"), tailLines(a.logText(), 8)
+	})
+	mustContain(t, "agent log after a bad reload", a.logText(), "level=ERROR", "no certificates found")
+	if ok, err := a.exited(); ok {
+		t.Fatalf("agent exited on a refused reload: %v", err)
+	}
+
+	// A good file: the agent reconnects without a restart and drains the outbox.
+	writeFile(t, dir, "ca.pem", append(rootA.certPEM(), rootB.certPEM()...), 0o644)
+	if err := a.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, "agent hello after SIGHUP", func() (bool, string) {
 		return lastSeen(t, hubPool, "store1").After(beforeFail), tailLines(a.logText(), 8)
 	})
+	mustContain(t, "agent log after a good reload", a.logText(), "tls_ca_file reloaded")
 	waitFor(t, 60*time.Second, "the kept rows to reach the hub", func() (bool, string) {
 		sn, ss := saleDigest(t, spoke)
 		hn, hs := saleDigest(t, hubPool)
 		return sn == 2 && hn == 2 && ss == hs, fmt.Sprintf("spoke %d rows, hub %d rows", sn, hn)
 	})
-	a.stop(t)
+	if ok, err := a.exited(); ok {
+		t.Fatalf("agent exited during the CA reload: %v", err)
+	}
+
+	// SIGTERM is still a graceful stop; so is SIGINT.
+	if err := a.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.waitExit(t, 30*time.Second); err != nil {
+		t.Errorf("agent exit after SIGTERM = %v, want a clean exit 0\n%s", err, tailLines(a.logText(), 8))
+	}
+	beforeC := lastSeen(t, hubPool, "store1")
+	a.start(t, "agent-C")
+	waitFor(t, 60*time.Second, "restarted agent hello (its signal handler is installed by then)", func() (bool, string) {
+		return lastSeen(t, hubPool, "store1").After(beforeC), tailLines(a.logText(), 4)
+	})
+	if err := a.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.waitExit(t, 30*time.Second); err != nil {
+		t.Errorf("agent exit after SIGINT = %v, want a clean exit 0\n%s", err, tailLines(a.logText(), 8))
+	}
+	h.stop(t)
+}
+
+// TestTTLS5c_RepeatedSIGHUPIsHarmless: a burst of SIGHUPs on an unchanged pair
+// never stops the hub and the served certificate stays the same.
+func TestTTLS5c_RepeatedSIGHUPIsHarmless(t *testing.T) {
+	_, hubDSN := hubDB(t)
+	dir := t.TempDir()
+	root := newRoot(t, "root")
+	b := root.issue(t, leafSpec{})
+	certFile, keyFile := writeBundle(t, dir, b, true)
+	h := newHubProc(t, dir, hubDSN, certFile, keyFile)
+	h.start(t, "hub", true)
+	for i := 0; i < 5; i++ {
+		if err := h.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, 15*time.Second, "reload lines", func() (bool, string) {
+		return strings.Contains(h.logText(), "TLS certificate reloaded"), tailLines(h.logText(), 6)
+	})
+	time.Sleep(500 * time.Millisecond)
+	if ok, err := h.exited(); ok {
+		t.Fatalf("hub exited after repeated SIGHUP: %v", err)
+	}
+	if got := servedSerial(t, h.addr()); got != b.serial.Text(16) {
+		t.Errorf("serial = %s, want %s", got, b.serial.Text(16))
+	}
 	h.stop(t)
 }
 

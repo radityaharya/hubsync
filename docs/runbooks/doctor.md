@@ -71,7 +71,7 @@ Exit codes:
 - **`capture` failed:** after migrations, run `hubsync admin capture install --all`; `capture_functions` is a reminder to rerun it after releases that change generated trigger functions.
 - **`max_connections` failed:** raise PostgreSQL `max_connections` to `apply_workers + 8` or more, or lower `hub.apply_workers`.
 - **`hub_reachability` failed:** check the URL, DNS, firewall and `agent.tls_ca_file`. `401`/`403` from `token_auth` mean the token or `hs_node` row does not match, not a network problem.
-- **A `tls_*` check or `hub_url_scheme` failed or warned:** follow its `fix:` line and see [TLS](tls.md); the files are read at process start, so restart the hub (certificate and key) or the agent (CA file) after changing them.
+- **A `tls_*` check or `hub_url_scheme` failed or warned:** follow its `fix:` line and see [TLS](tls.md); after replacing the files, reload the hub (certificate and key) or the agent (CA file) with `systemctl reload` or `kill -HUP <pid>`; a bad new file is refused and the old one keeps serving.
 - **`clock_skew` warned/failed:** point both hosts at the same NTP/chrony source; LWW tables alert when skew exceeds 2 s (spec section 10, alerts).
 - **`timeouts` warned:** unset `statement_timeout` for the hubsync role or database, and keep `idle_in_transaction_session_timeout` at the spec starting point of `60s`.
 - **`disk_free` warned/failed:** free space on the filesystem holding the PostgreSQL data directory before it fills; partition drops and vacuum need headroom.

@@ -860,7 +860,7 @@ hub:                             # used when role: hub
     public_url: ""               # install snippet base URL; empty uses the request host
 ```
 
-`--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub. At start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error` (D-029), which apply reads; `agent.on_row_error` (optional, default `block`, same values) is the spoke's own setting for the hub-to-spoke batches it applies and is never read from `hs_meta`.
+`--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. TLS is never disabled for the agent's connection to the hub. `SIGHUP` makes the hub re-read `hub.tls_cert_file`/`hub.tls_key_file` and the agent re-read `agent.tls_ca_file` without a restart; a bad new file is refused and the old one keeps serving (D-037 item 5). At start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error` (D-029), which apply reads; `agent.on_row_error` (optional, default `block`, same values) is the spoke's own setting for the hub-to-spoke batches it applies and is never read from `hs_meta`.
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 

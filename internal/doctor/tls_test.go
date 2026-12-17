@@ -221,8 +221,8 @@ func TestTLSDoctor_Expiry(t *testing.T) {
 				}
 			}
 			oneLine(t, c)
-			if c.Status != StatusOK && !strings.Contains(c.Fix, "restart the hub") {
-				t.Errorf("fix %q must say the hub needs a restart", c.Fix)
+			if c.Status != StatusOK && !strings.Contains(c.Fix, "reload the hub") {
+				t.Errorf("fix %q must say how to reload the hub (SIGHUP, D-037)", c.Fix)
 			}
 		})
 	}
@@ -376,8 +376,8 @@ func TestTLSDoctor_CAFile(t *testing.T) {
 			if c.Status != StatusOK && c.Fix == "" {
 				t.Errorf("non-ok check has no fix: %+v", c)
 			}
-			if c.Status != StatusOK && !strings.Contains(c.Fix, "restart the agent") {
-				t.Errorf("fix %q must say the agent reads the file only at start", c.Fix)
+			if c.Status != StatusOK && !strings.Contains(c.Fix, "reload the agent") {
+				t.Errorf("fix %q must say how to reload the agent (SIGHUP, D-037)", c.Fix)
 			}
 		})
 	}

@@ -261,7 +261,8 @@ func writeBundle(t testing.TB, dir string, b *bundle, withChain bool) (certFile,
 }
 
 // serverConfig mirrors the hub's own TLS configuration (cmd/hubsync
-// buildTLSConfig plus internal/hub tlsConfigFor): the given certificate and
+// buildTLSConfig plus internal/hub tlsConfigFor; there the certificate comes
+// from GetCertificate, here it is fixed): the given certificate and
 // MinVersion TLS 1.2, everything else default.
 func serverConfig(b *bundle, withChain bool) *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{b.tlsCert(withChain)}, MinVersion: tls.VersionTLS12}

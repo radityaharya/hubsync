@@ -100,7 +100,7 @@ func CheckTLSKeyPair(certFile, keyFile string) (Check, *x509.Certificate) {
 // fail when expired or not yet valid, warn under 14 days, with the exact date.
 func CheckTLSExpiry(leaf *x509.Certificate, now time.Time) Check {
 	const name = "tls_expiry"
-	const restart = "restart the hub (it reads the files only at start)"
+	const restart = "reload the hub (systemctl reload hubsync-hub, or kill -HUP <pid>)"
 	switch {
 	case now.Before(leaf.NotBefore):
 		return Check{
@@ -155,7 +155,7 @@ func CheckTLSSAN(leaf *x509.Certificate, host string) Check {
 			Name:   name,
 			Status: st,
 			Detail: "certificate has no subject alternative names (Go clients ignore the CN)",
-			Fix:    "reissue the certificate with -addext subjectAltName=DNS:<hub host>,IP:<hub ip> (docs/runbooks/tls.md), then restart the hub",
+			Fix:    "reissue the certificate with -addext subjectAltName=DNS:<hub host>,IP:<hub ip> (docs/runbooks/tls.md), then reload the hub (kill -HUP <pid>)",
 		}
 	}
 	list := strings.Join(sans, ", ")
@@ -167,7 +167,7 @@ func CheckTLSSAN(leaf *x509.Certificate, host string) Check {
 			Name:   name,
 			Status: StatusFail,
 			Detail: fmt.Sprintf("SAN does not cover %s; certificate has %s", host, list),
-			Fix:    "reissue the certificate with " + host + " in subjectAltName (docs/runbooks/tls.md), then restart the hub, or fix agent.hub_url",
+			Fix:    "reissue the certificate with " + host + " in subjectAltName (docs/runbooks/tls.md), then reload the hub (kill -HUP <pid>), or fix agent.hub_url",
 		}
 	}
 	return Check{Name: name, Status: StatusOK, Detail: fmt.Sprintf("SAN covers %s (%s)", host, list)}
@@ -202,7 +202,7 @@ func CheckTLSChain(certFile string, leaf *x509.Certificate) Check {
 			Name:   name,
 			Status: StatusOK,
 			Detail: fmt.Sprintf("hub.tls_cert_file holds only the leaf, issued by %s; fine when that issuer is a root the agents trust", leaf.Issuer.String()),
-			Fix:    "if the issuer is an intermediate CA, append it after the leaf (cat leaf.pem intermediate.pem > tls.crt) and restart the hub, otherwise agents fail with 'signed by unknown authority'",
+			Fix:    "if the issuer is an intermediate CA, append it after the leaf (cat leaf.pem intermediate.pem > tls.crt) and reload the hub (kill -HUP <pid>), otherwise agents fail with 'signed by unknown authority'",
 		}
 	}
 	return Check{Name: name, Status: StatusOK, Detail: fmt.Sprintf("hub.tls_cert_file holds %s", plural(n, "certificate"))}
@@ -245,7 +245,7 @@ func CheckTLSKeyMode(path string) Check {
 // file must contain at least one PEM CERTIFICATE block that parses.
 func CheckTLSCAFile(path string, now time.Time) Check {
 	const name = "tls_ca_file"
-	const restart = "then restart the agent (it reads the file only at start)"
+	const restart = "then reload the agent (systemctl reload hubsync-agent, or kill -HUP <pid>)"
 	if path == "" {
 		return Check{Name: name, Status: StatusOK, Detail: "agent.tls_ca_file is not set; the hub certificate is verified against the system roots only"}
 	}

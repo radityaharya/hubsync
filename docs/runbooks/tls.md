@@ -6,13 +6,13 @@ Issue, install and rotate the hub's TLS certificate, point agents at the CA that
 
 ## Preconditions
 
-- You can edit the hub's and the agents' configuration and restart both processes. **Neither process reloads certificates while running** (see "Rotate").
+- You can edit the hub's and the agents' configuration and files and send a signal to both processes (`kill -HUP <pid>` or `systemctl reload`). Both re-read their TLS files on `SIGHUP` without a restart (see "Rotate").
 - `openssl` 3.x on the machine that issues the certificate. The commands below were run with OpenSSL 3.6.2.
 - You know the exact host or IP every agent puts in `agent.hub_url`. That name must be in the certificate's subject alternative names (SAN).
 
 ## Status
 
-Status: `hubsync hub` — implemented (`hub.tls_cert_file`, `hub.tls_key_file`; TLS 1.2 or newer); `hubsync agent` — implemented (`agent.tls_ca_file`, `agent.hub_url` must be `https://`); `hubsync doctor` — implemented (checks `tls_keypair`, `tls_expiry`, `tls_san`, `tls_chain`, `tls_key_mode` for hubs and `tls_ca_file`, `hub_url_scheme` for agents, see [doctor](doctor.md)). There is no SIGHUP reload and no certificate hot-swap.
+Status: `hubsync hub` — implemented (`hub.tls_cert_file`, `hub.tls_key_file`; TLS 1.2 or newer); `hubsync agent` — implemented (`agent.tls_ca_file`, `agent.hub_url` must be `https://`); `hubsync doctor` — implemented (checks `tls_keypair`, `tls_expiry`, `tls_san`, `tls_chain`, `tls_key_mode` for hubs and `tls_ca_file`, `hub_url_scheme` for agents, see [doctor](doctor.md)). `SIGHUP` reloads the hub's certificate and key and the agent's CA file without a restart (D-037 item 5).
 
 ## What the software does
 
@@ -22,7 +22,10 @@ Status: `hubsync hub` — implemented (`hub.tls_cert_file`, `hub.tls_key_file`; 
 | Hub cipher suites | Go's default list. Of the 22 suites Go knows for TLS 1.2, only ECDHE suites with AES-GCM, ChaCha20-Poly1305 or AES-CBC-SHA1 are accepted. RC4, 3DES, static-RSA key exchange (`TLS_RSA_WITH_*`) and the CBC-SHA256 suites are refused (`handshake failure`). TLS 1.3 suites are not configurable. |
 | Agent to hub | `agent.NewHTTPClient`: TLS 1.2 minimum, system roots plus the PEM file in `agent.tls_ca_file`, HTTP/2 allowed (negotiated TLS 1.3 and HTTP/2 against a Go hub). |
 | Plaintext | The agent never connects without TLS: `agent.hub_url` must be `https://` (config validation refuses `http://` unless `agent.insecure_plaintext: true`, which is for tests). Every failed handshake is retried as TLS; the test records the first byte of every connection the hub side accepts and none is plaintext. An `https://` to `http://` redirect from the hub or a proxy is refused by the agent (the bearer token is never resent in clear). |
-| Certificate files | Read **once, at process start**. The hub reads `hub.tls_cert_file` and `hub.tls_key_file`; the agent reads `agent.tls_ca_file`. |
+| Certificate files | Read at process start and again on every `SIGHUP`. The hub reads `hub.tls_cert_file` and `hub.tls_key_file`; the agent reads `agent.tls_ca_file`. Replacing a file without `SIGHUP` changes nothing for the running process. |
+| `SIGHUP` on the hub | Re-reads the pair. A pair that loads and matches is served to new handshakes (public listener and a separate console listener alike); an INFO line gives the new serial, `not_after` and SANs. Any failure (file missing, not PEM, key of another certificate) logs an ERROR with the cause and the old pair keeps serving. Established connections are not dropped. The hub never exits on `SIGHUP`. |
+| `SIGHUP` on the agent | Re-reads `agent.tls_ca_file`; a valid file replaces the trusted pool for new connections and the agent closes its idle connections so the next request handshakes again. An unreadable file or one without a certificate is refused with an ERROR and the old pool stays. The agent never exits on `SIGHUP`. |
+| `SIGTERM`, `SIGINT` | Unchanged: graceful stop (the hub drains for up to 10 s). |
 | Intermediates | The hub sends exactly the certificates in `hub.tls_cert_file`. Clients do not fetch missing intermediates (see the error table). |
 
 ## Generate certificates
@@ -129,22 +132,61 @@ Run it before every start and after every change; each check is one line plus a 
 
 ## Rotate
 
+Rotation needs no restart. Replace the files, then signal the process: `kill -HUP <pid>`, or with the units in `deploy/systemd` (they carry `ExecReload=/bin/kill -HUP $MAINPID`) `systemctl reload hubsync-hub` / `systemctl reload hubsync-agent`.
+
 **Renewing the hub certificate (same CA):**
 
 1. Issue the new certificate and key with the commands above. Keep the SAN list identical or larger.
 2. `hubsync doctor` against a copy of the config pointing at the new files, or `openssl verify -CAfile ca.pem new.crt` and `openssl x509 -in new.crt -noout -ext subjectAltName`.
-3. Replace `hub.tls_cert_file` and `hub.tls_key_file` on disk (write both, key mode `0600`).
-4. **Restart the hub.** Replacing the files changes nothing for the running process: it keeps serving the old certificate (test: serial number unchanged after the files were replaced). **`SIGHUP` is not a reload**: the hub installs no handler, so `SIGHUP` terminates it (exit by signal, listeners closed). Send `SIGTERM` (the hub drains for up to 10 s and force-closes the rest) and start it again.
-5. Agents need nothing: they reconnect on their own after the restart (their retry wait is 1 s growing to 5 min, so the first hello after a restart can take up to that long) and trust the new certificate because the CA is the same. In the test an agent that was never restarted was reconnected after the hub restart and logged no x509 error.
-6. With two or more hubs behind a load balancer, restart them one at a time.
+3. Replace `hub.tls_cert_file` and `hub.tls_key_file` on disk (write both, key mode `0600`). Write the key first and the certificate last, or both within a second: a reload that sees one new and one old file is refused (see below) and the old pair keeps serving, so the worst case is a second `SIGHUP`.
+4. `systemctl reload hubsync-hub` (or `kill -HUP <hub pid>`). The hub log answers at once:
+
+   ```
+   level=INFO msg="hub: SIGHUP received, reloading the TLS certificate"
+   level=INFO msg="hub: TLS certificate reloaded" serial=bb3735cc6ffba6e7322aeed23e58e2d7b0fe935 not_after=2028-01-17T23:58:21Z sans="[hub.example.com localhost 127.0.0.1]"
+   ```
+
+   A pair that does not load or does not match is refused and nothing changes for agents:
+
+   ```
+   level=ERROR msg="hub: TLS certificate reload refused, the previous certificate keeps serving" error="hub: reload TLS key pair: tls: private key does not match public key" cert_file=/etc/hubsync/tls.crt key_file=/etc/hubsync/tls.key serving_serial=bb3735cc6ffba6e7322aeed23e58e2d7b0fe935
+   ```
+
+   Fix the files and send `SIGHUP` again. `systemctl reload` reports success as soon as the signal is delivered, so read the log (`journalctl -u hubsync-hub -n 5`) or check the served certificate (Verification below).
+5. Established connections keep running on the old certificate until they close; every new handshake (new agent connections, the console listener when it uses the hub TLS files) gets the new one. Agents need nothing: they trust the new certificate because the CA is the same. In the tests an established connection was still usable after the reload, the agent was never restarted and logged no x509 error.
+6. With two or more hubs behind a load balancer, reload each one; there is no ordering requirement.
+
+Observed with a real process (the commands of this runbook, a hub with a public and a console listener, `openssl s_client` against both):
+
+```
+before                    serial=0BB3735CC6FFBA6E7322AEED23E58E2D7B0FE934   (both listeners)
+files replaced, no HUP    serial=0BB3735CC6FFBA6E7322AEED23E58E2D7B0FE934
+after kill -HUP           serial=0BB3735CC6FFBA6E7322AEED23E58E2D7B0FE935   (both listeners)
+bad pair, kill -HUP       serial=0BB3735CC6FFBA6E7322AEED23E58E2D7B0FE935   hub pid alive
+SIGTERM                   process gone after 2 s
+```
 
 **Changing the CA (or moving from self-signed to a CA):**
 
-1. Distribute a `ca.pem` that contains the **old and the new** CA certificates (concatenated PEM) to every agent and restart each agent. `agent.tls_ca_file` is read once at start: replacing the file under a running agent does not help (test: the agent kept failing with `signed by unknown authority` for 2 s after the file was replaced, and recovered only after a restart).
-2. Then install the new hub certificate and restart the hub.
-3. After every agent has reconnected, remove the old CA from `ca.pem` at the next agent restart.
+1. Distribute a `ca.pem` that contains the **old and the new** CA certificates (concatenated PEM) to every agent and send each agent `SIGHUP` (`systemctl reload hubsync-agent`). The agent log says `agent: tls_ca_file reloaded, new connections use the new CA pool`; an unreadable file or one without a certificate gives `agent: tls_ca_file reload refused, the previous CA pool keeps serving` with the cause (`no certificates found`, `no such file or directory`) and the agent keeps the old pool. Replacing the file without `SIGHUP` does nothing (test: the agent kept failing with `signed by unknown authority` after the file was replaced and recovered once it got `SIGHUP`, without a restart).
+2. Then install the new hub certificate and send the hub `SIGHUP`.
+3. After every agent has reconnected, remove the old CA from `ca.pem` and send `SIGHUP` again.
 
-Agents never lose data while the certificate is wrong: they stay running, keep capturing changes into `hs_outbox`, and push the whole backlog after the next successful hello (test: rows written while the hub's certificate was untrusted reached the hub, byte for byte, once a good certificate was installed, with the same agent instance running throughout).
+Observed on an agent that did not trust the hub's CA (`ca_file` pointed at an unrelated CA), then got the right file and `SIGHUP`, then a garbage file and `SIGHUP`:
+
+```
+level=WARN msg="hello failed" ... error="agent: hello: Post \"https://127.0.0.1:18443/v1/hello\": tls: failed to verify certificate: x509: certificate signed by unknown authority"
+level=INFO msg="agent: tls_ca_file reloaded, new connections use the new CA pool" ca_file=/tmp/hubsync/tlsrun/agent-ca.pem
+level=ERROR msg="agent: tls_ca_file reload refused, the previous CA pool keeps serving" error="agent: parse CA file /tmp/hubsync/tlsrun/agent-ca.pem: no certificates found" ca_file=/tmp/hubsync/tlsrun/agent-ca.pem
+```
+
+(The `hello unauthorized` between the INFO and the ERROR line in that run is the hub rejecting the demo token: the TLS handshake had succeeded.)
+
+Requests that are already on the wire finish on the connection they were sent on; the agent closes only idle connections, so the first request after a reload may be retried by the normal hello loop. The agent keeps the `https` to `http` redirect refusal across reloads.
+
+Agents never lose data while the certificate is wrong: they stay running, keep capturing changes into `hs_outbox`, and push the whole backlog after the next successful hello (test: rows written while the hub's certificate was untrusted reached the hub, byte for byte, once the agent re-read a CA file that trusts it, with the same agent process running throughout).
+
+**Restarting is still fine** (it reads the same files at start), and a bad pair at start still stops the hub with the messages below. A `SIGHUP` never starts or stops listeners: changing `hub.listen`, the file paths in the config or `hub.tls_*` from set to unset needs a restart.
 
 ## Failure messages
 
@@ -161,7 +203,7 @@ The agent's error is the one to read; it is in the agent log as `hello failed ..
 | `agent.hub_url` uses an IP and the certificate has only DNS names | `x509: cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs` | Add `IP:127.0.0.1` (the address in `agent.hub_url`) to the SAN, or use the DNS name in `agent.hub_url`. |
 | Certificate has a CN but no SAN | `x509: certificate relies on legacy Common Name field, use SANs instead` | Go ignores the CN. Reissue with `subjectAltName` (`-addext` / `-extfile` above). |
 | `https://` URL, the hub is plaintext (`insecure_plaintext`) | `agent: hello: Post "https://127.0.0.1:38483/v1/hello": http: server gave HTTP response to HTTPS client` | The hub is not serving TLS on that port. Point `agent.hub_url` at the TLS listener (`hub.listen`), not the admin listener (`hub.admin_listen` is always plaintext). |
-| `agent.tls_ca_file` missing | `agent: read CA file: open /etc/hubsync/ca.pem: no such file or directory` | At agent start (and as `build HTTP client` in doctor). Fix the path. |
+| `agent.tls_ca_file` missing | `agent: read CA file: open /etc/hubsync/ca.pem: no such file or directory` | At agent start (and as `build HTTP client` in doctor). Fix the path. On `SIGHUP` the same text is logged as a refused reload and the old pool stays. |
 | `agent.tls_ca_file` is not a certificate | `agent: parse CA file /etc/hubsync/ca.pem: no certificates found` | The file has no `-----BEGIN CERTIFICATE-----` block (a key, a DER file or text). |
 | TLS 1.0 / 1.1 client | client side: `remote error: tls: protocol version not supported`; hub log: `tls: client offered only unsupported versions: [301]` (`[302]` for 1.1) | Upgrade the client. The agent itself always offers 1.2 or 1.3. |
 | Weak cipher suite only | client side: `remote error: tls: handshake failure`; hub log: `tls: no cipher suite supported by both client and server; client offered: [5]` | The client offered only RC4, 3DES, static-RSA or CBC-SHA256 suites. Upgrade the client or the load balancer's TLS settings. |
@@ -184,7 +226,7 @@ Messages produced by `hubsync hub` when it cannot start (it exits non-zero and p
 
 - `hubsync doctor --config <file>` on the hub and on an agent host: every TLS line `[OK  ]`, exit `0`.
 - From an agent host: `curl --cacert /etc/hubsync/ca.pem -fsS https://hub.example.com:8443/healthz` prints `ok`.
-- Which certificate is the hub actually serving (and until when): `openssl s_client -connect hub.example.com:8443 -servername hub.example.com </dev/null 2>/dev/null | openssl x509 -noout -serial -enddate`. After a rotation this is the check that the restart happened.
+- Which certificate is the hub actually serving (and until when): `openssl s_client -connect hub.example.com:8443 -servername hub.example.com </dev/null 2>/dev/null | openssl x509 -noout -serial -enddate`. After a rotation this is the check that the reload happened.
 - Agent log has no `x509` lines and `hs_node.last_seen` for the node advances on the hub.
 
 ## Notes
