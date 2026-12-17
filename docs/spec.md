@@ -527,6 +527,7 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 - `filter_expr` is a SQL boolean expression over `o.row_data`, `o.pk`, `o.op` and the bound parameter `:target` (the target node id). Example: `o.row_data->>'store_id' = :target`.
 - Filter columns must be immutable after insert (section 3), because an update that moves a row between targets is not detected.
 - The hub is the only node that evaluates filters for hub to store traffic. A spoke pushes every row of a table that has a route from its group to `hub`.
+- The hub enforces that rule on every pushed batch and never trusts the agent: it applies and relays a pushed row only when an enabled route sends its table from the pushing node's group to `hub`. Any other row (a table with no such route, including a table routed only `hub to store`) is skipped, not applied, not relayed and not failed; the batch is still acknowledged and the skip is counted in `hubsync_rows_skipped_total{channel,table,reason}`.
 - A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store.
 - Filters are written by trusted administrators. `hubsync admin plan` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
 - In the sync config a route lists `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); each table x flow becomes one `hs_route` row. `store->store` means hub relay and requires `store->hub`. Filters are allowed only on flows into stores.
@@ -889,6 +890,7 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 | `hubsync_peer_last_seen_timestamp{peer}` | gauge | Last successful `/hello` |
 | `hubsync_batches_total{channel,direction,result}` | counter | Batches sent, applied, duplicate, failed |
 | `hubsync_rows_applied_total{channel,table,path}` | counter | Rows applied, by fast or sequential path |
+| `hubsync_rows_skipped_total{channel,table,reason}` | counter | Pushed rows the hub skipped (`reason=no_route`) |
 | `hubsync_apply_duration_seconds{channel}` | histogram | Time to apply one batch |
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |
