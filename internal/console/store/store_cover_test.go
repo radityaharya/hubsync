@@ -205,6 +205,7 @@ func TestD026_StoreStateRankAndMatching(t *testing.T) {
 		dto.StateLoading,
 		dto.StateDisconnected,
 		dto.StateSlowLink,
+		dto.StatePaced,
 		dto.StateBehind,
 		dto.StateInSync,
 	}
@@ -250,6 +251,16 @@ func TestD026_StoreStateRankAndMatching(t *testing.T) {
 		t.Error("matchesFilter(old_agent with newer latest) = false, want true")
 	}
 
+	// D-037: the paced state (agent answered 429 channel_busy) is listed under
+	// the behind filter and counted with behind.
+	pacedRow := dto.SpokeRow{ID: "Store-Paced-1", State: dto.StatePaced, AgentVersion: "1.0.0"}
+	if !matchesFilter(pacedRow, "behind", "1.0.0") {
+		t.Error("matchesFilter(behind) = false for a paced spoke, want true")
+	}
+	if matchesFilter(pacedRow, "failing", "1.0.0") {
+		t.Error("matchesFilter(failing) = true for a paced spoke, want false")
+	}
+
 	for _, search := range []string{"store-east", "east", "pharmacy", "ssd"} {
 		if !matchesSearch(row, search) {
 			t.Errorf("matchesSearch(%q) = false, want true", search)
@@ -266,9 +277,10 @@ func TestD026_StoreStateRankAndMatching(t *testing.T) {
 		{ID: "b", State: dto.StateBehind, AgentVersion: "1.0.0"},
 		{ID: "c", State: dto.StateDisconnected, AgentVersion: "0.9.0"},
 		{ID: "d", State: dto.StateInSync, AgentVersion: "2.0.0"},
+		{ID: "e", State: dto.StatePaced, AgentVersion: "2.0.0"},
 	}, "2.0.0")
 	wantCounts := map[string]int{
-		"all": 4, "failing": 1, "behind": 1, "disconnected": 1, "old_agent": 3,
+		"all": 5, "failing": 1, "behind": 2, "disconnected": 1, "old_agent": 3,
 	}
 	if !reflect.DeepEqual(counts, wantCounts) {
 		t.Errorf("computeCounts = %v, want %v", counts, wantCounts)

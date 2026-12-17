@@ -54,12 +54,15 @@ The command prints `<username> <password>` once to stdout (and nothing to logs),
 
 ## What is "not collected" and why
 
-The hub only shows data it actually has. Agents report `agent_version`, `schema_version`, clock skew and per-channel lag in `/v1/hello`; the hub database stores nodes, cursor ack positions, outbox/batch rows, conflicts and dead letters. The following fields are `null` in the DTO and displayed as "not collected" instead of invented:
+The hub only shows data it actually has. Agents report `agent_version`, `schema_version`, clock and per-channel lag, and a `telemetry` object in `/v1/hello` (D-027); the hub database stores nodes, cursor ack positions, outbox/batch rows, conflicts and dead letters. The following fields are `null` in the DTO and displayed as "not collected" instead of invented:
 
-- Agent disk free/total/used, agent memory and outbox rows, capture cost per table, agent uptime, compression ratio per spoke, RTT, retry/timeout rates and per-stage latency (capture, batching, network, hub queue, apply, delivery beyond what the hub measures), standby replication lag and hub database disk usage/growth.
-- `WaitingToHub` is null because the hub does not store the spoke-to-hub backlog yet; `WaitingToSpoke` comes from the hub outbox.
+- Per-stage latency is collected only where the agent can time it: `push_mean_ms`, `pull_mean_ms` and `apply_mean_ms` are agent-side means over a 5 minute window (successful `/v1/push` and `/v1/pull` round trips up to the response headers, and local apply of pulled batches; absent when the window has no sample). A per-table capture or batching breakdown, hub-queue wait beyond the push round trip, and delivery beyond what the hub measures stay null.
+- `retry_rate` is `retries_total / attempts_total` from the agent (hub requests that ended in a transport error, timeout, 429 or 5xx over all requests since the agent started); `paced_seconds` is the wait the hub imposed with `429 channel_busy` `Retry-After` in the last 5 minutes. When fresh telemetry has `paced_seconds > 0` the spoke state becomes `paced` ("paced by hub, Ns busy in the last 5m"), shown under the `behind` filter and counted with it. Retry and timeout thresholds are not used for classification; `slow_link` uses `rtt_ms > 1000`.
+- `clock_offset_seconds` is the hub-measured `clock_offset_ms` (agent `clock` minus hub receive time in whole milliseconds, stored with the telemetry report); it turns amber above `clock_limit_seconds` (default 2 s). `WaitingToHub` is `backlog_rows` from telemetry (null until reported); `WaitingToSpoke` comes from the hub outbox.
+- A hub-rejected push (D-037.4) is stored in `hs_meta` key `push_error:<node_id>` as JSON `{at,code,message,channel}` for `apply_failed`, `too_large` or `bad_batch`. The spoke is shown as `failing` with the hub's sanitised error text on the spoke page, and the Errors page adds a `push_rejected` group; the record is deleted when the next push from that spoke succeeds. `hubsync status` shows the same state and `last_error`.
+- Still not collected: compression ratio per spoke (only the algorithm name is reported), agent disk free/total/used, agent memory and outbox rows (these come from telemetry when reported, otherwise null), capture cost per table, standby replication lag and hub database disk usage/growth.
 
-A later protocol extension can add those gauges to `/v1/hello`; until then they stay null.
+A later protocol extension can add those remaining gauges to `/v1/hello`; until then they stay null.
 
 ## History retention
 

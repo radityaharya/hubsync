@@ -11,6 +11,7 @@ import {
   OverviewSchema,
   PerformanceSchema,
   PlanResultSchema,
+  PushErrorSchema,
   RotateResultSchema,
   SettingsViewSchema,
   SpokeDetailSchema,
@@ -56,6 +57,37 @@ describe("zod schemas mirror internal/console/dto", () => {
     const detail = SpokeDetailSchema.parse(fixtures.spokeDetail)
     expect(SpokeDetailSchema.parse({ ...detail, changes_sent_today: null }).changes_sent_today).toBeNull()
     expect(TokenInfoSchema.parse({ ...detail.token, grace_seconds: null }).grace_seconds).toBeNull()
+    const nulls = SpokeDetailSchema.parse({
+      ...detail,
+      push_mean_ms: null,
+      pull_mean_ms: null,
+      apply_mean_ms: null,
+      retry_rate: null,
+      paced_seconds: null,
+      push_error: null,
+    })
+    expect(nulls.push_mean_ms).toBeNull()
+    expect(nulls.pull_mean_ms).toBeNull()
+    expect(nulls.apply_mean_ms).toBeNull()
+    expect(nulls.retry_rate).toBeNull()
+    expect(nulls.paced_seconds).toBeNull()
+    expect(nulls.push_error).toBeNull()
+  })
+
+  it("parses the D-037 observability fields and the hub push error", () => {
+    const detail = SpokeDetailSchema.parse(fixtures.spokeDetail)
+    expect(detail.push_mean_ms).toBeTypeOf("number")
+    expect(detail.pull_mean_ms).toBeTypeOf("number")
+    expect(detail.apply_mean_ms).toBeTypeOf("number")
+    expect(detail.retry_rate).toBeTypeOf("number")
+    expect(detail.paced_seconds).toBeTypeOf("number")
+    expect(detail.push_error).not.toBeNull()
+    expect(detail.push_error?.code).toBe("apply_failed")
+    expect(detail.push_error?.at).toBeInstanceOf(Date)
+    const nullAt = PushErrorSchema.parse({ at: null, code: "too_large", message: "x", channel: "bulk" })
+    expect(nullAt.at).toBeNull()
+    const errors = ErrorsPageSchema.parse(fixtures.errors)
+    expect(errors.groups.some((g) => g.kind === "push_rejected")).toBe(true)
   })
 
   it("follows the telemetry mapping fields (mean capture, rows sent today, rtt_ms, retries/timeouts)", () => {

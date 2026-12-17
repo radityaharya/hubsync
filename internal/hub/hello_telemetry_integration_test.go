@@ -317,3 +317,63 @@ func TestD027_Hub_HelloTelemetryOldAndGarbage(t *testing.T) {
 		})
 	}
 }
+
+func TestD037_Hub_ClockOffsetAndCallFieldsStored(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok-clock"
+	insertNode(t, env.pool, "clk1", "store", "active", hub.HashToken(token))
+
+	// The hub clock is 10:00:00; the agent says 10:00:03.25.
+	body := []byte(`{"node_id":"clk1","agent_version":"0.1.0","schema_version":1,"config_version":0,` +
+		`"clock":"2026-12-16T10:00:03.25Z","lag":{},"telemetry":{"uptime_s":5,"push_mean_ms":12.5,"pull_mean_ms":3,` +
+		`"apply_mean_ms":41.25,"attempts_total":200,"retries_total":10,"paced_seconds":7,"clock_offset_ms":-1}}`)
+	rec := doHello(t, env.srv.Handler(), "clk1", token, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	raw, ok := storedMeta(t, env, "telemetry:clk1")
+	if !ok {
+		t.Fatal("telemetry not stored")
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("decode %q: %v", raw, err)
+	}
+	want := map[string]string{
+		"clock_offset_ms": "3250", "push_mean_ms": "12.5", "pull_mean_ms": "3", "apply_mean_ms": "41.25",
+		"attempts_total": "200", "retries_total": "10", "paced_seconds": "7",
+	}
+	for k, v := range want {
+		if string(got[k]) != v {
+			t.Errorf("%s = %s, want %s (stored %s)", k, got[k], v, raw)
+		}
+	}
+}
+
+func TestD037_Hub_InvalidCallFieldsDroppedNotRejected(t *testing.T) {
+	env := newTestEnv(t)
+	const token = "tok-badcall"
+	insertNode(t, env.pool, "bad1", "store", "active", hub.HashToken(token))
+	body := helloBodyWithTelemetry(t, "bad1",
+		`{"uptime_s":9,"push_mean_ms":-4,"pull_mean_ms":1e300,"attempts_total":-1,"retries_total":3,"paced_seconds":-0.5}`)
+	rec := doHello(t, env.srv.Handler(), "bad1", token, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	raw, ok := storedMeta(t, env, "telemetry:bad1")
+	if !ok {
+		t.Fatal("report with some invalid new fields was rejected as a whole")
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for _, k := range []string{"push_mean_ms", "pull_mean_ms", "attempts_total", "paced_seconds"} {
+		if _, has := got[k]; has {
+			t.Errorf("invalid %s stored: %s", k, raw)
+		}
+	}
+	if string(got["uptime_s"]) != "9" || string(got["retries_total"]) != "3" {
+		t.Errorf("valid fields lost: %s", raw)
+	}
+}

@@ -135,10 +135,84 @@ func TestD026_ClassifySpoke_Table(t *testing.T) {
 			wantDetail: "in sync",
 		},
 		{
-			name:       "paced is not produced and no rtt is not slow_link",
+			name:       "no rtt and no paced seconds is in sync",
 			in:         base,
 			wantState:  dto.StateInSync,
 			wantDetail: "in sync",
+		},
+		{
+			name:       "paced when the agent was answered busy",
+			in:         mut(func(in *classifyInput) { in.PacedSeconds = floatPtr(12) }),
+			wantState:  dto.StatePaced,
+			wantDetail: "paced by hub, 12s busy in the last 5m",
+		},
+		{
+			name:       "zero paced seconds is not paced",
+			in:         mut(func(in *classifyInput) { in.PacedSeconds = floatPtr(0) }),
+			wantState:  dto.StateInSync,
+			wantDetail: "in sync",
+		},
+		{
+			name:       "paced outranks behind",
+			in:         mut(func(in *classifyInput) { in.PacedSeconds = floatPtr(3); in.LagSeconds = 100 }),
+			wantState:  dto.StatePaced,
+			wantDetail: "paced by hub, 3s busy in the last 5m",
+		},
+		{
+			name:       "slow link outranks paced",
+			in:         mut(func(in *classifyInput) { in.PacedSeconds = floatPtr(3); in.RTTMs = floatPtr(3400) }),
+			wantState:  dto.StateSlowLink,
+			wantDetail: "slow link, rtt 3.4s",
+		},
+		{
+			name:       "disconnected outranks paced",
+			in:         mut(func(in *classifyInput) { in.PacedSeconds = floatPtr(3); in.LastSeen = &old }),
+			wantState:  dto.StateDisconnected,
+			wantDetail: "last seen 1m1s ago",
+		},
+		{
+			name: "hub rejected push is failing with the hub text",
+			in: mut(func(in *classifyInput) {
+				in.PushError = &pushErrorRecord{Code: "apply_failed", Message: "apply: apply_failed: postgres 23514"}
+			}),
+			wantState:  dto.StateFailing,
+			wantDetail: "hub rejected push (apply_failed): apply: apply_failed: postgres 23514",
+		},
+		{
+			name: "hub rejected push outranks slow link and paced",
+			in: mut(func(in *classifyInput) {
+				in.PushError = &pushErrorRecord{Code: "too_large", Message: "batch body too large"}
+				in.RTTMs = floatPtr(3400)
+				in.PacedSeconds = floatPtr(5)
+			}),
+			wantState:  dto.StateFailing,
+			wantDetail: "hub rejected push (too_large): batch body too large",
+		},
+		{
+			name: "stale push error does not hide a disabled node",
+			in: mut(func(in *classifyInput) {
+				in.Status = "disabled"
+				in.PushError = &pushErrorRecord{Code: "apply_failed", Message: "x"}
+			}),
+			wantState:  dto.StateDisabled,
+			wantDetail: "disabled",
+		},
+		{
+			name: "stale push error does not hide needs_load",
+			in: mut(func(in *classifyInput) {
+				in.Status = "needs_load"
+				in.PushError = &pushErrorRecord{Code: "apply_failed", Message: "x"}
+			}),
+			wantState:  dto.StateNeedsLoad,
+			wantDetail: "needs initial load",
+		},
+		{
+			name: "hub rejected push without text",
+			in: mut(func(in *classifyInput) {
+				in.PushError = &pushErrorRecord{Code: "bad_batch"}
+			}),
+			wantState:  dto.StateFailing,
+			wantDetail: "hub rejected push (bad_batch)",
 		},
 		{
 			name:       "slow link by rtt above 1000 ms",

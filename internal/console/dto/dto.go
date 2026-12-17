@@ -414,25 +414,44 @@ type AgentHealth struct {
 
 // SpokeDetail is GET /console/api/spokes/{id}.
 type SpokeDetail struct {
-	Row                SpokeRow       `json:"row"`
-	LagSince           *time.Time     `json:"lag_since"`
-	LagTrend           string         `json:"lag_trend"` // rising | flat | falling
-	RTTMs              *float64       `json:"rtt_ms"`
-	ClockOffsetSeconds *float64       `json:"clock_offset_seconds"`
-	ClockLimitSeconds  float64        `json:"clock_limit_seconds"`
-	ChangesSentToday   *int64         `json:"changes_sent_today"` // null until the agent reports sent_today_rows
-	ChangesRecvToday   int64          `json:"changes_received_today"`
-	Retries            *int64         `json:"retries"`
-	Timeouts           *int64         `json:"timeouts"`
-	TelemetryAt        *time.Time     `json:"telemetry_at"`
-	Failing            *FailingChange `json:"failing"`
-	Agent              AgentHealth    `json:"agent"`
-	LagSend            []Point        `json:"lag_send"`
-	LagReceive         []Point        `json:"lag_receive"`
-	Queues             []Queue        `json:"queues"`
-	QueueNote          string         `json:"queue_note"`
-	Events             []Event        `json:"events"`
-	Token              TokenInfo      `json:"token"`
+	Row                SpokeRow   `json:"row"`
+	LagSince           *time.Time `json:"lag_since"`
+	LagTrend           string     `json:"lag_trend"` // rising | flat | falling
+	RTTMs              *float64   `json:"rtt_ms"`
+	ClockOffsetSeconds *float64   `json:"clock_offset_seconds"`
+	ClockLimitSeconds  float64    `json:"clock_limit_seconds"`
+	ChangesSentToday   *int64     `json:"changes_sent_today"` // null until the agent reports sent_today_rows
+	ChangesRecvToday   int64      `json:"changes_received_today"`
+	Retries            *int64     `json:"retries"`
+	Timeouts           *int64     `json:"timeouts"`
+	TelemetryAt        *time.Time `json:"telemetry_at"`
+	// Per-stage means over the agent's 5 minute window (agent-side), the retry
+	// rate (retries_total / attempts_total, 0..1) and the seconds the agent
+	// spent answered 429 channel_busy in that window. Null when not reported.
+	PushMeanMs   *float64       `json:"push_mean_ms"`
+	PullMeanMs   *float64       `json:"pull_mean_ms"`
+	ApplyMeanMs  *float64       `json:"apply_mean_ms"`
+	RetryRate    *float64       `json:"retry_rate"`
+	PacedSeconds *float64       `json:"paced_seconds"`
+	PushError    *PushError     `json:"push_error"` // hub rejected this spoke's push; null when none
+	Failing      *FailingChange `json:"failing"`
+	Agent        AgentHealth    `json:"agent"`
+	LagSend      []Point        `json:"lag_send"`
+	LagReceive   []Point        `json:"lag_receive"`
+	Queues       []Queue        `json:"queues"`
+	QueueNote    string         `json:"queue_note"`
+	Events       []Event        `json:"events"`
+	Token        TokenInfo      `json:"token"`
+}
+
+// PushError is the hub's record of a rejected push from this spoke (D-037):
+// apply_failed, too_large or bad_batch. It disappears with the next push the
+// hub accepts. The message is the hub's sanitised error text, no row data.
+type PushError struct {
+	At      *time.Time `json:"at"`
+	Code    string     `json:"code"`
+	Message string     `json:"message"`
+	Channel string     `json:"channel"`
 }
 
 // TokenInfo is the token state shown on the spoke page (never the token).

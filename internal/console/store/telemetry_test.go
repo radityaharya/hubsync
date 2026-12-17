@@ -66,3 +66,57 @@ func TestD027_TelemetryFresh(t *testing.T) {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestD037_StoreDecodeObservabilityFields(t *testing.T) {
+	raw := []byte(`{"at":"2026-12-16T10:11:12Z","push_mean_ms":12.5,"pull_mean_ms":3,"apply_mean_ms":41.25,` +
+		`"attempts_total":200,"retries_total":10,"paced_seconds":7.5,"clock_offset_ms":-2500}`)
+	got, err := decodeTelemetry(raw)
+	if err != nil {
+		t.Fatalf("decodeTelemetry: %v", err)
+	}
+	if got.PushMeanMs == nil || *got.PushMeanMs != 12.5 || got.PullMeanMs == nil || *got.PullMeanMs != 3 ||
+		got.ApplyMeanMs == nil || *got.ApplyMeanMs != 41.25 || got.AttemptsTotal == nil || *got.AttemptsTotal != 200 ||
+		got.RetriesTotal == nil || *got.RetriesTotal != 10 || got.PacedSeconds == nil || *got.PacedSeconds != 7.5 ||
+		got.ClockOffsetMs == nil || *got.ClockOffsetMs != -2500 {
+		t.Fatalf("decoded = %+v", got)
+	}
+	old, err := decodeTelemetry([]byte(`{"at":"2026-12-16T10:11:12Z","uptime_s":1}`))
+	if err != nil {
+		t.Fatalf("decode old: %v", err)
+	}
+	if old.PushMeanMs != nil || old.AttemptsTotal != nil || old.PacedSeconds != nil || old.ClockOffsetMs != nil {
+		t.Fatalf("old report has new fields: %+v", old)
+	}
+}
+
+func TestD037_RetryRate(t *testing.T) {
+	i := func(v int64) *int64 { return &v }
+	cases := []struct {
+		name              string
+		attempts, retries *int64
+		want              *float64
+	}{
+		{"unknown attempts", nil, i(1), nil},
+		{"unknown retries", i(10), nil, nil},
+		{"no attempts yet", i(0), i(0), nil},
+		{"rate", i(200), i(10), ptrFloat(0.05)},
+		{"clamped", i(2), i(5), ptrFloat(1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := retryRate(tc.attempts, tc.retries)
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Fatalf("retryRate = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func ptrFloat(v float64) *float64 { return &v }
+
+func TestD037_SanitizePushErrorDisplay(t *testing.T) {
+	rec := pushErrorRecord{Code: "apply_failed", Message: "line1\napply: 23514"}
+	if got := pushErrorDetail(&rec); got != "hub rejected push (apply_failed): line1 apply: 23514" {
+		t.Fatalf("detail = %q", got)
+	}
+}

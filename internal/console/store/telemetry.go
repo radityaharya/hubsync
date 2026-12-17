@@ -54,6 +54,14 @@ type Telemetry struct {
 	BacklogRows       *int64             `json:"backlog_rows,omitempty"`
 	BacklogTxns       *int64             `json:"backlog_txns,omitempty"`
 	Lag               map[string]LagInfo `json:"lag,omitempty"`
+	// Agent-side call gauges and the hub-measured clock offset (D-037).
+	PushMeanMs    *float64 `json:"push_mean_ms,omitempty"`
+	PullMeanMs    *float64 `json:"pull_mean_ms,omitempty"`
+	ApplyMeanMs   *float64 `json:"apply_mean_ms,omitempty"`
+	AttemptsTotal *int64   `json:"attempts_total,omitempty"`
+	RetriesTotal  *int64   `json:"retries_total,omitempty"`
+	PacedSeconds  *float64 `json:"paced_seconds,omitempty"`
+	ClockOffsetMs *int64   `json:"clock_offset_ms,omitempty"`
 }
 
 // Fresh reports whether the report is present and no older than staleAfter

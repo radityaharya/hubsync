@@ -361,6 +361,14 @@ export const TokenInfoSchema = z.object({
 })
 export type TokenInfo = z.infer<typeof TokenInfoSchema>
 
+export const PushErrorSchema = z.object({
+  at: nullableDate(),
+  code: z.string(),
+  message: z.string(),
+  channel: z.string(),
+})
+export type PushError = z.infer<typeof PushErrorSchema>
+
 export const SpokeDetailSchema = z.object({
   row: SpokeRowSchema,
   lag_since: nullableDate(),
@@ -373,6 +381,12 @@ export const SpokeDetailSchema = z.object({
   retries: z.number().nullable(),
   timeouts: z.number().nullable(),
   telemetry_at: nullableDate(),
+  push_mean_ms: z.number().nullable(),
+  pull_mean_ms: z.number().nullable(),
+  apply_mean_ms: z.number().nullable(),
+  retry_rate: z.number().nullable(),
+  paced_seconds: z.number().nullable(),
+  push_error: PushErrorSchema.nullable(),
   failing: FailingChangeSchema.nullable(),
   agent: AgentHealthSchema,
   lag_send: z.array(PointSchema),

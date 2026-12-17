@@ -44,11 +44,15 @@ type classifyInput struct {
 	LagSeconds        float64
 	LagTarget         time.Duration
 	RTTMs             *float64
+	PacedSeconds      *float64         // paced_seconds of the latest fresh telemetry
+	PushError         *pushErrorRecord // hub rejected this node's last push (D-037.4)
 }
 
 // classifySpoke returns the worst state and a short human detail for one
-// spoke. slow_link is produced from the reported RTT (above 1000 ms); paced is
-// never produced because the hub does not persist admission-busy replies.
+// spoke. slow_link is produced from the reported RTT (above 1000 ms); paced
+// when the latest fresh telemetry reports paced_seconds above zero (the agent
+// was answered 429 channel_busy in its window); a hub-rejected push
+// (push_error record) is failing until a push succeeds.
 func classifySpoke(in classifyInput) (state, detail string) {
 	if in.HasFailing {
 		switch in.FailingChanges {
@@ -59,6 +63,9 @@ func classifySpoke(in classifyInput) (state, detail string) {
 		default:
 			return dto.StateFailing, fmt.Sprintf("can't apply %d changes", in.FailingChanges)
 		}
+	}
+	if in.PushError != nil && canPush(in.Status) {
+		return dto.StateFailing, pushErrorDetail(in.PushError)
 	}
 	if in.SchemaVersion != nil && *in.SchemaVersion < in.HubSchema {
 		return dto.StateSchemaBehind, fmt.Sprintf("schema v%d, hub v%d", *in.SchemaVersion, in.HubSchema)
@@ -83,11 +90,28 @@ func classifySpoke(in classifyInput) (state, detail string) {
 	if in.RTTMs != nil && *in.RTTMs > slowLinkRTTMs {
 		return dto.StateSlowLink, "slow link, rtt " + formatRTTSeconds(*in.RTTMs)
 	}
+	if in.PacedSeconds != nil && *in.PacedSeconds > 0 {
+		return dto.StatePaced, fmt.Sprintf("paced by hub, %s busy in the last 5m", formatPacedSeconds(*in.PacedSeconds))
+	}
 	if in.LagSeconds > in.LagTarget.Seconds() {
 		lag := time.Duration(in.LagSeconds * float64(time.Second)).Round(time.Second)
 		return dto.StateBehind, fmt.Sprintf("lag %s, target %s", lag, in.LagTarget)
 	}
 	return dto.StateInSync, "in sync"
+}
+
+// canPush reports whether a node in this status can send pushes, so a
+// push_error record still describes its current problem.
+func canPush(status string) bool {
+	switch status {
+	case "blocked", "disabled", "needs_load", "loading":
+		return false
+	}
+	return true
+}
+
+func formatPacedSeconds(sec float64) string {
+	return time.Duration(sec * float64(time.Second)).Round(time.Second).String()
 }
 
 func formatRTTSeconds(ms float64) string {

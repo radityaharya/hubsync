@@ -200,11 +200,20 @@ CHANGELOG.md (the human can reverse the maintainer's
   node disable/delete command in v1; expired `token_prev` entries are cleaned
   lazily on the next rotation; the hub admin listener uses plaintext HTTP and
   must stay on loopback or a private interface.
-- Console (`docs/security.md`, `docs/runbooks/console.md`): agent disk/memory,
-  capture cost, RTT, per-stage latency and standby lag are `null`/"not
-  collected" until agents report them in `/v1/hello`; in-memory chart history
-  restarts with the hub; the web UI is embedded only when `web/` is built with
-  `make web`.
+- Console (`docs/security.md`, `docs/runbooks/console.md`): agent-side
+  `push_mean_ms`/`pull_mean_ms`/`apply_mean_ms`, `retry_rate`, `paced_seconds`
+  and the hub-measured `clock_offset_ms` are shown when fresh telemetry reports
+  them (per-table capture/batching latency, compression ratio, standby lag and
+  hub disk remain `null`/"not collected"); in-memory chart history restarts
+  with the hub; the web UI is embedded only when `web/` is built with `make
+  web`.
+- D-037 items 4 and telemetry (`docs/runbooks/console.md`): a spoke whose push
+  the hub rejects (`apply_failed`, `too_large`, `bad_batch`) is `failing` in
+  the console and `hubsync status` with the sanitised hub error text
+  (`hs_meta` key `push_error:<node>`, cleared by the next successful push;
+  Errors page group `push_rejected`). Fresh `paced_seconds > 0` classifies a
+  spoke `paced` ("paced by hub, Ns busy in the last 5m") and lists it under the
+  `behind` filter; the console clock offset turns amber above 2 s.
 - Unrouted tables (D-037.1, `hubsync_rows_skipped_total`): the hub applies and
   relays a pushed row only when an enabled route sends its table from the
   pushing node's group to `hub`; other rows are skipped (counted, WARN once per

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -105,7 +106,8 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	// Telemetry and per-channel lag are best effort: invalid or oversized
 	// reports are ignored and a storage failure never fails the hello (D-027).
 	if req.Telemetry != nil || len(req.Lag) > 0 {
-		payload, ok := prepareTelemetryReport(req.Telemetry, req.Lag, now)
+		dropInvalidCallFields(s.log, nodeID, req.Telemetry)
+		payload, ok := prepareTelemetryWithClock(req.Telemetry, req.Lag, now, clockOffset(req.Clock, now))
 		if !ok {
 			s.log.Debug("ignoring invalid hello telemetry", logging.KeyNodeID, nodeID)
 		} else if _, err := s.pool.Exec(r.Context(), hubTelemetryUpsertSQL, telemetryKeyPrefix+nodeID, payload); err != nil {
@@ -173,6 +175,14 @@ func prepareTelemetry(t *wire.Telemetry, at time.Time) (payload string, ok bool)
 // lag reported in the same hello. Negative or oversized lag entries are
 // dropped; a report with neither telemetry nor valid lag is ignored.
 func prepareTelemetryReport(t *wire.Telemetry, lag map[string]wire.LagInfo, at time.Time) (payload string, ok bool) {
+	return prepareTelemetryWithClock(t, lag, at, nil)
+}
+
+// prepareTelemetryWithClock is prepareTelemetryReport plus the hub-measured
+// clock offset (agent clock minus hub clock, in whole milliseconds), stored as
+// clock_offset_ms. The offset is never taken from the agent's telemetry. An
+// absurd offset is dropped and the rest of the report is kept.
+func prepareTelemetryWithClock(t *wire.Telemetry, lag map[string]wire.LagInfo, at time.Time, offset *time.Duration) (payload string, ok bool) {
 	obj := map[string]json.RawMessage{}
 	if t != nil {
 		if !validTelemetry(t) {
@@ -206,6 +216,9 @@ func prepareTelemetryReport(t *wire.Telemetry, lag map[string]wire.LagInfo, at t
 	if t == nil && len(obj) == 0 {
 		return "", false
 	}
+	if offset != nil && *offset > -maxClockOffset && *offset < maxClockOffset {
+		obj["clock_offset_ms"] = json.RawMessage(strconv.FormatInt(offset.Milliseconds(), 10))
+	}
 	atRaw, err := json.Marshal(at.UTC())
 	if err != nil {
 		return "", false
@@ -216,6 +229,47 @@ func prepareTelemetryReport(t *wire.Telemetry, lag map[string]wire.LagInfo, at t
 		return "", false
 	}
 	return string(out), true
+}
+
+// maxClockOffset bounds the stored offset; beyond it the agent clock is
+// garbage (unset, wrong epoch) and the value would only mislead.
+const maxClockOffset = 366 * 24 * time.Hour
+
+// clockOffset is agent clock minus hub clock, nil when the agent sent none.
+func clockOffset(agentClock, hubNow time.Time) *time.Duration {
+	if agentClock.IsZero() {
+		return nil
+	}
+	d := agentClock.Sub(hubNow)
+	return &d
+}
+
+// dropInvalidCallFields clears the per-stage latency, attempt and paced
+// gauges (D-037) that are negative, not finite or too large. The rest of the
+// report is unaffected; each drop is logged at DEBUG.
+func dropInvalidCallFields(log *slog.Logger, nodeID string, t *wire.Telemetry) {
+	if t == nil {
+		return
+	}
+	for name, p := range map[string]**json.Number{
+		"push_mean_ms": &t.PushMeanMs, "pull_mean_ms": &t.PullMeanMs, "apply_mean_ms": &t.ApplyMeanMs,
+		"paced_seconds": &t.PacedSeconds,
+	} {
+		if *p == nil {
+			continue
+		}
+		v, err := strconv.ParseFloat((*p).String(), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxTelemetryFloat {
+			log.Debug("dropping invalid telemetry field", logging.KeyNodeID, nodeID, "field", name)
+			*p = nil
+		}
+	}
+	for name, p := range map[string]**int64{"attempts_total": &t.AttemptsTotal, "retries_total": &t.RetriesTotal} {
+		if *p != nil && (**p < 0 || **p > maxTelemetryInt) {
+			log.Debug("dropping invalid telemetry field", logging.KeyNodeID, nodeID, "field", name)
+			*p = nil
+		}
+	}
 }
 
 func validAgentVersion(v string) bool {

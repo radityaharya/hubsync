@@ -87,6 +87,7 @@ type telemetryCounters struct {
 	recvRows dailyCounter
 	// rttNs stores EWMA nanoseconds plus one; zero means no hello completed yet.
 	rttNs atomic.Int64
+	calls callStats // per-call timing and counts, see calltimer.go
 }
 
 func (c *telemetryCounters) addSent(now time.Time, rows int64) {
@@ -308,6 +309,7 @@ func (c *telemetryCollector) collect(ctx context.Context) (map[string]wire.LagIn
 	if rtt, ok := c.counters.rttMs(); ok {
 		tel.RTTMs = telemetryNumber(rtt)
 	}
+	c.counters.calls.fill(now, tel)
 
 	if c.dataDir != "" && c.fs != nil {
 		if free, total, err := c.fs.StatFS(c.dataDir); err == nil {
