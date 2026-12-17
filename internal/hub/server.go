@@ -124,7 +124,7 @@ func New(o Options) (*Server, error) {
 	}
 	ap := o.Applier
 	if ap == nil {
-		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk, Relay: true, Registry: o.Registry})
+		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk, Relay: true, EnforceRoutes: true, Registry: o.Registry})
 		if err != nil {
 			return nil, fmt.Errorf("hub: applier: %w", err)
 		}

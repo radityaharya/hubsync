@@ -158,7 +158,9 @@ and the [alerts runbook](docs/runbooks/alerts.md). The spec §10 batch metrics
 (`hubsync_batches_total{channel,direction,result}`,
 `hubsync_rows_applied_total{channel,table,path}`,
 `hubsync_apply_duration_seconds{channel}`) are exported, and rules and
-dashboards use them. The pre-spec names (`hubsync_push_batches_total`,
+dashboards use them. `hubsync_rows_skipped_total{channel,table,reason}` counts
+pushed rows the hub skipped because the table has no route from the node's
+group to the hub. The pre-spec names (`hubsync_push_batches_total`,
 `hubsync_pull_batches_total`, `hubsync_apply_path_total`,
 `hubsync_push_duration_seconds`) stay exported for one release and are
 deprecated.

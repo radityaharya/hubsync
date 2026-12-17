@@ -199,3 +199,11 @@ CHANGELOG.md (the human can reverse the maintainer's
   collected" until agents report them in `/v1/hello`; in-memory chart history
   restarts with the hub; the web UI is embedded only when `web/` is built with
   `make web`.
+- Unrouted tables (D-037.1, `hubsync_rows_skipped_total`): the hub applies and
+  relays a pushed row only when an enabled route sends its table from the
+  pushing node's group to `hub`; other rows are skipped (counted, WARN once per
+  node and table per 10 minutes) and the batch is still acknowledged. The agent
+  also stops pushing such rows once it has a config. Rows captured before a
+  route existed are skipped for good: run `hubsync admin backfill --table T`
+  after adding the route. A deployment that relied on pushing an unrouted table
+  must add its `store->hub` route before upgrading the hub.

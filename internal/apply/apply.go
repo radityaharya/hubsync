@@ -56,6 +56,7 @@ type Options struct {
 	WorkMem         string               // default "64MB", applied transaction-locally
 	ForceSequential bool                 // tests: always use the sequential path
 	Relay           bool                 // hub only: relay store->store rows into hs_outbox
+	EnforceRoutes   bool                 // hub only: skip pushed rows of tables with no enabled route from the peer's group to hub (D-037.1)
 	Registry        *prometheus.Registry // optional; registers apply, conflict, relay and dead-letter metrics
 	// OnRowError reads the on_row_error mode (block | dead_letter). Nil uses
 	// hs_meta key on_row_error, cached for 10 s with Clock. Called inside the
@@ -81,6 +82,8 @@ type Applier struct {
 	workMem           string
 	forceSequential   bool
 	relay             bool
+	enforceRoutes     bool
+	skipWarn          skipWarnState
 	onRowError        func(ctx context.Context, tx pgx.Tx) (string, error)
 	deadLetterCap     int
 	pathCounter       *prometheus.CounterVec
@@ -215,6 +218,7 @@ func New(o Options) (*Applier, error) {
 		workMem:           workMem,
 		forceSequential:   o.ForceSequential,
 		relay:             o.Relay,
+		enforceRoutes:     o.EnforceRoutes,
 		onRowError:        onRowError,
 		deadLetterCap:     deadLetterCap,
 		pathCounter:       pathCounter,
@@ -287,6 +291,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	var tally *conflictTally
 	var relayed []relayCount
 	var deadLettered []deadLetterItem
+	var skipped []skippedRows
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -320,6 +325,14 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 		if copied != int64(h.RowCount) {
 			return fmt.Errorf("%w: header row_count %d but staged %d rows", wire.ErrBadBatch, h.RowCount, copied)
+		}
+
+		// D-037.1: drop rows the peer may not push before any apply step.
+		if a.enforceRoutes {
+			skipped, err = skipUnrouted(ctx, tx, peer)
+			if err != nil {
+				return err
+			}
 		}
 
 		if h.RowCount > analyzeThreshold {
@@ -447,8 +460,15 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 	}
 	if path != "dead_letter" && staged != nil {
-		a.recordRows(h.Channel, staged.counts(), tally)
+		counts := staged.counts()
+		for _, sk := range skipped {
+			if counts[sk.table] -= sk.rows; counts[sk.table] <= 0 {
+				delete(counts, sk.table)
+			}
+		}
+		a.recordRows(h.Channel, counts, tally)
 	}
+	a.recordSkipped(h.BatchID.String(), peer, skipped)
 	a.spec.finish(h.Channel, Applied, nil, a.clk.Now().Sub(start))
 	a.recordDeadLettered(h, peer, deadLettered)
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)

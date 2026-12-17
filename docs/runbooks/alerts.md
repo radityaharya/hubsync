@@ -27,6 +27,10 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 `result` is `applied`, `duplicate` or `failed`. `failed` is a final failure (`apply_failed`, `bad_batch`, or a `blocked` channel, which is the same failed batch) and is counted once per failed batch attempt. Retried, held (`schema_mismatch`, `reload_required`), `unavailable` and empty batches are not counted. One batch is counted once per direction, so never sum across `direction` when you want a batch count: filter on one direction (alerts use all directions on purpose, a failed batch is worth an alert from any side). `hubsync_rows_applied_total` `path` is `fast` or `sequential`; the applier's internal `fallback` path (fast attempt rolled back, whole batch replayed row by row) is counted as `sequential`, and rows of a rolled-back attempt or of dead-lettered batches are not counted.
 
+### Skipped rows (`hubsync_rows_skipped_total`)
+
+`hubsync_rows_skipped_total{channel,table,reason}` counts rows of a pushed batch that the hub skipped. `reason="no_route"` means no enabled route sends that table from the pushing node's group to `hub` (a table with no `store->hub` route, or one routed only `hub->store`, which is hub-owned). Skipped rows are not applied, not relayed and not failed: the batch is acknowledged, so the channel does not block and `hubsync_batches_total` shows it as applied. The hub logs one WARN per (node, table) per 10 minutes naming the node and the table, never row data. A steady rate means a spoke captures a table the hub does not accept: add the `store->hub` route to `sync.yaml`, or remove the table from that spoke. Rows captured before a route existed are skipped for good; after adding the route run `hubsync admin backfill --table T` on the spoke to resend them (spec section 6). No alert rule uses this counter; check `sum by (node)`-style questions in the hub log, since the counter has no node label.
+
 ## Alert entries
 
 ### HubsyncTradingLagHigh

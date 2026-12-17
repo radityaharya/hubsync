@@ -119,6 +119,11 @@ func admissionSeedSchema(t *testing.T, pool *pgxpool.Pool, tradingReserved, stoc
 		('public.sale', 'trading', 'row', ARRAY['id']),
 		('public.stocktake_line', 'stocktake', 'row', ARRAY['id'])
 		ON CONFLICT (table_name) DO NOTHING`)
+	// D-037.1: the hub applies a pushed row only for a table routed store->hub.
+	admissionExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES
+		('public.sale', 'store', 'hub'),
+		('public.stocktake_line', 'store', 'hub')
+		ON CONFLICT DO NOTHING`)
 }
 
 func admissionRegisterNode(t *testing.T, pool *pgxpool.Pool, nodeID, token string) {
