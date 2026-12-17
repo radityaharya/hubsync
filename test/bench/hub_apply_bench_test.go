@@ -219,6 +219,10 @@ func setupHubApplySchema(ctx context.Context, pool *pgxpool.Pool) error {
 		 VALUES ($2, $1, 'statement', ARRAY['store_id','stocktake_id','line_no'])
 		 ON CONFLICT (table_name) DO UPDATE
 		 SET channel = EXCLUDED.channel, capture_mode = EXCLUDED.capture_mode, pk_cols = EXCLUDED.pk_cols`,
+		// The hub applies only tables routed from the pushing group to hub
+		// (D-037.1); without the route every row would be skipped.
+		`INSERT INTO hs_route (table_name, from_group, to_group) VALUES ($1, 'store', 'hub')
+		 ON CONFLICT (table_name, from_group, to_group) DO NOTHING`,
 	}
 	for i, q := range stmts {
 		var err error
@@ -227,6 +231,8 @@ func setupHubApplySchema(ctx context.Context, pool *pgxpool.Pool) error {
 			_, err = pool.Exec(ctx, q, hubApplyChannel)
 		case 3:
 			_, err = pool.Exec(ctx, q, hubApplyChannel, hubApplyTableName)
+		case 4:
+			_, err = pool.Exec(ctx, q, hubApplyTableName)
 		default:
 			_, err = pool.Exec(ctx, q)
 		}

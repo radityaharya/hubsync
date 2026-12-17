@@ -214,6 +214,8 @@ func registerSale(t testing.TB, p *pgxpool.Pool) {
 	mustExec(t, p, `INSERT INTO hs_channel (channel, priority) VALUES ('trading', 20) ON CONFLICT DO NOTHING`)
 	mustExec(t, p, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
 		VALUES ('public.sale', 'trading', 'row', ARRAY['site_id','sale_id'])`)
+	// The hub applies only tables routed from the pushing group to hub (D-037.1).
+	mustExec(t, p, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES ('public.sale', 'store', 'hub')`)
 }
 
 func installCapture(t testing.TB, p *pgxpool.Pool) {
