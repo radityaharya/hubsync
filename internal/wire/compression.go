@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -108,11 +109,15 @@ func ParseEncoding(contentEncoding string) (Encoding, error) {
 func NewCompressWriter(w io.Writer, enc Encoding) (io.WriteCloser, error) {
 	switch enc {
 	case EncZstd:
+		if zw, ok := zstdEncoders.Get().(*zstd.Encoder); ok {
+			zw.Reset(w)
+			return &pooledZstd{enc: zw}, nil
+		}
 		zw, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			return nil, fmt.Errorf("wire: zstd writer: %w", err)
 		}
-		return zw, nil
+		return &pooledZstd{enc: zw}, nil
 	case EncGzip:
 		return gzip.NewWriter(w), nil
 	case EncIdentity:
@@ -128,6 +133,12 @@ func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 	switch enc {
 	case EncZstd:
 		cr := &countingReader{r: r}
+		if zd, ok := zstdDecoders.Get().(*zstd.Decoder); ok {
+			if err := zd.Reset(cr); err == nil {
+				return &zstdReadCloser{d: zd, src: cr}, nil
+			}
+			zd.Close() // could not be reset; drop it and build a fresh one
+		}
 		zd, err := zstd.NewReader(cr,
 			zstd.WithDecoderMaxMemory(uint64(MaxUncompressedBody)),
 			zstd.WithDecoderMaxWindow(64<<20),
@@ -150,6 +161,52 @@ func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
 	}
 }
 
+// zstdEncoders and zstdDecoders reuse zstd state across streams. A fresh
+// encoder or decoder allocates megabytes of history and block buffers on first
+// use; profiling the hub under load showed that allocation, and the GC it
+// drives, as the dominant CPU cost of every pull and push. Reset keeps the
+// buffers, the options are fixed at construction so every pooled object has
+// the same limits as a fresh one, and encoder output is byte-identical.
+var (
+	zstdEncoders sync.Pool // of *zstd.Encoder
+	zstdDecoders sync.Pool // of *zstd.Decoder
+)
+
+// pooledZstd is a zstd stream that returns its encoder to the pool on Close.
+// A stream abandoned without Close lets the encoder be garbage collected.
+type pooledZstd struct{ enc *zstd.Encoder }
+
+func (p *pooledZstd) Write(b []byte) (int, error) {
+	if p.enc == nil {
+		return 0, errors.New("wire: write on closed zstd stream")
+	}
+	return p.enc.Write(b)
+}
+
+// Flush emits the data written so far as a complete zstd block.
+func (p *pooledZstd) Flush() error {
+	if p.enc == nil {
+		return errors.New("wire: flush on closed zstd stream")
+	}
+	return p.enc.Flush()
+}
+
+// Close finishes the frame. The encoder is pooled only after a clean close, so
+// an encoder in an error state is never reused.
+func (p *pooledZstd) Close() error {
+	if p.enc == nil {
+		return nil
+	}
+	enc := p.enc
+	p.enc = nil
+	err := enc.Close()
+	if err == nil {
+		enc.Reset(nil) // drop the reference to the caller's writer
+		zstdEncoders.Put(enc)
+	}
+	return err
+}
+
 type zstdReadCloser struct {
 	d   *zstd.Decoder
 	src *countingReader
@@ -158,6 +215,9 @@ type zstdReadCloser struct {
 // Read treats a source that ended without a single byte of frame as truncated:
 // the zstd decoder reads an empty input as an empty, cleanly ended stream.
 func (z *zstdReadCloser) Read(p []byte) (int, error) {
+	if z.d == nil {
+		return 0, errors.New("wire: read on closed zstd stream")
+	}
 	n, err := z.d.Read(p)
 	if err == io.EOF && z.src.n == 0 { //nolint:errorlint // io.EOF is the decoder's clean end
 		return n, compressionError(io.ErrUnexpectedEOF)
@@ -165,8 +225,19 @@ func (z *zstdReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Close returns the decoder to the pool. Reset(nil) drops the reference to the
+// caller's body and clears any error state, so the next user starts clean.
 func (z *zstdReadCloser) Close() error {
-	z.d.Close()
+	if z.d == nil {
+		return nil
+	}
+	d := z.d
+	z.d = nil
+	if err := d.Reset(nil); err != nil {
+		d.Close()
+		return nil
+	}
+	zstdDecoders.Put(d)
 	return nil
 }
 

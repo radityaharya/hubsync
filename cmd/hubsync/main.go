@@ -10,6 +10,7 @@ import (
 var version = "dev"
 
 func main() {
+	startPprof()
 	if err := newRootCmd().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

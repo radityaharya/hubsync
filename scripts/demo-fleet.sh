@@ -470,7 +470,9 @@ cmd_start() {
 
   # ---- hub process and first-run console credentials ---------------------
   say "starting hub on 127.0.0.1:${HUB_PORT} (admin/console 127.0.0.1:${ADMIN_PORT})"
-  nohup "$BIN" hub --config "$CONFIG_DIR/hub.yaml" > "$LOG_DIR/hub.log" 2>&1 < /dev/null &
+  # PPROF_PORT (optional): hub profiling on that port, agent N on PPROF_PORT+N.
+  PPROF_ADDR="${PPROF_PORT:+127.0.0.1:${PPROF_PORT}}" \
+    nohup "$BIN" hub --config "$CONFIG_DIR/hub.yaml" > "$LOG_DIR/hub.log" 2>&1 < /dev/null &
   echo "$!" > "$PID_DIR/hub.pid"
   wait_for_http "http://127.0.0.1:${ADMIN_PORT}/readyz" 200 60 "hub /readyz"
   console_line=""
@@ -494,7 +496,8 @@ cmd_start() {
   say "starting $SPOKES agents (first hello configures capture and loads the snapshot)"
   for i in $(seq 1 "$SPOKES"); do
     node="store-$i"
-    nohup "$BIN" agent --config "$CONFIG_DIR/$node.yaml" > "$LOG_DIR/agent-$node.log" 2>&1 < /dev/null &
+    PPROF_ADDR="${PPROF_PORT:+127.0.0.1:$((PPROF_PORT + i))}" \
+      nohup "$BIN" agent --config "$CONFIG_DIR/$node.yaml" > "$LOG_DIR/agent-$node.log" 2>&1 < /dev/null &
     echo "$!" > "$PID_DIR/agent-$node.pid"
     spoke_args+=("$node:$(node_db "$node")")
   done

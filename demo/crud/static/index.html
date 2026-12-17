@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hubsync demo</title>
+<style>
+  :root {
+    --bg: oklch(0.17 0.008 175);
+    --panel: oklch(0.205 0.009 175);
+    --raise: oklch(0.25 0.01 175);
+    --line: oklch(0.3 0.01 175);
+    --rule: oklch(0.245 0.009 175);
+    --fg: oklch(0.94 0.006 175);
+    --mute: oklch(0.67 0.012 175);
+    --faint: oklch(0.5 0.012 175);
+    --sync: oklch(0.84 0.14 165);
+    --local: oklch(0.82 0.11 75);
+    --bad: oklch(0.7 0.17 25);
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; overflow: hidden; }
+
+  header { display: flex; align-items: center; gap: 18px; padding: 12px 20px; border-bottom: 1px solid var(--line); flex: none; flex-wrap: wrap; }
+  .id { display: flex; align-items: baseline; gap: 10px; }
+  .id h1 { margin: 0; font: 600 22px/1 var(--mono); letter-spacing: -0.02em; }
+  .id span { color: var(--mute); }
+  .legend { display: flex; gap: 14px; color: var(--mute); font-size: 12px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: -1px; }
+  .spacer { flex: 1; }
+  .sim { display: flex; align-items: center; gap: 10px; color: var(--mute); font-size: 12px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); }
+  .seg button { border: 0; background: none; color: var(--mute); padding: 5px 10px; font: 12px var(--mono); cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button:hover { color: var(--fg); }
+  .seg button[aria-pressed="true"] { background: var(--sync); color: oklch(0.2 0.03 165); font-weight: 600; }
+  .status { font: 12px var(--mono); color: var(--mute); min-width: 160px; text-align: right; }
+  .status.down { color: var(--bad); }
+
+  main { flex: 1; min-height: 0; display: grid; gap: 1px; background: var(--line); grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; grid-template-rows: repeat(3, minmax(0, 1fr)); } }
+
+  section { background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .head { padding: 12px 16px 10px; flex: none; }
+  .head .t { display: flex; align-items: baseline; gap: 10px; }
+  .head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .head .n { font: 12px var(--mono); color: var(--mute); }
+  .head p { margin: 2px 0 0; color: var(--mute); font-size: 12px; }
+  .body { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  th { position: sticky; top: 0; background: var(--panel); text-align: left; font: 500 11px var(--mono); color: var(--faint); padding: 5px 16px; border-bottom: 1px solid var(--line); z-index: 1; }
+  td { padding: 6px 16px; border-bottom: 1px solid var(--rule); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.m { font: 12px var(--mono); color: var(--mute); }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  .from { font: 11px var(--mono); }
+  .from.sync { color: var(--sync); }
+  .from.local { color: var(--local); }
+
+  tr.f-sync td { animation: fsync 2.4s cubic-bezier(.16,1,.3,1) both; }
+  tr.f-local td { animation: flocal 2.4s cubic-bezier(.16,1,.3,1) both; }
+  @keyframes fsync { from { background: color-mix(in oklch, var(--sync) 38%, transparent); } to { background: transparent; } }
+  @keyframes flocal { from { background: color-mix(in oklch, var(--local) 30%, transparent); } to { background: transparent; } }
+  @media (prefers-reduced-motion: reduce) { tr.f-sync td, tr.f-local td { animation-duration: .01s; } }
+
+  .acts { text-align: right; white-space: nowrap; }
+  .acts button { border: 0; background: none; color: var(--faint); font: 12px var(--mono); cursor: pointer; padding: 0 0 0 10px; }
+  .acts button:hover { color: var(--fg); }
+  .acts button.del:hover { color: var(--bad); }
+
+  form { display: flex; gap: 6px; padding: 10px 16px; border-top: 1px solid var(--line); flex: none; flex-wrap: wrap; background: var(--raise); }
+  input, select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); padding: 6px 8px; min-width: 0; }
+  input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--sync); outline-offset: 1px; }
+  form input { flex: 1 1 90px; }
+  form select { flex: 1 1 120px; }
+  .btn { border: 1px solid var(--line); background: var(--panel); color: var(--fg); padding: 6px 12px; font: 600 12px/1.4 inherit; font-family: inherit; cursor: pointer; }
+  .btn.primary { background: var(--sync); border-color: var(--sync); color: oklch(0.2 0.03 165); }
+  .btn:hover { filter: brightness(1.1); }
+  td input { width: 100%; padding: 3px 6px; }
+
+  .note, .err { padding: 8px 16px; font-size: 12px; flex: none; }
+  .note { color: var(--mute); border-top: 1px solid var(--line); background: var(--raise); }
+  .err { color: var(--bad); display: none; }
+  .empty { padding: 24px 16px; color: var(--mute); }
+</style>
+</head>
+<body>
+<header>
+  <div class="id"><h1 id="node">...</h1><span id="role"></span></div>
+  <div class="legend">
+    <span><i style="background:var(--sync)"></i>arrived from another node</span>
+    <span><i style="background:var(--local)"></i>written here</span>
+  </div>
+  <div class="spacer"></div>
+  <div class="sim">simulate writes
+    <div class="seg" id="seg" role="group" aria-label="Simulated writes per second">
+      <button data-r="0">off</button><button data-r="1">1/s</button><button data-r="5">5/s</button><button data-r="10">10/s</button><button data-r="25">25/s</button><button data-r="50">50/s</button>
+    </div>
+  </div>
+  <div class="status" id="status"></div>
+</header>
+
+<main>
+  <section>
+    <div class="head"><div class="t"><h2>Products</h2><span class="n" id="np"></span></div><p id="pdesc"></p></div>
+    <div class="body" id="pbody"></div>
+    <form id="pform" hidden>
+      <input name="sku" placeholder="SKU" required aria-label="SKU">
+      <input name="name" placeholder="Name" required aria-label="Name">
+      <button class="btn primary">Add</button>
+    </form>
+    <div class="note" id="pnote" hidden></div>
+    <div class="err" id="perr"></div>
+  </section>
+
+  <section>
+    <div class="head"><div class="t"><h2>Customers</h2><span class="n" id="nc"></span></div><p>Editable on every node. The latest write wins.</p></div>
+    <div class="body" id="cbody"></div>
+    <form id="cform">
+      <input name="name" placeholder="Name" required aria-label="Name">
+      <input name="phone" placeholder="Phone" aria-label="Phone">
+      <button class="btn primary" id="csave">Add</button>
+      <button type="button" class="btn" id="ccancel" hidden>Cancel</button>
+    </form>
+    <div class="err" id="cerr"></div>
+  </section>
+
+  <section>
+    <div class="head"><div class="t"><h2>Sales</h2><span class="n" id="ns"></span></div><p id="sdesc"></p></div>
+    <div class="body" id="sbody"></div>
+    <form id="sform" hidden>
+      <select name="product_id" id="sprod" required aria-label="Product"></select>
+      <select name="customer_id" id="scust" aria-label="Customer"><option value="">walk-in</option></select>
+      <input name="qty" type="number" min="1" value="1" style="flex:0 0 56px" aria-label="Quantity">
+      <input name="unit_price" type="number" min="0" step="500" value="15000" style="flex:0 0 90px" aria-label="Unit price">
+      <button class="btn primary">Sell</button>
+    </form>
+    <div class="err" id="serr"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c])
+const FLASH_MS = 2400
+const seen = { p: new Map(), c: new Map(), s: new Map() }
+let info = {}, first = true, products = [], customers = [], sales = [], counts = {}
+let editingCustomer = null, editingProduct = null, inflight = false
+
+async function api(path, opts) {
+  const init = opts ? { method: opts.method, headers: { "Content-Type": "application/json" }, body: opts.body && JSON.stringify(opts.body) } : undefined
+  const res = await fetch("/api/" + path, init)
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || res.statusText)
+  return data
+}
+function showErr(id, e) { const el = $(id); el.textContent = e ? e.message : ""; el.style.display = e ? "block" : "none" }
+
+// A row flashes for FLASH_MS after it first appears or changes. The animation
+// delay is back-dated so the once-a-second re-render does not restart it.
+function flash(kind, key, sig, origin) {
+  const now = Date.now()
+  const prev = seen[kind].get(key)
+  let at = prev ? prev.at : 0
+  if (!prev && !first) at = now
+  if (prev && prev.sig !== sig) at = now
+  seen[kind].set(key, { sig, at })
+  const age = now - at
+  if (!at || age >= FLASH_MS) return ["", ""]
+  return [origin === "sync" ? "f-sync" : "f-local", `style="animation-delay:-${age}ms"`]
+}
+const fmtN = (n) => (n === undefined ? "" : Number(n).toLocaleString())
+
+function renderProducts() {
+  if (editingProduct) return
+  $("np").textContent = fmtN(counts.products)
+  const origin = info.hub ? "local" : "sync"
+  const rows = products.map((p) => {
+    const [cls, st] = flash("p", p.product_id, JSON.stringify(p), origin)
+    const act = info.hub ? `<td class="acts"><button data-rename="${p.product_id}">rename</button></td>` : ""
+    return `<tr class="${cls}" ${st}><td class="m">${esc(p.sku)}</td><td>${esc(p.name)}${p.active ? "" : ' <span class="m">(inactive)</span>'}</td>${act}</tr>`
+  }).join("")
+  const head = `<tr><th style="width:44%">sku</th><th>name</th>${info.hub ? '<th style="width:72px"></th>' : ""}</tr>`
+  $("pbody").innerHTML = rows ? `<table>${head}${rows}</table>` : `<div class="empty">No products yet.</div>`
+}
+
+function renderCustomers() {
+  $("nc").textContent = fmtN(counts.customers)
+  const rows = customers.map((c) => {
+    const origin = c.updated_by === info.node ? "local" : "sync"
+    const [cls, st] = flash("c", c.customer_id, JSON.stringify(c), origin)
+    const by = origin === "sync" ? `<span class="from sync">${esc(c.updated_by)}</span>` : `<span class="from local">here</span>`
+    return `<tr class="${cls}" ${st}><td>${esc(c.name)}</td><td class="m">${esc(c.phone)}</td><td>${by}</td>
+      <td class="acts"><button data-edit="${c.customer_id}">edit</button><button class="del" data-del="${c.customer_id}">delete</button></td></tr>`
+  }).join("")
+  const head = `<tr><th>name</th><th style="width:104px">phone</th><th style="width:84px">last write</th><th style="width:100px"></th></tr>`
+  $("cbody").innerHTML = rows ? `<table>${head}${rows}</table>` : `<div class="empty">No customers yet.</div>`
+}
+
+function renderSales() {
+  $("ns").textContent = fmtN(counts.sales)
+  const rows = sales.map((s) => {
+    const origin = s.site_id === info.node ? "local" : "sync"
+    const [cls, st] = flash("s", s.site_id + "/" + s.sale_id, JSON.stringify(s), origin)
+    return `<tr class="${cls}" ${st}><td class="m">${esc(s.site_id)}</td><td>${esc(s.customer || "walk-in")}</td><td class="r">${Number(s.total).toLocaleString()}</td><td class="m r">${new Date(s.paid_at).toLocaleTimeString([], { hour12: false })}</td></tr>`
+  }).join("")
+  const head = `<tr><th style="width:72px">store</th><th>customer</th><th class="r" style="width:84px">total</th><th class="r" style="width:78px">time</th></tr>`
+  $("sbody").innerHTML = rows ? `<table>${head}${rows}</table>` : `<div class="empty">No sales yet.</div>`
+}
+
+function fillSelects() {
+  if (info.hub) return
+  if (document.activeElement === $("sprod") || document.activeElement === $("scust")) return
+  const p = $("sprod").value, c = $("scust").value
+  $("sprod").innerHTML = products.filter((x) => x.active).map((x) => `<option value="${x.product_id}">${esc(x.sku)}  ${esc(x.name)}</option>`).join("")
+  $("scust").innerHTML = `<option value="">walk-in</option>` + customers.map((x) => `<option value="${x.customer_id}">${esc(x.name)}</option>`).join("")
+  if (p) $("sprod").value = p
+  if (c) $("scust").value = c
+}
+
+async function refresh() {
+  if (inflight) return // never stack refreshes when the database is slow
+  inflight = true
+  try {
+    const [p, c, s, n] = await Promise.all([api("products"), api("customers"), api("sales"), api("counts")])
+    products = p; customers = c; sales = s; counts = n
+    renderProducts(); renderCustomers(); renderSales(); fillSelects()
+    first = false
+    $("status").classList.remove("down")
+  } catch {
+    $("status").classList.add("down"); $("status").textContent = "database unreachable"
+  } finally {
+    inflight = false
+  }
+}
+
+async function pollSim() {
+  try {
+    const s = await api("sim")
+    document.querySelectorAll("#seg button").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.r) === s.rate)))
+    if (!$("status").classList.contains("down")) $("status").textContent = s.writes ? fmtN(s.writes) + " simulated writes" : "live"
+  } catch {
+    $("status").classList.add("down"); $("status").textContent = "app unreachable"
+  }
+}
+
+async function init() {
+  try { info = await api("info") } catch { $("status").classList.add("down"); $("status").textContent = "app unreachable"; setTimeout(init, 2000); return }
+  $("node").textContent = info.node
+  document.title = info.node + " | Hubsync demo"
+  $("role").textContent = info.hub ? "hub database" : "store database"
+  $("pdesc").textContent = info.hub ? "Edited here, delivered to every store." : "Read only. Delivered from the hub."
+  $("sdesc").textContent = info.hub ? "Read only. Delivered from the stores." : "Rung up here, delivered to the hub."
+  $("pform").hidden = !info.hub
+  $("sform").hidden = info.hub
+  $("pnote").hidden = info.hub
+  if (!info.hub) $("pnote").textContent = "Add a product on the hub and watch it land here."
+  await refresh(); await pollSim()
+  setInterval(refresh, 1000); setInterval(pollSim, 1000)
+}
+
+$("seg").addEventListener("click", async (e) => {
+  const r = e.target.dataset.r
+  if (r === undefined) return
+  try { await api("sim", { method: "POST", body: { rate: Number(r) } }) } catch {}
+  pollSim()
+})
+$("pform").addEventListener("submit", async (e) => {
+  e.preventDefault()
+  try { await api("products", { method: "POST", body: Object.fromEntries(new FormData(e.target)) }); e.target.reset(); showErr("perr"); refresh() } catch (x) { showErr("perr", x) }
+})
+$("cform").addEventListener("submit", async (e) => {
+  e.preventDefault()
+  const f = Object.fromEntries(new FormData(e.target))
+  try {
+    if (editingCustomer) await api("customers/" + editingCustomer, { method: "PUT", body: f })
+    else await api("customers", { method: "POST", body: f })
+    resetCustomerForm(); showErr("cerr"); refresh()
+  } catch (x) { showErr("cerr", x) }
+})
+function resetCustomerForm() { editingCustomer = null; $("cform").reset(); $("csave").textContent = "Add"; $("ccancel").hidden = true }
+$("ccancel").addEventListener("click", resetCustomerForm)
+$("sform").addEventListener("submit", async (e) => {
+  e.preventDefault()
+  const f = Object.fromEntries(new FormData(e.target)); f.qty = Number(f.qty); f.unit_price = Number(f.unit_price)
+  try { await api("sales", { method: "POST", body: f }); showErr("serr"); refresh() } catch (x) { showErr("serr", x) }
+})
+
+function startRename(id) {
+  const p = products.find((x) => x.product_id === id)
+  const btn = document.querySelector(`[data-rename="${id}"]`)
+  if (!p || !btn) return
+  editingProduct = id
+  const cell = btn.closest("tr").children[1]
+  cell.innerHTML = `<input value="${esc(p.name)}" aria-label="New name">`
+  const input = cell.firstChild
+  input.focus(); input.select()
+  let finished = false
+  const done = async (save) => {
+    if (finished) return
+    finished = true
+    const name = input.value.trim()
+    editingProduct = null
+    if (save && name && name !== p.name) {
+      try { await api("products/" + id, { method: "PUT", body: { name, category: p.category || "", active: p.active } }); showErr("perr") } catch (x) { showErr("perr", x) }
+    }
+    refresh()
+  }
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false) })
+  input.addEventListener("blur", () => done(true))
+}
+
+document.body.addEventListener("click", async (e) => {
+  const d = e.target.dataset
+  if (d.rename) startRename(d.rename)
+  else if (d.edit) {
+    const c = customers.find((x) => x.customer_id === d.edit)
+    if (!c) return
+    editingCustomer = c.customer_id
+    const f = $("cform"); f.name.value = c.name; f.phone.value = c.phone || ""
+    $("csave").textContent = "Save"; $("ccancel").hidden = false; f.name.focus()
+  } else if (d.del) {
+    try { await api("customers/" + d.del, { method: "DELETE" }); refresh() } catch (x) { showErr("cerr", x) }
+  }
+})
+init()
+</script>
+</body>
+</html>
