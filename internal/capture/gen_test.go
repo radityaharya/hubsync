@@ -647,6 +647,24 @@ func TestCaptureGen_RemoveDropsTriggersBeforeFunctions(t *testing.T) {
 	}
 }
 
+func TestCaptureGen_RemoveFunctionsForOrphan(t *testing.T) {
+	tbl := Table{Schema: "select", Name: "Mixed Case"}
+	stmts := RemoveFunctions(tbl)
+	want := []string{
+		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_ins"();`,
+		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_upd"();`,
+		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_del"();`,
+	}
+	if len(stmts) != len(want) {
+		t.Fatalf("RemoveFunctions statements = %d, want %d: %v", len(stmts), len(want), stmts)
+	}
+	for i := range want {
+		if stmts[i] != want[i] {
+			t.Errorf("RemoveFunctions[%d] = %q, want %q", i, stmts[i], want[i])
+		}
+	}
+}
+
 func countPrefix(stmts []string, prefix string) int {
 	n := 0
 	for _, s := range stmts {

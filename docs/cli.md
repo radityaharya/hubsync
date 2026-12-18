@@ -184,7 +184,7 @@ Usage:
 
 Available Commands:
   install     Install capture triggers for a registered table or all registered tables
-  remove      Drop capture triggers and generated functions for a registered table
+  remove      Drop capture triggers and generated functions for a table
   verify      Compare installed capture triggers with hs_table and the catalog
 
 Flags:
@@ -231,7 +231,12 @@ Global Flags:
 ## `hubsync admin capture remove --help`
 
 ```text
-Drop capture triggers and generated functions for a registered table
+Drop the capture triggers, generated functions and touch triggers for a table.
+The table's hs_table row, if present, is left in place. A table that is no
+longer registered in hs_table can still be cleaned up while the relation
+exists, so orphan capture objects left after a table is removed from sync.yaml
+are removed. If the relation does not exist the command fails; an existing
+table with nothing installed is a successful no-op.
 
 Usage:
   hubsync admin capture remove [flags]

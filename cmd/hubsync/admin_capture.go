@@ -113,8 +113,14 @@ func newAdminCaptureRemoveCmd() *cobra.Command {
 	var table string
 	cmd := &cobra.Command{
 		Use:   "remove",
-		Short: "Drop capture triggers and generated functions for a registered table",
-		Args:  cobra.NoArgs,
+		Short: "Drop capture triggers and generated functions for a table",
+		Long: `Drop the capture triggers, generated functions and touch triggers for a table.
+The table's hs_table row, if present, is left in place. A table that is no
+longer registered in hs_table can still be cleaned up while the relation
+exists, so orphan capture objects left after a table is removed from sync.yaml
+are removed. If the relation does not exist the command fails; an existing
+table with nothing installed is a successful no-op.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := validateCaptureRemoveTable(table); err != nil {
 				return err

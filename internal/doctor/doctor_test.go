@@ -384,6 +384,15 @@ func TestDoctor_CheckCapture(t *testing.T) {
 			wantFix:    "capture install",
 		},
 		{
+			name: "orphan trigger fails with capture remove hint",
+			drifts: []admin.Drift{
+				{Table: "public.orphan", Kind: "orphan_trigger", Detail: "hs_cap_row"},
+			},
+			wantStatus: StatusFail,
+			wantDetail: "orphan_trigger",
+			wantFix:    "capture remove",
+		},
+		{
 			name:       "hs_table missing on unmigrated database",
 			err:        errHSTableMissing,
 			wantStatus: StatusFail,
