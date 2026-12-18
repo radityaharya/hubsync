@@ -6,6 +6,7 @@ WITH chunk AS MATERIALIZED (
       OR ({{t_pk_row}}) > ({{c_pk_row}})
    ORDER BY {{t_pk_order}}
    LIMIT $1::bigint
+   FOR SHARE
 ),
 ins AS (
   INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
