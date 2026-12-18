@@ -157,6 +157,27 @@ func TestM4Security_RotateOutput_TokenFile(t *testing.T) {
 		t.Fatalf("token file = %q, want %q", got, want)
 	}
 
+	// A second rotation overwriting the existing 0400 token file must succeed
+	// atomically without EACCES and keep mode 0400.
+	const token2 = "CANARY-TOKEN-second-rotation-0123456789"
+	if err := writeRotatedToken(&bytes.Buffer{}, token2, path); err != nil {
+		t.Fatalf("second writeRotatedToken over 0400 file: %v", err)
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat rotated token file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o400 {
+		t.Fatalf("second rotation file mode = %04o, want 0400", perm)
+	}
+	b, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read rotated token file: %v", err)
+	}
+	if got, want := string(b), token2+"\n"; got != want {
+		t.Fatalf("rotated token file = %q, want %q", got, want)
+	}
+
 	// Overwriting an existing wider-mode file must tighten it back to 0400.
 	wide := filepath.Join(dir, "wide")
 	if err := os.WriteFile(wide, []byte("old"), 0o644); err != nil {

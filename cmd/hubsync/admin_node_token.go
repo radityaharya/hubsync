@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"text/tabwriter"
 	"time"
 
@@ -123,21 +124,33 @@ func writeRotatedToken(out io.Writer, token, tokenFile string) error {
 }
 
 func writeTokenFile0400(path, token string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o400) //nolint:gosec // path comes from operator CLI flag (--token-file)
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".hubsync-token-*") //nolint:gosec // dir comes from operator CLI flag (--token-file)
 	if err != nil {
-		return fmt.Errorf("open token file %s: %w", path, err)
+		return fmt.Errorf("create temp token file for %s: %w", path, err)
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write token file %s: %w", path, err)
 	}
 	if err := f.Chmod(0o400); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("chmod token file %s: %w", path, err)
 	}
-	if _, err := f.WriteString(token + "\n"); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write token file %s: %w", path, err)
-	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close token file %s: %w", path, err)
 	}
+	if err := os.Rename(tmpPath, path); err != nil { //nolint:gosec // path comes from operator CLI flag (--token-file)
+		return fmt.Errorf("replace token file %s: %w", path, err)
+	}
+	cleanup = false
 	return nil
 }
 
