@@ -275,7 +275,7 @@ func TestDX4_Hint_UnknownKey(t *testing.T) {
 	}
 	dxHint(t, fmt.Errorf("parse sync config sync.yaml: %w", err),
 		`sync.yaml line 6: unknown key "chanel" in a table entry`,
-		`did you mean "channel"? Keys allowed here: channel, capture`)
+		`did you mean "channel"? Keys allowed here: channel, capture, owner_key`)
 
 	_, err = syncconf.Parse([]byte("version: 1\nchannels:\n  trading: {}\ntables: {}\nroutes:\n  - tables: []\n    flow: [store->hub]\n"))
 	if err == nil {
