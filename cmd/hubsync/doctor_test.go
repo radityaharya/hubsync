@@ -344,7 +344,7 @@ agent:
 		openDB: func(context.Context, string) (doctor.DB, func(), error) {
 			return healthyDoctorDB(), nil, nil
 		},
-		newHTTP: func(string) (doctor.HTTPDoer, func(), error) {
+		newHTTP: func(string, string, string) (doctor.HTTPDoer, func(), error) {
 			return fakeDoctorHTTP{fn: func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/readyz" {
 					return doctorTestResponse(200, date), nil
@@ -378,6 +378,70 @@ agent:
 	}
 }
 
+func TestDoctorRun_PassesAgentClientCertToHTTP(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenPath, []byte("agent-token"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, "client.crt")
+	keyPath := filepath.Join(dir, "client.key")
+	for path, mode := range map[string]os.FileMode{certPath: 0o644, keyPath: 0o600} {
+		if err := os.WriteFile(path, []byte("test file"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	yamlDoc := `node_id: store-017
+role: agent
+database_url: postgres://hubsync@127.0.0.1:5432/pos?sslmode=disable
+agent:
+  hub_url: https://hub.example.com
+  token_file: ` + tokenPath + `
+  tls_client_cert_file: ` + certPath + `
+  tls_client_key_file: ` + keyPath + `
+  poll_interval: 5s
+  max_parallel_channels: 2
+  max_attempts: 10
+`
+	path := writeDoctorConfig(t, yamlDoc)
+	date := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC).Format(http.TimeFormat)
+	var gotCA, gotCert, gotKey string
+	var out bytes.Buffer
+	code, err := runDoctor(context.Background(), path, []string{}, false, &out, doctorDeps{
+		clock: &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
+		openDB: func(context.Context, string) (doctor.DB, func(), error) {
+			return healthyDoctorDB(), nil, nil
+		},
+		newHTTP: func(caFile, certFile, keyFile string) (doctor.HTTPDoer, func(), error) {
+			gotCA, gotCert, gotKey = caFile, certFile, keyFile
+			return fakeDoctorHTTP{fn: func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/readyz" {
+					return doctorTestResponse(200, date), nil
+				}
+				if req.URL.Path == "/v1/config" {
+					return doctorTestResponse(200, ""), nil
+				}
+				return doctorTestResponse(404, ""), nil
+			}}, nil, nil
+		},
+		statFS: func(string) (doctor.DiskInfo, error) {
+			return doctor.DiskInfo{Total: 100 << 30, Free: 50 << 30}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("runDoctor: %v", err)
+	}
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; output:\n%s", code, out.String())
+	}
+	if gotCA != "" || gotCert != certPath || gotKey != keyPath {
+		t.Errorf("newHTTP args = (%q, %q, %q), want (%q, %q, %q)", gotCA, gotCert, gotKey, "", certPath, keyPath)
+	}
+	if strings.Contains(out.String(), "agent-token") {
+		t.Errorf("output leaked token:\n%s", out.String())
+	}
+}
+
 func TestDoctorRun_HTTPClientBuildError(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "token")
@@ -399,7 +463,7 @@ agent:
 	code, err := runDoctor(context.Background(), path, []string{}, false, &out, doctorDeps{
 		clock:  clock.Real{},
 		openDB: func(context.Context, string) (doctor.DB, func(), error) { return healthyDoctorDB(), nil, nil },
-		newHTTP: func(string) (doctor.HTTPDoer, func(), error) {
+		newHTTP: func(string, string, string) (doctor.HTTPDoer, func(), error) {
 			return nil, nil, errors.New("bad CA file")
 		},
 		statFS: func(string) (doctor.DiskInfo, error) {

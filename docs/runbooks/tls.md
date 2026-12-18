@@ -128,7 +128,7 @@ Run it before every start and after every change; each check is one line plus a 
 | agent | `tls_ca_file` | `fail` if the file is unreadable or holds no PEM certificate (a key or text is not one) or only expired ones; `warn` if some are expired or the last valid one expires within 14 days; `ok` when unset (system roots only). |
 | agent | `hub_url_scheme` | `fail` unless `agent.hub_url` is `https://`; an `http://` URL with the explicit `agent.insecure_plaintext: true` opt-in (tests, loopback) is `ok` with a note. |
 | agent | `token_file` | Existing check: mode `0400`/`0600`, group/other bits warn, world-readable fails. |
-| agent | `hub_reachability`, `token_auth` | Existing checks; a TLS failure shows the agent's own message from the table below. |
+| agent | `hub_reachability`, `token_auth` | Existing checks; use the same TLS client as `hubsync agent`, including `agent.tls_client_cert_file`/`agent.tls_client_key_file` for hub mTLS. A TLS failure shows the agent's own message from the table below. |
 
 ## Rotate
 

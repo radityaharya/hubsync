@@ -17,7 +17,7 @@ import (
 type doctorDeps struct {
 	clock   clock.Clock
 	openDB  func(context.Context, string) (doctor.DB, func(), error)
-	newHTTP func(string) (doctor.HTTPDoer, func(), error)
+	newHTTP func(caFile, certFile, keyFile string) (doctor.HTTPDoer, func(), error)
 	statFS  func(string) (doctor.DiskInfo, error)
 }
 
@@ -74,8 +74,8 @@ func realDoctorDeps() doctorDeps {
 			}
 			return pg, pg.Close, nil
 		},
-		newHTTP: func(caFile string) (doctor.HTTPDoer, func(), error) {
-			c, err := agent.NewHTTPClient(caFile)
+		newHTTP: func(caFile, certFile, keyFile string) (doctor.HTTPDoer, func(), error) {
+			c, err := agent.NewHTTPClientWithClientCert(caFile, certFile, keyFile)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -120,7 +120,7 @@ func runDoctor(ctx context.Context, path string, environ []string, asJSON bool, 
 		}
 	}
 	if cfg.Role == config.RoleAgent && deps.newHTTP != nil {
-		client, closeHTTP, err := deps.newHTTP(cfg.Agent.TLSCAFile)
+		client, closeHTTP, err := deps.newHTTP(cfg.Agent.TLSCAFile, cfg.Agent.TLSClientCertFile, cfg.Agent.TLSClientKeyFile)
 		if err != nil {
 			env.HTTPErr = err
 		} else {

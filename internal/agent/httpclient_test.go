@@ -109,6 +109,15 @@ func TestNewHTTPClient_BadPEM(t *testing.T) {
 	}
 }
 
+func TestNewHTTPClientWithClientCert_PartialPair(t *testing.T) {
+	if _, err := NewHTTPClientWithClientCert("", "client.crt", ""); err == nil {
+		t.Fatal("cert without key = nil error")
+	}
+	if _, err := NewHTTPClientWithClientCert("", "", "client.key"); err == nil {
+		t.Fatal("key without cert = nil error")
+	}
+}
+
 func TestNewHTTPClient_MissingCAFile(t *testing.T) {
 	if _, err := NewHTTPClient(filepath.Join(t.TempDir(), "missing.pem")); err == nil {
 		t.Fatal("expected error for missing CA file")

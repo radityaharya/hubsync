@@ -21,7 +21,14 @@ const responseHeaderTimeout = 10 * time.Minute
 // NewHTTPClientReloadable to also get the handle that re-reads the file on
 // SIGHUP (tlsreload.go).
 func NewHTTPClient(caFile string) (*http.Client, error) {
-	c, _, err := NewHTTPClientReloadable(caFile, nil)
+	return NewHTTPClientWithClientCert(caFile, "", "")
+}
+
+// NewHTTPClientWithClientCert is NewHTTPClient plus an optional client
+// certificate/key pair for hub mTLS. certFile and keyFile must be set
+// together.
+func NewHTTPClientWithClientCert(caFile, certFile, keyFile string) (*http.Client, error) {
+	c, _, err := NewHTTPClientReloadableWithClientCert(caFile, certFile, keyFile, nil)
 	return c, err
 }
 
