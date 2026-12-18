@@ -12,7 +12,7 @@ description: Use when pushing a Hubsync branch, opening or merging a PR, reading
 1. **Plan** decides if the heavy stages run. A PR that only changes `docs/`, `*.md` or LICENSE skips them.
 2. **Lint and unit**, **Coverage gate** (85% on outbox, apply, wire, route, capture).
 3. **Integration**: PG 14, 16, 18 x groups `core`, `apply-sim`, `e2e`, `cluster` (12 jobs).
-4. **Image**, then **Image and smoke**; **Short simulation** (20 seeds).
+4. **Image**, then **Image and smoke**; **Short Postgres simulation** (3 seeds, `make sim-db` against a PostgreSQL 18 service; `make sim` is the in-memory skeleton).
 5. **CI result** is the one required check on `main`. It passes when every stage passed or was skipped by the plan.
 
 Other workflows: `bench.yml` (performance guardrails, see `hubsync-perf`), `nightly.yml`, `soak.yml`, `release.yml`.

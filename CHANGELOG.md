@@ -27,6 +27,9 @@ First public version.
 - Web console on the hub admin listener: fleet overview, spoke detail, errors,
   conflicts, performance, config plan/apply, spoke and batch actions.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
+- CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
+  seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory
+  skeleton.
 - A last-write-wins row relayed by the hub keeps float `-0`, a JSON null in a
   `jsonb` column and an XML declaration, as a captured row does. Before, the
   relay wrote plain `to_jsonb` of the hub's row and the other stores lost them.

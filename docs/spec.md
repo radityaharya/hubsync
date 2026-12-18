@@ -1082,11 +1082,11 @@ No ORM. No global mutable state. Add other dependencies only with a one-line jus
 - Every database operation that must be atomic uses one explicit transaction function: `db.InTx(ctx, func(tx pgx.Tx) error)`.
 - Logs are structured (`node_id`, `peer`, `batch_id`, `table`); never log row contents.
 - Table-driven tests; `golangci-lint` (govet, staticcheck, errcheck, gosec) must pass.
-- CI matrix: Postgres 14, 16 and 18; `go test -race ./...`; integration tests behind the `integration` build tag; the simulator runs a short seed set on every pull request and a long set nightly.
+- CI matrix: Postgres 14, 16 and 18; `go test -race ./...`; integration tests behind the `integration` build tag; every pull request runs 3 seeds of the real-Postgres simulator (`make sim-db`, Postgres 18 service) and nightly runs 20 seeds with 6 spokes.
 
 ### Makefile targets
 
-`make lint`, `make test`, `make itest` (`ITEST_GROUP=core|apply-sim|e2e|cluster` runs one CI group, `RACE=0` drops `-race`), `make bench-check` (performance guardrails, meaningful only on the CI runner), `make sim SEEDS=200`, `make build`, `make migrate-up`.
+`make lint`, `make test`, `make itest` (`ITEST_GROUP=core|apply-sim|e2e|cluster` runs one CI group, `RACE=0` drops `-race`), `make bench-check` (performance guardrails, meaningful only on the CI runner), `make sim-db SEEDS=3` (real-Postgres simulator; `make sim SEEDS=200` is the in-memory skeleton), `make build`, `make migrate-up`.
 
 ## 12. Testing strategy
 
@@ -1117,7 +1117,7 @@ Rules:
 | Integration | Real Postgres per test: capture triggers, commit ticket, cut queries, apply paths, purge; hub and N agents in one process over localhost HTTP | testcontainers, build tag `integration` | Every pull request, Postgres 14, 16, 18 |
 | Property | Fast path equals sequential path; row mode equals statement mode; applying a batch k times equals once | `rapid` | Every pull request |
 | Smoke | The real binaries and images in Docker Compose: two stores, two hub replicas, fault proxy | `make smoke`, build tag `smoke` | Before commits to core packages, every pull request |
-| Simulation | Seeded random workload, including stocktake bursts, with injected faults; invariants checked at quiescence | `internal/sim` | 20 seeds per pull request, 200 nightly |
+| Simulation | Seeded random workload, including stocktake bursts, with injected faults; invariants checked at quiescence | `internal/sim` | 3 real-Postgres seeds (`make sim-db`) per pull request, 20 seeds / 6 spokes nightly; `make sim` is the in-memory skeleton |
 | Benchmark | Capture overhead, commit ticket ceiling, `hs_applying()` cost, apply fast path; full cut, stream and apply throughput | `make bench-check` (build tags `integration bench`), `go test -bench`, `pgbench` scripts | Guardrails on every pull request and push to `main`, tracked against `main` history; full benchmarks nightly |
 | Soak | 20 simulated spokes, nightly stocktakes, random faults, 72 hours | Compose stack plus `internal/sim` driver | Before each release |
 
@@ -1149,23 +1149,25 @@ Rules:
 | Coverage gate | `scripts/coverage-gate.sh`: at least 85% on `outbox`, `apply`, `wire`, `route`, `capture` | Every push | 5 min |
 | Integration and property | `make itest ITEST_GROUP=…` on Postgres 14, 16, 18 x core / apply-sim / e2e / cluster (12 parallel jobs); `-race` on 18 only | Every pull request that changes code | 30 min per job |
 | Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
-| Short simulation | `make sim SEEDS=20` | Every pull request that changes code | 5 min |
+| Short Postgres simulation | `make sim-db SEEDS=3` against a PostgreSQL 18 service | Every pull request that changes code | 10 min |
 | Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only); `perfreport` compares every metric with the median of the last 10 `main` runs (history on the `perf-data` branch) and fails when a gated metric is more than 25% worse; the table goes to the job summary and a PR comment | Every pull request and push to `main` | 30 min |
-| Long simulation and benchmarks | `make sim SEEDS=200 bench` | Nightly | 60 min |
+| Long simulation and benchmarks | `make sim SEEDS=200 bench` (`make sim` is the in-memory skeleton) | Nightly | 60 min |
+| Real-Postgres simulation | `make sim-db SEEDS=20 SPOKES=6` against a PostgreSQL 18 service | Nightly | 60 min |
 | Soak | `make soak HOURS=72` | Before release | 72 h |
 
 A final `CI result` job passes only when every stage above it passed or was skipped because the pull request changes only documentation; it is the one check branch protection requires.
 
 Performance is tracked between runs. Each guardrail test logs its measurements as `PERF name=… value=… unit=… better=lower|higher gate=true|false` lines; `test/bench/cmd/perfreport` compares every metric with the median of the last 10 runs recorded from `main` and needs 3 of them before it judges a metric. A gated metric more than 25% worse than that baseline fails the check; ungated metrics are shown for context. Pushes to `main` (and manual runs of the Benchmarks workflow on `main`) append their run as one JSON line to `history.jsonl` on the `perf-data` branch, keeping the last 500. The report, with status, baseline, change and a trend sparkline per metric, goes to the job summary and to one pull-request comment that each run updates. The fixed guardrails in the test code still apply on top of the history check.
 
-`make ci` runs every pull-request stage locally in the same order, so the agent gets the same feedback before it pushes, except the performance guardrails: their rates and ratios depend on the machine, so they run only on the GitHub runner.
+`make ci` runs every pull-request stage locally in the same order, so the agent gets the same feedback before it pushes, except the performance guardrails: their rates and ratios depend on the machine, so they run only on the GitHub runner. Its simulation stage is the in-memory `make sim` skeleton; CI's real-Postgres short simulation is `make sim-db SEEDS=3` against a PostgreSQL server named by `HS_PG_DSN`.
 
 ### Simulator
 
 - One seed fully determines the run: a hub, 3 to 20 spokes, random sales, catalog changes, shared edits and stocktakes (100,000 lines plus a posting) on random spokes, and a fault schedule.
 - Faults: kill and restart any process at a random point (including between commit and ack); drop, duplicate, delay or cut HTTP requests and responses mid-stream; hold transactions open for minutes; abort transactions after capture; partition a spoke for hours of simulated time; restore the hub from an older snapshot.
 - Invariants checked after faults stop and the system quiesces: (1) every spoke-owned row exists identically on the hub; (2) every hub-owned row exists identically on every active spoke; (3) shared tables are identical on all nodes; (4) every receiver applied each channel's transactions in the origin's commit order, each transaction whole (checked from an apply log the simulator keeps); (5) no batch is stuck; (6) `hs_conflict_log` explains every LWW decision; (7) all outbox partitions older than a day are droppable.
-- A failing seed is printed and replays exactly: `make sim SEEDS=1 SEED=<n>`.
+- The real-Postgres simulator is `make sim-db` (`RunDB`): CI's short-simulation job runs 3 seeds against a PostgreSQL 18 service and nightly runs 20 seeds with 6 spokes. `make sim` is the in-memory skeleton: it builds the topology and runs only the invariant stubs, with no workload and no database.
+- A failing seed is printed and replays exactly: `make sim-db SEEDS=1 SEED=<n>`.
 
 ### Required test cases
 

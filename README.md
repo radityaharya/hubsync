@@ -93,14 +93,17 @@ make test             # unit tests, race detector on
 make lint             # golangci-lint
 make itest PKG=./internal/admin/...   # integration tests (testcontainers)
 make smoke            # Compose smoke suite
-make sim SEEDS=20     # deterministic simulator
+make sim-db SEEDS=3   # real-Postgres simulator (needs HS_PG_DSN; see Makefile)
+make sim SEEDS=20     # in-memory simulator skeleton (invariant stubs)
 make web              # build the embedded console from web/
 make docs-check       # CLI docs freshness and doc links
-make ci               # lint, test, itest, image, smoke, sim
+make ci               # lint, test, itest, image, smoke, sim (skeleton)
 ```
 
 Integration tests need Docker. `make itest-shared` reuses one Postgres
-container across packages and is much faster for iterating. The
+container across packages and is much faster for iterating. `make sim-db` runs
+the real-Postgres simulator (in-process hub and agents) against a disposable
+server named by `HS_PG_DSN`; `scripts/itest-shared.sh up` starts one. The
 [`Makefile`](Makefile) has the rest (benchmarks, soak, fuzzing, restore and
 failover rehearsals).
 
