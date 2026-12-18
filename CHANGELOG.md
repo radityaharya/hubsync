@@ -27,6 +27,10 @@ First public version.
 - Web console on the hub admin listener: fleet overview, spoke detail, errors,
   conflicts, performance, config plan/apply, spoke and batch actions.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
+- Apply treats a primary key whose JSON text differs between sessions
+  (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
+  relay, as the sequential path always did. Before, a later delete missed its
+  row or an insert plus update of one key failed with SQLSTATE 21000.
 
 ### Upgrade notes
 

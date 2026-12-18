@@ -345,7 +345,7 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (SELECT DISTINCT ON (pk) op, row_data, commit_no, seq FROM hs_stage WHERE table_name = $1 ORDER BY pk, commit_no DESC, seq DESC) l WHERE l.op <> 'D') ")
+	b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (" + m.stageCollapse().lastPerKey("op", "row_data", "commit_no", "seq") + ") l WHERE l.op <> 'D') ")
 	fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
 		m.quoted,
 		strings.Join(quotedCols, ", "),
@@ -377,8 +377,8 @@ func buildFastDeleteSQL(m *tableMeta) string {
 	// keep the old values for columns missing from a partial row object.
 	return fmt.Sprintf(
 		"DELETE FROM %s AS t USING ("+
-			"SELECT %s FROM ("+
-			"SELECT DISTINCT pk FROM hs_stage WHERE table_name = $1 AND op = 'D'"+
+			"SELECT DISTINCT %s FROM ("+
+			"SELECT pk FROM hs_stage WHERE table_name = $1 AND op = 'D'"+
 			") d, LATERAL jsonb_populate_record(NULL::%s, d.pk) r"+
 			") AS x WHERE (%s) = (%s)",
 		m.quoted,

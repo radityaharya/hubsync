@@ -124,6 +124,8 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		stmt := string(relayInsertSQL)
 		if meta.LWW {
 			stmt = buildLWWRelaySQL(meta)
+		} else if meta.pkTyped {
+			stmt = buildRelaySQL(meta)
 		}
 		tag, err := tx.Exec(ctx, stmt, name, meta.channel)
 		if err != nil {
@@ -193,10 +195,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
 		pkRight[i] = fmt.Sprintf("i.k%d", i)
 	}
 	return fmt.Sprintf(`WITH last AS (
-  SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq
-    FROM hs_stage
-   WHERE table_name = $1
-   ORDER BY %s
+  %s
 ), inc AS (
   SELECT l.origin, l.table_name, l.op, l.pk, l.commit_no, l.seq,
          r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s
@@ -224,7 +223,7 @@ INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
 SELECT $2, origin, table_name, op, pk, row_data
   FROM relayed
  ORDER BY commit_no, seq, branch`,
-		lwwWinnerOrder,
+		m.stageCollapse().lwwLastPerKey("origin", "table_name", "op", "pk", "row_data", "commit_no", "seq"),
 		strings.Join(keySelects, ", "),
 		m.quoted,
 		m.quoted,
