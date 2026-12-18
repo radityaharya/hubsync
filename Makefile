@@ -1,6 +1,11 @@
 SEEDS ?= 20
 ADV_SEEDS ?= 1
 PKG ?= ./...
+
+# The compose stack runs hubsync as the host user so it can read the 0600 dev
+# secrets that scripts/dev-secrets.sh creates.
+export HUBSYNC_UID ?= $(shell id -u)
+export HUBSYNC_GID ?= $(shell id -g)
 NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
