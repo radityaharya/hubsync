@@ -28,6 +28,12 @@ var (
 	adminReloadSkipOutboxDrainClearSQL = sqlfs.Must("admin_reload_skip_outbox_drain_clear.sql")
 )
 
+// SkipOutboxDrainKey is the hs_meta key holding a node's skip-outbox-drain
+// override.
+func SkipOutboxDrainKey(nodeID string) string {
+	return "reload_skip_outbox_drain:" + nodeID
+}
+
 // ReloadOptions configures ReloadNodeWithOptions.
 type ReloadOptions struct {
 	// SkipOutboxDrain asks the agent to load without draining its local

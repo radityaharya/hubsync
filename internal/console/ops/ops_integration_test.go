@@ -422,6 +422,8 @@ func TestOpsRemoveSpoke(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, `
 		INSERT INTO hs_meta (key, value) VALUES
 		  ('token_prev:store-a', 'prev-a'), ('token_prev:store-b', 'prev-b'),
+		  ('reload_skip_outbox_drain:store-a', '1'),
+		  ('reload_skip_outbox_drain:store-b', '1'),
 		  ('config_version', '3')
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`); err != nil {
 		t.Fatalf("seed meta: %v", err)
@@ -432,7 +434,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		     + (SELECT count(*) FROM hs_cursor WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_batch WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a')
-		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a'))`)
+		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a'))`)
 
 	if err := f.ops.RemoveSpoke(ctx, "dave", "store-a", false); !errors.Is(err, dto.ErrConfirm) {
 		t.Fatalf("remove without confirm err = %v, want ErrConfirm", err)
@@ -442,7 +444,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		     + (SELECT count(*) FROM hs_cursor WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_batch WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a')
-		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a'))`); after != beforeA {
+		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a'))`); after != beforeA {
 		t.Fatalf("remove without confirm changed rows: %d -> %d", beforeA, after)
 	}
 	if err := f.ops.RemoveSpoke(ctx, "dave", "missing", true); !errors.Is(err, dto.ErrNotFound) {
@@ -466,7 +468,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		`SELECT count(*) FROM hs_cursor WHERE peer = 'store-a'`,
 		`SELECT count(*) FROM hs_batch WHERE peer = 'store-a'`,
 		`SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a'`,
-		`SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a')`,
+		`SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a')`,
 	} {
 		if n := countRows(t, f.pool, q); n != 0 {
 			t.Errorf("%s = %d, want 0", q, n)
@@ -484,6 +486,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		{`SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'node_meta:store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'token_prev:store-b'`, 1},
+		{`SELECT count(*) FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'config_version' AND value = '3'`, 1},
 	} {
 		if n := countRows(t, f.pool, tc.q); n != tc.want {

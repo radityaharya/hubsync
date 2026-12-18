@@ -10,8 +10,10 @@ import (
 	"io"
 	"regexp"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/db"
 	"hubsync/internal/nodestate"
 	sqlfs "hubsync/sql"
 )
@@ -103,13 +105,21 @@ func RegisterNodeWithToken(ctx context.Context, pool *pgxpool.Pool, nodeID, grou
 	return insertNode(ctx, pool, nodeID, group, hash, status)
 }
 
+// insertNode registers a node and clears any skip-outbox-drain override left
+// behind for the same node id, so a recycled or re-registered id cannot inherit
+// a stale override. A duplicate registration fails before clearing it.
 func insertNode(ctx context.Context, pool *pgxpool.Pool, nodeID, group string, hash []byte, status string) error {
-	tag, err := pool.Exec(ctx, adminInsertNodeSQL, nodeID, group, hash, status)
-	if err != nil {
-		return fmt.Errorf("admin: register node %s: %w", nodeID, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: %s", ErrNodeExists, nodeID)
-	}
-	return nil
+	return db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, adminInsertNodeSQL, nodeID, group, hash, status)
+		if err != nil {
+			return fmt.Errorf("admin: register node %s: %w", nodeID, err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: %s", ErrNodeExists, nodeID)
+		}
+		if _, err := tx.Exec(ctx, adminReloadSkipOutboxDrainClearSQL, nodeID); err != nil {
+			return fmt.Errorf("admin: clear skip outbox drain for %s: %w", nodeID, err)
+		}
+		return nil
+	})
 }
