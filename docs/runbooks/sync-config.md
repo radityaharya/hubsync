@@ -15,7 +15,7 @@ Manage channels, tables and routes safely from the single `sync.yaml` file kept 
 
 ## Status
 
-Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with `--confirm` for confirm-risk changes) — implemented; `hubsync admin backfill` — implemented; `hubsync admin capture install` — implemented; `hubsync admin capture verify` — implemented; `hubsync admin verify` — implemented. `admin apply` fills `hs_table.pk_cols` from the database catalog primary key (index order) on insert and update, and `admin plan` prints a `none`-risk informational `pk_cols` change when the stored value differs from the catalog, so capture install/reconcile and `admin backfill` work after a fresh apply. `NOT YET`: the drained table-channel move procedure (the risk table still marks a table channel change as blocked and `apply` refuses it even with `--confirm`); the channel-remove undelivered-backlog check.
+Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with `--confirm` for confirm-risk changes) — implemented; `hubsync admin backfill` — implemented; `hubsync admin capture install` — implemented; `hubsync admin capture verify` — implemented; `hubsync admin verify` — implemented. `admin apply` fills `hs_table.pk_cols` from the database catalog primary key (index order) on insert and update, and `admin plan` prints a `none`-risk informational `pk_cols` change when the stored value differs from the catalog, so capture install/reconcile and `admin backfill` work after a fresh apply. `admin plan` also blocks a channel remove while the hub has an undelivered backlog for it (an open `hs_batch` or a committed `hs_txn` not yet acked by every counted store peer). `NOT YET`: the drained table-channel move procedure (the risk table still marks a table channel change as blocked and `apply` refuses it even with `--confirm`).
 
 ## Steps
 
@@ -37,7 +37,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
    | Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
    | Table capture mode change; table remove; channel disable | confirm (`--confirm`) |
    | Table channel change | blocked; the drained channel-move procedure is NOT YET implemented, and `apply` refuses this even with `--confirm` |
-   | Channel remove | blocked while a table in the desired file still uses it; otherwise confirm (the undelivered-backlog check is NOT YET implemented) |
+   | Channel remove | blocked while a table in the desired file still uses it, or while the hub has an undelivered backlog for it (an open `hs_batch` or a committed `hs_txn` not yet acked by every counted store peer); otherwise confirm (`--confirm`) |
 
 4. Apply on the hub. `apply` is declarative: an object absent from the file is removed; it writes the changes in one transaction and bumps `hs_meta.config_version` by one when there is at least one change (a no-op apply prints `no changes` and leaves it unchanged; node registration does not bump it). For any `confirm`-risk change, pass `--confirm` explicitly:
 
@@ -46,7 +46,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
    hubsync admin apply -f sync.yaml --confirm
    ```
 
-   Use the plain command when the plan shows only `none`-risk changes; use `--confirm` only after reviewing confirm-risk changes (spec section 6).
+   Use the plain command when the plan shows only `none`-risk changes; use `--confirm` only after reviewing confirm-risk changes (spec section 6). Before removing a channel, let its backlog drain: `plan` blocks the remove while the hub has an open `hs_batch` (`ready`, `sent` or `failed`) for the channel or a committed `hs_txn` above the `acked_no` of a store peer that still holds the purge floor (active stores, plus `disabled`/`blocked` stores seen within `max_outbox_age`; `needs_load`/`loading` stores take a load snapshot). Rows already acked by every counted peer do not block even if retained history is not purged yet. The check only sees the hub's sending side; for a channel carrying `store->hub` routes, also confirm each spoke's local `hs_outbox`/`hs_cursor` (`peer = 'hub'`) is drained before removing it, because that backlog lives on the spokes and is not visible to `admin plan`.
 
 5. Run the backfill commands that `plan` printed for routes added or enabled that target stores. Existing rows are not sent by an apply alone; `admin plan` flags the need and `apply` requires `--confirm` (spec section 6). For example:
 
@@ -94,7 +94,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
 ## Rollback and failure modes
 
 - **`plan` rejects the file:** unknown field, invalid flow shorthand (`from`/`to`), `store->store` without `store->hub`, FK crossing channels, filter hitting immutable column rules, forbidden filter tokens, an `EXPLAIN` failure, or an `owner_key` column that is missing, nullable or not part of the primary key. Fix `sync.yaml` in git and re-run `plan` (spec section 6).
-- **`apply` refuses because of a blocked change:** a channel remove while a table uses it or an undelivered backlog exists, or a table channel change. Resolve the dependency/drain state; do not bypass with `--confirm` (spec section 6).
+- **`apply` refuses because of a blocked change:** a channel remove while a table uses it or an undelivered backlog exists, or a table channel change. For a channel remove, let the hub backlog drain (open `hs_batch` rows acked/retried/skipped and `hs_txn` acked by every counted store peer; inspect `SELECT peer, channel, status FROM hs_batch WHERE channel = 'CHANNEL' AND status <> 'acked'` and `hs_cursor` against `hs_txn`), and on spokes check the local `hs_outbox`/`hs_cursor` for `store->hub` routes; then re-run `plan`. Do not bypass with `--confirm` (spec section 6).
 - **Rolling back a config change:** revert the commit in git and run `plan` then `apply` with the previous file. Because apply is declarative, absent objects are removed; re-adding a route later does not resend existing rows unless the printed `admin backfill` is run (spec section 6).
 - **Route added but existing rows missing on a store:** run the backfill printed by `plan`: `hubsync admin backfill --table T --node N` (spec sections 6, 9).
 - **Statement-mode trigger drift after a table change:** `capture verify` exits non-zero; regenerate with `hubsync admin capture install --table T` on that node (spec section 10).

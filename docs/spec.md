@@ -639,9 +639,9 @@ A table may also set `owner_key: <column>` to require each pushed row's value in
 | Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
 | Table capture mode change; table remove; channel disable | confirm |
 | Table channel change | blocked (the drained channel-move procedure is not implemented); `apply` refuses it even with `--confirm` |
-| Channel remove | blocked while a table in the desired file uses it; otherwise confirm (the undelivered-backlog check is not implemented) |
+| Channel remove | blocked while a table in the desired file uses it, or while the hub has an undelivered backlog for it (an open `hs_batch` or a committed `hs_txn` not yet acked by every counted store peer); otherwise confirm |
 
-`apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one.
+`apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one. For a channel remove, the hub backlog check reads the hub's sender-side `hs_batch` and `hs_txn`/`hs_cursor` rows for the channel: any open batch (`ready`, `sent`, `failed`) blocks, as does any committed `hs_txn` above the `acked_no` of a store peer that still holds the purge floor (active stores, plus `disabled`/`blocked` stores seen within `max_outbox_age`; `needs_load`/`loading` stores take a load snapshot). Rows already acked by every counted peer do not block even while retained history has not been purged. The check covers the hub's sending side only: a `store->hub` backlog lives in the spoke's own outbox and is not visible to `admin plan`, so drain and verify spokes before removing a channel that carries store-to-hub routes.
 
 ### Configuration distribution
 

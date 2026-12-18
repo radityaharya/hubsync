@@ -16,6 +16,8 @@ First public version.
   with zstd or gzip.
 - Declarative `sync.yaml` (`admin plan` / `admin apply`): channels, tables,
   routes with filters, origin exclusion and hub relay for store-to-store data.
+  `admin plan` blocks a channel remove while the hub has an open `hs_batch` or
+  an unacked `hs_txn` for it, in addition to blocking while a table uses it.
 - Set-based fast-path apply with sequential fallback, last-write-wins on shared
   tables with a conflict log, and dead-letter handling for poison rows.
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
