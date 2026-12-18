@@ -57,7 +57,7 @@ run_variant() {
   log="$(mktemp "${TMPDIR:-/tmp}/hubsync-tune-${label}.XXXXXX.log")"
   if ! HS_PG_DSN="$dsn" HS_BENCH_FULL=0 HS_BENCH_SPOKES="$spokes" \
       HS_BENCH_STOCKTAKE_ROWS="$rows" \
-      go test -count=1 -v -timeout 2h -tags integration -run '^$' \
+      go test -count=1 -v -timeout 2h -tags 'integration bench' -run '^$' \
         -bench '^BenchmarkHubApply_16Workers_100Spokes$' -benchtime=1x \
         ./test/bench/ >"$log" 2>&1; then
     cat "$log" >&2

@@ -248,13 +248,13 @@ HS_PG_PORT=55961 scripts/itest-shared.sh up
 export HS_PG_DSN="postgres://postgres:postgres@127.0.0.1:55961/postgres?sslmode=disable"
 
 # Full profile (green; ~2-3 min on the shared host):
-go test -count=1 -tags integration -v ./test/bench/profile/
+go test -count=1 -tags 'integration bench' -v ./test/bench/profile/
 
 # Cold-server phase (prepare, restart the throwaway container, measure):
-HS_PROFILE_COLD_PHASE=prepare go test -count=1 -tags integration \
+HS_PROFILE_COLD_PHASE=prepare go test -count=1 -tags 'integration bench' \
   -run TestStmtProfile_ColdServerPrepare -v ./test/bench/profile/
 docker restart hubsync-itest-pg-55961
-HS_PROFILE_COLD_PHASE=measure go test -count=1 -tags integration \
+HS_PROFILE_COLD_PHASE=measure go test -count=1 -tags 'integration bench' \
   -run TestStmtProfile_ColdServerMeasure -v ./test/bench/profile/
 psql "$HS_PG_DSN" -c 'DROP DATABASE IF EXISTS hs_stmt_profile_cold WITH (FORCE)'
 

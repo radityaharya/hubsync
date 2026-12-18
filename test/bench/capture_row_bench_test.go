@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration && bench
 
 package bench_test
 

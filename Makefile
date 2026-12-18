@@ -5,7 +5,7 @@ NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared itest-versions smoke sim sim-db sim-adversarial bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
+.PHONY: bench-check lint test itest itest-pg-up itest-pg-down itest-shared itest-versions smoke sim sim-db sim-adversarial bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
 
 lint:
 	golangci-lint run ./...
@@ -78,7 +78,13 @@ sim-db:
 	go run ./internal/sim/cmd/sim -db -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),) $(if $(SPOKES),-spokes $(SPOKES),) $(if $(MIN_FIRED),-min-fired $(MIN_FIRED),)
 
 bench:
-	go test -run '^$$' -bench . -benchmem -tags integration ./...
+	go test -run '^$$' -bench . -benchmem -tags 'integration bench' ./...
+
+# Performance assertions (overhead ratios, commit ceiling, fast-path speedup).
+# They need a quiet machine, so they are not part of itest; the Benchmarks
+# workflow runs them on a GitHub runner.
+bench-check: dev-secrets
+	go test -count=1 -timeout 30m -tags 'integration bench' ./test/bench/ ./internal/apply/ -run '^(TestCaptureRowOverhead|TestCommitTicketCeilingExceeds500|TestApplyingOverhead_HubApplyPath|TestApply_FastPathThroughput|TestM4Bench_.*)$$' -v
 
 # Soak driver: runs for HOURS of real time (fractional allowed, e.g. 0.25)
 # against the Postgres server named by HS_PG_DSN (or DSN=...). Defaults from

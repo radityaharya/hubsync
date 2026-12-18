@@ -37,12 +37,12 @@ echo "bench-full: postgres $dsn"
 echo "bench-full: results $results"
 
 echo "bench-full: F-001 row capture, statement 30k update, commit ticket ceiling"
-go test -count=1 -v -timeout 12h -tags integration \
+go test -count=1 -v -timeout 12h -tags 'integration bench' \
   -run '^TestM4Bench_(F001RowCapture|F001Statement30k|F001CommitTicketCeiling)$' \
   ./test/bench/
 
 echo "bench-full: batch cut 20k rows on 10M outbox and hub apply 100 spokes"
-go test -count=1 -v -timeout 12h -tags integration -run '^$' \
+go test -count=1 -v -timeout 12h -tags 'integration bench' -run '^$' \
   -bench '^(BenchmarkBatchCut20k_Outbox10M|BenchmarkHubApply_16Workers_100Spokes)$' \
   -benchtime=1x ./test/bench/
 

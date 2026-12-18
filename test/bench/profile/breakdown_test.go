@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration && bench
 
 package profile_test
 

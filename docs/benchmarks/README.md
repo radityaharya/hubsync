@@ -35,15 +35,21 @@ instead of skipping.
 Unit and integration tests for this package (the two `Test*` helpers):
 
 ```sh
-go test -count=1 -tags integration ./test/bench/...
+go test -count=1 -tags 'integration bench' ./test/bench/...
 # or
-make itest PKG=./test/bench/...
+make bench-check
 ```
+
+The `bench` build tag keeps these files (and the apply fast-path throughput
+check, `internal/apply/fastpath_throughput_bench_test.go`) out of `make itest`:
+their ratios and rates depend on the machine and fail on a loaded developer
+host. The **Benchmarks** workflow (`.github/workflows/bench.yml`) runs
+`make bench-check` on a GitHub runner for every pull request and on demand.
 
 Benchmarks:
 
 ```sh
-go test -run '^$' -bench . -benchmem -tags integration ./test/bench/...
+go test -run '^$' -bench . -benchmem -tags 'integration bench' ./test/bench/...
 # or
 make bench
 ```
@@ -52,10 +58,10 @@ Useful variants:
 
 ```sh
 # quick compile/run smoke without calibrating b.N
-go test -run '^$' -bench . -benchtime=1x -tags integration ./test/bench/...
+go test -run '^$' -bench . -benchtime=1x -tags 'integration bench' ./test/bench/...
 
 # only the commit ticket ceiling (each worker count runs for a fixed 3 s)
-go test -run '^$' -bench CommitTicketCeiling -tags integration ./test/bench/...
+go test -run '^$' -bench CommitTicketCeiling -tags 'integration bench' ./test/bench/...
 ```
 
 The helpers `TestCaptureRowOverhead` and `TestCommitTicketCeilingExceeds500`
@@ -86,7 +92,7 @@ the runs, so numbers are noisy and lower than an idle machine would give):
 - Go: `go1.26.0 linux/amd64`
 - PostgreSQL: `postgres:18-alpine` (PG 18), one throwaway database per
   benchmark via `testcontainers-go` on Docker Server 28.4.0
-- Commit command: `go test -run '^$' -bench . -benchmem -benchtime=2s -tags integration ./test/bench/...`
+- Commit command: `go test -run '^$' -bench . -benchmem -benchtime=2s -tags 'integration bench' ./test/bench/...`
 
 These are measurements on this host, not target spoke/hub hardware.
 
