@@ -10,6 +10,7 @@ cd "$root"
 mapfile -t files < <(
   printf '%s\n' README.md docs/README.md docs/cli.md CHANGELOG.md
   find docs/runbooks -maxdepth 1 -type f -name '*.md' | sort
+  find docs/design -maxdepth 1 -type f -name '*.md' | sort
 )
 
 fail=0

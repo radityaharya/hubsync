@@ -164,7 +164,7 @@ paused and blocked nodes — and then leave the purge floor (spec §5 "Purge";
 | --- | --- | --- |
 | §1 Overview, goals, decisions | Scope, non-goals, design targets, key decisions | `docs/spec.md`; this page; `docs/glossary.md`, `docs/faq.md` |
 | §2 Architecture | Roles, components, data flow, deployment | `cmd/hubsync/hub.go`, `cmd/hubsync/agent.go`, `internal/hub/`, `internal/agent/`; `docs/architecture.md` |
-| §3 Data model | Normative `hs_*` DDL, invariants | `migrations/00001_control_tables.sql` ... `00005_hs_txn_started_at.sql`, `sql/` |
+| §3 Data model | Normative `hs_*` DDL, invariants | `migrations/00001_control_tables.sql` ... `00007_capture_fidelity.sql`, `sql/` |
 | §4 Capture | Triggers, `hs_register`, row/statement modes, admin capture commands | `internal/capture/`, `internal/admin/capture.go`, `migrations/00003_capture_functions.sql` |
 | §5 Ordering and batching | Commit ticket, `Next`/`Stream`/`Ack`/`Fail`, resend, purge | `internal/outbox/cutter.go`, `sql/outbox_*.sql`, `internal/janitor/purge.go`, `migrations/00003_capture_functions.sql` |
 | §6 Channels and routing | Channels, routes, filters, `sync.yaml`, config version, ownership | `internal/route/`, `internal/syncconf/`, `internal/admin/syncapply.go`, `internal/admin/plancheck.go`, `deploy/sync.yaml` |

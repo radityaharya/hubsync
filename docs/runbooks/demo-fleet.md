@@ -9,7 +9,7 @@ Start a complete local Hubsync fleet with one command: a throwaway PostgreSQL co
 - Docker daemon reachable and the `postgres:18-alpine` image available (override with `PG_VERSION`).
 - Go toolchain on `PATH` (the binary is built into `/tmp/hubsync/demo/hubsync`).
 - `curl` for the self-check.
-- Node and npm are optional. If `internal/console/webui/dist/index.html` is missing and node/npm are present, the script runs `scripts/build-web.sh` first (a few minutes). If node/npm are absent it prints a note and skips the build; the hub still serves `/console/` with the built-in "not built" page.
+- Node and npm are optional. If `internal/console/webui/dist/` has no `index.html` and node/npm are present, the script runs `scripts/build-web.sh` first (a few minutes). If node/npm are absent it prints a note and skips the build; the hub still serves `/console/` with the built-in "not built" page.
 - Ports `PG_PORT` (default `56171`), `HUB_PORT` (default `18443`) and `ADMIN_PORT` (default `19090`) must be free, and `SPOKES` must be at least 5 (default 6, maximum 50).
 
 ## Start
@@ -85,7 +85,7 @@ Starting `make demo` while a fleet is still marked running (state file, live pid
 ## Troubleshooting
 
 - **Port already in use:** choose other `PG_PORT`, `HUB_PORT` or `ADMIN_PORT` values; the script fails before starting anything.
-- **Console shows "not built":** node/npm were absent when the demo started. Install node/npm and rerun after `make demo-down`; the script rebuilds the web console when `internal/console/webui/dist/index.html` is missing.
+- **Console shows "not built":** node/npm were absent when the demo started. Install node/npm and rerun after `make demo-down`; the script rebuilds the web console when `internal/console/webui/dist/` has no `index.html`.
 - **Failing spoke blocked too much traffic:** the catalog channel for `store-3` stays blocked until the poison batch is retried or skipped; other channels and spokes keep flowing. Use the console batch actions or `hubsync admin batch retry`/`skip` with `--config /tmp/hubsync/demo/config/hub.yaml`.
 - **Agent stopped on purpose:** `store-4`'s agent is killed as part of the demo; its local sales accumulate in its outbox, which is expected.
 - **Plaintext listeners:** only `127.0.0.1` is bound; this demo is local only and not a production configuration.
