@@ -9,8 +9,10 @@ package apply
 // staged rows with the same commit_no; a batch has one channel), writing each
 // failing transaction WHOLE to hs_dead_letter in wire row shape and applying
 // the remaining transactions in commit_no order. A transaction is never
-// partly applied: every candidate range runs inside SAVEPOINT hs_fast and is
-// rolled back to it on failure. Deferred foreign keys are forced with
+// partly applied: every candidate range runs inside SAVEPOINT hs_bisect and is
+// rolled back to it on failure, with an inner SAVEPOINT hs_fast around
+// applyStagedBatch so fast-path sequential fallback preserves hs_stage and
+// deferred constraints. Deferred foreign keys are forced with
 // SET CONSTRAINTS <each deferrable f/u/x constraint> IMMEDIATE at the end of
 // each successful range, then set back ALL DEFERRED, so a violation is
 // attributed to the transaction that caused it. Only f/u/x constraints are set
@@ -74,6 +76,9 @@ var (
 	deadLetterTablesSQL = sqlfs.Must("apply_deadletter_tables.sql")
 	checkConstraintsSQL = sqlfs.Must("apply_deadletter_check_constraints.sql")
 	releaseSavepointSQL = sqlfs.Must("apply_deadletter_release_savepoint.sql")
+	bisectSavepointSQL  = sqlfs.Must("apply_deadletter_bisect_savepoint.sql")
+	bisectRollbackSQL   = sqlfs.Must("apply_deadletter_bisect_rollback.sql")
+	bisectReleaseSQL    = sqlfs.Must("apply_deadletter_bisect_release.sql")
 	closeApplyCursorSQL = sqlfs.Must("apply_deadletter_close_cursor.sql")
 )
 
@@ -304,10 +309,10 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 	var applied []int64
 
 	rollbackRelease := func() error {
-		if _, err := tx.Exec(ctx, rollbackSavepointSQL); err != nil {
+		if _, err := tx.Exec(ctx, bisectRollbackSQL); err != nil {
 			return &bisectFatalError{err: fmt.Errorf("apply: rollback dead-letter savepoint: %w", err)}
 		}
-		if _, err := tx.Exec(ctx, releaseSavepointSQL); err != nil {
+		if _, err := tx.Exec(ctx, bisectReleaseSQL); err != nil {
 			return &bisectFatalError{err: fmt.Errorf("apply: release dead-letter savepoint: %w", err)}
 		}
 		return nil
@@ -320,7 +325,7 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 	}
 
 	tryRange := func(lo, hi int) error {
-		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
+		if _, err := tx.Exec(ctx, bisectSavepointSQL); err != nil {
 			return &bisectFatalError{err: fmt.Errorf("apply: dead-letter savepoint: %w", err)}
 		}
 		if _, err := tx.Exec(ctx, clearStageSQL); err != nil {
@@ -332,8 +337,18 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 		if _, err := tx.Exec(ctx, deferConstraintsSQL); err != nil {
 			return abortFatal("apply: defer constraints", err)
 		}
+		// Nested savepoint for applyStagedBatch's fast-path fallback:
+		// fallbackSequential rolls back to hs_fast so hs_stage (loaded with
+		// txnos[lo:hi+1]) and SET CONSTRAINTS ALL DEFERRED survive. Rolling
+		// back or releasing hs_bisect destroys hs_fast automatically.
+		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
+			return abortFatal("apply: dead-letter fast savepoint", err)
+		}
 
 		_, tally, applyErr := a.applyStagedBatch(ctx, tx, futureCutoff)
+		if isStaleCatalogError(applyErr) {
+			a.invalidateTables()
+		}
 		if applyErr == nil {
 			applyErr = checkDeferredConstraints(ctx, tx)
 		}
@@ -349,7 +364,7 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 			}
 			return &bisectFatalError{err: applyErr}
 		}
-		if _, err := tx.Exec(ctx, releaseSavepointSQL); err != nil {
+		if _, err := tx.Exec(ctx, bisectReleaseSQL); err != nil {
 			return &bisectFatalError{err: fmt.Errorf("apply: release dead-letter savepoint: %w", err)}
 		}
 		failTally.merge(tally)
