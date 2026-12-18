@@ -44,14 +44,14 @@ func fidelityColExpr(alias, col, rowData string) string {
 // a JSON null into SQL NULL, but primary-key columns are NOT NULL: a JSON null
 // in pk for a jsonb key column is the JSON null literal. hs_fx_col rebuilds
 // that literal when the decoded value's type is jsonb; other column types (and
-// non-null keys) keep the populated value.
+// non-null keys) keep the populated value. hs_fx_col is called only for the
+// JSON-null case so ordinary keys avoid the PL/pgSQL function per key column.
 func PKColExpr(alias, col, pkExpr string) string {
 	val := alias + "." + pgx.Identifier{col}.Sanitize()
 	lit := fidelityStringLiteral(col)
-	marker := fmt.Sprintf(
-		"CASE WHEN jsonb_typeof((%s) -> %s) = 'null' THEN jsonb_build_object(hs_fx_key(), jsonb_build_object(%s, 'null')) ELSE '{}'::jsonb END",
-		pkExpr, lit, lit)
-	return fmt.Sprintf("hs_fx_col(%s, %s, %s)", val, marker, lit)
+	return fmt.Sprintf(
+		"CASE WHEN jsonb_typeof((%s) -> %s) = 'null' THEN hs_fx_col(%s, jsonb_build_object(hs_fx_key(), jsonb_build_object(%s, 'null')), %s) ELSE %s END",
+		pkExpr, lit, val, lit, lit, val)
 }
 
 // FidelityColExpr is fidelityColExpr for callers outside the package that

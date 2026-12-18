@@ -60,7 +60,12 @@ First public version.
   `admin lww purge-tombstones --confirm` deletes the tombstone. Before, decoding
   `pk` through `jsonb_populate_record` alone turned it into SQL NULL, so the
   delete matched no row and the LWW conflict/relay/admin paths silently found
-  no row.
+  no row. The decode calls `hs_fx_col` only when the JSON key value is null,
+  so ordinary key columns avoid the PL/pgSQL function.
+- The snapshot load `X-Columns-JSON` header is pure ASCII: DEL, control and
+  non-ASCII characters (including surrogate pairs above U+FFFF) are `\uXXXX`
+  escaped, so valid PostgreSQL column names with those characters no longer
+  fail the agent's HTTP client with a malformed-header error.
 - Apply treats a primary key whose JSON text differs between sessions
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its

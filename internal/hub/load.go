@@ -380,11 +380,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load table: compression: %w", err))
 		return
 	}
-	colsJSON, err := json.Marshal(cols)
-	if err != nil {
-		wire.WriteError(w, fmt.Errorf("hub: load table: columns: %w", err))
-		return
-	}
+	colsJSON := marshalLoadColumnsJSON(cols)
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set(loadColumnsJSONHeader, string(colsJSON))
 	if legacyLoadColumnsSafe(cols) {
@@ -424,9 +420,61 @@ const (
 
 	// loadColumnsJSONHeader carries the table's column names as a JSON string
 	// array so names containing commas or surrounding whitespace survive.
-	// X-Columns stays for older agents when the legacy comma list is lossless.
+	// The value is pure ASCII (DEL, control and non-ASCII escaped as \uXXXX)
+	// because net/http rejects header values with DEL and proxies may rewrite
+	// non-ASCII bytes. X-Columns stays for older agents when the legacy comma
+	// list is lossless.
 	loadColumnsJSONHeader = "X-Columns-JSON"
 )
+
+// marshalLoadColumnsJSON encodes column names as a JSON string array with
+// every byte outside printable ASCII escaped as \uXXXX (UTF-16 surrogate pairs
+// above U+FFFF), keeping the header value valid for net/http and safe in
+// transit.
+func marshalLoadColumnsJSON(cols []string) []byte {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, col := range cols {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeJSONASCIIString(&b, col)
+	}
+	b.WriteByte(']')
+	return []byte(b.String())
+}
+
+func writeJSONASCIIString(b *strings.Builder, s string) {
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"':
+			b.WriteString(`\"`)
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\b':
+			b.WriteString(`\b`)
+		case r == '\f':
+			b.WriteString(`\f`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			_, _ = fmt.Fprintf(b, `\u%04x`, r)
+		case r > 0xffff:
+			r -= 0x10000
+			_, _ = fmt.Fprintf(b, `\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
+		case r > 0x7f:
+			_, _ = fmt.Fprintf(b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+}
 
 func legacyLoadColumnsSafe(cols []string) bool {
 	for _, c := range cols {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -325,5 +326,71 @@ func TestTLOAD_BuildLoadCopySQL(t *testing.T) {
 	if _, err := buildLoadCopySQL("public", "price", []string{"store_id"}, []string{"store_id", "product_id"},
 		"o.row_data->>'x' = :target; DROP TABLE x", "store1"); err == nil {
 		t.Fatal("buildLoadCopySQL accepted malicious filter")
+	}
+}
+
+func TestTLOAD_LoadColumnsJSONHeaderPureASCII(t *testing.T) {
+	cols := []string{
+		"id", "a,b", " padded ", "del\x7f", "日本", "emoji😀", `q"s`, `back\slash`, "ctl\x01\t\n",
+	}
+	raw := string(marshalLoadColumnsJSON(cols))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] >= 0x7f {
+			t.Fatalf("header byte %#x at offset %d is not printable ASCII: %q", raw[i], i, raw)
+		}
+	}
+	for _, want := range []string{`\u007f`, `\u65e5`, `\ud83d\ude00`, `\"`, `\\`, `\u0001`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("header %q missing escape %q", raw, want)
+		}
+	}
+	var decoded []string
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(%q): %v", raw, err)
+	}
+	if !reflect.DeepEqual(decoded, cols) {
+		t.Fatalf("decoded columns = %q, want %q", decoded, cols)
+	}
+
+	received := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Get(loadColumnsJSONHeader)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set(loadColumnsJSONHeader, raw)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("HTTP client rejected %s header %q: %v", loadColumnsJSONHeader, raw, err)
+	}
+	_ = resp.Body.Close()
+	if got := <-received; got != raw {
+		t.Fatalf("received header = %q, want %q", got, raw)
+	}
+	var roundTrip []string
+	if err := json.Unmarshal([]byte(raw), &roundTrip); err != nil || !reflect.DeepEqual(roundTrip, cols) {
+		t.Fatalf("round-trip decode = %q, %v; want %q", roundTrip, err, cols)
+	}
+}
+
+func TestTLOAD_LegacyLoadColumnsRejectsDELAndControl(t *testing.T) {
+	for _, cols := range [][]string{
+		{"a\x7fb"},
+		{"a\x01b"},
+		{"a,b"},
+		{" padded"},
+		{"padded "},
+		{""},
+	} {
+		if legacyLoadColumnsSafe(cols) {
+			t.Errorf("legacyLoadColumnsSafe(%q) = true, want false", cols)
+		}
+	}
+	if !legacyLoadColumnsSafe([]string{"id", "sku"}) {
+		t.Fatal("legacyLoadColumnsSafe rejected ordinary columns")
 	}
 }
