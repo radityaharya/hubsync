@@ -204,6 +204,19 @@ func spokeDrained(t testing.TB, p *pgxpool.Pool) string {
 	return ""
 }
 
+// hubDrained reports why the hub still has an unacked batch for peer ("" when
+// clean). A hub batch is marked acked only after the spoke's ack request is
+// processed, so the spoke can already hold the batch's rows while this is
+// still open.
+func hubDrained(t testing.TB, p *pgxpool.Pool, peer string) string {
+	t.Helper()
+	open := queryInt(t, p, `SELECT count(*) FROM hs_batch WHERE peer = $1 AND status IN ('ready','sent','failed')`, peer)
+	if open > 0 {
+		return fmt.Sprintf("%d unacked batches for %s", open, peer)
+	}
+	return ""
+}
+
 // verifyOpts selects what to compare for a spoke. Default: every hub table.
 type verifyOpts struct {
 	tables  []string
@@ -226,7 +239,8 @@ func reportText(rep verify.Report) string {
 }
 
 // converge waits for hub == spoke on every table (internal/verify, the engine
-// behind `admin verify`) for the given spokes, then for every outbox to drain.
+// behind `admin verify`) for the given spokes, then for every outbox to drain:
+// each spoke's outbox and the hub's outbox toward that spoke (batches acked).
 func (r *rig) converge(timeout time.Duration, vo verifyOpts, spokes ...*spoke) {
 	r.t.Helper()
 	if len(spokes) == 0 {
@@ -244,6 +258,9 @@ func (r *rig) converge(timeout time.Duration, vo verifyOpts, spokes ...*spoke) {
 			}
 			if d := spokeDrained(r.t, a.Pool); d != "" {
 				return false, "spoke not drained: " + d + r.diagnose(a)
+			}
+			if d := hubDrained(r.t, r.hub.Pool, a.NodeID); d != "" {
+				return false, "hub not drained: " + d + r.diagnose(a)
 			}
 			return true, ""
 		})
