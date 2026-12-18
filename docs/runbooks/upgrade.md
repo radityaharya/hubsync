@@ -4,7 +4,7 @@
 
 Upgrade a running fleet (one hub, many agents) from one hubsync release to the next without losing or duplicating a row, know what to check between steps, and know what a rollback of the binary can and cannot do.
 
-Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `0f04caa04a4aa9a48d3c49b6656b325636f0a629` (merge of M2-e2e: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 7 (migrations `00005_hs_txn_started_at.sql`, `00006_capture_canonical_table_name.sql` and `00007_capture_fidelity.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
+Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `0f04caa04a4aa9a48d3c49b6656b325636f0a629` (merge of M2-e2e: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 10 (migrations `00005_hs_txn_started_at.sql`, `00006_capture_canonical_table_name.sql`, `00007_capture_fidelity.sql`, `00008_ownership.sql`, `00009_capture_hardening.sql` and `00010_lww_hardening.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
 
 ## Preconditions
 

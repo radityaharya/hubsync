@@ -116,7 +116,7 @@ groups:
           severity: critical
         annotations:
           summary: "hub rejected pushed rows"
-          description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation (defined by domain B, ownership)."
+          description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation."
 
       - alert: HubsyncDBPoolSaturated
         expr: increase(hubsync_db_pool_saturated_total[5m]) > 0
@@ -124,7 +124,7 @@ groups:
           severity: warning
         annotations:
           summary: "hub database request class is saturated"
-          description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+          description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_in_use, hubsync_db_pool_limit and hubsync_db_pool_saturated_total from the hub request pools)."
 
       - alert: HubsyncDBPoolPressure
         expr: hubsync_db_pool_in_use / hubsync_db_pool_limit > 0.9
@@ -133,4 +133,4 @@ groups:
           severity: warning
         annotations:
           summary: "hub database request class above 90% for 5 minutes"
-          description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+          description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_in_use, hubsync_db_pool_limit and hubsync_db_pool_saturated_total from the hub request pools)."

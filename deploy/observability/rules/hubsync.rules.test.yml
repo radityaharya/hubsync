@@ -201,7 +201,7 @@ tests:
               reason: origin_mismatch
             exp_annotations:
               summary: "hub rejected pushed rows"
-              description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation (defined by domain B, ownership)."
+              description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation."
 
   - interval: 1m
     input_series:
@@ -216,7 +216,7 @@ tests:
               class: control
             exp_annotations:
               summary: "hub database request class is saturated"
-              description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+              description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_in_use, hubsync_db_pool_limit and hubsync_db_pool_saturated_total from the hub request pools)."
 
   - interval: 1m
     input_series:
@@ -233,4 +233,4 @@ tests:
               class: apply
             exp_annotations:
               summary: "hub database request class above 90% for 5 minutes"
-              description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+              description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_in_use, hubsync_db_pool_limit and hubsync_db_pool_saturated_total from the hub request pools)."

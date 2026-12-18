@@ -304,15 +304,9 @@ func extractMetricNames(expr string) []string {
 
 // metricExists resolves a PromQL sample name against the registered families,
 // allowing histogram suffixes _bucket, _sum and _count.
-// externalMetrics are exported by sibling domain branches in the same release
-// and referenced intentionally by alerts/rules before those branches merge.
-// They must still be documented in docs/runbooks/alerts.md.
-var externalMetrics = map[string]bool{
-	"hubsync_rows_rejected_total":     true, // domain B (ownership)
-	"hubsync_db_pool_saturated_total": true, // domain E (hub resilience)
-	"hubsync_db_pool_in_use":          true, // domain E (hub resilience)
-	"hubsync_db_pool_limit":           true, // domain E (hub resilience)
-}
+// externalMetrics lists metric names referenced by rules but registered
+// outside the metrics collector. All current names are registered.
+var externalMetrics = map[string]bool{}
 
 func metricExists(name string, registered map[string]descriptor) bool {
 	if _, ok := registered[name]; ok {

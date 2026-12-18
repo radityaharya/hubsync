@@ -222,7 +222,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** critical
 
-**Meaning:** `sum by (channel, reason) (rate(hubsync_rows_rejected_total[5m])) > 0`. A pushed batch contained rows rejected by hub-side ownership/origin validation: `reason="origin_mismatch"` (row origin is not the authenticated pushing node) or `reason="owner_violation"` (an `owner_key` value is not the pushing node's owner id). The whole batch is rejected. The metric `hubsync_rows_rejected_total{channel,reason}` is defined by domain B (ownership); this alert references it.
+**Meaning:** `sum by (channel, reason) (rate(hubsync_rows_rejected_total[5m])) > 0`. A pushed batch contained rows rejected by hub-side ownership/origin validation: `reason="origin_mismatch"` (row origin is not the authenticated pushing node) or `reason="owner_violation"` (an `owner_key` value is not the pushing node's owner id). The whole batch is rejected.
 
 **First check:**
 1. Check the node's `push_error:<node>` record and hub logs for the rejected batch, channel and ownership/origin error; logs name the node, channel and SQLSTATE/constraint, never row values.
@@ -234,7 +234,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** warning
 
-**Meaning:** `increase(hubsync_db_pool_saturated_total[5m]) > 0`. A hub database request class (`class` label: `apply`, `pull`, `control`, `admin`) was full and a request was rejected instead of queueing. The `hubsync_db_pool_*` metrics are defined by domain E (hub resilience); this alert references them.
+**Meaning:** `increase(hubsync_db_pool_saturated_total[5m]) > 0`. A hub database request class (`class` label: `apply`, `pull`, `control`, `admin`) was full and a request was rejected instead of queueing. The metrics (`hubsync_db_pool_in_use`, `hubsync_db_pool_limit`, `hubsync_db_pool_saturated_total`) come from the hub's per-class request pools (`internal/hub/pools.go`).
 
 **First check:**
 1. Check which class is saturated: `hubsync_db_pool_in_use{class}`, `hubsync_db_pool_limit{class}`, `hubsync_db_pool_saturated_total{class}`, plus `hubsync_apply_workers_in_use` and `hubsync_admission_total{channel,result}`.
@@ -246,7 +246,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** warning
 
-**Meaning:** `hubsync_db_pool_in_use / hubsync_db_pool_limit > 0.9` for 5 minutes for a class label (`apply`, `pull`, `control`, `admin`). The hub database request class has been under sustained pressure. The `hubsync_db_pool_*` metrics are defined by domain E (hub resilience); this alert references them.
+**Meaning:** `hubsync_db_pool_in_use / hubsync_db_pool_limit > 0.9` for 5 minutes for a class label (`apply`, `pull`, `control`, `admin`). The hub database request class has been under sustained pressure. The metrics (`hubsync_db_pool_in_use`, `hubsync_db_pool_limit`, `hubsync_db_pool_saturated_total`) come from the hub's per-class request pools (`internal/hub/pools.go`).
 
 **First check:**
 1. Confirm the ratio and class in `hubsync_db_pool_in_use` and `hubsync_db_pool_limit`, and compare with `hubsync_admission_total` and `hubsync_apply_workers_in_use`.
@@ -258,7 +258,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 - For every alert, confirm the query result matches the metric value that fired.
 - SQL state cross-checks (spec section 10 metric names): `hs_batch` (failed), `hs_node` (status/last_seen), `hs_cursor` (acked progress), `hs_txn_default`/`hs_outbox_default` (must be empty), `hs_dead_letter`, `hs_conflict_log`.
-- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`, `hubsync_node_blocked`, `hubsync_push_error`, plus the sibling-domain metrics `hubsync_rows_rejected_total{channel,reason}` (domain B, ownership) and `hubsync_db_pool_in_use`, `hubsync_db_pool_limit`, `hubsync_db_pool_saturated_total` (domain E, hub resilience).
+- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`, `hubsync_node_blocked`, `hubsync_push_error`, `hubsync_rows_rejected_total{channel,reason}`, `hubsync_db_pool_in_use`, `hubsync_db_pool_limit` and `hubsync_db_pool_saturated_total`.
 
 ## Rollback and failure modes
 
