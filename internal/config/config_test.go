@@ -228,6 +228,8 @@ agent:
 	env := []string{
 		"HOME=/root",
 		"HUBSYNC_CONFIG=/ignored/path.yaml",
+		"HUBSYNC_VERIFY_HUB_DSN=postgres://hub/db",
+		"HUBSYNC_VERIFY_NODE_DSN=postgres://node/db",
 		"HUBSYNC_LOG__LEVEL=debug",
 		"HUBSYNC_LOG__FORMAT=text",
 		"HUBSYNC_COMPRESSION=gzip",

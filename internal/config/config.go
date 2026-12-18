@@ -347,7 +347,7 @@ func applyEnv(c *Config, environ []string) error {
 
 	for _, entry := range environ {
 		key, val, ok := strings.Cut(entry, "=")
-		if !ok || !strings.HasPrefix(key, "HUBSYNC_") || key == "HUBSYNC_CONFIG" {
+		if !ok || !strings.HasPrefix(key, "HUBSYNC_") || isCLIOwnedEnv(key) {
 			continue
 		}
 		t, found := byKey[key]
@@ -359,6 +359,17 @@ func applyEnv(c *Config, environ []string) error {
 		}
 	}
 	return nil
+}
+
+// isCLIOwnedEnv reports HUBSYNC_* variables consumed directly by CLI commands
+// rather than by the config loader.
+func isCLIOwnedEnv(key string) bool {
+	switch key {
+	case "HUBSYNC_CONFIG", "HUBSYNC_VERIFY_HUB_DSN", "HUBSYNC_VERIFY_NODE_DSN":
+		return true
+	default:
+		return false
+	}
 }
 
 func setEnvField(f reflect.Value, val string) error {
