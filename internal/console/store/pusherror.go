@@ -13,7 +13,10 @@ import (
 	sqlfs "hubsync/sql"
 )
 
-var sqlPushErrors = sqlfs.Must("console_store_push_errors.sql")
+var (
+	sqlPushErrors  = sqlfs.Must("console_store_push_errors.sql")
+	sqlPushSkipped = sqlfs.Must("console_store_push_skipped.sql")
+)
 
 const maxPushErrorDisplayRunes = 300
 
@@ -131,4 +134,96 @@ func retryRate(attempts, retries *int64) *float64 {
 		v = 1
 	}
 	return &v
+}
+
+// pushSkippedRecord is hs_meta push_skipped:<node_id>, written by the hub when
+// a push had rows skipped for having no route; cleared by the next clean push.
+type pushSkippedRecord struct {
+	At      *time.Time `json:"at"`
+	Code    string     `json:"code"`
+	Message string     `json:"message"`
+	Channel string     `json:"channel"`
+	Tables  []string   `json:"tables"`
+	Rows    int64      `json:"rows"`
+}
+
+func pushSkippedDetail(r *pushSkippedRecord) string {
+	msg := sanitizeDisplay(r.Message, maxPushErrorDisplayRunes)
+	if msg == "" {
+		msg = "rows skipped: table has no enabled route to the hub"
+	}
+	if r.Rows > 0 {
+		return fmt.Sprintf("%s (%d row(s))", msg, r.Rows)
+	}
+	return msg
+}
+
+func (r *pushSkippedRecord) dto() *dto.PushSkipped {
+	out := &dto.PushSkipped{
+		Code:    r.Code,
+		Message: sanitizeDisplay(r.Message, maxPushErrorDisplayRunes),
+		Channel: r.Channel,
+		Tables:  append([]string(nil), r.Tables...),
+		Rows:    r.Rows,
+	}
+	if out.Tables == nil {
+		out.Tables = []string{}
+	}
+	if r.At != nil {
+		at := r.At.UTC()
+		out.At = &at
+	}
+	return out
+}
+
+func readPushSkipped(ctx context.Context, pool *pgxpool.Pool) (map[string]*pushSkippedRecord, error) {
+	rows, err := pool.Query(ctx, sqlPushSkipped)
+	if err != nil {
+		return nil, fmt.Errorf("console/store: read push skipped: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]*pushSkippedRecord)
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, fmt.Errorf("console/store: scan push skipped: %w", err)
+		}
+		var rec pushSkippedRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil || rec.Code == "" {
+			continue
+		}
+		out[id] = &rec
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("console/store: read push skipped rows: %w", err)
+	}
+	return out, nil
+}
+
+func pushSkippedGroups(recs map[string]*pushSkippedRecord) []dto.ErrorGroup {
+	ids := make([]string, 0, len(recs))
+	for id := range recs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var out []dto.ErrorGroup
+	for _, id := range ids {
+		r := recs[id]
+		var at time.Time
+		if r.At != nil {
+			at = r.At.UTC()
+		}
+		out = append(out, dto.ErrorGroup{
+			Kind:    "push_skipped",
+			Title:   "rows skipped: no route to hub",
+			Detail:  pushSkippedDetail(r),
+			Channel: r.Channel,
+			Spokes:  []string{id},
+			Batches: []string{},
+			Count:   1,
+			First:   at,
+			Last:    at,
+		})
+	}
+	return out
 }

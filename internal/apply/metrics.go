@@ -58,6 +58,7 @@ type specMetrics struct {
 	batches  *prometheus.CounterVec
 	rows     *prometheus.CounterVec
 	skipped  *prometheus.CounterVec
+	rejected *prometheus.CounterVec
 	duration *prometheus.HistogramVec
 
 	mu       sync.Mutex
@@ -100,6 +101,13 @@ func newSpecMetrics(reg *prometheus.Registry) (*specMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
+	rejected, err := registerOrExisting(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "hubsync_rows_rejected_total",
+		Help: "Rows of a pushed batch rejected by hub-side validation, by channel and reason. origin_mismatch: row origin is not the authenticated node; owner_violation: owner_key value is not the pushing node's owner_id. The whole batch is rejected.",
+	}, []string{"channel", "reason"}), "rows rejected")
+	if err != nil {
+		return nil, err
+	}
 	dur, err := registerOrExisting(reg, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "hubsync_apply_duration_seconds",
 		Help:    "Time to apply one batch, by channel.",
@@ -108,7 +116,7 @@ func newSpecMetrics(reg *prometheus.Registry) (*specMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &specMetrics{batches: batches, rows: rows, skipped: skipped, duration: dur, channels: make(map[string]struct{})}, nil
+	return &specMetrics{batches: batches, rows: rows, skipped: skipped, rejected: rejected, duration: dur, channels: make(map[string]struct{})}, nil
 }
 
 // channel bounds a header-supplied channel name for use as a label value.
