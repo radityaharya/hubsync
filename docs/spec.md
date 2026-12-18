@@ -930,7 +930,7 @@ hub:                             # used when role: hub
   tls_key_file: /etc/hubsync/tls.key
   tls_client_ca_file: /etc/hubsync/clients-ca.pem # optional agent mTLS client CA (requires hub TLS)
   insecure_plaintext: false      # serve HTTP (in-process tests only)
-  token_grace: 24h
+  token_grace: 24h               # previous-token window after rotation; 0 revokes immediately
   apply_workers: 16
   pull_pool_size: 8              # DB request slots for pull, ack and load
   hello_pool_size: 8             # DB request slots for hello, config and auth
