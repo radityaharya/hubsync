@@ -56,7 +56,11 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
 
    `admin backfill` re-emits every current row of `T` from the local node as `I` rows, 5,000 rows per transaction, each registered with `hs_register`, at the table's channel priority (spec section 9). Use the exact table/node arguments printed by `plan`.
 
-6. Let agents converge configuration. Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when behind; they apply `hs_table` changes and enabled LWW route changes by installing or removing capture and touch triggers through the same code as `hubsync admin capture install` (spec section 6). `admin capture install --all` also removes stale `hs_touch`/`hs_lww_nodelete` triggers from tables that no longer have an enabled LWW route. A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued. Verify capture on every node after changes:
+6. Let agents converge configuration. Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when behind; they apply `hs_table` changes and enabled LWW route changes by installing or removing capture and touch triggers through the same code as `hubsync admin capture install` (spec section 6). The hub does not run the agent config loop, so after `admin apply` changes a route's `lww` (or its tables), run `hubsync admin capture install --all` on the hub as well so its capture and touch triggers match; agents reconcile their own touch triggers on the next config sync.
+
+   Disabling or clearing `lww` removes `hs_touch` and `hs_lww_nodelete` on every node: while LWW is off, local writes are not touch-stamped and hard DELETEs are ordinary deletes (captured as `D`). Re-enabling LWW installs the triggers again; rows written while it was off keep their existing `updated_at`/`updated_by`, so run `hubsync admin backfill --table T` for rows that need to propagate, and expect those stale versions to be compared as-is (a row can lose to a newer version and appear in `hs_conflict_log`).
+
+   `admin capture install --all` also removes stale `hs_touch`/`hs_lww_nodelete` triggers from tables that no longer have an enabled LWW route. A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued. Verify capture on every node after changes:
 
    ```sh
    hubsync admin capture verify

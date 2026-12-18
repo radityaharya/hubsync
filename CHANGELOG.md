@@ -185,6 +185,12 @@ First public version.
   limit in statement mode. Re-run `capture install --all` on every node, and
   upgrade the hub before spokes: an old receiver rejects a marker row with
   `schema_mismatch`.
+- **LWW touch triggers.** `admin capture install` and agent config sync now
+  install `hs_touch` and `hs_lww_nodelete` only while a table has an enabled
+  LWW route, and remove them otherwise. After upgrading, existing stale touch
+  triggers on tables without an enabled LWW route are reported by
+  `capture verify` and `doctor` as `orphan_trigger` drift until you run
+  `hubsync admin capture install --all` on that node.
 - **Unrouted tables.** The hub applies a pushed row only if an enabled route
   sends its table from the pushing node's group to `hub`. Add the
   `store->hub` route before upgrading the hub, and run
