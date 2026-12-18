@@ -10,16 +10,16 @@ Manage channels, tables and routes safely from the single `sync.yaml` file kept 
 - You can run the hub's `hubsync admin` CLI against the hub database and read its `hs_channel`, `hs_table`, `hs_route`, `hs_meta` rows.
 - The YAML follows the schema rules: unknown fields are rejected; routes list `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); the `from`/`to` list shorthand is not accepted; `store->store` means hub relay and requires `store->hub`; filters are allowed only on flows into stores (spec section 6).
 - Tables follow the rules of spec section 3: primary key present, one channel per table, foreign keys between synced tables stay inside one channel, statement-mode keys immutable, filter columns immutable after insert; LWW routes use `updated_at`/`updated_by` and soft delete.
-- Apply runs on the hub. `admin plan` performs DB-backed checks (PK, FK inside one channel, statement-mode key immutability, filter `EXPLAIN`, LWW columns) and diffs against `hs_channel`, `hs_table`, `hs_route` (spec sections 6, 13; TASKS M2). Ownership privileges are checked with the separate `hubsync admin ownership check` command — implemented; ownership checks are NOT YET part of `admin plan` on this branch.
+- Apply runs on the hub. `admin plan` performs DB-backed checks (PK, FK inside one channel, statement-mode key immutability, filter `EXPLAIN`, LWW columns, `owner_key` column existence/NOT NULL/primary-key membership) and diffs against `hs_channel`, `hs_table`, `hs_route` (spec sections 6, 13; TASKS M2). It also reports hub ownership checks (`write_privilege` and `owner_not_hubsync`) as plan warnings; `hubsync admin ownership check` remains available for spoke databases and explicit `--role` lists.
 - Table warnings: besides its errors, `admin plan` (and `admin capture install`) print one line per finding on stderr for UNLOGGED tables, tables with inheritance children or that inherit, and primary-key columns whose text form differs between nodes (`timestamp`, `timestamptz`, `float4`, `float8`, `json`, `money`, and domains over them). They never reject and do not change the exit code; pass `--strict` to exit 1 on any warning (for `capture install`, before anything is installed). See [`integration.md`](../integration.md) section 1.
 
 ## Status
 
-Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with `--confirm` for confirm-risk changes) — implemented; `hubsync admin backfill` — implemented; `hubsync admin capture install` — implemented; `hubsync admin capture verify` — implemented; `hubsync admin verify` — implemented. `admin apply` fills `hs_table.pk_cols` from the database catalog primary key (index order) on insert and update, and `admin plan` prints a `none`-risk informational `pk_cols` change when the stored value differs from the catalog, so capture install/reconcile and `admin backfill` work after a fresh apply. `NOT YET`: the drained table-channel move procedure (the risk table still marks a table channel change as blocked and `apply` refuses it even with `--confirm`); the channel-remove undelivered-backlog check; ownership checks inside `admin plan` (use `admin ownership check` separately).
+Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with `--confirm` for confirm-risk changes) — implemented; `hubsync admin backfill` — implemented; `hubsync admin capture install` — implemented; `hubsync admin capture verify` — implemented; `hubsync admin verify` — implemented. `admin apply` fills `hs_table.pk_cols` from the database catalog primary key (index order) on insert and update, and `admin plan` prints a `none`-risk informational `pk_cols` change when the stored value differs from the catalog, so capture install/reconcile and `admin backfill` work after a fresh apply. `NOT YET`: the drained table-channel move procedure (the risk table still marks a table channel change as blocked and `apply` refuses it even with `--confirm`); the channel-remove undelivered-backlog check.
 
 ## Steps
 
-1. Edit `sync.yaml` in git on a branch. Keep `version: 1`; declare `channels` (priority, optional `reserved_workers`, `max_rows`, `max_bytes`), `tables` (`channel`, `capture`), and `routes` (`tables`, `flows`, optional `filter`, `lww`). The example in `deploy/sync.yaml` uses priorities 10/20/30/90 and statement capture for `public.stocktake_line` and `public.stock_adjustment` (spec sections 6, 14).
+1. Edit `sync.yaml` in git on a branch. Keep `version: 1`; declare `channels` (priority, optional `reserved_workers`, `max_rows`, `max_bytes`), `tables` (`channel`, `capture`, optional `owner_key`), and `routes` (`tables`, `flows`, optional `filter`, `lww`). `owner_key` names a NOT NULL primary-key column whose value must equal the pushing node's `hs_node.owner_id` (default `node_id`). The example in `deploy/sync.yaml` uses priorities 10/20/30/90 and statement capture for `public.stocktake_line` and `public.stock_adjustment` (spec sections 6, 14).
 
 2. Validate, check database constraints and review the diff on the hub:
 
@@ -27,7 +27,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
    hubsync admin plan -f sync.yaml
    ```
 
-   `plan` rejects unknown fields, invalid FK/channel layouts, statement-mode key-changing `ON UPDATE CASCADE` foreign keys and bad filter expressions (it rejects `;`, `--`, `/*` and expressions failing `EXPLAIN` against the generated query; it is not a sandbox), and warns on statement-mode primary-key immutability, secondary unique constraints, missing indexes and missing routes. It prints the `hubsync admin backfill --table T --node N` command for every route that needs one (spec section 6).
+   `plan` rejects unknown fields, invalid FK/channel layouts, statement-mode key-changing `ON UPDATE CASCADE` foreign keys, bad filter expressions (it rejects `;`, `--`, `/*` and expressions failing `EXPLAIN` against the generated query; it is not a sandbox) and invalid `owner_key` columns (missing, nullable or not part of the primary key), and warns on statement-mode primary-key immutability, secondary unique constraints, missing indexes, missing routes and hub ownership privilege/owner mismatches. It prints the `hubsync admin backfill --table T --node N` command for every route that needs one (spec section 6).
 
 3. Classify every change against the risk table (spec section 6). `apply` refuses to run while any `blocked` change is present, even with `--confirm`:
 
@@ -72,7 +72,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
   SELECT key, value FROM hs_meta WHERE key = 'config_version';
   SELECT channel, priority, max_rows, max_bytes, reserved_workers, enabled
   FROM hs_channel ORDER BY priority;
-  SELECT table_name, channel, capture_mode, pk_cols
+  SELECT table_name, channel, capture_mode, pk_cols, owner_key
   FROM hs_table ORDER BY table_name;
   SELECT route_id, table_name, from_group, to_group, filter_expr, lww, enabled
   FROM hs_route ORDER BY route_id;
@@ -93,7 +93,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
 
 ## Rollback and failure modes
 
-- **`plan` rejects the file:** unknown field, invalid flow shorthand (`from`/`to`), `store->store` without `store->hub`, FK crossing channels, filter hitting immutable column rules, forbidden filter tokens or an `EXPLAIN` failure. Fix `sync.yaml` in git and re-run `plan` (spec section 6).
+- **`plan` rejects the file:** unknown field, invalid flow shorthand (`from`/`to`), `store->store` without `store->hub`, FK crossing channels, filter hitting immutable column rules, forbidden filter tokens, an `EXPLAIN` failure, or an `owner_key` column that is missing, nullable or not part of the primary key. Fix `sync.yaml` in git and re-run `plan` (spec section 6).
 - **`apply` refuses because of a blocked change:** a channel remove while a table uses it or an undelivered backlog exists, or a table channel change. Resolve the dependency/drain state; do not bypass with `--confirm` (spec section 6).
 - **Rolling back a config change:** revert the commit in git and run `plan` then `apply` with the previous file. Because apply is declarative, absent objects are removed; re-adding a route later does not resend existing rows unless the printed `admin backfill` is run (spec section 6).
 - **Route added but existing rows missing on a store:** run the backfill printed by `plan`: `hubsync admin backfill --table T --node N` (spec sections 6, 9).
