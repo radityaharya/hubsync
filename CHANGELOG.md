@@ -57,6 +57,13 @@ First public version.
   refuses when it changes the key (or captures as a normal update when the
   columns are outside the key). `ON DELETE CASCADE` deletes child rows and is
   captured as deletes.
+- `admin node token rotate --token-file` preflights the destination before
+  committing the new token hash, updates a symlink's target while keeping the
+  symlink, preserves the existing file's owner and group, and falls back to an
+  in-place rewrite when the directory is not writable but the existing file is
+  owned by the operator. Before, a file in a non-writable directory or a
+  symlinked secret failed after the DB hash rotated (losing the plaintext), and
+  atomic replacement replaced symlinks and changed ownership.
 
 ### Upgrade notes
 

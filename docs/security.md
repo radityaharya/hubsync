@@ -47,6 +47,20 @@ available (24 h by default). `--token-file` writes the new token to that path
 with mode `0400` and prints only the path; without it the token is printed once
 to stdout. The token is never logged.
 
+With `--token-file`, the destination is resolved and checked before the
+rotation transaction commits, so an unwritable directory, a read-only mount, a
+non-regular file, a symlink loop or an existing file owned by another user
+fails before the database hash changes. On success the file is replaced
+atomically through a temporary sibling with mode `0400`; if the path is a
+symlink, the link is kept and its target is updated in the target's directory.
+Atomic replacement needs write permission on the target's directory and
+preserves the existing file's owner and group. When the directory is not
+writable, an existing regular file owned by the invoking user is rewritten in
+place instead (still mode `0400`, but a crash mid-write can leave a partial
+token). The window between committing the new hash and finishing the file
+write is unavoidable: if the write still fails after preflight, the error says
+so and the operator must rotate again.
+
 `hubsync admin node token show --node N` prints only whether a previous token is
 still valid and its expiry (or `none` / `invalid`). It never prints hashes or
 tokens.

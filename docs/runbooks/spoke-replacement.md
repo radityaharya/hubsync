@@ -53,7 +53,7 @@ The spec names `admin node token rotate --node N` but does not define its flags;
    hubsync admin node token rotate --node store-017 --token-file /tmp/store-017.token
    ```
 
-   The old token stays valid for `token_grace` (default 24 h; spec sections 7, 10); use `--grace 0` to revoke it immediately, for example after a leak. Without `--token-file` the new token is printed once to stdout; with `--token-file PATH` it is written to that path with mode `0400` and only the path is printed. The token is never logged. Deliver the new token to `/etc/hubsync/token` on the spoke host with mode `0400`, then restart the agent so it reads `agent.token_file`.
+   The old token stays valid for `token_grace` (default 24 h; spec sections 7, 10); use `--grace 0` to revoke it immediately, for example after a leak. Without `--token-file` the new token is printed once to stdout; with `--token-file PATH` it is written to that path with mode `0400` and only the path is printed. The destination is preflighted before the hash rotates: a symlink is kept and its target updated, atomic sibling replacement needs write permission on the target's directory (otherwise an existing file owned by you is rewritten in place), the existing owner/group is preserved, and a file owned by another user or an unwritable destination fails before the database changes. The token is never logged. Deliver the new token to `/etc/hubsync/token` on the spoke host with mode `0400`, then restart the agent so it reads `agent.token_file`.
 
    Verify file permissions: `stat -c '%a' /etc/hubsync/token` must print `400`.
 
