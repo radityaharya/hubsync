@@ -4,6 +4,7 @@ package bench_test
 
 import (
 	"context"
+	"sort"
 	"testing"
 	"time"
 )
@@ -11,6 +12,7 @@ import (
 const (
 	overheadRows      = 2000
 	overheadWarmup    = 100
+	overheadRounds    = 5
 	overheadMaxRatio  = 3.0 // CI guardrail; spec target (F-001) is at most 3x on a quiet host, recorded in docs
 	batchRowsPerTxn   = 500
 	overheadTableBare = "bench_t10_bare"
@@ -85,7 +87,8 @@ func BenchmarkCaptureRow_Batch500(b *testing.B) {
 }
 
 // TestCaptureRowOverhead measures single-row insert transactions over
-// overheadRows rows for bare and captured tables and records the ratio. It
+// overheadRows rows for bare and captured tables, in alternating rounds, and
+// records the median per-round ratio. It
 // fails only when the captured path is more than overheadMaxRatio times bare,
 // so slow or loaded CI hosts do not flake; the spec's 15% target is tracked in
 // docs/benchmarks/README.md.
@@ -114,12 +117,22 @@ func TestCaptureRowOverhead(t *testing.T) {
 	runRows("warmup bare", bareSQL, overheadWarmup)
 	runRows("warmup captured", capSQL, overheadWarmup)
 
-	bare := runRows(overheadTableBare, bareSQL, overheadRows)
-	captured := runRows(overheadTableCap, capSQL, overheadRows)
+	// Alternate bare and captured rounds and take the median per-round ratio,
+	// so a burst of runner noise lands on one round instead of one side.
+	var bare, captured time.Duration
+	ratios := make([]float64, 0, overheadRounds)
+	for r := 0; r < overheadRounds; r++ {
+		b := runRows(overheadTableBare, bareSQL, overheadRows/overheadRounds)
+		c := runRows(overheadTableCap, capSQL, overheadRows/overheadRounds)
+		bare += b
+		captured += c
+		ratios = append(ratios, float64(c)/float64(b))
+	}
+	sort.Float64s(ratios)
 
 	barePerRow := float64(bare.Nanoseconds()) / overheadRows
 	capPerRow := float64(captured.Nanoseconds()) / overheadRows
-	ratio := float64(captured) / float64(bare)
+	ratio := ratios[len(ratios)/2]
 	overheadPct := (ratio - 1) * 100
 	t.Logf("row capture overhead: rows=%d bare=%.0f ns/row captured=%.0f ns/row ratio=%.2fx overhead=%.1f%% (spec target <15%%, CI guardrail %.1fx)",
 		overheadRows, barePerRow, capPerRow, ratio, overheadPct, overheadMaxRatio)
