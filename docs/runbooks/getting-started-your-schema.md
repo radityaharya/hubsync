@@ -233,7 +233,7 @@ The states are the ones the web console shows, from the same code (`internal/con
 `--json` writes one line. The keys are stable: `format_version` is 1 and changes only when a key is removed or changes meaning; new keys may be added.
 
 ```json
-{"format_version":1,"generated_at":"2026-12-16T18:49:12.667207736Z","hub":{"cli_version":"dev","schema_version":5,"config_version":1},"spokes":[{"id":"store-017","zone":"default","state":"in_sync","state_detail":"in sync","lag_seconds":0,"waiting_to_spoke":0,"waiting_to_hub":0,"last_seen":"2026-12-16T18:49:08.832703Z","last_seen_seconds":3.8344994999999997,"agent_version":"dev","schema_version":5,"last_error":""}],"totals":{"spokes":1,"by_state":{"in_sync":1},"waiting_to_spoke":0,"waiting_to_hub":0,"max_lag_seconds":0},"health":"healthy","exit_code":0}
+{"format_version":1,"generated_at":"2026-12-16T18:49:12.667207736Z","hub":{"cli_version":"dev","schema_version":10,"config_version":1},"spokes":[{"id":"store-017","zone":"default","state":"in_sync","state_detail":"in sync","lag_seconds":0,"waiting_to_spoke":0,"waiting_to_hub":0,"last_seen":"2026-12-16T18:49:08.832703Z","last_seen_seconds":3.8344994999999997,"agent_version":"dev","schema_version":10,"last_error":""}],"totals":{"spokes":1,"by_state":{"in_sync":1},"waiting_to_spoke":0,"waiting_to_hub":0,"max_lag_seconds":0},"health":"healthy","exit_code":0}
 ```
 
 - `hub.cli_version` is the version of the binary that ran `status`: the hub does not store its own version in the database.

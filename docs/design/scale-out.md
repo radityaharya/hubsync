@@ -1,6 +1,10 @@
 # Design: scaling past one hub
 
-Status: proposed for analysis; no code changes. Related: ingest/apply split
+Status: proposed for analysis; no code changes. **Update after the
+hs-integration merge:** push spools before admission, request classes have
+separate slot limits, and the purge floor includes paused and blocked peers;
+statements below about slow pushes pinning apply workers and the active-only
+purge floor describe the earlier code. Line citations predate the merge. Related: ingest/apply split
 (`docs/design/ingest-apply-split.md`) and the 500-spoke target in
 `docs/spec.md:29`.
 

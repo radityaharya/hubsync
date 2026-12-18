@@ -1,8 +1,13 @@
 # Design: ingest/apply split (spool-then-apply, plane-separated pools)
 
-Status: proposed; a first implementation is in progress in the separate
-`hs-e-hub-resilience` worktree (uncommitted at the time this note was
-written). This document describes the target end state, what that first
+Status: proposed. **Update after the hs-integration merge:** the first version
+is merged: push spools and validates the body under stream deadlines before
+admission (`internal/hub/push.go`, `spool.go`, `stream.go`), request classes
+have separate slot limits over one pool sized by `HubConfig.DBPoolConns()`
+(`internal/hub/pools.go`, `internal/config/config.go`). Durable spooling and
+asynchronous apply remain proposed. Sections below that describe the
+body-in-transaction push path and the `apply_workers + 8` pool describe the
+code as it was when this note was written. This document describes the target end state, what that first
 version already covers, and what it leaves open. It does not modify product
 code.
 

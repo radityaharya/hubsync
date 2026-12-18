@@ -3,6 +3,14 @@
 Status: proposed. Supersedes wall-clock last-write-wins for shared tables in
 `docs/spec.md` §8 and adds conflict detection to every synced table.
 
+**Update after the hs-integration merge:** `hs_touch` is now monotonic
+(migration 00010), the hub relays its winning row back when an incoming LWW
+row loses (`internal/apply/relay.go`), far-future `updated_at` is rejected,
+and the hub checks that row `origin` equals the authenticated node
+(`internal/apply/ownership.go`). The behind-clock divergence and origin-trust
+problems described below are fixed; skew within the bound still decides
+winners, which is what this design replaces. Line citations predate the merge.
+
 ## Problem
 
 Shared tables currently resolve conflicts with last-write-wins on

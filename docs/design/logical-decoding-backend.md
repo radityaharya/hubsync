@@ -1,6 +1,10 @@
 # Design: optional logical-decoding capture backend
 
-Status: proposed, gated and optional. A second capture backend beside the
+Status: proposed, gated and optional. **Update after the hs-integration
+merge:** capture and TRUNCATE-guard triggers are `ENABLE ALWAYS` (migration
+00009), so `session_replication_role = replica` no longer bypasses capture;
+the coverage comparison below describes the earlier code. Line citations
+predate the merge. A second capture backend beside the
 trigger + commit-ticket backend (`docs/spec.md` §4, §5), chosen per node (or
 per database) only where PostgreSQL supports and the operator accepts its
 operational costs.
