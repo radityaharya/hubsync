@@ -120,9 +120,11 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 
 	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
 		('hub', 'hub', 'active'), ('store1', 'store', 'active'),
-		('store2', 'store', 'active'), ('store3', 'store', 'disabled')`)
+		('store2', 'store', 'active'), ('store3', 'store', 'disabled'),
+		('store4', 'store', 'needs_load')`)
 	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
-		('store1', 'shared', 6), ('store2', 'shared', 5), ('store3', 'shared', 0)`)
+		('store1', 'shared', 6), ('store2', 'shared', 5), ('store3', 'shared', 6),
+		('store4', 'shared', 0)`)
 
 	lwwInsertTombstone(t, ctx, pool, "c1", oldDeleted, oldVersion, "store1")
 	lwwInsertTombstone(t, ctx, pool, "c2", oldDeleted, oldVersion, "store1")
@@ -178,9 +180,19 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 		t.Fatalf("hs_txn rows after hard delete = %d, want %d (must not be captured)", got, txnBefore)
 	}
 
-	// Once store2 acks commit 6, c2 becomes provable and safe; disabled store3
-	// does not block.
+	// A paused (disabled) peer still holds the floor, like the janitor purge:
+	// it resumes incrementally and must receive the deletion. A needs_load
+	// peer (store4) does not block: its next sync is a fresh snapshot.
+	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 5 WHERE peer = 'store3'`)
 	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 6 WHERE peer = 'store2'`)
+	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{OlderThan: 7 * 24 * time.Hour, Clock: clk})
+	if err != nil {
+		t.Fatalf("dry run with paused peer behind: %v", err)
+	}
+	if res.WouldDelete != 0 || res.Refusals["peer_unacked:store3"] != 1 {
+		t.Fatalf("dry run with paused peer behind = %+v, want c2 refused by store3", res)
+	}
+	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 6 WHERE peer = 'store3'`)
 	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
 		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "bob", Clock: clk,
 	})
