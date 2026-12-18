@@ -58,7 +58,7 @@ Verified by: `test/restore` `TestRestore1_RewindThenConverge`, `TestRestore1b_Tr
    hubsync admin node reload --node store-017
    ```
 
-   `node reload` sets `needs_load`; the next `/hello` triggers the snapshot load. A node in `needs_load` or `loading` neither pushes nor pulls batches; its outbox keeps growing until the load finishes, bounded by `max_outbox_age`. `node reload` replaces hub-owned tables on the spoke only; the hub keeps its spoke-owned history, and backfill re-sends the spoke-owned rows the spoke still has.
+   `node reload` sets `needs_load`; the next `/hello` triggers the snapshot load. A node in `needs_load` or `loading` does not pull batches and its agent does not run normal push workers, but the loader drains its pending local outbox batches for the loaded tables before taking the snapshot (push is accepted while loading), so local writes are not lost; the rest of its outbox keeps growing until the load finishes, bounded by `max_outbox_age`. `node reload` replaces hub-owned tables on the spoke only; the hub keeps its spoke-owned history, and backfill re-sends the spoke-owned rows the spoke still has.
 
 4. Expect duplicates and do not suppress them. Rewound hub-origin batches, re-pushed spoke changes and backfilled rows may reach a node that already has them; apply is idempotent: the `hs_applied_batch` insert and data changes commit together, and a duplicate batch id rolls back and replies `duplicate` (spec sections 7, 8). If a load is interrupted, the node stays `loading` and the next `/hello` restarts the load from the snapshot step (spec section 9).
 

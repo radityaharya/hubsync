@@ -348,21 +348,42 @@ func (s *Server) copyPushBody(body io.Reader, counted *byteCounter, spool *pushS
 	}
 }
 
-// checkPushNode maps the node's status to a wire error. It uses the status
-// Auth already read for this request and only queries hs_node when called
-// outside the Auth middleware.
-func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
+// nodeGateStatus reads the node status Auth already put in the context, or
+// queries hs_node when the gate is called outside the Auth middleware.
+func (s *Server) nodeGateStatus(ctx context.Context, nodeID string) (string, error) {
 	status, ok := nodeStatusFromContext(ctx)
-	if !ok {
-		if s.lookup == nil {
-			return fmt.Errorf("hub: push: no node lookup")
-		}
-		var err error
-		if _, status, err = s.controlLookup().TokenHash(ctx, nodeID); err != nil {
-			return pushLookupError(err)
-		}
+	if ok {
+		return status, nil
+	}
+	if s.lookup == nil {
+		return "", fmt.Errorf("hub: push: no node lookup")
+	}
+	_, status, err := s.controlLookup().TokenHash(ctx, nodeID)
+	if err != nil {
+		return "", pushLookupError(err)
+	}
+	return status, nil
+}
+
+// checkPushNode maps the node's status to a wire error for /v1/push. Pushing
+// is allowed while needs_load or loading: a spoke being loaded may hold
+// unpushed local writes to shared tables, and its loader drains them before
+// taking the hub snapshot. Pulling still waits for the load to finish.
+func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
+	status, err := s.nodeGateStatus(ctx, nodeID)
+	if err != nil {
+		return err
 	}
 	return pushStatusError(status)
+}
+
+// checkPullNode maps the node's status to a wire error for /v1/pull.
+func (s *Server) checkPullNode(ctx context.Context, nodeID string) error {
+	status, err := s.nodeGateStatus(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	return pullStatusError(status)
 }
 
 func pushLookupError(err error) error {
@@ -380,14 +401,25 @@ func pushLookupError(err error) error {
 
 func pushStatusError(status string) error {
 	switch status {
-	case "active":
+	case "active", "needs_load", "loading":
 		return nil
-	case "needs_load", "loading":
-		return wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pushing")
 	case "blocked", "disabled":
 		return wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
 	default:
 		return fmt.Errorf("hub: push: unknown node status")
+	}
+}
+
+func pullStatusError(status string) error {
+	switch status {
+	case "active":
+		return nil
+	case "needs_load", "loading":
+		return wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pulling")
+	case "blocked", "disabled":
+		return wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
+	default:
+		return fmt.Errorf("hub: pull: unknown node status")
 	}
 }
 

@@ -75,6 +75,8 @@ func registerLoadConfig(t *testing.T, pool *pgxpool.Pool) {
 	loadExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
 		('public.product', 'hub', 'store', NULL),
 		('public.price', 'hub', 'store', 'o.row_data->>''store_id'' = :target')`)
+	loadExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 }
 
 func insertLocalAgentNode(t *testing.T, pool *pgxpool.Pool, nodeID string) {
@@ -657,6 +659,8 @@ func TestTLOAD_StoreToStoreRelayTableAndCursor(t *testing.T) {
 	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
 		('public.shared', 'store', 'hub', NULL),
 		('public.shared', 'store', 'store', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'a'), (2, 'b')`)
 	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
 		t.Fatalf("register store1: %v", err)
@@ -1065,5 +1069,266 @@ func TestTLOAD_SnapshotReleasedOnFinishAndTTL(t *testing.T) {
 	}
 	if code, _ := postLoadFinish(t, hubURL, loadTestToken, "store1", begin1.LoadID); code != http.StatusOK {
 		t.Fatalf("idempotent finish of first load status = %d, want 200", code)
+	}
+}
+
+func registerLoadSharedConfig(t *testing.T, hubPool *pgxpool.Pool) {
+	t.Helper()
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+		('public.shared', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.shared', 'store', 'hub', NULL),
+		('public.shared', 'store', 'store', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+}
+
+func createLoadSharedTable(t *testing.T, pools ...*pgxpool.Pool) {
+	t.Helper()
+	const ddl = `CREATE TABLE public.shared (id int PRIMARY KEY, v text NOT NULL)`
+	for _, pool := range pools {
+		loadExec(t, pool, ddl)
+	}
+}
+
+// H1: a store-pending local write to a store->store shared table must survive
+// an initial load. The hub accepts the push while the node is needs_load, the
+// agent drains its outbox under the table lock before taking the snapshot, and
+// the loaded snapshot then contains the local write for this spoke and every
+// other store.
+func TestTLOAD_LoadDrainsLocalSharedTableWrites(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	store2 := testutil.NewMigratedDB(t, "store2")
+	createLoadSharedTable(t, hubPool, store1, store2)
+	registerLoadSharedConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store2", "store", loadTestToken2); err != nil {
+		t.Fatalf("register store2: %v", err)
+	}
+
+	a2 := newLoadAgent(t, hubURL, store2, "store2", loadTestToken2, nil)
+	if err := a2.Load(ctx); err != nil {
+		t.Fatalf("store2 Load: %v", err)
+	}
+	if status := nodeStatus(t, hubPool, "store2"); status != "active" {
+		t.Fatalf("store2 status = %q, want active", status)
+	}
+
+	a1 := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a1.SyncConfig(ctx); err != nil {
+		t.Fatalf("store1 SyncConfig: %v", err)
+	}
+	// Local captured write while store1 is still needs_load; nothing pushes it
+	// because the agent's workers are not running.
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+	var pending int
+	if err := store1.QueryRow(ctx, `SELECT count(*) FROM hs_txn WHERE commit_no IS NOT NULL`).Scan(&pending); err != nil {
+		t.Fatalf("count pending store1 txns: %v", err)
+	}
+	if pending != 1 {
+		t.Fatalf("store1 pending txns = %d, want 1", pending)
+	}
+	if got := readTableMap(t, hubPool, "public.shared", []string{"id"}); len(got) != 1 {
+		t.Fatalf("hub rows before load = %d, want 1", len(got))
+	}
+
+	if err := a1.Load(ctx); err != nil {
+		t.Fatalf("store1 Load: %v", err)
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "active" {
+		t.Fatalf("store1 hub status = %q, want active", status)
+	}
+	if status := nodeStatus(t, store1, "store1"); status != "active" {
+		t.Fatalf("store1 local status = %q, want active", status)
+	}
+	if err := store1.QueryRow(ctx, `SELECT count(*) FROM hs_txn t
+		WHERE t.commit_no IS NOT NULL
+		  AND t.commit_no > COALESCE((SELECT c.acked_no FROM hs_cursor c
+			WHERE c.peer = 'hub' AND c.channel = t.channel), 0)`).Scan(&pending); err != nil {
+		t.Fatalf("count store1 pending txns after load: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("store1 pending txns after load = %d, want 0", pending)
+	}
+	want := map[string]string{"1": `"hub"`, "2": `"local"`}
+	for name, pool := range map[string]*pgxpool.Pool{"hub": hubPool, "store1": store1} {
+		got := readTableMap(t, pool, "public.shared", []string{"id"})
+		if len(got) != len(want) {
+			t.Fatalf("%s shared rows after load = %v, want local write kept", name, got)
+		}
+		for key, expect := range want {
+			if !strings.Contains(got[key], expect) {
+				t.Fatalf("%s shared row %s = %s, want value %s", name, key, got[key], expect)
+			}
+		}
+	}
+
+	// The hub relayed store1's pushed row for store2; pulling it converges.
+	if _, err := a2.PullChannel(ctx, "catalog"); err != nil {
+		t.Fatalf("store2 PullChannel: %v", err)
+	}
+	store2Rows := readTableMap(t, store2, "public.shared", []string{"id"})
+	if len(store2Rows) != len(want) || !strings.Contains(store2Rows["2"], `"local"`) {
+		t.Fatalf("store2 shared rows = %v, want local write relayed", store2Rows)
+	}
+	hubRows := readTableMap(t, hubPool, "public.shared", []string{"id"})
+	if !maps.Equal(hubRows, store2Rows) {
+		t.Fatalf("hub and store2 diverged: hub=%v store2=%v", hubRows, store2Rows)
+	}
+}
+
+type failLoadPushTransport struct {
+	base http.RoundTripper
+}
+
+func (t *failLoadPushTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasPrefix(req.URL.Path, "/v1/push") {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Status:     "500 Internal Server Error",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"unavailable","message":"injected"}}`)),
+			Request:    req,
+		}, nil
+	}
+	return t.base.RoundTrip(req)
+}
+
+// A failed drain aborts the load before the local transaction truncates
+// anything: the spoke keeps its row and outbox, and a later load retries.
+func TestTLOAD_DrainFailureAbortsBeforeTruncate(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	registerLoadSharedConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+
+	seed := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := seed.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, func(o *agent.Options) {
+		o.HTTPClient = &http.Client{Transport: &failLoadPushTransport{base: o.HTTPClient.Transport}}
+	})
+	if err := a.Load(ctx); err == nil {
+		t.Fatal("Load succeeded despite injected push failure")
+	}
+	got := readTableMap(t, store1, "public.shared", []string{"id"})
+	if len(got) != 1 || !strings.Contains(got["2"], `"local"`) {
+		t.Fatalf("store1 shared rows after failed drain = %v, want local row 2 intact", got)
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "needs_load" {
+		t.Fatalf("hub status after failed drain = %q, want needs_load", status)
+	}
+	var pending int
+	if err := store1.QueryRow(ctx, `SELECT count(*) FROM hs_txn WHERE commit_no IS NOT NULL`).Scan(&pending); err != nil {
+		t.Fatalf("count pending txns: %v", err)
+	}
+	if pending != 1 {
+		t.Fatalf("store1 pending txns after failed drain = %d, want 1", pending)
+	}
+
+	retry := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := retry.Load(ctx); err != nil {
+		t.Fatalf("retry Load: %v", err)
+	}
+	for name, pool := range map[string]*pgxpool.Pool{"hub": hubPool, "store1": store1} {
+		got := readTableMap(t, pool, "public.shared", []string{"id"})
+		if len(got) != 2 || !strings.Contains(got["2"], `"local"`) {
+			t.Fatalf("%s shared rows after retry load = %v, want rows 1 and 2", name, got)
+		}
+	}
+}
+
+// A writer committing around the load is serialized by the table lock: a
+// commit before the lock is in the drained outbox and snapshot, and writes
+// after the load commit stay local and reach the hub on the next push.
+func TestTLOAD_LoadSerializesConcurrentWriter(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	registerLoadSharedConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	var writerWG sync.WaitGroup
+	var writtenMu sync.Mutex
+	var written []int
+	var writerErr atomic.Value
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for id := 1000; ; id++ {
+			if writerCtx.Err() != nil {
+				return
+			}
+			if _, err := store1.Exec(writerCtx,
+				`INSERT INTO public.shared (id, v) VALUES ($1, 'live')`, id); err != nil {
+				if writerCtx.Err() == nil {
+					writerErr.Store(err)
+				}
+				return
+			}
+			writtenMu.Lock()
+			written = append(written, id)
+			writtenMu.Unlock()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	waitForCondition(t, 5*time.Second, "live writer to start", func() bool {
+		writtenMu.Lock()
+		defer writtenMu.Unlock()
+		return len(written) >= 2
+	})
+
+	if err := a.Load(ctx); err != nil {
+		cancelWriter()
+		writerWG.Wait()
+		t.Fatalf("Load: %v", err)
+	}
+	cancelWriter()
+	writerWG.Wait()
+	if err := writerErr.Load(); err != nil {
+		t.Fatalf("writer failed: %v", err)
+	}
+	if _, err := a.PushChannel(ctx, "catalog"); err != nil {
+		t.Fatalf("post-load PushChannel: %v", err)
+	}
+	writtenMu.Lock()
+	ids := append([]int(nil), written...)
+	writtenMu.Unlock()
+	spokeRows := readTableMap(t, store1, "public.shared", []string{"id"})
+	hubRows := readTableMap(t, hubPool, "public.shared", []string{"id"})
+	for _, id := range ids {
+		key := strconv.Itoa(id)
+		if _, ok := spokeRows[key]; !ok {
+			t.Fatalf("spoke lost concurrent row %d", id)
+		}
+		if _, ok := hubRows[key]; !ok {
+			t.Fatalf("hub missing concurrent row %d", id)
+		}
+	}
+	if !maps.Equal(spokeRows, hubRows) {
+		t.Fatalf("spoke and hub diverged after concurrent writer: spoke=%d hub=%d", len(spokeRows), len(hubRows))
 	}
 }

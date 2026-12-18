@@ -213,20 +213,28 @@ func TestPush_UnknownColumn409(t *testing.T) {
 	}
 }
 
-func TestPush_NeedsLoad409(t *testing.T) {
-	env := newPushIntegrationEnv(t)
-	pushExec(t, env.hub, `UPDATE hs_node SET status = 'needs_load' WHERE node_id = $1`, pushNodeID)
-	body := pushValidBody(t)
+// A spoke being loaded may still have unpushed local writes to shared tables;
+// its loader drains them before taking the snapshot, so /v1/push is accepted
+// while the node is needs_load or loading.
+func TestPush_NeedsLoadOrLoadingAccepted(t *testing.T) {
+	for _, nodeStatus := range []string{"needs_load", "loading"} {
+		t.Run(nodeStatus, func(t *testing.T) {
+			env := newPushIntegrationEnv(t)
+			pushExec(t, env.hub, `UPDATE hs_node SET status = $2 WHERE node_id = $1`, pushNodeID, nodeStatus)
+			body := pushValidBody(t)
 
-	status, _, envl, raw := pushPostResult(t, env, body)
-	if status != http.StatusConflict {
-		t.Fatalf("status = %d, want 409: %s", status, raw)
-	}
-	if envl.Error.Code != "reload_required" {
-		t.Fatalf("code = %q, want reload_required", envl.Error.Code)
-	}
-	if got := pushCount(t, env.hub, `SELECT count(*) FROM public.items`); got != 0 {
-		t.Fatalf("public.items rows = %d, want 0", got)
+			status, result, _, raw := pushPostResult(t, env, body)
+			if status != http.StatusOK || result != "applied" {
+				t.Fatalf("push while %s = (%d, %q), want (200, applied): %s", nodeStatus, status, result, raw)
+			}
+			if got := pushCount(t, env.hub, `SELECT count(*) FROM public.items WHERE id = 1 AND name = 'widget'`); got != 1 {
+				t.Fatalf("public.items matching row = %d, want 1", got)
+			}
+			if got := pushCount(t, env.hub, `SELECT count(*) FROM hs_applied_batch WHERE peer = $1 AND batch_id = $2`,
+				pushNodeID, pushBatchID); got != 1 {
+				t.Fatalf("hs_applied_batch rows = %d, want 1", got)
+			}
+		})
 	}
 }
 

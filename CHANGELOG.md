@@ -70,6 +70,14 @@ First public version.
   owned by the operator. Before, a file in a non-writable directory or a
   symlinked secret failed after the DB hash rotated (losing the plaintext), and
   atomic replacement replaced symlinks and changed ownership.
+- An initial load no longer loses unpushed local writes to shared store-to-store
+  tables. A node in `needs_load` or `loading` may now push its own pending local
+  outbox batches while it still cannot pull, and the agent takes `ACCESS
+  EXCLUSIVE` locks on the tables it will replace, drains their channels to the
+  hub, then asks for the snapshot before truncating and copying in the same
+  transaction. Before, the load truncated every returned table from a snapshot
+  taken without those local writes, and the hub never echoes a row back to its
+  origin, so the spoke lost them permanently.
 
 ### Upgrade notes
 

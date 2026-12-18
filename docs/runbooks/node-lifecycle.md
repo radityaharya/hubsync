@@ -13,8 +13,8 @@ writing arbitrary `hs_node.status` values.
 
 | State | Stored in `hs_node.status` | Meaning |
 | --- | --- | --- |
-| `needs_load` | yes | Registered, forced to reload, offline past `max_outbox_age` while `active`/`loading`, or resumed without a usable cursor. The next `/hello` starts a snapshot load. |
-| `loading` | yes | A snapshot load is in progress. An interrupted load stays here and restarts on the next `/hello`. |
+| `needs_load` | yes | Registered, forced to reload, offline past `max_outbox_age` while `active`/`loading`, or resumed without a usable cursor. The next `/hello` starts a snapshot load. May still push pending local outbox batches; pulling is refused with `409 reload_required`. |
+| `loading` | yes | A snapshot load is in progress. An interrupted load stays here and restarts on the next `/hello`. May still push pending local outbox batches (the loader drains loaded tables before its snapshot); pulling is refused with `409 reload_required`. |
 | `active` | yes | Normal sync; the node pushes and pulls batches. |
 | `blocked` | yes | Operator or failed-batch block. Sync endpoints answer `403 node_blocked`. Holds the purge floor while online within `max_outbox_age`; once offline past it, keeps status and leaves the floor. |
 | `disabled` | yes | Paused by an operator from the console. Sync endpoints answer `403 node_blocked`. Holds the purge floor while online within `max_outbox_age`; once offline past it, keeps status and leaves the floor. |

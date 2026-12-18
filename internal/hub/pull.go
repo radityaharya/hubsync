@@ -107,7 +107,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.checkPushNode(r.Context(), nodeID); err != nil {
+	if err := s.checkPullNode(r.Context(), nodeID); err != nil {
 		wire.WriteError(w, err)
 		return
 	}

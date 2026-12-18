@@ -140,6 +140,16 @@ func TestTLOAD_ParseLoadColumnsAndCopySQL(t *testing.T) {
 	}
 }
 
+func TestTLOAD_VerifyLoadTablesLocked(t *testing.T) {
+	if err := verifyLoadTablesLocked([]string{"public.product"}, []wire.LoadTable{{Table: "public.product"}}); err != nil {
+		t.Fatalf("verifyLoadTablesLocked matching: %v", err)
+	}
+	err := verifyLoadTablesLocked([]string{"public.product"}, []wire.LoadTable{{Table: "public.shared"}})
+	if err == nil || !strings.Contains(err.Error(), "not in the local load routes") {
+		t.Fatalf("verifyLoadTablesLocked extra = %v, want unlocked-table error", err)
+	}
+}
+
 func TestTLOAD_AgentLoadWithoutDatabase(t *testing.T) {
 	hub := newFakeHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request %s", r.URL.Path)

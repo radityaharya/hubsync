@@ -29,6 +29,9 @@ var (
 	loadTxSetupSQL          = sqlfs.Must("load_tx_setup.sql")
 	loadDeferConstraintsSQL = sqlfs.Must("load_defer_constraints.sql")
 	loadAgentNodeStatusSQL  = sqlfs.Must("load_node_set_status.sql")
+	loadLocalGroupSQL       = sqlfs.Must("load_local_group.sql")
+	loadLockTablesSQL       = sqlfs.Must("load_lock_tables.sql")
+	loadDrainChannelsSQL    = sqlfs.Must("load_drain_channels.sql")
 )
 
 const (
@@ -109,15 +112,23 @@ func newLoadMetrics(reg *prometheus.Registry) (*loadMetrics, error) {
 	return &loadMetrics{rows: rowsVec, second: seconds}, nil
 }
 
-// Load runs the spoke side of the snapshot load (spec section 9): ask the hub
-// for a load snapshot, then in ONE local transaction truncate the hub-owned
-// tables, COPY each table streamed from the hub, commit, tell the hub the load
-// is finished and mark the local node active. Workers must be stopped.
+// Load runs the spoke side of the snapshot load (spec section 9). It first
+// narrows the loaded tables down from the synced config, then in ONE local
+// transaction locks those tables ACCESS EXCLUSIVE, drains the local outbox
+// batches for their channels to the hub, asks the hub for a snapshot (which
+// now includes those pushes), truncates the locked tables and COPYs each table
+// streamed from the hub. Holding the locks from before the drain until commit
+// keeps application writers from committing a row between the drain and the
+// snapshot; writers blocked on the lock run after commit and capture normally.
+// Workers must be stopped.
 func (a *Agent) Load(ctx context.Context) error {
 	a.stopWorkers()
 	pool, ok := a.meta.(*pgxpool.Pool)
 	if !ok || pool == nil {
 		return errors.New("agent: load: no database configured")
+	}
+	if a.push == nil || a.push.outbox == nil {
+		return errors.New("agent: load: no outbox configured")
 	}
 	start := a.clock.Now()
 	metrics, err := newLoadMetrics(a.registry)
@@ -127,25 +138,62 @@ func (a *Agent) Load(ctx context.Context) error {
 	defer func() {
 		metrics.second.Observe(a.clock.Now().Sub(start).Seconds())
 	}()
-
-	begin, err := a.loadBegin(ctx)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if begin.LoadID == "" || begin.Snapshot == "" {
-		return errors.New("agent: load: hub returned empty load_id or snapshot")
+	if pool.Config().MaxConns < 2 {
+		return errors.New("agent: load: database pool needs at least 2 connections to drain the outbox under table locks")
 	}
 
-	truncateParts := make([]string, 0, len(begin.Tables))
-	for _, t := range begin.Tables {
-		q, err := load.QuoteTable(t.Table)
-		if err != nil {
-			return fmt.Errorf("agent: load: %w", err)
-		}
-		truncateParts = append(truncateParts, q)
+	// Make the local hs_table/hs_route rows match the hub so the lock list is
+	// complete; load/begin below verifies the hub did not return any other table.
+	if err := a.SyncConfig(ctx); err != nil {
+		return fmt.Errorf("agent: load: sync config: %w", err)
 	}
 
+	var begin *wire.LoadBeginResponse
 	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		var group string
+		if err := tx.QueryRow(ctx, loadLocalGroupSQL, a.nodeID).Scan(&group); err != nil {
+			return fmt.Errorf("agent: load: read local node group: %w", err)
+		}
+		lockTables, err := queryLoadNames(ctx, tx, loadLockTablesSQL, group)
+		if err != nil {
+			return fmt.Errorf("agent: load: read local load tables: %w", err)
+		}
+		if err := lockLoadTables(ctx, tx, lockTables); err != nil {
+			return err
+		}
+		channels, err := queryLoadChannels(ctx, tx, loadDrainChannelsSQL, lockTables, hubPeer)
+		if err != nil {
+			return fmt.Errorf("agent: load: read drain channels: %w", err)
+		}
+		for _, channel := range channels {
+			if _, err := a.PushChannel(ctx, channel); err != nil {
+				return fmt.Errorf("agent: load: drain channel %s: %w", channel, err)
+			}
+		}
+
+		begin, err = a.loadBegin(ctx)
+		if err != nil {
+			return err
+		}
+		if begin.LoadID == "" || begin.Snapshot == "" {
+			return errors.New("agent: load: hub returned empty load_id or snapshot")
+		}
+		if err := verifyLoadTablesLocked(lockTables, begin.Tables); err != nil {
+			return err
+		}
+
+		truncateParts := make([]string, 0, len(begin.Tables))
+		for _, t := range begin.Tables {
+			q, err := load.QuoteTable(t.Table)
+			if err != nil {
+				return fmt.Errorf("agent: load: %w", err)
+			}
+			truncateParts = append(truncateParts, q)
+		}
+
 		if _, err := tx.Exec(ctx, loadTxSetupSQL); err != nil {
 			return fmt.Errorf("agent: load: set applying: %w", err)
 		}
@@ -179,6 +227,64 @@ func (a *Agent) Load(ctx context.Context) error {
 		"load_id", begin.LoadID,
 		"tables", len(begin.Tables),
 	)
+	return nil
+}
+
+func queryLoadNames(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func queryLoadChannels(ctx context.Context, tx pgx.Tx, query string, tables []string, peer string) ([]string, error) {
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	return queryLoadNames(ctx, tx, query, tables, peer)
+}
+
+func lockLoadTables(ctx context.Context, tx pgx.Tx, tables []string) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	quoted := make([]string, 0, len(tables))
+	for _, table := range tables {
+		q, err := load.QuoteTable(table)
+		if err != nil {
+			return fmt.Errorf("agent: load: %w", err)
+		}
+		quoted = append(quoted, q)
+	}
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+strings.Join(quoted, ", ")+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+		return fmt.Errorf("agent: load: lock tables: %w", err)
+	}
+	return nil
+}
+
+func verifyLoadTablesLocked(locked []string, tables []wire.LoadTable) error {
+	lockedSet := make(map[string]bool, len(locked))
+	for _, table := range locked {
+		lockedSet[table] = true
+	}
+	for _, t := range tables {
+		if !lockedSet[t.Table] {
+			return fmt.Errorf("agent: load: hub returned table %s that is not in the local load routes; refusing to truncate", t.Table)
+		}
+	}
 	return nil
 }
 

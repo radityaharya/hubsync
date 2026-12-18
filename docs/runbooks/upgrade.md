@@ -21,7 +21,7 @@ Everything below was observed with real processes by `test/upgrade` (run it with
 
 ## Order of operations
 
-Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one.
+Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one. The new hub also accepts `/v1/push` from `needs_load`/`loading` nodes so a reloading agent can drain pending local writes before its snapshot; an old hub rejects that drain with `409 reload_required`, so upgrade the hub first.
 
 ### 1. Hub
 
