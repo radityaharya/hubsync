@@ -41,6 +41,11 @@ First public version.
   deleted row (spec §8, `docs/integration.md`).
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
   (no row contents are logged).
+- Configuration logging (`Config.Redacted`, `String`, `LogValue`) masks the
+  database password in every pgx connection-string form, including URI query
+  values containing `;` (which Go's `url.Values` parser drops) and the
+  `sslpassword` client-key passphrase in URI and keyword/value DSNs. Before,
+  those valid DSNs printed the password or passphrase unchanged.
 - Operations: janitor (partition creation, default-partition repair, purge),
   Prometheus metrics, alert rules and a Grafana dashboard, `hubsync doctor`,
   `hubsync status`, `admin verify`, `admin rewind`, `admin backfill`,

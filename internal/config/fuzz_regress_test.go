@@ -18,6 +18,16 @@ func TestConfig_FUZZ_RedactedHidesEveryPasswordForm(t *testing.T) {
 		{"keyword quoted", "host=h password='hunter22 x' dbname=d"},
 		{"keyword quoted escape", `host=h password='hunter\'22' dbname=d`},
 		{"keyword last", "host=h dbname=d password=hunter22"},
+		// Semicolon is valid inside a URI query value for libpq/pgx, but Go's
+		// url.Values drops any semicolon-containing query pair; the old
+		// redactor therefore returned the URL unchanged.
+		{"query semicolon", "postgres://u@h/d?password=hunter22;x"},
+		{"query semicolon after other param", "postgres://u@h/d?sslmode=disable&password=hunter22;x"},
+		// sslpassword protects a client key in pgx URL and keyword/value DSNs.
+		{"query sslpassword", "postgres://u@h/d?sslpassword=hunter22"},
+		{"query spaced key", "postgres://u@h/d? password =hunter22"},
+		{"query percent key", "postgres://u@h/d?%70assword=hunter22"},
+		{"keyword sslpassword", "host=h user=u sslpassword=hunter22 dbname=d"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

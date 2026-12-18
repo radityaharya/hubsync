@@ -641,8 +641,9 @@ func (c *Config) Redacted() Config {
 
 // redactURLPassword masks the password in a pgx connection string. pgx accepts
 // two forms: a postgres:// URL (password in the userinfo or in a "password"
-// query parameter) and a libpq keyword/value string ("password=..."). A value
-// that cannot be parsed with confidence is replaced as a whole.
+// query parameter) and a libpq keyword/value string ("password=..."), and both
+// also accept sslpassword (the client key passphrase). A value that cannot be
+// parsed with confidence is replaced as a whole.
 func redactURLPassword(raw string) string {
 	if raw == "" {
 		return ""
@@ -651,6 +652,10 @@ func redactURLPassword(raw string) string {
 		return redactPostgresURL(raw)
 	}
 	return redactKeywordDSN(raw)
+}
+
+func isPasswordKey(key string) bool {
+	return strings.EqualFold(key, "password") || strings.EqualFold(key, "sslpassword")
 }
 
 func redactPostgresURL(raw string) string {
@@ -665,17 +670,36 @@ func redactPostgresURL(raw string) string {
 			changed = true
 		}
 	}
-	q := u.Query()
-	for k := range q {
-		if strings.EqualFold(k, "password") {
-			q.Set(k, "REDACTED")
+	if u.RawQuery != "" {
+		// Do not use url.Values: Go's parser rejects ';' in a query parameter,
+		// while libpq and pgx accept it as part of a value (for example a
+		// password containing ';'). Pair parsing mirrors pgx instead so a
+		// valid password can never be dropped unredacted.
+		pairs := strings.Split(u.RawQuery, "&")
+		queryChanged := false
+		for i, pair := range pairs {
+			rawKey, _, hasValue := strings.Cut(pair, "=")
+			if !hasValue {
+				continue
+			}
+			key, err := url.PathUnescape(strings.Trim(rawKey, " "))
+			if err != nil {
+				// The key cannot be decoded confidently; mask the whole DSN.
+				return "REDACTED"
+			}
+			if isPasswordKey(strings.Trim(key, " ")) {
+				pairs[i] = rawKey + "=REDACTED"
+				queryChanged = true
+			}
+		}
+		if queryChanged {
+			u.RawQuery = strings.Join(pairs, "&")
 			changed = true
 		}
 	}
 	if !changed {
 		return raw
 	}
-	u.RawQuery = q.Encode()
 	return u.String()
 }
 
@@ -733,7 +757,7 @@ func redactKeywordDSN(raw string) string {
 				i++
 			}
 		}
-		if strings.EqualFold(key, "password") {
+		if isPasswordKey(key) {
 			out.WriteString(raw[keyStart:sep])
 			out.WriteString("=REDACTED")
 		} else {

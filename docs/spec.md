@@ -1055,6 +1055,7 @@ Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbo
 - TLS everywhere; the hub's admin listener is bound to localhost or a private interface.
 - The `hubsync` database role owns `hs_*` objects and can write synced tables; application roles cannot touch `hs_*`.
 - Tokens are random, stored hashed on the hub, file-mounted on spokes with mode `0400`.
+- Loaded configuration logged through `Redacted`, `String` or `LogValue` masks the agent token and the database password in every pgx connection-string form: URL userinfo, the `password` and `sslpassword` query parameters, and `password`/`sslpassword` keyword/value pairs. A value that cannot be parsed confidently is replaced as a whole.
 - Logs never contain row contents, only table, op, key and ids.
 
 ## 11. Go project layout and conventions
