@@ -20,7 +20,7 @@ Hubsync is a Go service that replicates row-level changes between one central Po
 - Databases other than PostgreSQL 14 or newer.
 - Automatic DDL replication (schema changes ship through the deploy pipeline, see section 10).
 - Tables without a primary key, partitioned tables, large objects and `TRUNCATE`.
-- A web UI, multiple hubs or cascading hubs, CRDTs, sub-second latency.
+- A general-purpose web application or end-user UI (an optional embedded operations console ships on the hub; section 10), multiple hubs or cascading hubs, CRDTs, sub-second latency.
 
 ### Design targets (assumed, confirm before M2)
 

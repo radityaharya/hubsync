@@ -13,7 +13,9 @@ than a conflict-resolution engine (spec §1).
 
 Out of scope for v1: databases other than PostgreSQL 14+, automatic DDL
 replication, tables without a primary key, partitioned tables, large objects,
-`TRUNCATE`, a web UI, multiple or cascading hubs, CRDTs and sub-second latency
+`TRUNCATE`, a general-purpose web application or end-user UI (an optional
+embedded operations console ships on the hub; see "Is a web console
+included?" below), multiple or cascading hubs, CRDTs and sub-second latency
 (spec §1 "Non-goals for v1").
 
 ### Does it need Postgres extensions or logical decoding?

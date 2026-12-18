@@ -4,7 +4,7 @@
 
 Upgrade a running fleet (one hub, many agents) from one hubsync release to the next without losing or duplicating a row, know what to check between steps, and know what a rollback of the binary can and cannot do.
 
-Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `0f04caa04a4aa9a48d3c49b6656b325636f0a629` (merge of M2-e2e: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 6 (migrations `00005_hs_txn_started_at.sql` and `00006_capture_canonical_table_name.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
+Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `0f04caa04a4aa9a48d3c49b6656b325636f0a629` (merge of M2-e2e: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 7 (migrations `00005_hs_txn_started_at.sql`, `00006_capture_canonical_table_name.sql` and `00007_capture_fidelity.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
 
 ## Preconditions
 
@@ -31,7 +31,7 @@ Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-
    ```sh
    hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 4
    hubsync admin migrate up     --config /etc/hubsync/hub.yaml   # no output, exit 0
-   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 5
+   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 7
    ```
 
    This step is optional in the sense that `hubsync hub` and `hubsync agent` both run `migrate up` themselves at start; running it first lets you see a migration failure before the hub is serving.
@@ -101,9 +101,9 @@ Agents log `hello failed ... connection refused` and back off; their captured ch
 
 ### `hs_meta.schema_version` follows the migrations
 
-Spec section 10 step 6: `hs_meta.schema_version` equals the goose version of the database and is reported in `/hello` and the console. `admin migrate up`, `admin migrate down`, and `hubsync hub` and `hubsync agent` at start (which run the same migrator) set it after the migrations finish, so a database initialised by the previous release (`admin init` wrote `4`) shows `5` or `6` after the first start of the new binary. The write is one idempotent `INSERT ... ON CONFLICT DO UPDATE` of the single key `schema_version`; it is a separate statement after goose, not inside a migration, so a binary rollback does not depend on it. `admin migrate status` and `hs_meta.schema_version` give the same number. If a start is interrupted between the last migration and that write, the next `migrate up` or start repairs it. You never need to re-run `admin init` to refresh it. Regression tests: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta` and, in `internal/db`, `TestUPG4_MigrateKeepsSchemaVersionMeta`, `TestUPG4_InitAtV4ThenUp`.
+Spec section 10 step 6: `hs_meta.schema_version` equals the goose version of the database and is reported in `/hello` and the console. `admin migrate up`, `admin migrate down`, and `hubsync hub` and `hubsync agent` at start (which run the same migrator) set it after the migrations finish, so a database initialised by the previous release (`admin init` wrote `4`) shows `7` after the first start of the new binary. The write is one idempotent `INSERT ... ON CONFLICT DO UPDATE` of the single key `schema_version`; it is a separate statement after goose, not inside a migration, so a binary rollback does not depend on it. `admin migrate status` and `hs_meta.schema_version` give the same number. If a start is interrupted between the last migration and that write, the next `migrate up` or start repairs it. You never need to re-run `admin init` to refresh it. Regression tests: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta` and, in `internal/db`, `TestUPG4_MigrateKeepsSchemaVersionMeta`, `TestUPG4_InitAtV4ThenUp`.
 
-After a binary rollback the old binary does not touch the value: a schema 6 database stays at `6` until someone runs `migrate down` with the new binary (which lowers it) or the new binary starts again.
+After a binary rollback the old binary does not touch the value: a database at the newer schema keeps that number until someone runs `migrate down` with the new binary (which lowers it) or the new binary starts again.
 
 ## Rollback of the binary
 
