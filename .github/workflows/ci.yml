@@ -60,7 +60,7 @@ jobs:
   lint-unit:
     name: Lint and unit
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -71,6 +71,22 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: latest
+      # Pinned so TestObs_PromtoolRuleTests and the rule checks are
+      # reproducible; the tarball checksum is from the release's sha256sums.txt.
+      - name: Install promtool
+        env:
+          PROMETHEUS_VERSION: 3.5.0
+          PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+        run: |
+          set -euo pipefail
+          tarball="prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${tarball}" -o "/tmp/${tarball}"
+          echo "${PROMETHEUS_SHA256}  /tmp/${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/promtool"
+          tar -xzf "/tmp/${tarball}" -C "$RUNNER_TEMP/promtool" --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          echo "$RUNNER_TEMP/promtool" >> "$GITHUB_PATH"
+      - name: Docs checks
+        run: make docs-check
       - name: Vet integration-tagged code
         run: go vet -tags integration ./...
       - name: Unit tests
