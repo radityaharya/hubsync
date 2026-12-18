@@ -29,7 +29,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=
 
 # Minimal static HTTP probe for the distroless final image: hits the hub
 # admin /healthz (default :9090) or the agent admin /healthz (default :9091),
-# or HUBSYNC_HEALTHCHECK_URL when set.
+# or HS_HEALTHCHECK_URL when set. The variable deliberately has no HUBSYNC_
+# prefix because the config loader rejects unknown HUBSYNC_* variables.
 RUN mkdir -p /tmp/healthcheck \
  && printf '%s\n' \
     'package main' \
@@ -43,7 +44,7 @@ RUN mkdir -p /tmp/healthcheck \
     'func main() {' \
     '	client := &http.Client{Timeout: 2 * time.Second}' \
     '	urls := []string{"http://127.0.0.1:9090/healthz", "http://127.0.0.1:9091/healthz"}' \
-    '	if u := os.Getenv("HUBSYNC_HEALTHCHECK_URL"); u != "" {' \
+    '	if u := os.Getenv("HS_HEALTHCHECK_URL"); u != "" {' \
     '		urls = []string{u}' \
     '	}' \
     '	for _, u := range urls {' \
