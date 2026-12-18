@@ -27,6 +27,15 @@ func TestNew_TokenGraceZeroIsLiteral(t *testing.T) {
 	}
 }
 
+func TestNew_MaxOutboxAgeOption(t *testing.T) {
+	if got := New(nil, Options{}).maxOutboxAge; got != 0 {
+		t.Fatalf("maxOutboxAge with zero option = %s, want 0 (admin default)", got)
+	}
+	if got := New(nil, Options{MaxOutboxAge: 2 * time.Hour}).maxOutboxAge; got != 2*time.Hour {
+		t.Errorf("maxOutboxAge = %s, want 2h", got)
+	}
+}
+
 func TestOps_FormattingHelpers(t *testing.T) {
 	intCases := []struct {
 		in   int

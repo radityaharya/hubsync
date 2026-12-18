@@ -693,6 +693,91 @@ func hasCheck(checks []dto.PlanCheck, severity, code, text string) bool {
 	return false
 }
 
+const channelOnlySyncYAML = `version: 1
+channels:
+  c: {}
+`
+
+func TestOpsConfig_ChannelRemoveMaxOutboxAge(t *testing.T) {
+	const removeYAML = "version: 1\n"
+	seed := func(t *testing.T, f *fixture, lastSeenHoursAgo int) {
+		t.Helper()
+		ctx := context.Background()
+		if _, err := f.ops.ApplyConfig(ctx, "alice", dto.PlanRequest{YAML: channelOnlySyncYAML}); err != nil {
+			t.Fatalf("ApplyConfig channel: %v", err)
+		}
+		if _, err := f.pool.Exec(ctx,
+			`INSERT INTO hs_node (node_id, node_group, status, last_seen)
+			 VALUES ('store-1', 'store', 'disabled', now() - make_interval(hours => $1))`, lastSeenHoursAgo); err != nil {
+			t.Fatalf("insert disabled node: %v", err)
+		}
+		if _, err := f.pool.Exec(ctx, `
+			INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status)
+			VALUES ($1, 'store-1', 'c', 0, 1, 1, 1, 'failed')`, uuid.New()); err != nil {
+			t.Fatalf("insert open batch: %v", err)
+		}
+	}
+
+	t.Run("stale disabled peer unblocks under custom age", func(t *testing.T) {
+		f := newFixture(t, ops.Options{MaxOutboxAge: 2 * time.Hour})
+		ctx := context.Background()
+		// 3h old is inside admin's 168h default but outside this hub's 2h age.
+		seed(t, f, 3)
+
+		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
+		if err != nil {
+			t.Fatalf("PlanConfig: %v", err)
+		}
+		if !plan.Valid || plan.Blocked || !plan.NeedsConfirm {
+			t.Fatalf("PlanConfig valid=%v blocked=%v needs_confirm=%v err=%q, want valid/unblocked/confirm",
+				plan.Valid, plan.Blocked, plan.NeedsConfirm, plan.Error)
+		}
+		findChange(t, plan.Changes, "channel", "c", "remove channel c")
+
+		if _, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML}); !errors.Is(err, dto.ErrConfirm) {
+			t.Fatalf("ApplyConfig without confirm err = %v, want ErrConfirm (not blocked)", err)
+		}
+		applied, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML, Confirm: true})
+		if err != nil {
+			t.Fatalf("ApplyConfig confirm: %v", err)
+		}
+		if !applied.Applied || applied.NewVersion != 2 {
+			t.Errorf("ApplyConfig = applied=%v version=%d, want true/2", applied.Applied, applied.NewVersion)
+		}
+	})
+
+	t.Run("default age still blocks same stale peer", func(t *testing.T) {
+		f := newFixture(t, ops.Options{})
+		ctx := context.Background()
+		seed(t, f, 3)
+
+		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
+		if err != nil {
+			t.Fatalf("PlanConfig: %v", err)
+		}
+		if !plan.Valid || !plan.Blocked {
+			t.Fatalf("PlanConfig valid=%v blocked=%v, want valid/blocked at default 168h age", plan.Valid, plan.Blocked)
+		}
+		if _, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML, Confirm: true}); !errors.Is(err, dto.ErrConflict) || !errors.Is(err, admin.ErrBlocked) {
+			t.Fatalf("ApplyConfig confirm err = %v, want ErrConflict wrapping admin.ErrBlocked", err)
+		}
+	})
+
+	t.Run("current disabled peer blocks under custom age", func(t *testing.T) {
+		f := newFixture(t, ops.Options{MaxOutboxAge: 2 * time.Hour})
+		ctx := context.Background()
+		seed(t, f, 0)
+
+		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
+		if err != nil {
+			t.Fatalf("PlanConfig: %v", err)
+		}
+		if !plan.Valid || !plan.Blocked {
+			t.Fatalf("PlanConfig valid=%v blocked=%v, want valid/blocked for recent disabled peer", plan.Valid, plan.Blocked)
+		}
+	})
+}
+
 func TestOpsConfigPlanApplyRoundTrip(t *testing.T) {
 	f := newFixture(t, ops.Options{ApplyWorkers: 16})
 	ctx := context.Background()

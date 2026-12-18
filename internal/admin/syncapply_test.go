@@ -20,6 +20,35 @@ func TestAdminSync_Plan_InvalidFileRejectedBeforeDB(t *testing.T) {
 	}
 }
 
+func TestAdminSync_Plan_MismatchedStoreRouteFiltersRejected(t *testing.T) {
+	f := &syncconf.File{
+		Version:  1,
+		Channels: map[string]syncconf.ChannelSpec{"c": {}},
+		Tables:   map[string]syncconf.TableSpec{"public.customer": {Channel: "c"}},
+		Routes: []syncconf.RouteSpec{
+			{Tables: []string{"public.customer"}, Flows: []syncconf.Flow{"store->hub"}},
+			{Tables: []string{"public.customer"}, Flows: []syncconf.Flow{"hub->store"}, Filter: "o.row_data->>'store_id' = :target"},
+			{Tables: []string{"public.customer"}, Flows: []syncconf.Flow{"store->store"}},
+		},
+	}
+	// A nil pool proves validation fails before the plan touches the database.
+	_, err := Plan(context.Background(), nil, f)
+	if err == nil {
+		t.Fatal("Plan mismatched store filters = nil error, want rejection")
+	}
+	if !errors.Is(err, syncconf.ErrInvalid) {
+		t.Errorf("Plan error = %v, want errors.Is(err, syncconf.ErrInvalid)", err)
+	}
+	for _, want := range []string{"public.customer", "hub->store", "store->store", "routes[1].filter", "routes[2].filter"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Plan error = %q, want substring %q", err, want)
+		}
+	}
+	if _, err := Apply(context.Background(), nil, f, ApplyOptions{Confirm: true}); !errors.Is(err, syncconf.ErrInvalid) {
+		t.Errorf("Apply mismatched store filters err = %v, want ErrInvalid", err)
+	}
+}
+
 func TestAdminSync_Plan_NilFile(t *testing.T) {
 	if _, err := Plan(context.Background(), nil, nil); err == nil {
 		t.Fatal("Plan with nil file = nil error, want error")

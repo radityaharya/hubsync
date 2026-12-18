@@ -1,6 +1,6 @@
 -- Undelivered backlog on the hub's sending side for one channel: any open
--- batch (ready/sent/failed), or any committed hub hs_txn not yet acked by a
--- store peer that still holds the purge floor. Mirrors
+-- batch (ready/sent/failed) for a counted peer, or any committed hub hs_txn
+-- not yet acked by a store peer that still holds the purge floor. Mirrors
 -- admin_lww_peer_cursors.sql and janitor_purge_peer_acked.sql: active stores
 -- always count, disabled and blocked stores count only while last_seen (or
 -- created_at) is at or after $2 (now minus max_outbox_age), and needs_load /
@@ -29,15 +29,12 @@ WITH peers AS (
 )
 SELECT
   (SELECT count(*)
-     FROM hs_batch
-    WHERE channel = $1
-      AND status <> 'acked')::bigint AS open_batches,
+     FROM hs_batch b
+    WHERE b.channel = $1
+      AND b.status <> 'acked'
+      AND b.peer IN (SELECT p.node_id FROM peers p))::bigint AS open_batches,
   (SELECT count(*)
      FROM hs_txn t
     WHERE t.channel = $1
       AND t.commit_no IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-          FROM peers p
-         WHERE t.commit_no > p.acked_no
-      ))::bigint AS unacked_txns
+      AND t.commit_no > (SELECT min(p.acked_no) FROM peers p))::bigint AS unacked_txns
