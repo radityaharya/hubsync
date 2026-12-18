@@ -43,7 +43,7 @@ for f in "${docs[@]}"; do
   # Bare five-digit migration ids such as "migration 00007".
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    if ! printf '%s\n' "${mig_ids[@]}" | grep -qx -- "$id"; then
+    if ! grep -qxF -- "$id" <<<"$(printf '%s\n' "${mig_ids[@]}")"; then
       echo "FAIL $f references missing migration id: $id" >&2
       fail=1
     fi
@@ -71,7 +71,7 @@ doc_metrics=$(grep -rhoE --include='*.md' --exclude-dir=.git \
 
 while IFS= read -r m; do
   [ -n "$m" ] || continue
-  if ! printf '%s\n' "$code_metrics" | grep -qx -- "$m"; then
+  if ! grep -qxF -- "$m" <<<"$code_metrics"; then
     echo "FAIL docs mention unknown metric name: $m" >&2
     fail=1
   fi
@@ -80,7 +80,7 @@ done <<<"$doc_metrics"
 # Every Prometheus descriptor in internal/metrics is expected to be documented.
 while IFS= read -r m; do
   [ -n "$m" ] || continue
-  if ! printf '%s\n' "$doc_metrics" | grep -qx -- "$m"; then
+  if ! grep -qxF -- "$m" <<<"$doc_metrics"; then
     echo "FAIL internal/metrics metric is undocumented: $m" >&2
     fail=1
   fi
@@ -105,21 +105,18 @@ for f in "${docs[@]}"; do
       }
     ' "$f"
   )
+  flags=$(printf '%s\n' "${commands:-}" | grep -oE -- '--[a-z][a-z0-9-]+' | sort -u || true)
   while IFS= read -r flag; do
     [ -n "$flag" ] || continue
-    g=$(printf '%s\n' "${commands:-}" | grep -nE -- "(^|[[:space:]])${flag}([[:space:]]|=|$)" | head -1 || true)
-    [ -n "$g" ] || continue
     flag_count=$((flag_count + 1))
-    if ! printf '%s\n' "$cli_flags" | grep -qx -- "$flag"; then
+    if ! grep -qxF -- "$flag" <<<"$cli_flags"; then
       echo "FAIL $f uses hubsync flag not in docs/cli.md: $flag" >&2
       fail=1
     fi
-  done < <(printf '%s\n' "${commands:-}" | grep -oE -- '--[a-z][a-z0-9-]+' | sort -u | while read -r fl; do
-      printf '%s\n' "$commands" | grep -qE -- "(^|[[:space:]])${fl}([[:space:]]|=|$)" && printf '%s\n' "$fl"
-    done)
+  done <<<"$flags"
 done
 
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "docs-freshness-check: ${#mig_files[@]} migrations (latest $latest_mig), $(printf '%s\n' "$doc_metrics" | grep -c . || true) documented metrics, ${flag_count} CLI flag uses OK"
+echo "docs-freshness-check: ${#mig_files[@]} migrations (latest $latest_mig), $(printf '%s\n' "$doc_metrics" | grep -c . || true) documented metrics, ${flag_count} CLI flag references OK"
