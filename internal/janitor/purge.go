@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ const (
 	reasonPreparedXact      = "prepared_xact"
 	reasonUncommitted       = "uncommitted_ticket"
 	reasonLockTimeout       = "lock_timeout"
+	reasonStatsVisibility   = "pg_stat_activity_incomplete"
 	reasonUnknownLocalGroup = "unknown_local_group"
 	reasonUnackedPrefix     = "unacked:"
 	partitionDateLayout     = "20060102"
@@ -47,18 +49,31 @@ var (
 	janitorPurgeDropTxnSQL          = sqlfs.Must("janitor_purge_drop_txn.sql")
 	janitorPurgeDeleteBatchChunkSQL = sqlfs.Must("janitor_purge_delete_batch_chunk.sql")
 	janitorPurgeDeleteAppliedSQL    = sqlfs.Must("janitor_purge_delete_applied_chunk.sql")
+	janitorPurgeVisibilitySQL       = sqlfs.Must("janitor_purge_visibility.sql")
+	janitorPurgeWatermarkSQL        = sqlfs.Must("janitor_purge_watermark_upsert.sql")
+	janitorPurgeRelationExistsSQL   = sqlfs.Must("janitor_purge_relation_exists.sql")
 )
+
+// queryer is the read surface shared by *pgxpool.Pool and pgx.Tx so purge
+// safety checks can run both before and inside the detach/drop transaction.
+type queryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 // decideDrop applies the purge rule from spec section 5. A day is droppable
 // only when it is at least one full UTC day in the past, no transaction or
 // prepared transaction started before the end of the day, and every hs_txn
 // row in the day has a commit number at or below the minimum acked_no of the
-// active peers for its channel.
+// store peers for its channel. The floor includes active, disabled and blocked
+// store nodes; needs_load and loading nodes are excluded because their next
+// sync is a snapshot load, which establishes a fresh cursor (and a node past
+// max_outbox_age is forced to needs_load for exactly that reason).
 //
 // minAcked and maxCommit are keyed by channel. A channel missing from minAcked
-// has no active peers and imposes no ack bound. The returned unacked reason is
-// "unacked:<channel>"; PurgePartitions appends ":<peer>" using the blocking
-// peer it found while building minAcked.
+// has no cursor-holding store peers and imposes no ack bound. The returned unacked reason is
+// "unacked:<channel>"; retainReason appends ":<peer>" using the blocking peer
+// found while building minAcked.
 func decideDrop(day time.Time, today time.Time, oldestXact *time.Time, hasPrepared bool, uncommitted bool, minAcked map[string]int64, maxCommit map[string]int64) (bool, string) {
 	d := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
 	endOfDay := d.AddDate(0, 0, 1)
@@ -82,13 +97,24 @@ func decideDrop(day time.Time, today time.Time, oldestXact *time.Time, hasPrepar
 	for _, ch := range channels {
 		min, ok := minAcked[ch]
 		if !ok {
-			continue // no active peers for this channel
+			continue // no store peers for this channel
 		}
 		if maxCommit[ch] > min {
 			return false, reasonUnackedPrefix + ch
 		}
 	}
 	return true, ""
+}
+
+func retainReason(reason string, blocker map[string]string) string {
+	if !strings.HasPrefix(reason, reasonUnackedPrefix) {
+		return reason
+	}
+	channel := strings.TrimPrefix(reason, reasonUnackedPrefix)
+	if peer, ok := blocker[channel]; ok {
+		return reason + ":" + peer
+	}
+	return reason
 }
 
 type purgeDay struct {
@@ -122,11 +148,23 @@ func (j *Janitor) PurgePartitions(ctx context.Context) ([]string, map[string]str
 			"days", len(days))
 		return dropped, retained, nil
 	}
-	oldestXact, err := j.oldestXactStart(ctx)
+	fullVisibility, err := j.statsVisibility(ctx, j.pool)
+	if err != nil {
+		return dropped, retained, fmt.Errorf("janitor: stats visibility: %w", err)
+	}
+	if !fullVisibility {
+		for _, pd := range days {
+			retained[pd.key] = reasonStatsVisibility
+		}
+		j.logger.Warn("janitor: purge blocked: pg_stat_activity cannot see other roles' transactions; grant pg_read_all_stats or run as a superuser",
+			"reason", reasonStatsVisibility, "days", len(days))
+		return dropped, retained, nil
+	}
+	oldestXact, err := j.oldestXactStart(ctx, j.pool)
 	if err != nil {
 		return dropped, retained, fmt.Errorf("janitor: oldest transaction: %w", err)
 	}
-	oldestPrepared, err := j.oldestPreparedXact(ctx)
+	oldestPrepared, err := j.oldestPreparedXact(ctx, j.pool)
 	if err != nil {
 		return dropped, retained, fmt.Errorf("janitor: oldest prepared transaction: %w", err)
 	}
@@ -137,26 +175,21 @@ func (j *Janitor) PurgePartitions(ctx context.Context) ([]string, map[string]str
 			return dropped, retained, err
 		}
 		hasPrepared := oldestPrepared != nil && oldestPrepared.Before(pd.day.AddDate(0, 0, 1))
-		uncommitted, maxCommit, err := j.purgeDayStats(ctx, pd.day)
+		uncommitted, maxCommit, err := j.purgeDayStats(ctx, j.pool, pd.day)
 		if err != nil {
 			return dropped, retained, fmt.Errorf("janitor: stats for %s: %w", pd.key, err)
 		}
-		minAcked, blocker, err := j.purgePeerAcked(ctx, localGroup, pd.day)
+		minAcked, blocker, err := j.purgePeerAcked(ctx, j.pool, localGroup, pd.day)
 		if err != nil {
 			return dropped, retained, fmt.Errorf("janitor: peer cursors for %s: %w", pd.key, err)
 		}
 		drop, reason := decideDrop(pd.day, now, oldestXact, hasPrepared, uncommitted, minAcked, maxCommit)
 		if !drop {
-			if strings.HasPrefix(reason, reasonUnackedPrefix) {
-				channel := strings.TrimPrefix(reason, reasonUnackedPrefix)
-				if peer, ok := blocker[channel]; ok {
-					reason = reason + ":" + peer
-				}
-			}
-			retained[pd.key] = reason
+			retained[pd.key] = retainReason(reason, blocker)
 			continue
 		}
-		if err := j.dropPurgeDay(ctx, pd); err != nil {
+		outcome, err := j.dropPurgeDay(ctx, pd, localGroup)
+		if err != nil {
 			if isLockTimeout(err) {
 				j.logger.Warn("janitor: purge hit lock timeout; retrying next pass",
 					"day", pd.key, "error", err)
@@ -164,6 +197,17 @@ func (j *Janitor) PurgePartitions(ctx context.Context) ([]string, map[string]str
 				continue
 			}
 			return dropped, retained, fmt.Errorf("janitor: drop day %s: %w", pd.key, err)
+		}
+		if outcome.skipped {
+			continue
+		}
+		if !outcome.dropped {
+			if outcome.reason == reasonStatsVisibility {
+				j.logger.Warn("janitor: purge blocked inside drop transaction: pg_stat_activity cannot see other roles' transactions; grant pg_read_all_stats or run as a superuser",
+					"day", pd.key, "reason", reasonStatsVisibility)
+			}
+			retained[pd.key] = outcome.reason
+			continue
 		}
 		dropped = append(dropped, pd.key)
 	}
@@ -220,9 +264,9 @@ func (j *Janitor) listPurgeDays(ctx context.Context) ([]purgeDay, error) {
 	return out, nil
 }
 
-func (j *Janitor) oldestXactStart(ctx context.Context) (*time.Time, error) {
+func (j *Janitor) oldestXactStart(ctx context.Context, q queryer) (*time.Time, error) {
 	var ts pgtype.Timestamptz
-	if err := j.pool.QueryRow(ctx, janitorPurgeOldestXactSQL).Scan(&ts); err != nil {
+	if err := q.QueryRow(ctx, janitorPurgeOldestXactSQL).Scan(&ts); err != nil {
 		return nil, err
 	}
 	if !ts.Valid {
@@ -232,9 +276,9 @@ func (j *Janitor) oldestXactStart(ctx context.Context) (*time.Time, error) {
 	return &t, nil
 }
 
-func (j *Janitor) oldestPreparedXact(ctx context.Context) (*time.Time, error) {
+func (j *Janitor) oldestPreparedXact(ctx context.Context, q queryer) (*time.Time, error) {
 	var ts pgtype.Timestamptz
-	if err := j.pool.QueryRow(ctx, janitorPurgeOldestPreparedSQL).Scan(&ts); err != nil {
+	if err := q.QueryRow(ctx, janitorPurgeOldestPreparedSQL).Scan(&ts); err != nil {
 		return nil, err
 	}
 	if !ts.Valid {
@@ -244,8 +288,16 @@ func (j *Janitor) oldestPreparedXact(ctx context.Context) (*time.Time, error) {
 	return &t, nil
 }
 
-func (j *Janitor) purgeDayStats(ctx context.Context, day time.Time) (bool, map[string]int64, error) {
-	rows, err := j.pool.Query(ctx, janitorPurgeDayStatsSQL, day)
+func (j *Janitor) statsVisibility(ctx context.Context, q queryer) (bool, error) {
+	var fullVisibility, otherUsers bool
+	if err := q.QueryRow(ctx, janitorPurgeVisibilitySQL).Scan(&fullVisibility, &otherUsers); err != nil {
+		return false, err
+	}
+	return fullVisibility || !otherUsers, nil
+}
+
+func (j *Janitor) purgeDayStats(ctx context.Context, q queryer, day time.Time) (bool, map[string]int64, error) {
+	rows, err := q.Query(ctx, janitorPurgeDayStatsSQL, day)
 	if err != nil {
 		return false, nil, err
 	}
@@ -293,11 +345,11 @@ func (j *Janitor) resolveLocalGroup(ctx context.Context) (string, error) {
 	}
 }
 
-func (j *Janitor) purgePeerAcked(ctx context.Context, localGroup string, day time.Time) (map[string]int64, map[string]string, error) {
+func (j *Janitor) purgePeerAcked(ctx context.Context, q queryer, localGroup string, day time.Time) (map[string]int64, map[string]string, error) {
 	minAcked := make(map[string]int64)
 	blocker := make(map[string]string)
 	if localGroup == localGroupStore {
-		rows, err := j.pool.Query(ctx, janitorPurgeSpokePeerAckedSQL, day)
+		rows, err := q.Query(ctx, janitorPurgeSpokePeerAckedSQL, day)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -316,7 +368,7 @@ func (j *Janitor) purgePeerAcked(ctx context.Context, localGroup string, day tim
 		}
 		return minAcked, blocker, nil
 	}
-	rows, err := j.pool.Query(ctx, janitorPurgePeerAckedSQL, day)
+	rows, err := q.Query(ctx, janitorPurgePeerAckedSQL, day)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -344,7 +396,18 @@ func (j *Janitor) purgePeerAcked(ctx context.Context, localGroup string, day tim
 	return minAcked, blocker, nil
 }
 
-func (j *Janitor) dropPurgeDay(ctx context.Context, pd purgeDay) error {
+type dropOutcome struct {
+	dropped bool
+	skipped bool
+	reason  string
+}
+
+// dropPurgeDay detaches and drops the day's partition pair in one transaction.
+// After taking the janitor advisory lock and the parent table locks, it re-runs
+// every purge safety check inside the transaction and fails closed if any
+// check no longer passes or if transaction visibility is incomplete.
+func (j *Janitor) dropPurgeDay(ctx context.Context, pd purgeDay, localGroup string) (dropOutcome, error) {
+	var outcome dropOutcome
 	err := db.InTx(ctx, j.pool, func(tx pgx.Tx) error {
 		if err := execStep(ctx, tx, "advisory lock", janitorLockSQL); err != nil {
 			return err
@@ -359,6 +422,65 @@ func (j *Janitor) dropPurgeDay(ctx context.Context, pd purgeDay) error {
 		}
 		if err := execStep(ctx, tx, "lock hs_txn", janitorLockTxnSQL); err != nil {
 			return err
+		}
+
+		// Another janitor may have dropped the pair after our pre-check.
+		outboxExists, err := j.relationExists(ctx, tx, pd.outboxName)
+		if err != nil {
+			return fmt.Errorf("recheck outbox partition %s: %w", pd.outboxName, err)
+		}
+		txnExists, err := j.relationExists(ctx, tx, pd.txnName)
+		if err != nil {
+			return fmt.Errorf("recheck txn partition %s: %w", pd.txnName, err)
+		}
+		if !outboxExists && !txnExists {
+			outcome.skipped = true
+			return nil
+		}
+		if !outboxExists {
+			pd.outboxName = ""
+		}
+		if !txnExists {
+			pd.txnName = ""
+		}
+
+		// Re-check safety inside the transaction after the locks. A new peer,
+		// cursor movement, open transaction, prepared transaction or
+		// uncommitted ticket row since the pre-check retains the day.
+		fullVisibility, err := j.statsVisibility(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("recheck stats visibility: %w", err)
+		}
+		if !fullVisibility {
+			outcome.reason = reasonStatsVisibility
+			return nil
+		}
+		oldestXact, err := j.oldestXactStart(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("recheck oldest transaction: %w", err)
+		}
+		oldestPrepared, err := j.oldestPreparedXact(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("recheck oldest prepared transaction: %w", err)
+		}
+		uncommitted, maxCommit, err := j.purgeDayStats(ctx, tx, pd.day)
+		if err != nil {
+			return fmt.Errorf("recheck day stats: %w", err)
+		}
+		minAcked, blocker, err := j.purgePeerAcked(ctx, tx, localGroup, pd.day)
+		if err != nil {
+			return fmt.Errorf("recheck peer cursors: %w", err)
+		}
+		now := j.clock.Now().UTC()
+		hasPrepared := oldestPrepared != nil && oldestPrepared.Before(pd.day.AddDate(0, 0, 1))
+		drop, reason := decideDrop(pd.day, now, oldestXact, hasPrepared, uncommitted, minAcked, maxCommit)
+		if !drop {
+			outcome.reason = retainReason(reason, blocker)
+			return nil
+		}
+
+		if err := j.recordPurgeWatermark(ctx, tx, maxCommit); err != nil {
+			return fmt.Errorf("record purge watermark: %w", err)
 		}
 		if pd.outboxName != "" {
 			ident := pgx.Identifier{pd.outboxName}.Sanitize()
@@ -384,19 +506,53 @@ func (j *Janitor) dropPurgeDay(ctx context.Context, pd purgeDay) error {
 				return fmt.Errorf("drop %s: %w", pd.txnName, err)
 			}
 		}
+		outcome.dropped = true
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("drop partition pair %s: %w", pd.key, err)
+		return dropOutcome{}, fmt.Errorf("drop partition pair %s: %w", pd.key, err)
+	}
+	return outcome, nil
+}
+
+func (j *Janitor) relationExists(ctx context.Context, q queryer, name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	var exists bool
+	if err := q.QueryRow(ctx, janitorPurgeRelationExistsSQL, name).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// recordPurgeWatermark persists the highest commit_no purged per channel so
+// the cutter can detect a cursor left behind purged history even when commit
+// numbers are sparse across channels.
+func (j *Janitor) recordPurgeWatermark(ctx context.Context, tx pgx.Tx, maxCommit map[string]int64) error {
+	channels := make([]string, 0, len(maxCommit))
+	for ch := range maxCommit {
+		channels = append(channels, ch)
+	}
+	sort.Strings(channels)
+	if _, err := tx.Exec(ctx, janitorPurgeWatermarkSQL, "purge_watermark", "1"); err != nil {
+		return err
+	}
+	for _, ch := range channels {
+		key := "purge_watermark:" + ch
+		if _, err := tx.Exec(ctx, janitorPurgeWatermarkSQL, key,
+			strconv.FormatInt(maxCommit[ch], 10)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// MarkOfflineNodes sets active peers whose last_seen (or, when last_seen is
-// NULL, created_at) is older than max_outbox_age to needs_load. Once a node is
-// not active it is excluded from the purge peer minimum, so a dead spoke no
-// longer holds old partitions forever. The hub's own row and the local node
-// are never touched.
+// MarkOfflineNodes sets non-decommissioned store nodes whose last_seen (or,
+// when last_seen is NULL, created_at) is older than max_outbox_age to
+// needs_load, including disabled and blocked nodes. Needs-load nodes already
+// need a load and are left unchanged. The hub's own row and the local node are
+// never touched.
 func (j *Janitor) MarkOfflineNodes(ctx context.Context) ([]string, error) {
 	localGroup, err := j.resolveLocalGroup(ctx)
 	if err != nil {

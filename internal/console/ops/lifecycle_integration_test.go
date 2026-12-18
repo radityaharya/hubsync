@@ -140,3 +140,30 @@ func TestPausePurgeResume_PausedNodeUnackedDataNotLost(t *testing.T) {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestResumeSpoke_CursorBehindOldestRetainedSetsNeedsLoad(t *testing.T) {
+	f := newFixture(t, ops.Options{})
+	ctx := context.Background()
+	if _, err := f.ops.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: "store-1"}, ""); err != nil {
+		t.Fatalf("CreateSpoke: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store-1', 'trading', 5)`); err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	day := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	lifecycleSeedDay(t, f.pool, day, "trading", 10, 1)
+	if err := f.ops.PauseSpoke(ctx, "bob", "store-1"); err != nil {
+		t.Fatalf("PauseSpoke: %v", err)
+	}
+	if err := f.ops.ResumeSpoke(ctx, "bob", "store-1"); err != nil {
+		t.Fatalf("ResumeSpoke: %v", err)
+	}
+	var status string
+	if err := f.pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = 'store-1'`).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "needs_load" {
+		t.Fatalf("status after resume with cursor gap = %q, want needs_load", status)
+	}
+}

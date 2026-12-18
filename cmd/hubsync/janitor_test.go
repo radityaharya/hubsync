@@ -211,11 +211,11 @@ func TestJanitorWire_MetricsReuseExistingCollector(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	existingPartitions := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "hubsync_outbox_partitions",
-		Help: "Number of attached daily partitions of hs_outbox.",
+		Help: "Number of attached daily outbox partitions.",
 	})
 	existingDefaultRows := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "hubsync_default_partition_rows",
-		Help: "Rows in the hs_txn and hs_outbox DEFAULT partitions; must be 0.",
+		Help: "Rows in the DEFAULT partitions of hs_txn and hs_outbox; must be 0.",
 	})
 	reg.MustRegister(existingPartitions, existingDefaultRows)
 
@@ -323,7 +323,54 @@ func TestJanitorWire_HubCollectorAndJanitorDoNotCollide(t *testing.T) {
 		t.Fatalf("startJanitorLoop with nil registry: %v", err)
 	}
 	stop()
-	if _, err := registerJanitorMetrics(reg); err == nil {
-		t.Fatal("expected a descriptor collision when registering janitor gauges next to HubCollector; the hub must pass a nil registry")
+	if _, err := registerJanitorMetrics(reg); err != nil {
+		t.Fatalf("registerJanitorMetrics next to HubCollector: %v", err)
+	}
+}
+
+func TestJanitorWire_PurgeBlockedReasonMetric(t *testing.T) {
+	runner := &fakeJanitorRunner{
+		result: janitor.Result{
+			Retained: map[string]string{
+				"2026-01-02": "too_recent",
+				"2026-01-03": "unacked:trading:store1",
+				"2026-01-04": "unacked:catalog:store2",
+				"2026-01-05": "pg_stat_activity_incomplete",
+			},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg := prometheus.NewRegistry()
+	stop, err := startJanitorLoop(ctx, func() (janitorRunner, error) {
+		return runner, nil
+	}, time.Hour, &blockingSleeper{slept: make(chan struct{})}, discardLogger(), reg)
+	if err != nil {
+		t.Fatalf("startJanitorLoop: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mfs, _ := reg.Gather()
+		for _, mf := range mfs {
+			if mf.GetName() == "hubsync_purge_blocked_reason" && len(mf.GetMetric()) > 0 {
+				labels := map[string]bool{}
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "reason" {
+							labels[lp.GetValue()] = true
+						}
+					}
+				}
+				if labels["unacked"] && labels["pg_stat_activity_incomplete"] && !labels["too_recent"] && len(labels) == 2 {
+					stop()
+					return
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			stop()
+			t.Fatal("hubsync_purge_blocked_reason did not expose normalized reasons")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
