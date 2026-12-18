@@ -33,6 +33,7 @@ var (
 	loadLocalGroupSQL       = sqlfs.Must("load_local_group.sql")
 	loadLockTablesSQL       = sqlfs.Must("load_lock_tables.sql")
 	loadLockTimeoutSQL      = sqlfs.Must("load_lock_timeout.sql")
+	loadLockTimeoutResetSQL = sqlfs.Must("load_lock_timeout_reset.sql")
 	loadDrainChannelsSQL    = sqlfs.Must("load_drain_channels.sql")
 	loadDrainCutoffSQL      = sqlfs.Must("load_drain_cutoff.sql")
 	loadDrainCursorSQL      = sqlfs.Must("load_drain_cursor.sql")
@@ -43,6 +44,12 @@ const (
 	loadTrailerRows      = "X-Load-Rows"
 	loadTrailerBytes     = "X-Load-Bytes"
 	maxLoadDrainReads    = 64
+	// maxLoadDrainPasses bounds the unlocked drain loop. Each pass drains the
+	// loaded tables' channels to a fixed cutoff; repeating catches writes to
+	// loaded tables that committed while the previous pass pushed, without
+	// letting a continuously written loaded table keep the load from ever
+	// taking its locks. The locked drain then handles only the residual.
+	maxLoadDrainPasses = 4
 
 	// directiveSkipOutboxDrain is set in /v1/hello when an operator reload
 	// asked to load without draining the local outbox first.
@@ -143,18 +150,28 @@ func newLoadMetrics(reg *prometheus.Registry) (*loadMetrics, error) {
 
 // Load runs the spoke side of the snapshot load (spec section 9). It first
 // narrows the loaded tables down from the synced config, then drains pending
-// local outbox channels to a fixed cutoff without holding table locks, takes
-// ACCESS EXCLUSIVE locks on the loaded tables in one local transaction with a
-// short lock timeout, drains each channel again to a new fixed cutoff while
-// writers on the loaded tables are blocked, asks the hub for a snapshot (which
-// now includes those pushes), truncates the locked tables and COPYs each table
-// streamed from the hub. Draining is bounded by per-channel commit-number
-// cutoffs, so concurrent writers on channels shared with store->hub-only
-// tables cannot keep a load looping forever while the locks are held. Holding
-// the locks from before the second drain until commit keeps application
-// writers from committing a row between the drain and the snapshot; writers
-// blocked on the lock run after commit and capture normally. Workers must be
-// stopped.
+// local outbox channels to fixed cutoffs without holding table locks (up to
+// maxLoadDrainPasses), takes ACCESS EXCLUSIVE locks on the loaded tables in
+// one local transaction with a short lock timeout that is reset once the locks
+// are held, drains each channel again to a new fixed cutoff while writers on
+// the loaded tables are blocked, asks the hub for a snapshot (which now
+// includes those pushes), truncates the locked tables and COPYs each table
+// streamed from the hub.
+//
+// Drain cutoffs count only transactions with outbox rows for the loaded tables
+// above the local hub cursor. A channel shared with a busy store->hub-only
+// table therefore cannot inflate the locked phase with that table's backlog;
+// the locked drain only covers loaded-table transactions that committed since
+// the last unlocked pass (plus interleaved rows needed to push them and at
+// most one batch overshoot), while loaded-table writers are blocked. The
+// unlocked loop is a bounded number of passes rather than an unbounded drain:
+// aborting the locked phase by a timer would just release locks and retry
+// while the same local writes still need to reach the hub.
+//
+// Holding the locks from before the second drain until commit keeps
+// application writers from committing a row between the drain and the
+// snapshot; writers blocked on the lock run after commit and capture normally.
+// Workers must be stopped.
 func (a *Agent) Load(ctx context.Context) error {
 	return a.load(ctx, loadOptions{})
 }
@@ -199,10 +216,17 @@ func (a *Agent) load(ctx context.Context, opts loadOptions) error {
 	}
 
 	// First drain without table locks: clears a large backlog without blocking
-	// application writers, bounded by cutoffs read before it starts.
+	// application writers, bounded both by per-channel cutoffs read before each
+	// pass and by the pass count.
 	if !opts.skipOutboxDrain {
-		if err := a.drainLoadChannels(ctx, pool, lockTables); err != nil {
-			return err
+		for range maxLoadDrainPasses {
+			sent, err := a.drainLoadChannels(ctx, pool, lockTables)
+			if err != nil {
+				return err
+			}
+			if sent == 0 {
+				break
+			}
 		}
 	}
 
@@ -214,11 +238,16 @@ func (a *Agent) load(ctx context.Context, opts loadOptions) error {
 		if err := lockLoadTables(ctx, tx, lockTables); err != nil {
 			return err
 		}
+		// Bound only lock acquisition: TRUNCATE, COPY and deferred constraint
+		// checks at commit may wait on other tables without a 2s abort.
+		if _, err := tx.Exec(ctx, loadLockTimeoutResetSQL); err != nil {
+			return fmt.Errorf("agent: load: reset lock timeout: %w", err)
+		}
 		// Writers to the loaded tables are blocked now. Drain again to a new
 		// fixed cutoff on the pool while this transaction holds only the table
 		// locks, so hs_txn/hs_outbox/hs_cursor are not locked for the COPY.
 		if !opts.skipOutboxDrain {
-			if err := a.drainLoadChannels(ctx, pool, lockTables); err != nil {
+			if _, err := a.drainLoadChannels(ctx, pool, lockTables); err != nil {
 				return err
 			}
 		}
@@ -280,28 +309,33 @@ func (a *Agent) load(ctx context.Context, opts loadOptions) error {
 }
 
 // drainLoadChannels drains every channel of the loaded tables to a fixed
-// per-channel commit-number cutoff. Queries run as short statements on the
-// pool so the load transaction does not keep access-share locks on hs_* rows
-// while a long COPY runs (the caller has either no locks or only the loaded
-// user-table locks, which block new writes to those tables).
-func (a *Agent) drainLoadChannels(ctx context.Context, pool *pgxpool.Pool, lockTables []string) error {
+// per-channel commit-number cutoff covering only transactions with outbox rows
+// for the loaded tables above the hub cursor. Queries run as short statements
+// on the pool so the load transaction does not keep access-share locks on
+// hs_* rows while a long COPY runs (the caller has either no locks or only the
+// loaded user-table locks, which block new writes to those tables). It returns
+// the number of batches sent across all channels.
+func (a *Agent) drainLoadChannels(ctx context.Context, pool *pgxpool.Pool, lockTables []string) (int, error) {
 	channels, err := queryLoadChannels(ctx, pool, loadDrainChannelsSQL, lockTables, hubPeer)
 	if err != nil {
-		return fmt.Errorf("agent: load: read drain channels: %w", err)
+		return 0, fmt.Errorf("agent: load: read drain channels: %w", err)
 	}
+	totalSent := 0
 	for _, channel := range channels {
 		var cutoff int64
-		if err := pool.QueryRow(ctx, loadDrainCutoffSQL, channel).Scan(&cutoff); err != nil {
-			return fmt.Errorf("agent: load: read drain cutoff for %s: %w", channel, err)
+		if err := pool.QueryRow(ctx, loadDrainCutoffSQL, channel, lockTables, hubPeer).Scan(&cutoff); err != nil {
+			return totalSent, fmt.Errorf("agent: load: read drain cutoff for %s: %w", channel, err)
 		}
 		if cutoff <= 0 {
 			continue
 		}
-		if _, err := a.pushChannelTo(ctx, pool, channel, cutoff); err != nil {
-			return fmt.Errorf("agent: load: drain channel %s: %w", channel, err)
+		sent, err := a.pushChannelTo(ctx, pool, channel, cutoff)
+		totalSent += sent
+		if err != nil {
+			return totalSent, fmt.Errorf("agent: load: drain channel %s: %w", channel, err)
 		}
 	}
-	return nil
+	return totalSent, nil
 }
 
 // pushChannelTo sends batches for channel until its local hub cursor reaches

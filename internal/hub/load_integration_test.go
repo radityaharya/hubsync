@@ -1385,6 +1385,100 @@ func TestTLOAD_LoadWithContinuousWriterOnSameChannelCompletes(t *testing.T) {
 	}
 }
 
+// The drain cutoff counts only transactions touching the tables the load will
+// replace. A pile of uncommitted-to-hub transactions for a store->hub-only
+// table on the same channel must not raise the cutoff or be pushed under the
+// locked drain; the loaded table's local write is still pushed before the
+// snapshot and the non-loaded backlog stays in the local outbox.
+func TestTLOAD_DrainCutoffIgnoresNonLoadedTableBacklog(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	const localOnlyDDL = `CREATE TABLE public.local_only (id int PRIMARY KEY, v text NOT NULL)`
+	loadExec(t, hubPool, localOnlyDDL)
+	loadExec(t, store1, localOnlyDDL)
+	// One transaction per batch so the cutoff is observable in the cursor:
+	// pushing a batch covers exactly one transaction on this channel.
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 1)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+		('public.shared', 'catalog', 'row', ARRAY['id']),
+		('public.local_only', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.shared', 'store', 'hub', NULL),
+		('public.shared', 'store', 'store', NULL),
+		('public.local_only', 'store', 'hub', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+	const nonLoadedTxns = 25
+	for i := range nonLoadedTxns {
+		loadExec(t, store1, `INSERT INTO public.local_only (id, v) VALUES ($1, 'only')`, 1000+i)
+	}
+	var sharedCommit, maxCommit int64
+	if err := store1.QueryRow(ctx, `
+		SELECT
+		  COALESCE(max(t.commit_no) FILTER (WHERE o.table_name = 'public.shared'), 0),
+		  max(t.commit_no)
+		  FROM hs_txn t
+		  JOIN hs_outbox o ON o.day = t.day AND o.txid = t.txid AND o.channel = t.channel
+		 WHERE t.channel = 'catalog' AND t.commit_no IS NOT NULL`).Scan(&sharedCommit, &maxCommit); err != nil {
+		t.Fatalf("read local commit numbers: %v", err)
+	}
+	if sharedCommit <= 0 || maxCommit <= sharedCommit {
+		t.Fatalf("seed commit numbers shared=%d max=%d, want shared > 0 and max > shared", sharedCommit, maxCommit)
+	}
+
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var acked int64
+	if err := store1.QueryRow(ctx, `
+		SELECT COALESCE((SELECT acked_no FROM hs_cursor WHERE peer = 'hub' AND channel = 'catalog'), 0)`).
+		Scan(&acked); err != nil {
+		t.Fatalf("read local cursor: %v", err)
+	}
+	if acked != sharedCommit {
+		t.Fatalf("local cursor after load = %d, want %d (only the loaded-table transaction)", acked, sharedCommit)
+	}
+	var pending int
+	if err := store1.QueryRow(ctx, `
+		SELECT count(*) FROM hs_txn
+		 WHERE channel = 'catalog' AND commit_no IS NOT NULL AND commit_no > $1`, acked).Scan(&pending); err != nil {
+		t.Fatalf("count pending local txns: %v", err)
+	}
+	if pending != nonLoadedTxns {
+		t.Fatalf("pending local txns after load = %d, want %d non-loaded txns left in the outbox", pending, nonLoadedTxns)
+	}
+	var nonLoadedOnHub int
+	if err := hubPool.QueryRow(ctx, `SELECT count(*) FROM public.local_only`).Scan(&nonLoadedOnHub); err != nil {
+		t.Fatalf("count hub local_only rows: %v", err)
+	}
+	if nonLoadedOnHub != 0 {
+		t.Fatalf("hub local_only rows after load = %d, want 0 (non-loaded backlog must not be pushed)", nonLoadedOnHub)
+	}
+	want := map[string]string{"1": `"hub"`, "2": `"local"`}
+	for name, pool := range map[string]*pgxpool.Pool{"hub": hubPool, "store1": store1} {
+		got := readTableMap(t, pool, "public.shared", []string{"id"})
+		if len(got) != len(want) {
+			t.Fatalf("%s shared rows after load = %v, want hub and drained local write", name, got)
+		}
+		for key, expect := range want {
+			if !strings.Contains(got[key], expect) {
+				t.Fatalf("%s shared row %s = %s, want value %s", name, key, got[key], expect)
+			}
+		}
+	}
+}
+
 // A conflicting lock on a loaded table must make LOCK TABLE time out (not
 // queue behind the reader indefinitely) and abort the load before any local
 // row is truncated; after the lock is released the load succeeds.
@@ -1462,6 +1556,115 @@ func TestTLOAD_LockTimeoutAbortsBeforeTruncateAndRetries(t *testing.T) {
 	localAfter := readTableMap(t, store1, "public.shared", []string{"id"})
 	if len(localAfter) != 1 || !strings.Contains(localAfter["1"], `"hub"`) {
 		t.Fatalf("local shared rows after retry load = %v, want hub snapshot", localAfter)
+	}
+}
+
+// lock_timeout bounds only LOCK TABLE: deferred FK checks at commit may wait
+// on a referenced non-loaded table longer than the 2s lock timeout without
+// failing with 55P03.
+func TestTLOAD_LockTimeoutResetBeforeCommitChecks(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	const ddl = `
+		CREATE TABLE public.parent (
+			id int PRIMARY KEY,
+			v  text NOT NULL
+		);
+		CREATE TABLE public.child (
+			id        int PRIMARY KEY,
+			parent_id int NOT NULL REFERENCES public.parent (id) DEFERRABLE INITIALLY IMMEDIATE,
+			v         text NOT NULL
+		)`
+	for _, pool := range []*pgxpool.Pool{hubPool, store1} {
+		loadExec(t, pool, ddl)
+	}
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+		('public.child', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.child', 'hub', 'store', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	loadExec(t, hubPool, `INSERT INTO public.parent (id, v) VALUES (1, 'parent')`)
+	loadExec(t, hubPool, `INSERT INTO public.child (id, parent_id, v) VALUES (1, 1, 'hub-child')`)
+	// The referenced parent is not loaded (only child is in the route) and
+	// already exists locally, as a store-owned/reference table would.
+	loadExec(t, store1, `INSERT INTO public.parent (id, v) VALUES (1, 'local-parent')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+
+	conn, err := store1.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire blocker conn: %v", err)
+	}
+	blockerTx, err := conn.Begin(ctx)
+	if err != nil {
+		conn.Release()
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blockerTx.Rollback(context.Background())
+		conn.Release()
+	}
+	defer release()
+	if _, err := blockerTx.Exec(ctx, `SELECT * FROM public.parent WHERE id = 1 FOR UPDATE`); err != nil {
+		release()
+		t.Fatalf("lock parent row: %v", err)
+	}
+
+	loadDone := make(chan error, 1)
+	go func() {
+		loadDone <- a.Load(ctx)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	waiting := 0
+	for {
+		if err := store1.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			 WHERE datname = current_database()
+			   AND wait_event_type = 'Lock'
+			   AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+			t.Fatalf("pg_stat_activity: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("load never waited on the parent row lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Hold past the 2s lock_timeout: with the timeout still active on the
+	// transaction, the deferred FK check at commit would fail with 55P03.
+	time.Sleep(2500 * time.Millisecond)
+	release()
+
+	select {
+	case err := <-loadDone:
+		if err != nil {
+			t.Fatalf("Load failed while commit waited on a referenced table: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Load did not finish after releasing the parent row lock")
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "active" {
+		t.Fatalf("hub status after load = %q, want active", status)
+	}
+	got := readTableMap(t, store1, "public.child", []string{"id"})
+	if len(got) != 1 || !strings.Contains(got["1"], `"hub-child"`) {
+		t.Fatalf("store child rows after load = %v, want hub snapshot", got)
 	}
 }
 
