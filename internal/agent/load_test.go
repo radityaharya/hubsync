@@ -127,6 +127,25 @@ func TestTLOAD_ParseLoadColumnsAndCopySQL(t *testing.T) {
 			t.Errorf("parseLoadColumns(%q) = nil err", bad)
 		}
 	}
+	legacy := http.Header{}
+	legacy.Set("X-Columns", "product_id, sku,name")
+	if cols, err := parseLoadColumnsHeader(legacy); err != nil || strings.Join(cols, "|") != "product_id|sku|name" {
+		t.Fatalf("legacy parseLoadColumnsHeader = %v, %v", cols, err)
+	}
+	jsonHeader := http.Header{}
+	jsonHeader.Set("X-Columns", "id,a,b,padded")
+	jsonHeader.Set(loadColumnsJSONHeader, `["id","a,b"," padded "]`)
+	if cols, err := parseLoadColumnsHeader(jsonHeader); err != nil || len(cols) != 3 ||
+		cols[0] != "id" || cols[1] != "a,b" || cols[2] != " padded " {
+		t.Fatalf("json parseLoadColumnsHeader = %v, %v", cols, err)
+	}
+	for _, raw := range []string{"[]", `["id",""]`, `{"id":1}`, `["id"`} {
+		h := http.Header{}
+		h.Set(loadColumnsJSONHeader, raw)
+		if cols, err := parseLoadColumnsHeader(h); err == nil {
+			t.Errorf("%s=%q accepted as columns %v", loadColumnsJSONHeader, raw, cols)
+		}
+	}
 	q, err := buildAgentCopySQL("public.price", []string{"store_id", `weird"col`})
 	if err != nil {
 		t.Fatalf("buildAgentCopySQL: %v", err)

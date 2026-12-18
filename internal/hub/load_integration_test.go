@@ -1752,6 +1752,59 @@ func TestTLOAD_SkipOutboxDrainOverride(t *testing.T) {
 	}
 }
 
+// A table whose column names contain the legacy header delimiter or leading
+// and trailing whitespace still loads: the hub sends the column list as JSON.
+func TestTLOAD_LoadColumnNamesWithCommaAndSpaces(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	const ddl = `CREATE TABLE public.weird_cols (
+		id           int PRIMARY KEY,
+		"a,b"        text NOT NULL,
+		" padded "   text NOT NULL
+	)`
+	loadExec(t, hubPool, ddl)
+	loadExec(t, spokePool, ddl)
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.weird_cols', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr)
+		VALUES ('public.weird_cols', 'hub', 'store', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	loadExec(t, hubPool, `INSERT INTO public.weird_cols (id, "a,b", " padded ")
+		VALUES (1, 'left', 'right')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load with comma/space column names: %v", err)
+	}
+	rows := readTableMap(t, spokePool, "public.weird_cols", []string{"id"})
+	if len(rows) != 1 {
+		t.Fatalf("spoke weird_cols rows = %d, want 1: %v", len(rows), rows)
+	}
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rows["1"]), &row); err != nil {
+		t.Fatalf("decode loaded row %q: %v", rows["1"], err)
+	}
+	var gotID int
+	var comma, padded string
+	if err := json.Unmarshal(row["id"], &gotID); err != nil {
+		t.Fatalf("decode id: %v", err)
+	}
+	if err := json.Unmarshal(row["a,b"], &comma); err != nil {
+		t.Fatalf("decode a,b: %v", err)
+	}
+	if err := json.Unmarshal(row[" padded "], &padded); err != nil {
+		t.Fatalf("decode padded: %v", err)
+	}
+	if gotID != 1 || comma != "left" || padded != "right" {
+		t.Fatalf("loaded row = id=%d a,b=%q padded=%q, want 1/left/right", gotID, comma, padded)
+	}
+}
+
 // A writer committing around the load is serialized by the table lock: a
 // commit before the lock is in the drained outbox and snapshot, and writes
 // after the load commit stay local and reach the hub on the next push.

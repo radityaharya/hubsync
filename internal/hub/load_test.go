@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,6 +117,71 @@ func TestTLOAD_SnapshotIDValidationRejectsQuotes(t *testing.T) {
 				t.Errorf("code = %q, want bad_batch", envl.Error.Code)
 			}
 		})
+	}
+}
+
+type blockingReadCloser struct {
+	started chan struct{}
+	release chan struct{}
+	data    []byte
+	pos     int
+	once    sync.Once
+}
+
+func (b *blockingReadCloser) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+	return n, nil
+}
+
+func (b *blockingReadCloser) Close() error { return nil }
+
+func TestTLOAD_FinishSlowBodyDoesNotHoldPullSlot(t *testing.T) {
+	const token = "load-unit-token-0123456789abcdef"
+	s, _ := newLoadUnitServer(t)
+	body := &blockingReadCloser{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    []byte(`{"load_id":`),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(body.release) }) }
+	defer release()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/load/finish", body)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", "store1")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		s.Handler().ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-body.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("load finish handler did not start reading the request body")
+	}
+	if got := s.pools.inUse(classPull); got != 0 {
+		release()
+		<-done
+		t.Fatalf("pull-class slots held while the request body is still unread = %d, want 0", got)
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("load finish handler did not return after body release")
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for truncated body: %s", rec.Code, rec.Body.String())
 	}
 }
 

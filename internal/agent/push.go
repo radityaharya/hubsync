@@ -682,7 +682,7 @@ func (a *Agent) recordChannelError(channel string, err error) {
 	var wait time.Duration
 	var we *wire.Error
 	if errors.As(err, &we) && we.RetryAfter > 0 {
-		wait = we.RetryAfter
+		wait = a.jitterRetryAfter(we.RetryAfter)
 	} else {
 		wait = st.backoff.Next()
 	}

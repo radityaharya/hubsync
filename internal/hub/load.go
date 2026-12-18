@@ -380,8 +380,16 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load table: compression: %w", err))
 		return
 	}
+	colsJSON, err := json.Marshal(cols)
+	if err != nil {
+		wire.WriteError(w, fmt.Errorf("hub: load table: columns: %w", err))
+		return
+	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("X-Columns", strings.Join(cols, ","))
+	w.Header().Set(loadColumnsJSONHeader, string(colsJSON))
+	if legacyLoadColumnsSafe(cols) {
+		w.Header().Set("X-Columns", strings.Join(cols, ","))
+	}
 	if enc != wire.EncIdentity {
 		w.Header().Set("Content-Encoding", string(enc))
 	}
@@ -413,7 +421,26 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 const (
 	loadTrailerRows  = "X-Load-Rows"
 	loadTrailerBytes = "X-Load-Bytes"
+
+	// loadColumnsJSONHeader carries the table's column names as a JSON string
+	// array so names containing commas or surrounding whitespace survive.
+	// X-Columns stays for older agents when the legacy comma list is lossless.
+	loadColumnsJSONHeader = "X-Columns-JSON"
 )
+
+func legacyLoadColumnsSafe(cols []string) bool {
+	for _, c := range cols {
+		if c == "" || strings.ContainsRune(c, ',') || strings.TrimSpace(c) != c {
+			return false
+		}
+		for _, r := range c {
+			if r < 0x20 || r == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // loadByteCounter counts the uncompressed CSV bytes written to the
 // compression writer for the integrity trailer.
@@ -525,14 +552,6 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
-	releaseDB, ok := s.pools.tryAcquire(classPull)
-	if !ok {
-		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
-		return
-	}
-	defer releaseDB()
-	ctx := r.Context()
-
 	req, err := wire.DecodeLoadFinishRequest(http.MaxBytesReader(w, r.Body, maxLoadFinishBody))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -547,6 +566,13 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "load_id required"))
 		return
 	}
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+	ctx := r.Context()
 
 	err = s.loads.Finish(ctx, req.LoadID, nodeID, func(sess *load.Session) error {
 		txErr := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
