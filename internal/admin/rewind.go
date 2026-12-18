@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -107,8 +108,11 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		crows.Close()
 
 		type channelCandidate struct {
-			channel  string
-			commitNo int64
+			channel           string
+			targetCommit      int64
+			oldestCommit      *int64
+			oldestStarted     *time.Time
+			targetDayRetained bool
 		}
 		var candidates []channelCandidate
 		trows, err := tx.Query(ctx, adminRewindTxnsSQL, toUTC)
@@ -117,7 +121,8 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		}
 		for trows.Next() {
 			var c channelCandidate
-			if err := trows.Scan(&c.channel, &c.commitNo); err != nil {
+			if err := trows.Scan(&c.channel, &c.targetCommit, &c.oldestCommit,
+				&c.oldestStarted, &c.targetDayRetained); err != nil {
 				trows.Close()
 				return fmt.Errorf("scan rewind transactions: %w", err)
 			}
@@ -131,29 +136,45 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 
 		for _, cand := range candidates {
 			from := cursors[cand.channel]
-			target := cand.commitNo - 1
+			target := cand.targetCommit - 1
+			truncated := false
+			if cand.oldestStarted != nil && cand.oldestStarted.After(toUTC) &&
+				!cand.targetDayRetained && cand.oldestCommit != nil {
+				if *cand.oldestCommit-1 < target {
+					target = *cand.oldestCommit - 1
+				}
+				truncated = true
+			}
+			moved := false
 			if target < from {
 				if _, err := tx.Exec(ctx, adminRewindSetCursorSQL, node, cand.channel, target, now); err != nil {
 					return fmt.Errorf("set cursor for channel %s: %w", cand.channel, err)
 				}
 				res.Channels[cand.channel] = RewindChannel{From: from, To: target}
+				moved = true
 			}
-			tag, err := tx.Exec(ctx, adminRewindDeleteBatchesSQL, node, cand.channel, cand.commitNo)
+			tag, err := tx.Exec(ctx, adminRewindDeleteBatchesSQL, node, cand.channel, cand.targetCommit)
 			if err != nil {
 				return fmt.Errorf("delete hs_batch for channel %s: %w", cand.channel, err)
 			}
 			res.BatchesReset += int(tag.RowsAffected())
+			if truncated && moved {
+				res.Truncated = true
+				res.TruncatedChannels = append(res.TruncatedChannels, cand.channel)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return RewindResult{}, fmt.Errorf("admin: rewind: %w", err)
 	}
+	sort.Strings(res.TruncatedChannels)
 
 	slog.Default().Warn("admin: rewind",
 		logging.KeyNodeID, node,
 		"by", by,
 		"to", toUTC.Format(time.RFC3339),
+		"truncated", res.Truncated,
 	)
 	return res, nil
 }
