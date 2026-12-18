@@ -1,18 +1,18 @@
--- Rows waiting in the hub outbox for active store peers on one channel:
--- hs_txn.row_count of committed transactions above each peer's acked_no,
--- summed the same way as metrics_peer_backlog.sql for that channel.
-WITH peers AS (
-  SELECT node_id
-  FROM hs_node
-  WHERE node_group = 'store'
-    AND status = 'active'
-)
-SELECT COALESCE(SUM(t.row_count), 0)::bigint
-FROM peers p
-LEFT JOIN hs_cursor c
-  ON c.peer = p.node_id
- AND c.channel = $1
-LEFT JOIN hs_txn t
-  ON t.channel = $1
- AND t.commit_no IS NOT NULL
- AND t.commit_no > COALESCE(c.acked_no, 0)
+-- Rows waiting in the hub outbox for ONE active store peer on one channel:
+-- hs_txn.row_count of committed transactions above that peer's acked_no,
+-- matching one peer's slice of metrics_peer_backlog.sql. A slow or stuck
+-- other peer must never be counted here.
+SELECT COALESCE((
+  SELECT SUM(t.row_count)
+    FROM hs_node n
+    LEFT JOIN hs_cursor c
+      ON c.peer = n.node_id
+     AND c.channel = $2
+    LEFT JOIN hs_txn t
+      ON t.channel = $2
+     AND t.commit_no IS NOT NULL
+     AND t.commit_no > COALESCE(c.acked_no, 0)
+   WHERE n.node_id = $1
+     AND n.node_group = 'store'
+     AND n.status = 'active'
+), 0)::bigint

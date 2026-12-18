@@ -724,7 +724,7 @@ Errors are `{"error": {"code": "...", "message": "...", "retry_after_s": 30}}`.
 | 409 | `reload_required` | Node must run an initial load | Start the load flow |
 | 413 | `too_large` | Compressed body over `hub.max_compressed_body`, decompressed body over `hub.max_uncompressed_body` (default 1 GiB), or decompression ratio over `hub.max_decompression_ratio` | Cannot happen within `max_txn_rows`; alert |
 | 422 | `apply_failed` | Apply failed after the in-transaction fallback | Count an attempt; at `max_attempts` mark `failed` |
-| 429 | `channel_busy` | Hub admission control for this channel (backlog over threshold), a full request-class pool (including `/hello` and `/config`), or failed-auth rate limiting | Wait `retry_after_s` (the agent adds reconnect jitter), keep other channels running; data waits safely in the spoke outbox |
+| 429 | `channel_busy` | Hub admission control for this channel (that store's own unacked hub-outbox rows over `channel_backlog_limit`, or apply workers busy), a full request-class pool (including `/hello` and `/config`), or failed-auth rate limiting | Wait `retry_after_s` (the agent adds reconnect jitter), keep other channels running; data waits safely in the spoke outbox |
 | 503 | `unavailable` | Hub overloaded or draining | Back off with jitter |
 
 ### Agent cycle
@@ -933,7 +933,7 @@ hub:                             # used when role: hub
   max_compressed_body: 268435456 # 256 MiB wire cap before decompression
   max_uncompressed_body: 1073741824 # 1 GiB decompressed batch cap
   max_decompression_ratio: 500   # decompressed:compressed guard past 64 MiB (0 disables)
-  channel_backlog_limit: 2000000 # rows waiting per channel before 429 channel_busy
+  channel_backlog_limit: 2000000 # one store's unacked hub-outbox rows on a channel before that store's push gets 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2
   on_row_error: block            # block | dead_letter
@@ -1294,7 +1294,7 @@ Design estimates. The measured hub apply rate on the development host was 8,554 
 ### Controls that protect sales
 
 - `stocktake` runs at priority 90 with no reserved workers; `trading` keeps 8 reserved hub workers and priority 20, so its latency target holds during a stocktake night (T-CHAN-1).
-- When `stocktake` backlog on the hub passes `channel_backlog_limit`, the hub answers `429 channel_busy` for that channel only. The data waits in the store outbox and is sent later; nothing is lost and order is kept.
+- Hub apply admission paces a store-to-hub burst: when no apply slot is free for a channel, that channel's push gets `429 channel_busy` while other channels keep running. Separately, `channel_backlog_limit` bounds one store's own unacked hub-outbox rows for a channel (rows waiting for its `/pull`); when that store's backlog passes the limit, its pushes on that channel get `429 channel_busy` with a 30 s retry. Other stores' pushes are never counted or throttled, and pulls stay open so the backlog can drain. A channel with only `store->hub` routes (stocktake in `deploy/sync.yaml`) has no hub-outbox backlog; it is paced by apply admission and the store outbox. The data waits in the store outbox and is sent later; nothing is lost and order is kept.
 - Head office can stagger posting times by region. Hubsync does not require it but benefits from it.
 
 ### Integrity guarantees under load

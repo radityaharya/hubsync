@@ -40,6 +40,11 @@ const (
 	defaultHelloPoolSize         = 8
 	defaultAdminPoolSize         = 2
 	defaultChannelBacklogLimit   = 2_000_000
+	// channelBacklogCacheTTL bounds how often one store's channel backlog is
+	// read from PostgreSQL. A rejected store retries after 30 s, so a short
+	// cache never delays its recovery and keeps the push path off the database.
+	channelBacklogCacheTTL = 5 * time.Second
+	channelBacklogRetry    = 30 * time.Second
 )
 
 // Options configures a hub Server.
@@ -51,7 +56,7 @@ type Options struct {
 	Version               string
 	Registry              *prometheus.Registry       // non-nil; caller creates; never the global default
 	ApplyWorkers          int                        // max concurrent applies; default 16
-	ChannelBacklogLimit   int64                      // rows waiting per channel before 429 channel_busy; default 2,000,000
+	ChannelBacklogLimit   int64                      // one store's unacked hub-outbox rows on a channel before that store's push gets 429 channel_busy; default 2,000,000
 	Applier               *apply.Applier             // optional; built from Pool/Clock/Logger when nil
 	Channels              map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
 	Router                pullRouter                 // optional; built from Pool when nil (tests)
@@ -79,6 +84,16 @@ type Options struct {
 	RequireClientCert bool // require a verified client cert bound to the node id (hub.tls_client_ca_file)
 }
 
+type channelBacklogKey struct {
+	nodeID  string
+	channel string
+}
+
+type channelBacklogEntry struct {
+	rows    int64
+	expires time.Time
+}
+
 // Server is the hub HTTP server.
 type Server struct {
 	nodeID            string
@@ -98,7 +113,9 @@ type Server struct {
 	applier               batchApplier
 	admission             *Admission
 	channelBacklogLimit   int64
-	channelBacklog        func(context.Context, string) (int64, error)
+	channelBacklog        func(ctx context.Context, nodeID, channel string) (int64, error)
+	channelBacklogMu      sync.Mutex
+	channelBacklogCache   map[channelBacklogKey]channelBacklogEntry
 	maxPushBody           int64
 	maxCompressedBody     int64
 	maxDecompressionRatio int
@@ -251,6 +268,7 @@ func New(o Options) (*Server, error) {
 		s.channelBacklogLimit = defaultChannelBacklogLimit
 	}
 	s.channelBacklog = s.queryChannelBacklog
+	s.channelBacklogCache = make(map[channelBacklogKey]channelBacklogEntry)
 	s.pushMinBytesPerSec = o.PushMinBytesPerSec
 	if s.pushMinBytesPerSec <= 0 {
 		s.pushMinBytesPerSec = defaultPushMinBytesPerSec

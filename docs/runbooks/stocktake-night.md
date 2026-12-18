@@ -6,7 +6,7 @@ Operate a store stocktake burst without delaying sales: keep `stocktake` at prio
 
 ## Preconditions
 
-- The hub configuration is loaded with `hub.channel_backlog_limit` (rows waiting per channel before `429 channel_busy`; spec sections 10, 14) and `hub.apply_workers`.
+- The hub configuration is loaded with `hub.channel_backlog_limit` (one store's unacked hub-outbox rows on a channel before that store's push on the channel gets `429 channel_busy`; spec sections 10, 14) and `hub.apply_workers`.
 - `sync.yaml` (see `deploy/sync.yaml`) keeps `stocktake` at priority 90 with no reserved workers, and keeps `trading` at priority 20 with reserved workers so trading latency holds during a stocktake night (spec sections 6, 14; T-CHAN-1). Check the applied rows:
 
   ```sql
@@ -31,7 +31,7 @@ Status: no `hubsync` admin commands are required for the stocktake itself; verif
 
 3. Stagger posting times by region where possible. Sales keep flowing on `trading` (priority 20, reserved workers) while `stocktake` (priority 90, no reserved workers) consumes only shared workers, so a stocktake backlog cannot take the workers `trading` needs (spec sections 6, 14).
 
-4. Watch admission control. When `stocktake` backlog on the hub passes `channel_backlog_limit`, the hub answers `429 channel_busy` for that channel only. The agent waits `retry_after_s`, keeps other channels running, and data waits safely in the store outbox; nothing is lost and order is kept (spec sections 7, 14; T-CHAN-2). Do not "fix" a 429 by raising limits during the burst unless the hub has spare capacity.
+4. Watch admission control. A `stocktake` push with no free apply slot for the channel gets `429 channel_busy` for that channel only. `channel_backlog_limit` separately bounds one store's own unacked hub-outbox rows for a channel: if that store's backlog for the channel exceeds the limit, its pushes on that channel get `429 channel_busy` with a 30 s retry; other stores are never counted, and pulls stay open to drain it. Because stocktake in `deploy/sync.yaml` has only `store->hub` routes, its hub outbox backlog is 0 and the burst is paced by apply admission and the store outbox. The agent waits `retry_after_s`, keeps other channels running, and data waits safely in the store outbox; nothing is lost and order is kept (spec sections 7, 14; T-CHAN-2). Do not "fix" a 429 by raising limits during the burst unless the hub has spare capacity.
 
 5. Watch hub bulk and per-peer metrics during the night (spec section 10):
 

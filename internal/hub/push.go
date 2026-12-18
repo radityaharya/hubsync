@@ -65,18 +65,12 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.channelBacklogLimit > 0 && s.channelBacklog != nil {
-		backlog, err := s.channelBacklog(r.Context(), channel)
-		if err != nil {
-			s.log.Warn("channel backlog check failed",
-				logging.KeyNodeID, nodeID, logging.KeyChannel, channel, "error", err)
-		} else if backlog > s.channelBacklogLimit {
-			if s.admission != nil {
-				s.admission.noteResult(channel, "busy_backlog")
-			}
-			wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, poolBusyRetry, "channel backlog over limit"))
-			return
+	if s.channelBacklogRejected(r.Context(), nodeID, channel) {
+		if s.admission != nil {
+			s.admission.noteResult(channel, "busy_backlog")
 		}
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, channelBacklogRetry, "channel backlog over limit"))
+		return
 	}
 
 	// Reject an already-busy channel before reading the body: reuploads of a
@@ -231,17 +225,74 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 
 var hubChannelBacklogSQL = sqlfs.Must("hub_channel_backlog.sql")
 
-// queryChannelBacklog returns the rows waiting in the hub outbox for active
-// store peers on channel, matching the metrics_peer_backlog definition.
-func (s *Server) queryChannelBacklog(ctx context.Context, channel string) (int64, error) {
+// queryChannelBacklog returns the rows waiting in the hub outbox for one
+// active store peer on channel: committed transactions above that store's
+// acked_no, matching one peer's slice of metrics_peer_backlog. Other stores'
+// cursors are deliberately not included: one slow store must never throttle
+// every other store's pushes.
+func (s *Server) queryChannelBacklog(ctx context.Context, nodeID, channel string) (int64, error) {
 	if s.pool == nil {
 		return 0, nil
 	}
 	var rows int64
-	if err := s.pool.QueryRow(ctx, hubChannelBacklogSQL, channel).Scan(&rows); err != nil {
+	if err := s.pool.QueryRow(ctx, hubChannelBacklogSQL, nodeID, channel).Scan(&rows); err != nil {
 		return 0, fmt.Errorf("hub: push: channel backlog: %w", err)
 	}
 	return rows, nil
+}
+
+// channelBacklogRejected reports whether the authenticated store's own hub
+// outbox backlog on channel exceeds the configured limit. Results are cached
+// per (store, channel) for channelBacklogCacheTTL; a saturated control pool or
+// a failed lookup fails open here (the push still faces admission and its own
+// DB class slot) so a metrics-style read can never stop pushes by itself.
+func (s *Server) channelBacklogRejected(ctx context.Context, nodeID, channel string) bool {
+	if s.channelBacklogLimit <= 0 || s.channelBacklog == nil {
+		return false
+	}
+	rows, ok := s.channelBacklogRows(ctx, nodeID, channel)
+	return ok && rows > s.channelBacklogLimit
+}
+
+func (s *Server) channelBacklogRows(ctx context.Context, nodeID, channel string) (int64, bool) {
+	now := s.clock.Now()
+	key := channelBacklogKey{nodeID: nodeID, channel: channel}
+	s.channelBacklogMu.Lock()
+	if entry, ok := s.channelBacklogCache[key]; ok && now.Before(entry.expires) {
+		rows := entry.rows
+		s.channelBacklogMu.Unlock()
+		return rows, true
+	}
+	s.channelBacklogMu.Unlock()
+
+	if s.pools != nil {
+		rel, ok := s.pools.tryAcquireBestEffort(classControl)
+		if !ok {
+			return 0, false
+		}
+		defer rel()
+	}
+	rows, err := s.channelBacklog(ctx, nodeID, channel)
+	if err != nil {
+		s.log.Warn("channel backlog check failed",
+			logging.KeyNodeID, nodeID, logging.KeyChannel, channel, "error", err)
+		return 0, false
+	}
+
+	s.channelBacklogMu.Lock()
+	if len(s.channelBacklogCache) > 1024 {
+		for k, entry := range s.channelBacklogCache {
+			if !now.Before(entry.expires) {
+				delete(s.channelBacklogCache, k)
+			}
+		}
+	}
+	if s.channelBacklogCache == nil {
+		s.channelBacklogCache = make(map[channelBacklogKey]channelBacklogEntry)
+	}
+	s.channelBacklogCache[key] = channelBacklogEntry{rows: rows, expires: now.Add(channelBacklogCacheTTL)}
+	s.channelBacklogMu.Unlock()
+	return rows, true
 }
 
 // maxRatioSlack is the decompressed size allowed before the ratio guard

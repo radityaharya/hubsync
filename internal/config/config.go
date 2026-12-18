@@ -72,7 +72,7 @@ type HubConfig struct {
 	TLSClientCAFile       string        `yaml:"tls_client_ca_file"` // optional; require and verify agent client certs against this CA
 	InsecurePlaintext     bool          `yaml:"insecure_plaintext"` // serve plain HTTP (in-process tests only)
 	ApplyWorkers          int           `yaml:"apply_workers"`
-	ChannelBacklogLimit   int64         `yaml:"channel_backlog_limit"`
+	ChannelBacklogLimit   int64         `yaml:"channel_backlog_limit"` // per-store unacked hub-outbox rows on a channel before 429
 	MaxOutboxAge          time.Duration `yaml:"max_outbox_age"`
 	MaxConcurrentLoads    int           `yaml:"max_concurrent_loads"`
 	LoadTTL               time.Duration `yaml:"load_ttl"`

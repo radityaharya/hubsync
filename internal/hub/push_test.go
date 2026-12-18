@@ -113,7 +113,7 @@ func newPushServer(t *testing.T, ap batchApplier, workers int, status string) *S
 		pushTestNode: {hash: HashToken(pushTestToken), status: status},
 	}}
 	s.applier = ap
-	s.channelBacklog = func(context.Context, string) (int64, error) { return 0, nil }
+	s.channelBacklog = func(context.Context, string, string) (int64, error) { return 0, nil }
 	s.handler = s.buildHandler()
 	s.admin = s.buildAdminHandler()
 	return s
@@ -686,31 +686,48 @@ func TestPush_ChannelBacklogLimit429(t *testing.T) {
 	ap := &fakeBatchApplier{result: apply.Applied}
 	s := newPushServer(t, ap, 0, "active")
 	s.channelBacklogLimit = 10
-	var gotChannel string
-	s.channelBacklog = func(_ context.Context, channel string) (int64, error) {
-		gotChannel = channel
+	var gotNode, gotChannel string
+	queries := 0
+	s.channelBacklog = func(_ context.Context, nodeID, channel string) (int64, error) {
+		gotNode, gotChannel = nodeID, channel
+		queries++
 		return 11, nil
 	}
 	body := validPushBody(t, pushTestNode, pushTestChan)
 	rec := doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "identity", body)
 	env := assertPushError(t, rec, http.StatusTooManyRequests, "channel_busy")
-	if env.Error.RetryAfterS != 2 {
-		t.Fatalf("retry_after_s = %d, want 2", env.Error.RetryAfterS)
+	if env.Error.RetryAfterS != 30 {
+		t.Fatalf("retry_after_s = %d, want 30", env.Error.RetryAfterS)
 	}
-	if gotChannel != pushTestChan {
-		t.Fatalf("backlog checked channel %q, want %q", gotChannel, pushTestChan)
+	if gotNode != pushTestNode || gotChannel != pushTestChan {
+		t.Fatalf("backlog checked (%q, %q), want (%q, %q)", gotNode, gotChannel, pushTestNode, pushTestChan)
 	}
 	if got := ap.callCount(); got != 0 {
 		t.Fatalf("applier calls = %d, want 0", got)
 	}
 
-	s.channelBacklog = func(context.Context, string) (int64, error) { return 10, nil }
+	// Within the cache TTL the stored result is reused even if the function
+	// changed, so a burst of retries does not hit PostgreSQL on every push.
+	s.channelBacklog = func(context.Context, string, string) (int64, error) {
+		queries++
+		return 10, nil
+	}
+	rec = doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "identity", body)
+	assertPushError(t, rec, http.StatusTooManyRequests, "channel_busy")
+	if queries != 1 {
+		t.Fatalf("backlog queries = %d, want 1 (cached)", queries)
+	}
+
+	s.clock.(*clock.Fake).Advance(channelBacklogCacheTTL + time.Second)
 	rec = doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "identity", body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status at limit = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	if got := ap.callCount(); got != 1 {
 		t.Fatalf("applier calls = %d, want 1", got)
+	}
+	if queries != 2 {
+		t.Fatalf("backlog queries after cache expiry = %d, want 2", queries)
 	}
 }
 

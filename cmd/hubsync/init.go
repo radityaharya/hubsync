@@ -328,7 +328,7 @@ func writeHubSection(w *cfgWriter, h config.HubConfig) {
 	w.kv(1, "max_compressed_body", fmt.Sprint(h.MaxCompressedBody), "compressed /v1/push body cap in bytes, enforced before decompression")
 	w.kv(1, "max_uncompressed_body", fmt.Sprint(h.MaxUncompressedBody), "decompressed batch body cap in bytes")
 	w.kv(1, "max_decompression_ratio", fmt.Sprint(h.MaxDecompressionRatio), "maximum decompressed-to-compressed size ratio for /v1/push bodies; 0 disables")
-	w.kv(1, "channel_backlog_limit", fmt.Sprint(h.ChannelBacklogLimit), "rows waiting per channel before 429 channel_busy")
+	w.kv(1, "channel_backlog_limit", fmt.Sprint(h.ChannelBacklogLimit), "one store's unacked hub-outbox rows on a channel before that store's push gets 429 channel_busy")
 	w.kv(1, "max_outbox_age", durationText(h.MaxOutboxAge), "a spoke offline longer than this needs a reload (minimum 24h)")
 	w.kv(1, "max_concurrent_loads", fmt.Sprint(h.MaxConcurrentLoads), "initial loads running at once; more get 429")
 	w.kv(1, "load_ttl", durationText(h.LoadTTL), "an initial load not finished in this time is released")

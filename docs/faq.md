@@ -132,9 +132,12 @@ by the delivery-gap check (spec §1, §5 "Purge", §9).
 
 Bulk tables use statement capture mode; stocktake tables sit in the `stocktake`
 channel at priority 90 with no reserved hub workers, while `trading` keeps
-reserved workers and priority 20. When a channel's backlog passes
-`channel_backlog_limit`, the hub answers `429 channel_busy` for that channel
-only; data waits in the spoke outbox in order (spec §6, §7, §14; runbook
+reserved workers and priority 20. When the hub has no free apply slot for a
+channel it answers `429 channel_busy` for that channel only; data waits in the
+spoke outbox in order. `channel_backlog_limit` bounds a store's own unacked
+hub-outbox rows on a channel (its `/pull` backlog) and answers `429` only to
+that store's pushes on that channel when over the limit; other stores are
+unaffected, and pulls stay open to drain it (spec §6, §7, §14; runbook
 [`stocktake-night.md`](runbooks/stocktake-night.md)).
 
 ### Where do channels, tables and routes live?

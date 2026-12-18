@@ -522,7 +522,7 @@ func TestPool_AuthNotStarvedWhileApplyWorkersBusy(t *testing.T) {
 		pushTestNode: {hash: HashToken(pushTestToken), status: "active"},
 	}}
 	s.applier = ap
-	s.channelBacklog = func(context.Context, string) (int64, error) { return 0, nil }
+	s.channelBacklog = func(context.Context, string, string) (int64, error) { return 0, nil }
 	s.schemaVersionFunc = func(context.Context) (int64, error) { return 1, nil }
 	s.handler = s.buildHandler()
 
