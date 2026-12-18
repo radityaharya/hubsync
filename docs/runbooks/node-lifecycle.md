@@ -177,11 +177,23 @@ behind purged history:
 - After a purge, the janitor records the highest purged `commit_no` per
   channel in `hs_meta` (`purge_watermark:<channel>` plus the
   `purge_watermark` sentinel). A cursor below that watermark is a gap.
-- Before any watermark exists, an advanced cursor (`acked_no > 0`) compares
+- Migration `00015_purge_watermark_seed.sql` seeds the sentinel and a
+  conservative per-channel watermark from existing cursors when upgrading a
+  database that has cursors but no watermark: the lowest `acked_no` among all
+  cursor rows for the channel, capped below the globally oldest retained
+  `commit_no` and at zero. This keeps a caught-up peer from false-gapping after
+  an old legacy purge when another channel interleaves lower commit numbers.
+  Pre-upgrade purged history cannot be distinguished from sparse commit
+  numbers at upgrade, so an already-behind cursor is not flagged until a later
+  purge raises the watermark. Fresh databases with no cursors are not seeded;
+  their first purge records exact watermarks.
+- Before any watermark exists (fresh database before its first purge or
+  manually deleted metadata), an advanced cursor (`acked_no > 0`) compares
   `acked_no + 1` with the channel's oldest retained `commit_no`, so a lower
   retained commit on another channel does not mask a gap on this one. A cursor
   still at zero or absent compares against the global oldest retained
   `commit_no` (a fresh channel with no cursor row is not treated as a gap).
+  This fallback is heuristic only when the sentinel was deleted after purges.
 
 An initial load sets the channel cursor to at least the channel's purge
 watermark, so a node loaded after a purge does not immediately appear gapped.

@@ -89,17 +89,19 @@ type GapInfo struct {
 }
 
 // Gapped reports whether the cursor sits behind purged history. When the
-// janitor has recorded purge watermarks, the per-channel watermark is exact:
-// any purged transaction for the channel above acked_no is a gap. Before any
-// purge watermark exists (an upgraded or manually damaged database), an
-// advanced cursor (acked_no > 0) compares acked_no+1 with the channel's oldest
-// retained commit_no: commit numbers are shared across channels, so a lower
-// retained commit_no on another channel must not mask purged history on this
-// channel, while this channel's own acked history stays retained until purged.
-// For a cursor still at zero or absent there is no established channel history
-// to distinguish a fresh sparse channel from a behind one, so the fallback
-// uses the global oldest retained commit_no; a fresh channel with no cursor
-// row is not treated as a gap.
+// purge_watermark sentinel exists, the per-channel watermark is authoritative:
+// any purged transaction for the channel above acked_no is a gap. Migration
+// 00015 seeds the sentinel and conservative per-channel watermarks from
+// existing cursors on upgrade, so normal upgraded databases take this path.
+// Only a fresh database before its first purge (no sentinel) or manually
+// damaged metadata reaches the fallback: an advanced cursor (acked_no > 0)
+// compares acked_no+1 with the channel's oldest retained commit_no so a lower
+// retained commit_no on another channel does not mask purged history on this
+// channel. For a cursor still at zero or absent there is no established
+// channel history to distinguish a fresh sparse channel from a behind one, so
+// the fallback uses the global oldest retained commit_no; a fresh channel with
+// no cursor row is not treated as a gap. The fallback is heuristic when the
+// sentinel was deleted after purges; the seeded path is exact.
 func (g GapInfo) Gapped() bool {
 	if g.PurgeSeen {
 		return g.PurgedThrough > g.AckedNo

@@ -621,12 +621,24 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 14 {
-		t.Errorf("migration version = %d, want 14", version)
+	if version != 15 {
+		t.Errorf("migration version = %d, want 15", version)
 	}
 	functionsExist(true)
 
-	// 00014 (partition lock order) reverts first and keeps everything else.
+	// 00015 (watermark seed) down is a no-op and keeps the keys.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00015: %v", err)
+	}
+	version, err = db.MigrationVersion(ctx, pool)
+	if err != nil {
+		t.Fatalf("MigrationVersion after down 00015: %v", err)
+	}
+	if version != 14 {
+		t.Errorf("migration version after down 00015 = %d, want 14", version)
+	}
+	functionsExist(true)
+	// 00014 (partition lock order) reverts next and keeps everything else.
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down 00014: %v", err)
 	}
@@ -694,8 +706,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 14 {
-		t.Errorf("migration version after re-up = %d, want 14", version)
+	if version != 15 {
+		t.Errorf("migration version after re-up = %d, want 15", version)
 	}
 	functionsExist(true)
 }

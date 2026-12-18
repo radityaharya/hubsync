@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 14 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 15 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -534,7 +534,8 @@ The content query is streamed straight to the HTTP response; a batch is never bu
 ### Ack and resend
 
 - `Ack(batch_id)`, in one transaction: mark the batch `acked` and set the cursor's `acked_no = to_no`. If the cursor is behind purged history for the channel, neither `Next` nor `Ack` cuts or acks an empty batch: the peer is marked `needs_load` and the hub answers `reload_required`.
-- Delivery-gap detection uses the per-channel `purge_watermark:<channel>` in `hs_meta` when the janitor has recorded one: any purged transaction for the channel above `acked_no` is a gap. Before any watermark exists (an upgraded or manually damaged database), an advanced cursor (`acked_no > 0`) is compared with the channel's oldest retained `commit_no`; another channel retaining a lower `commit_no` does not mask purged history on this channel because commit numbers are shared across channels. A cursor still at zero or absent uses the global oldest retained `commit_no` instead, and a fresh channel with no cursor row is not a gap.
+- Delivery-gap detection uses the per-channel `purge_watermark:<channel>` in `hs_meta` when the `purge_watermark` sentinel exists: any purged transaction for the channel above `acked_no` is a gap. Migration `00015_purge_watermark_seed.sql` seeds the sentinel and a conservative per-channel watermark from existing sender cursors on upgrade when the sentinel is absent and cursors exist: `min(acked_no)` over all cursor rows for the channel (all peer states count), capped below the globally oldest retained `commit_no` and at zero. It never exceeds an existing cursor, a loaded cursor or a rewind clamped to retained history, and leaves fresh databases with no cursors unseeded for the first exact purge to record. Pre-upgrade purged history is unobservable from cursors alone, so a cursor already behind a legacy purge is not recovered at upgrade until a later purge raises the watermark.
+- Before any sentinel exists (a fresh database before its first purge, or manually deleted metadata), an advanced cursor (`acked_no > 0`) is compared with the channel's oldest retained `commit_no`; another channel retaining a lower `commit_no` does not mask purged history on this channel because commit numbers are shared across channels. A cursor still at zero or absent uses the global oldest retained `commit_no` instead, and a fresh channel with no cursor row is not a gap. This fallback is heuristic only when the sentinel was deleted after purges: the seeded/recorded watermark path is exact.
 - Committed transactions never change, so resending re-runs the content query over the stored `(from_no, to_no]` and returns the same rows. A route change between attempts is safe because the receiver deduplicates by `batch_id`.
 - A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked` for that channel. The sender does not resend it or change its status back to `sent` (the hub's pull answers `204`, the agent's push returns `blocked`) until an operator resolves it with `hubsync admin batch retry|skip` (section 8); `retry` resets attempts and makes it ready again.
 - One unacked batch per peer and channel (stop-and-wait), enforced by the unique partial index on `hs_batch`. Different channels run in parallel.
@@ -726,7 +727,7 @@ D-037 adds agent-side call measurements over a 5 minute rolling window: `push_me
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":14,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":15,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```

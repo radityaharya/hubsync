@@ -237,6 +237,17 @@ First public version.
   masked purged history on this channel, so `Next` cut and `Ack` advanced past
   transactions that were lost; a cursor at zero or absent still uses the
   global oldest, and channels with `purge_watermark:<channel>` are unchanged.
+- Migration `00015_purge_watermark_seed.sql` seeds the `purge_watermark`
+  sentinel and conservative per-channel watermarks from existing sender
+  cursors when upgrading a database that has cursors but no watermark. Before,
+  a caught-up cursor on one channel could look behind its oldest retained
+  commit after a legacy janitor dropped an older day without a watermark and
+  another channel interleaved lower commit numbers, forcing a false
+  `needs_load`/reload; the seed never exceeds an existing cursor or the
+  globally oldest retained commit minus one, leaves fresh databases unseeded
+  until the first exact purge, and records pre-upgrade gaps as unrecoverable
+  until a later purge raises the watermark (spec §5, `docs/runbooks/upgrade.md`,
+  `docs/runbooks/node-lifecycle.md`).
 
 - Partition creation no longer deadlocks with capture. `hs_ensure_partitions`
   (migration `00014`) now creates a day's `hs_outbox` partition before its
@@ -256,6 +267,10 @@ First public version.
 
 ### Upgrade notes
 
+- **Purge watermark seed.** Migration `00015_purge_watermark_seed.sql` writes
+  `hs_meta` keys `purge_watermark` and `purge_watermark:<channel>` when an
+  upgraded database has cursors but never recorded a purge watermark. Older
+  binaries ignore these keys; rolling back does not require removing them.
 - **Canonical table names.** Tables are spelled as unquoted `<schema>.<relname>`
   everywhere (`hs_table`, `hs_outbox`, wire rows, `sync.yaml`, routes).
   Migration `00006` fixes row-mode capture. Statement-mode functions embed the
