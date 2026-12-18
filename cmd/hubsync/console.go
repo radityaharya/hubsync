@@ -207,7 +207,6 @@ func buildConsole(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, r
 		Clock:        clk,
 		Log:          logger,
 		PublicURL:    cons.PublicURL,
-		Environment:  cons.Environment,
 		TokenGrace:   cfg.Hub.TokenGrace,
 		ApplyWorkers: cfg.Hub.ApplyWorkers,
 	})

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -13,6 +14,18 @@ import (
 	"hubsync/internal/console/dto"
 	"hubsync/internal/syncconf"
 )
+
+func TestNew_TokenGraceZeroIsLiteral(t *testing.T) {
+	if got := New(nil, Options{}).tokenGrace; got != 0 {
+		t.Fatalf("tokenGrace with zero option = %s, want 0 (immediate revocation)", got)
+	}
+	if got := New(nil, Options{TokenGrace: 2 * time.Hour}).tokenGrace; got != 2*time.Hour {
+		t.Fatalf("tokenGrace = %s, want 2h", got)
+	}
+	if got := New(nil, Options{}).applyWorkers; got != defaultAppliers {
+		t.Fatalf("applyWorkers = %d, want default %d", got, defaultAppliers)
+	}
+}
 
 func TestOps_FormattingHelpers(t *testing.T) {
 	intCases := []struct {

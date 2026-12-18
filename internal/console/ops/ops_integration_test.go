@@ -358,18 +358,25 @@ func TestOpsRotateTokenGrace(t *testing.T) {
 		t.Errorf("rotate hub err = %v, want ErrConflict", err)
 	}
 
-	// Default grace is 24h when Options.TokenGrace is zero.
-	defaultOps := ops.New(f.pool, ops.Options{Clock: f.clk, Rand: rand.Reader, Log: slog.New(slog.NewJSONHandler(io.Discard, nil))})
-	if _, err := defaultOps.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: "store-2"}, ""); err != nil {
+	// TokenGrace zero is a literal immediate revocation, matching hub.token_grace: 0
+	// and the admin CLI --grace 0; it must not fall back to the 24h default.
+	zeroOps := ops.New(f.pool, ops.Options{Clock: f.clk, Rand: rand.Reader, Log: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	created2, err := zeroOps.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: "store-2"}, "")
+	if err != nil {
 		t.Fatalf("CreateSpoke store-2: %v", err)
 	}
-	before := f.clk.Now()
-	res2, err := defaultOps.RotateToken(ctx, "carol", "store-2")
+	res2, err := zeroOps.RotateToken(ctx, "carol", "store-2")
 	if err != nil {
-		t.Fatalf("RotateToken default grace: %v", err)
+		t.Fatalf("RotateToken zero grace: %v", err)
 	}
-	if res2.PreviousValidUntil == nil || !res2.PreviousValidUntil.Equal(before.Add(24*time.Hour)) {
-		t.Errorf("default PreviousValidUntil = %v, want %v", res2.PreviousValidUntil, before.Add(24*time.Hour))
+	if res2.PreviousValidUntil != nil {
+		t.Errorf("zero grace PreviousValidUntil = %v, want nil", res2.PreviousValidUntil)
+	}
+	if code := authStatus(t, f.pool, f.clk, "store-2", created2.Token); code != 401 {
+		t.Errorf("old token with zero grace status = %d, want immediate 401", code)
+	}
+	if code := authStatus(t, f.pool, f.clk, "store-2", res2.Token); code != 200 {
+		t.Errorf("new token with zero grace status = %d, want 200", code)
 	}
 }
 

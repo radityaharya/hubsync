@@ -27,10 +27,9 @@ import (
 )
 
 const (
-	defaultZone       = "default"
-	defaultTokenGrace = 24 * time.Hour
-	defaultAppliers   = 16
-	maxTags           = 10
+	defaultZone     = "default"
+	defaultAppliers = 16
+	maxTags         = 10
 
 	nodeMetaPrefix       = "node_meta:"
 	configAppliedByKey   = "config_applied_by"
@@ -47,15 +46,15 @@ var (
 	metaUpsertSQL = sqlfs.Must("console_ops_meta_upsert.sql")
 )
 
-// Options configures Ops. Zero values select production defaults.
+// Options configures Ops. Nil fields and zero ApplyWorkers select production
+// defaults; TokenGrace is taken literally, so zero revokes the previous token
+// immediately (production passes the validated hub.token_grace, default 24h).
 type Options struct {
-	Clock       clock.Clock
-	Rand        io.Reader
-	Log         *slog.Logger
-	PublicURL   string
-	Environment string
-	// TokenGrace is the previous-token grace passed to RotateToken. Zero
-	// selects the default of 24h (the hub.token_grace default).
+	Clock     clock.Clock
+	Rand      io.Reader
+	Log       *slog.Logger
+	PublicURL string
+	// TokenGrace is the previous-token grace passed to RotateToken.
 	TokenGrace time.Duration
 	// ApplyWorkers is the hub's apply_worker count shown by the plan check
 	// "Reserved workers fit the hub". Zero selects the default of 16.
@@ -99,9 +98,6 @@ func New(pool *pgxpool.Pool, o Options) *Ops {
 	}
 	if op.log == nil {
 		op.log = slog.Default()
-	}
-	if op.tokenGrace == 0 {
-		op.tokenGrace = defaultTokenGrace
 	}
 	if op.applyWorkers <= 0 {
 		op.applyWorkers = defaultAppliers

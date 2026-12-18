@@ -315,7 +315,7 @@ func writeHubSection(w *cfgWriter, h config.HubConfig) {
 	w.kv(1, "tls_key_file", "tls.key", "PEM private key for tls_cert_file")
 	w.optional(1, "tls_client_ca_file", "/etc/hubsync/client-ca.pem", "optional CA bundle for agent mTLS (requires hub TLS)")
 	w.kv(1, "insecure_plaintext", fmt.Sprint(h.InsecurePlaintext), "serve plain HTTP instead of TLS (in-process tests only)")
-	w.kv(1, "token_grace", durationText(h.TokenGrace), "how long the previous token stays valid after a rotation")
+	w.kv(1, "token_grace", durationText(h.TokenGrace), "how long the previous token stays valid after a rotation; 0 revokes immediately")
 	w.kv(1, "apply_workers", fmt.Sprint(h.ApplyWorkers), "concurrent batches applied from spokes")
 	w.kv(1, "pull_pool_size", fmt.Sprint(h.PullPoolSize), "database request slots reserved for pull, ack and load")
 	w.kv(1, "hello_pool_size", fmt.Sprint(h.HelloPoolSize), "database request slots reserved for hello, config and auth")
