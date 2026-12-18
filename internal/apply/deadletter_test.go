@@ -175,6 +175,36 @@ func TestDeadLetter_ErrorHandling(t *testing.T) {
 	}
 }
 
+// TestDeadLetter_SavepointNames keeps the bisection and fast-path savepoints
+// distinct: the old bisection reused hs_fast, so its nested fallback rollback
+// targeted the wrong scope and reverted the staged range.
+func TestDeadLetter_SavepointNames(t *testing.T) {
+	cases := []struct {
+		name                string
+		save, rollback, rel string
+		want                string
+	}{
+		{"fast", savepointSQL, rollbackSavepointSQL, releaseSavepointSQL, "hs_fast"},
+		{"bisect", bisectSavepointSQL, bisectRollbackSQL, bisectReleaseSQL, "hs_bisect"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "bisect" && tc.save == savepointSQL {
+				t.Fatal("bisection savepoint reuses the fast-path savepoint statement")
+			}
+			if got, want := strings.TrimSpace(tc.save), "SAVEPOINT "+tc.want; got != want {
+				t.Fatalf("savepoint SQL = %q, want %q", got, want)
+			}
+			if got, want := strings.TrimSpace(tc.rollback), "ROLLBACK TO SAVEPOINT "+tc.want; got != want {
+				t.Fatalf("rollback SQL = %q, want %q", got, want)
+			}
+			if got, want := strings.TrimSpace(tc.rel), "RELEASE SAVEPOINT "+tc.want; got != want {
+				t.Fatalf("release SQL = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestDeadLetter_ModeCacheAndDefaults(t *testing.T) {
 	var logs strings.Builder
 	clk := &clock.Fake{T: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
