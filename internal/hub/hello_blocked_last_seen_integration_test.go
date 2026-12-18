@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -222,46 +223,83 @@ func TestHub_Hello_DisabledPollingDoesNotDefeatMarkOfflineAndPurge(t *testing.T)
 		clk.Advance(5 * time.Minute)
 	}
 
-	// Before MarkOfflineNodes runs, the disabled/blocked peers still hold the floor.
-	oldDayKey := oldDay.UTC().Format("2006-01-02")
-	dropped, retained, err := j.PurgePartitions(ctx)
-	if err != nil {
-		t.Fatalf("PurgePartitions before MarkOfflineNodes: %v", err)
+	nodes := []struct {
+		nodeID string
+		status string
+		token  string
+	}{
+		{"store-disabled", "disabled", "tok-disabled"},
+		{"store-blocked", "blocked", "tok-blocked"},
 	}
-	if slices.Contains(dropped, oldDayKey) {
-		t.Fatalf("day %s dropped before MarkOfflineNodes", oldDayKey)
-	}
-	if _, ok := retained[oldDayKey]; !ok {
-		t.Fatalf("expected day %s to be retained before MarkOfflineNodes; retained=%v", oldDayKey, retained)
+	for _, tc := range nodes {
+		var status string
+		var lastSeen *time.Time
+		if err := pool.QueryRow(ctx,
+			`SELECT status, last_seen FROM hs_node WHERE node_id = $1`, tc.nodeID).
+			Scan(&status, &lastSeen); err != nil {
+			t.Fatalf("read %s: %v", tc.nodeID, err)
+		}
+		if status != tc.status {
+			t.Errorf("%s status after hello polls = %q, want %q", tc.nodeID, status, tc.status)
+		}
+		if lastSeen == nil || !lastSeen.Equal(oldSeen) {
+			t.Errorf("%s last_seen after hello polls = %v, want unchanged %v", tc.nodeID, lastSeen, oldSeen)
+		}
 	}
 
-	// MarkOfflineNodes must evict both nodes despite their periodic /v1/hello polls.
+	// MarkOfflineNodes must not move blocked/disabled nodes to needs_load; they
+	// stay blocked/disabled and leave the purge floor by age instead.
 	evicted, err := j.MarkOfflineNodes(ctx)
 	if err != nil {
 		t.Fatalf("MarkOfflineNodes: %v", err)
 	}
-	wantEvicted := []string{"store-blocked", "store-disabled"}
-	if !slices.Equal(evicted, wantEvicted) {
-		t.Fatalf("MarkOfflineNodes = %v, want %v", evicted, wantEvicted)
+	if len(evicted) != 0 {
+		t.Fatalf("MarkOfflineNodes = %v, want none", evicted)
 	}
-
-	for _, id := range wantEvicted {
+	for _, tc := range nodes {
 		var status string
-		if err := pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = $1`, id).Scan(&status); err != nil {
-			t.Fatalf("read status of %s: %v", id, err)
+		if err := pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = $1`, tc.nodeID).
+			Scan(&status); err != nil {
+			t.Fatalf("read status of %s: %v", tc.nodeID, err)
 		}
-		if status != "needs_load" {
-			t.Errorf("%s status = %q, want needs_load", id, status)
+		if status != tc.status {
+			t.Errorf("%s status after MarkOfflineNodes = %q, want %q", tc.nodeID, status, tc.status)
+		}
+
+		// Blocked/disabled nodes cannot start a load that would set them active.
+		req := httptest.NewRequest(http.MethodPost, "/v1/load/begin", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("X-Node-Id", tc.nodeID)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("load/begin for %s = %d, want 403: %s", tc.nodeID, rec.Code, rec.Body.String())
+		}
+		var envl wire.Envelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+			t.Fatalf("decode load/begin error: %v", err)
+		}
+		if envl.Error.Code != "node_blocked" {
+			t.Errorf("load/begin error code for %s = %q, want node_blocked", tc.nodeID, envl.Error.Code)
+		}
+		if err := pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = $1`, tc.nodeID).
+			Scan(&status); err != nil {
+			t.Fatalf("read status of %s after load/begin: %v", tc.nodeID, err)
+		}
+		if status != tc.status {
+			t.Errorf("%s status after load/begin = %q, want %q", tc.nodeID, status, tc.status)
 		}
 	}
 
-	// Once evicted to needs_load, the old partition is eligible to drop.
-	dropped, retained, err = j.PurgePartitions(ctx)
+	// Offline past max_outbox_age, the stale blocked/disabled peers no longer
+	// hold the purge floor, so the old partition is eligible to drop.
+	oldDayKey := oldDay.UTC().Format("2006-01-02")
+	dropped, retained, err := j.PurgePartitions(ctx)
 	if err != nil {
 		t.Fatalf("PurgePartitions after MarkOfflineNodes: %v", err)
 	}
 	if !slices.Contains(dropped, oldDayKey) {
-		t.Fatalf("day %s not dropped after MarkOfflineNodes; dropped=%v retained=%v", oldDayKey, dropped, retained)
+		t.Fatalf("day %s not dropped after stale blocked/disabled left floor; dropped=%v retained=%v", oldDayKey, dropped, retained)
 	}
 }
 
