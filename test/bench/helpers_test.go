@@ -132,3 +132,17 @@ func execOneTx(ctx context.Context, pool *pgxpool.Pool, query string, args ...an
 		return nil
 	})
 }
+
+const (
+	lowerIsBetter  = "lower"
+	higherIsBetter = "higher"
+)
+
+// perfMetric logs one tracked measurement in the line format that
+// test/bench/cmd/perfreport reads from go test -v output. gate marks metrics
+// that fail CI when they regress against the m0 history; the others are shown
+// for context only.
+func perfMetric(tb testing.TB, name string, value float64, unit, better string, gate bool) {
+	tb.Helper()
+	tb.Logf("PERF name=%s value=%.6g unit=%s better=%s gate=%t", name, value, unit, better, gate)
+}

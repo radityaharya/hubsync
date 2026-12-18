@@ -62,6 +62,10 @@ func TestApply_FastPathThroughput(t *testing.T) {
 	fastRate := float64(n) / fastDur.Seconds()
 	t.Logf("100k rows: sequential %.0f rows/s (%s), fast %.0f rows/s (%s), speedup %.1fx",
 		seqRate, seqDur, fastRate, fastDur, fastRate/seqRate)
+	// PERF lines are read by test/bench/cmd/perfreport.
+	t.Logf("PERF name=apply_fast_path_speedup value=%.6g unit=x better=higher gate=true", fastRate/seqRate)
+	t.Logf("PERF name=apply_fast_path_rows_per_s value=%.6g unit=rows/s better=higher gate=false", fastRate)
+	t.Logf("PERF name=apply_sequential_rows_per_s value=%.6g unit=rows/s better=higher gate=false", seqRate)
 	if fastRate < 2*seqRate {
 		t.Fatalf("fast path %.0f rows/s < 2x sequential %.0f rows/s", fastRate, seqRate)
 	}

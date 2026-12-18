@@ -181,6 +181,7 @@ func TestCommitTicketCeilingExceeds500(t *testing.T) {
 	t.Logf("commit ticket ceiling: workers=%d commits=%d elapsed=%s rate=%.1f commits/s max_waiters=%d (spec target >%.0f, CI guardrail >%.0f)",
 		ceilingTestWorkers, commits, elapsed.Round(time.Millisecond), rate, maxWaiters,
 		ceilingTargetRate, ceilingTestMinRate)
+	perfMetric(t, "commit_ticket_commits_per_s", rate, "commits/s", higherIsBetter, true)
 	if rate <= ceilingTestMinRate {
 		t.Fatalf("commit ticket ceiling %.1f commits/s is at or below the %.0f commits/s CI guardrail (spec target >%.0f)",
 			rate, ceilingTestMinRate, ceilingTargetRate)

@@ -17,20 +17,43 @@ const (
 	applyingRounds = 7
 )
 
-// inlineApplyingSQL restores the pre-00009 hs_applying body: the session flag
-// only, no applying_role lookup. It is the "before" side of the comparison.
+// inlineApplyingSQL is the pre-00009 hs_applying body: the session flag only,
+// no role check. It is the floor the current function is compared with.
 const inlineApplyingSQL = `CREATE OR REPLACE FUNCTION hs_applying() RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT coalesce(current_setting('hubsync.applying', true), '') = 'on'
 $$`
 
+// tableLookupApplyingSQL is the 00009 body that read hs_meta.applying_role on
+// every call; migration 00011 replaced it.
+const tableLookupApplyingSQL = `CREATE OR REPLACE FUNCTION hs_applying() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+  apply_role text;
+BEGIN
+  IF coalesce(current_setting('hubsync.applying', true), '') <> 'on' THEN
+    RETURN false;
+  END IF;
+  SELECT value INTO apply_role FROM hs_meta WHERE key = 'applying_role';
+  IF apply_role IS NULL OR apply_role = '' THEN
+    RETURN true;
+  END IF;
+  RETURN current_user = apply_role;
+END $$`
+
+// applyingMaxVsInline is the CI guardrail: the installed, role-checked
+// hs_applying() may cost at most this much more per applied row than the
+// flag-only check. The 00009 table lookup was about 9x on the GitHub runner.
+const applyingMaxVsInline = 1.5
+
 // TestApplyingOverhead_HubApplyPath measures what the role-checked
-// hs_applying() (migration 00009) costs on the hub apply path. The applier
-// writes with hubsync.applying='on', so each applied row fires the capture
-// and hs_touch triggers, which call hs_applying() and return. Each round
-// inserts applyingRows rows in one transaction, as the applier does, into a
-// bare table, a captured table with the role-checked hs_applying(), and the
-// same table with the old inline check; the rounds alternate the variants so
-// host load affects them alike. It logs medians and asserts nothing.
+// hs_applying() costs on the hub apply path. The applier writes with
+// hubsync.applying='on', so each applied row fires the capture and hs_touch
+// triggers, which call hs_applying() and return. Each round inserts
+// applyingRows rows in one transaction, as the applier does, into a bare
+// table and into a captured table under three hs_applying bodies: the
+// installed one (migration 00011), the 00009 table lookup and the flag-only
+// check. Rounds alternate the variants so host load affects them alike. It
+// fails when the installed function costs more than applyingMaxVsInline times
+// the flag-only check.
 func TestApplyingOverhead_HubApplyPath(t *testing.T) {
 	ctx := context.Background()
 	pool := newBenchPool(t, 0)
@@ -43,8 +66,8 @@ func TestApplyingOverhead_HubApplyPath(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'applying_role'`).Scan(&role); err != nil {
 		t.Fatalf("applying_role: %v (want it set, so the role lookup runs)", err)
 	}
-	var roleCheckedDef string
-	if err := pool.QueryRow(ctx, `SELECT pg_get_functiondef('hs_applying()'::regprocedure)`).Scan(&roleCheckedDef); err != nil {
+	var installedDef string
+	if err := pool.QueryRow(ctx, `SELECT pg_get_functiondef('hs_applying()'::regprocedure)`).Scan(&installedDef); err != nil {
 		t.Fatalf("read hs_applying: %v", err)
 	}
 
@@ -69,9 +92,9 @@ func TestApplyingOverhead_HubApplyPath(t *testing.T) {
 		def   string
 	}{
 		{"bare", "public.ap_bare", ""},
-		{"role_checked", "public.ap_cap", roleCheckedDef},
+		{"installed", "public.ap_cap", installedDef},
+		{"table_lookup", "public.ap_cap", tableLookupApplyingSQL},
 		{"inline", "public.ap_cap", inlineApplyingSQL},
-		{"role_checked_stable", "public.ap_cap", roleCheckedDef + ";\nALTER FUNCTION hs_applying() STABLE"},
 	}
 	times := make(map[string][]time.Duration)
 	for round := 0; round < applyingRounds; round++ {
@@ -90,7 +113,7 @@ func TestApplyingOverhead_HubApplyPath(t *testing.T) {
 			}
 		}
 	}
-	if _, err := pool.Exec(ctx, roleCheckedDef); err != nil {
+	if _, err := pool.Exec(ctx, installedDef); err != nil {
 		t.Fatalf("restore hs_applying: %v", err)
 	}
 	var outbox int64
@@ -104,13 +127,19 @@ func TestApplyingOverhead_HubApplyPath(t *testing.T) {
 		return s[len(s)/2]
 	}
 	perRow := func(d time.Duration) float64 { return float64(d.Nanoseconds()) / applyingRows }
-	bare, rc, in, st := med(times["bare"]), med(times["role_checked"]), med(times["inline"]), med(times["role_checked_stable"])
-	t.Logf("APPLYING_OVERHEAD rows=%d rounds=%d median ns/row: bare=%.0f inline=%.0f role_checked=%.0f role_checked_stable=%.0f; vs inline: role_checked %+.1f%% (%+.0f ns/row), role_checked_stable %+.1f%% (%+.0f ns/row)",
-		applyingRows, applyingRounds-1, perRow(bare), perRow(in), perRow(rc), perRow(st),
-		100*(float64(rc)/float64(in)-1), perRow(rc)-perRow(in),
-		100*(float64(st)/float64(in)-1), perRow(st)-perRow(in))
+	bare, inst, lookup, in := med(times["bare"]), med(times["installed"]), med(times["table_lookup"]), med(times["inline"])
+	t.Logf("APPLYING_OVERHEAD rows=%d rounds=%d median ns/row: bare=%.0f inline=%.0f installed=%.0f table_lookup=%.0f",
+		applyingRows, applyingRounds-1, perRow(bare), perRow(in), perRow(inst), perRow(lookup))
 	for _, v := range variants {
 		t.Logf("  %s: %v", v.name, times[v.name])
+	}
+	vsInline := float64(inst) / float64(in)
+	perfMetric(t, "hs_applying_vs_flag_only", vsInline, "x", lowerIsBetter, true)
+	perfMetric(t, "hs_applying_apply_ns_per_row", perRow(inst), "ns/row", lowerIsBetter, false)
+	perfMetric(t, "hs_applying_saved_vs_00009", float64(lookup)/float64(inst), "x", higherIsBetter, false)
+	if vsInline > applyingMaxVsInline {
+		t.Fatalf("installed hs_applying() apply path %.0f ns/row is %.2fx the flag-only check (%.0f ns/row), guardrail %.1fx",
+			perRow(inst), vsInline, perRow(in), applyingMaxVsInline)
 	}
 }
 

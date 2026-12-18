@@ -1,28 +1,149 @@
 name: Benchmarks
 
+# Performance guardrails with history.
+#
+#   measure ── make bench-check (fixed guardrails: capture ratio, commit
+#              ceiling, hs_applying cost, apply fast path)
+#   report ─── test/bench/cmd/perfreport compares every PERF metric with the
+#              median of the last 10 m0 runs, stored as JSON lines on the
+#              perf-data branch. A gated metric more than 25% worse fails.
+#              The table goes to the job summary and, on pull requests, to a
+#              single PR comment that is updated on every push.
+#   record ─── pushes to m0 (and manual runs on m0) append their run to
+#              perf-data, so the baseline follows the default branch.
+
 on:
   pull_request:
+  push:
+    branches: [m0]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HISTORY_BRANCH: perf-data
+  BASE_REF: m0
 
 jobs:
   bench-check:
     name: Performance guardrails
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write        # record runs on the perf-data branch (m0 pushes only)
+      pull-requests: write   # the PR comment
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Capture overhead, commit ceiling, hs_applying cost, apply fast path
-        run: make bench-check 2>&1 | tee bench-check.out
+
+      - name: Measure
+        id: measure
+        run: |
+          set -o pipefail
+          make bench-check 2>&1 | tee bench-check.out
+
+      - name: Fetch run history
+        if: always() && steps.measure.outcome != 'skipped'
+        run: |
+          mkdir -p perf
+          if git fetch --quiet --depth=1 origin "$HISTORY_BRANCH" 2>/dev/null; then
+            git show "FETCH_HEAD:history.jsonl" > perf/history.jsonl 2>/dev/null || : > perf/history.jsonl
+          else
+            : > perf/history.jsonl
+          fi
+          # Only m0 runs form the baseline.
+          jq -c --arg ref "refs/heads/$BASE_REF" 'select(.ref == $ref)' perf/history.jsonl > perf/baseline.jsonl || : > perf/baseline.jsonl
+          echo "history: $(wc -l < perf/history.jsonl) runs, baseline: $(wc -l < perf/baseline.jsonl) $BASE_REF runs"
+
+      - name: Compare with history
+        id: report
+        if: always() && hashFiles('bench-check.out') != ''
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          go run ./test/bench/cmd/perfreport \
+            -in bench-check.out -history perf/baseline.jsonl \
+            -out perf/report.md -record perf/record.jsonl \
+            -sha "$SHA" -ref "$GITHUB_REF" -run-url "$RUN_URL" -base-ref "$BASE_REF"
+          code=$?
+          set -e
+          if [ -s perf/report.md ]; then
+            cat perf/report.md >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo
+              echo "<details><summary>Guardrail test results</summary>"
+              echo
+              echo '```'
+              grep -E '^(--- (PASS|FAIL|SKIP)|ok |FAIL)' bench-check.out || true
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $code
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request' && hashFiles('perf/report.md') != ''
+        continue-on-error: true   # fork PRs get a read-only token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- hubsync-perfreport -->'
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+                 --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | tail -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@perf/report.md >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@perf/report.md >/dev/null
+          fi
+
+      - name: Record this run on ${{ env.HISTORY_BRANCH }}
+        if: success() && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', env.BASE_REF)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            dir=$(mktemp -d)
+            if git fetch --quiet origin "$HISTORY_BRANCH" 2>/dev/null; then
+              git worktree add --quiet "$dir" FETCH_HEAD
+              git -C "$dir" switch --quiet -C "$HISTORY_BRANCH"
+            else
+              git worktree add --quiet --detach "$dir"
+              git -C "$dir" switch --quiet --orphan "$HISTORY_BRANCH"
+              git -C "$dir" rm -rfq . 2>/dev/null || true
+              printf '# Performance history\n\nOne JSON line per push to %s, written by .github/workflows/bench.yml.\n' "$BASE_REF" > "$dir/README.md"
+            fi
+            cat perf/record.jsonl >> "$dir/history.jsonl"
+            # Keep the file small: the last 500 runs.
+            tail -n 500 "$dir/history.jsonl" > "$dir/history.tmp" && mv "$dir/history.tmp" "$dir/history.jsonl"
+            git -C "$dir" add -A
+            git -C "$dir" commit --quiet -m "perf: record ${GITHUB_SHA::7}"
+            if git -C "$dir" push --quiet origin "HEAD:refs/heads/$HISTORY_BRANCH"; then
+              echo "recorded ${GITHUB_SHA::7} on $HISTORY_BRANCH"
+              exit 0
+            fi
+            git worktree remove --force "$dir"
+            sleep $((attempt * 5))
+          done
+          echo "could not push to $HISTORY_BRANCH" >&2
+          exit 1
+
       - name: Keep the measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-check
-          path: bench-check.out
+          path: |
+            bench-check.out
+            perf/
+          retention-days: 30

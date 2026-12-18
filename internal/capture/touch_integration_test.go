@@ -621,12 +621,18 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 10 {
-		t.Errorf("migration version = %d, want 10", version)
+	if version != 11 {
+		t.Errorf("migration version = %d, want 11", version)
 	}
 	functionsExist(true)
 
-	// 00010 (LWW hardening) reverts first and keeps the touch functions
+	// 00011 (inlined hs_applying) reverts first and keeps everything else.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00011: %v", err)
+	}
+	functionsExist(true)
+
+	// 00010 (LWW hardening) reverts next and keeps the touch functions
 	// (00004) in place; 00009 (capture hardening) is next.
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down 00010: %v", err)
@@ -663,8 +669,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 10 {
-		t.Errorf("migration version after re-up = %d, want 10", version)
+	if version != 11 {
+		t.Errorf("migration version after re-up = %d, want 11", version)
 	}
 	functionsExist(true)
 }

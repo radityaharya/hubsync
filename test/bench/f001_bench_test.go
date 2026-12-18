@@ -179,6 +179,9 @@ func TestM4Bench_F001RowCapture(t *testing.T) {
 		f001ParallelClients, parallelMedian, f001ParallelClients, (parallelMedian-1)*100,
 		f001RowThreshold, verdict)
 
+	perfMetric(t, "f001_row_ratio_1conn", singleMedian, "x", lowerIsBetter, false)
+	perfMetric(t, "f001_row_ratio_8conn", parallelMedian, "x", lowerIsBetter, false)
+
 	measured := fmt.Sprintf("1 conn ratio %.3fx (+%.1f%%) over %d reps; %d parallel conns ratio %.3fx (+%.1f%%); rows=%d; bare/captured per rep [%s | %s]",
 		singleMedian, (singleMedian-1)*100, reps, f001ParallelClients, parallelMedian, (parallelMedian-1)*100, rows,
 		formatRatios(singleRatios), formatRatios(parallelRatios))
@@ -264,6 +267,8 @@ func TestM4Bench_F001Statement30k(t *testing.T) {
 	t.Logf("F001_STATEMENT_SUMMARY rows=%d reps=%d median_ratio=%.3f threshold_ratio=%.2f verdict=%s",
 		f001StatementRows, reps, median, f001StatementMax, verdict)
 
+	perfMetric(t, "f001_statement_ratio", median, "x", lowerIsBetter, false)
+
 	recordBenchResult(t, bench.Result{
 		Threshold: "Statement-mode capture: 30,000-row UPDATE at most 3x the bare statement time (F-003)",
 		Measured:  fmt.Sprintf("ratio %.3fx over %d reps; per-rep [%s]; update rows=%d", median, reps, formatRatios(ratios), f001StatementRows),
@@ -336,6 +341,8 @@ func TestM4Bench_F001CommitTicketCeiling(t *testing.T) {
 	}
 	t.Logf("F001_CEILING_SUMMARY workers=1,8,32 median_commits_per_s=%.1f,%.1f,%.1f peak=%.1f threshold_gt=%.0f verdict=%s",
 		medians[1], medians[8], medians[32], peak, f001CeilingTarget, verdict)
+
+	perfMetric(t, "f001_ceiling_peak_commits_per_s", peak, "commits/s", higherIsBetter, false)
 
 	recordBenchResult(t, bench.Result{
 		Threshold: "Commit ticket ceiling: must exceed 500 capturing commits/s",

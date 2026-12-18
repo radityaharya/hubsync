@@ -414,7 +414,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 
 ### Behaviour that must hold
 
-- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
+- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). The recorded role is compiled into `hs_applying()` itself, a one-line SQL function the planner inlines, so the check reads no table per row; a trigger on `hs_meta` regenerates it whenever `applying_role` changes (migration 00011). The role is deliberately not cached in a session setting, which any client could set. Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
@@ -1140,7 +1140,7 @@ Rules:
 | Integration and property | `make itest ITEST_GROUP=…` on Postgres 14, 16, 18 x core / apply-sim / e2e / cluster (12 parallel jobs); `-race` on 18 only | Every pull request that changes code | 30 min per job |
 | Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
 | Short simulation | `make sim SEEDS=20` | Every pull request that changes code | 5 min |
-| Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only) | Every pull request | 30 min |
+| Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only); `perfreport` compares every metric with the median of the last 10 `m0` runs (history on the `perf-data` branch) and fails when a gated metric is more than 25% worse; the table goes to the job summary and a PR comment | Every pull request and push to `m0` | 30 min |
 | Long simulation and benchmarks | `make sim SEEDS=200 bench` | Nightly | 60 min |
 | Soak | `make soak HOURS=72` | Before release | 72 h |
 

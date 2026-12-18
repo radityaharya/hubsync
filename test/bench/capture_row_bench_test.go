@@ -124,6 +124,8 @@ func TestCaptureRowOverhead(t *testing.T) {
 	t.Logf("row capture overhead: rows=%d bare=%.0f ns/row captured=%.0f ns/row ratio=%.2fx overhead=%.1f%% (spec target <15%%, CI guardrail %.1fx)",
 		overheadRows, barePerRow, capPerRow, ratio, overheadPct, overheadMaxRatio)
 
+	perfMetric(t, "capture_row_ratio", ratio, "x", lowerIsBetter, true)
+	perfMetric(t, "capture_row_ns_per_row", capPerRow, "ns/row", lowerIsBetter, false)
 	if ratio > overheadMaxRatio {
 		t.Fatalf("row capture overhead ratio %.2fx exceeds %.1fx CI guardrail (bare %.0f ns/row, captured %.0f ns/row)",
 			ratio, overheadMaxRatio, barePerRow, capPerRow)
