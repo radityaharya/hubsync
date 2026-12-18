@@ -51,6 +51,11 @@ First public version.
   (`retries_total / attempts_total`, clamped to 0..1, null when either count
   is missing or `attempts_total` is 0) from fresh `/v1/hello` telemetry. Before,
   the row always reported `retry_rate` as not collected.
+- A paced spoke (fresh telemetry with `paced_seconds > 0`) is counted with
+  behind spokes in the Overview banner/tile/worst-behind and in-memory behind
+  history, matching the Spokes page filter/counts. Before, only the Spokes page
+  counted paced as behind, so Overview could report 0 behind and no worst
+  spoke while the Spokes page showed paced spokes under behind.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory

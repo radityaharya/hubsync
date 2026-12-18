@@ -22,21 +22,27 @@ type stateCounts struct {
 	inSync       int
 }
 
+// behindState reports whether state is grouped under "behind" in the console:
+// the Spokes page counts and filters paced spokes with behind spokes.
+func behindState(state string) bool {
+	return state == dto.StateBehind || state == dto.StatePaced
+}
+
 func countStates(rows []dto.SpokeRow) stateCounts {
 	var c stateCounts
 	for _, r := range rows {
-		switch r.State {
-		case dto.StateFailing:
-			c.failing++
-		case dto.StateBlocked:
-			c.blocked++
-		case dto.StateSchemaBehind:
-			c.schemaBehind++
-		case dto.StateBehind:
+		switch {
+		case behindState(r.State):
 			c.behind++
-		case dto.StateDisconnected:
+		case r.State == dto.StateFailing:
+			c.failing++
+		case r.State == dto.StateBlocked:
+			c.blocked++
+		case r.State == dto.StateSchemaBehind:
+			c.schemaBehind++
+		case r.State == dto.StateDisconnected:
 			c.disconnected++
-		case dto.StateInSync:
+		case r.State == dto.StateInSync:
 			c.inSync++
 		}
 	}
@@ -218,7 +224,7 @@ func (i *Insight) Overview(ctx context.Context, r dto.Range) (dto.Overview, erro
 	var worstRow *dto.SpokeRow
 	for idx := range enriched {
 		// Only behind spokes: the tile counts them, so "worst" must come from them.
-		if enriched[idx].State != dto.StateBehind {
+		if !behindState(enriched[idx].State) {
 			continue
 		}
 		if worstRow == nil || enriched[idx].LagSeconds > worstRow.LagSeconds {
