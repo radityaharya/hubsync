@@ -308,6 +308,8 @@ func (s *Server) pullSchemaVersion(ctx context.Context) (int64, error) {
 // pullWriteError maps errors before the response status line to wire errors.
 func pullWriteError(err error) error {
 	switch {
+	case errors.Is(err, outbox.ErrDeliveryGap):
+		return wire.Errorf(wire.ErrReloadRequired, 0, "delivery gap; reload required")
 	case errors.Is(err, outbox.ErrBatchNotFound), errors.Is(err, pgx.ErrNoRows):
 		return wire.Errorf(wire.ErrNotFound, 0, "not_found")
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
