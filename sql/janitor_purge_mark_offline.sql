@@ -1,7 +1,8 @@
 UPDATE hs_node
 SET status = 'needs_load'
-WHERE status = 'active'
-  AND node_group <> 'hub'
+WHERE node_group = 'store'
+  AND status <> 'needs_load'
+  AND status <> 'decommissioned'
   AND node_id <> COALESCE(current_setting('hubsync.node_id', true), '')
   AND (
     (last_seen IS NOT NULL AND last_seen < $1)

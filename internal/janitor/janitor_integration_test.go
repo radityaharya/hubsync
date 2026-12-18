@@ -479,10 +479,10 @@ func TestJanitorRunOnce_Concurrent(t *testing.T) {
 	// After the purge only today (base) through base+3 remain attached when the
 	// four empty old days are dropped. Under this +20d fake clock, the other
 	// concurrent RunOnce's transactions can look like open transactions started
-	// before the end of those old days, so all four may legally be retained
-	// (open_transaction) as well; no partial count is possible.
-	if cnt != 4 && cnt != 8 {
-		t.Fatalf("PartitionCount = %d, want 4 or 8", cnt)
+	// before the end of those old days, so any subset of old days may legally be
+	// retained (open_transaction) by the per-day in-transaction re-check.
+	if cnt < 4 || cnt > 8 {
+		t.Fatalf("PartitionCount = %d, want between 4 and 8", cnt)
 	}
 }
 

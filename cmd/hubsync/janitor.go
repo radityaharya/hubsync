@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,8 +30,9 @@ type janitorRunner interface {
 }
 
 type janitorMetrics struct {
-	partitions  prometheus.Gauge
-	defaultRows prometheus.Gauge
+	partitions    prometheus.Gauge
+	defaultRows   prometheus.Gauge
+	blockedReason *prometheus.GaugeVec
 }
 
 type janitorLoop struct {
@@ -57,6 +59,7 @@ func (l *janitorLoop) Run(ctx context.Context) error {
 			l.logger.Error("janitor: pass failed", "error", err)
 		} else {
 			logJanitorResult(l.logger, res)
+			l.setPurgeBlockedReasons(res.Retained)
 		}
 		l.refreshMetrics(ctx)
 		if err := l.sleeper.Sleep(ctx, l.interval); err != nil {
@@ -76,15 +79,41 @@ func (l *janitorLoop) refreshMetrics(ctx context.Context) {
 		if ctx.Err() == nil {
 			l.logger.Warn("janitor: refresh outbox partition count failed", "error", err)
 		}
-	} else {
+	} else if l.metrics.partitions != nil {
 		l.metrics.partitions.Set(float64(n))
 	}
 	if n, err := l.runner.DefaultPartitionRows(ctx); err != nil {
 		if ctx.Err() == nil {
 			l.logger.Warn("janitor: refresh default partition rows failed", "error", err)
 		}
-	} else {
+	} else if l.metrics.defaultRows != nil {
 		l.metrics.defaultRows.Set(float64(n))
+	}
+}
+
+// setPurgeBlockedReasons publishes the current retained-day blockers as
+// hubsync_purge_blocked_reason{reason}=1, normalized to the base reason so
+// unacked:<channel>:<peer> becomes reason="unacked". too_recent is normal
+// partition retention, not a blocked drop.
+func (l *janitorLoop) setPurgeBlockedReasons(retained map[string]string) {
+	if l.metrics == nil || l.metrics.blockedReason == nil {
+		return
+	}
+	l.metrics.blockedReason.Reset()
+	seen := make(map[string]bool)
+	for _, reason := range retained {
+		if reason == reasonTooRecent {
+			continue
+		}
+		base := reason
+		if i := strings.IndexByte(base, ':'); i >= 0 {
+			base = base[:i]
+		}
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		l.metrics.blockedReason.WithLabelValues(base).Set(1)
 	}
 }
 
@@ -123,6 +152,15 @@ func registerGauge(reg prometheus.Registerer, g prometheus.Gauge) (prometheus.Ga
 			if existing, ok := are.ExistingCollector.(prometheus.Gauge); ok {
 				return existing, nil
 			}
+			// A custom collector (hub metrics.HubCollector) already exports this
+			// metric; skip our duplicate gauge and keep collecting the rest.
+			return nil, nil
+		}
+		if strings.Contains(err.Error(), "already exists with the same fully-qualified name") {
+			// Custom collectors advertise descriptors without the same collector
+			// ID check, so registry.Register reports this duplicate descriptor as
+			// a plain error. The existing collector already exports the metric.
+			return nil, nil
 		}
 		return nil, fmt.Errorf("janitor: register metric: %w", err)
 	}
@@ -135,19 +173,35 @@ func registerJanitorMetrics(reg prometheus.Registerer) (*janitorMetrics, error) 
 	}
 	partitions, err := registerGauge(reg, prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "hubsync_outbox_partitions",
-		Help: "Number of attached daily partitions of hs_outbox.",
+		Help: "Number of attached daily outbox partitions.",
 	}))
 	if err != nil {
 		return nil, fmt.Errorf("janitor: register hubsync_outbox_partitions: %w", err)
 	}
 	defaultRows, err := registerGauge(reg, prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "hubsync_default_partition_rows",
-		Help: "Rows in the hs_txn and hs_outbox DEFAULT partitions; must be 0.",
+		Help: "Rows in the DEFAULT partitions of hs_txn and hs_outbox; must be 0.",
 	}))
 	if err != nil {
 		return nil, fmt.Errorf("janitor: register hubsync_default_partition_rows: %w", err)
 	}
-	return &janitorMetrics{partitions: partitions, defaultRows: defaultRows}, nil
+	blockedReason := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "hubsync_purge_blocked_reason",
+		Help: "Purge-blocked reason currently retaining partitions; 1 while blocked.",
+	}, []string{"reason"})
+	if err := reg.Register(blockedReason); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.GaugeVec)
+			if !ok {
+				return nil, fmt.Errorf("janitor: register hubsync_purge_blocked_reason: %w", err)
+			}
+			blockedReason = existing
+		} else {
+			return nil, fmt.Errorf("janitor: register hubsync_purge_blocked_reason: %w", err)
+		}
+	}
+	return &janitorMetrics{partitions: partitions, defaultRows: defaultRows, blockedReason: blockedReason}, nil
 }
 
 // startJanitorLoop registers the janitor gauges on reg (tolerating an

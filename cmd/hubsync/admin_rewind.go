@@ -26,10 +26,11 @@ func newAdminRewindCmd() *cobra.Command {
 			"moves spoke N's send cursor on the hub back so the hub re-sends its changes to N.\n\n" +
 			"--local --to TS runs against the command's own database, a spoke's database, and " +
 			"moves that spoke's push cursor (hs_cursor peer 'hub') back so the spoke re-pushes " +
-			"its changes to the hub. It covers only outbox data the spoke still retains; older " +
-			"rows need admin backfill. If the rewind would reach into purged outbox partitions " +
-			"the cursor is placed at the oldest retained transaction and a warning tells you to " +
-			"run admin backfill.\n\n" +
+			"its changes to the hub.\n\n" +
+			"Both modes cover only outbox data still retained. If the rewind would reach into " +
+			"purged outbox partitions the cursor is placed at the oldest retained transaction, " +
+			"a truncation warning is printed and the command exits 0; run admin backfill for " +
+			"the older rows.\n\n" +
 			"The rewind point uses hs_txn.started_at: for each channel the smallest commit_no " +
 			"of a transaction with started_at >= --to sets the cursor acked_no to commit_no - 1 " +
 			"when that is lower than the current acked_no, and all batches for that channel " +

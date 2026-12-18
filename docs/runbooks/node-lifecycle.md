@@ -1,0 +1,117 @@
+# Node lifecycle
+
+How a hub node moves between states, what each state means for sync and
+outbox retention, and how to recover when a cursor no longer covers retained
+data.
+
+The state machine is defined in code in `internal/nodestate/nodestate.go`.
+Console pause/resume (`internal/console/ops/spokes.go`) and admin reload
+(`internal/admin/reload.go`) validate transitions through it instead of
+writing arbitrary `hs_node.status` values.
+
+## States
+
+| State | Stored in `hs_node.status` | Meaning |
+| --- | --- | --- |
+| `needs_load` | yes | Registered, forced to reload, offline past `max_outbox_age`, or resumed without a usable cursor. The next `/hello` starts a snapshot load. |
+| `loading` | yes | A snapshot load is in progress. An interrupted load stays here and restarts on the next `/hello`. |
+| `active` | yes | Normal sync; the node pushes and pulls batches. |
+| `blocked` | yes | Operator or failed-batch block. Sync endpoints answer `403 node_blocked`. |
+| `disabled` | yes | Paused by an operator from the console. Sync endpoints answer `403 node_blocked`, but the node still holds the purge floor. |
+| `decommissioned` | no | Terminal state after the node's hub-side rows are removed. The row is gone from `hs_node`, so it no longer holds the purge floor. |
+
+## Transitions
+
+| From | Allowed to |
+| --- | --- |
+| `needs_load` | `loading`, `disabled`, `decommissioned` |
+| `loading` | `active`, `needs_load`, `blocked` |
+| `active` | `needs_load`, `disabled`, `blocked`, `decommissioned` |
+| `blocked` | `needs_load`, `disabled`, `decommissioned` |
+| `disabled` | `needs_load`, `active`, `decommissioned` |
+| `decommissioned` | none (terminal) |
+
+Same-state transitions are idempotent. Rejected transitions return
+`nodestate.ErrInvalidTransition`; console operations report this as a
+conflict.
+
+## Operator actions
+
+- **Pause** (console `PauseSpoke`): moves the node to `disabled`. A paused
+  node still contributes its `hs_cursor` rows to the purge floor, so the
+  janitor keeps its unsent outbox partitions. A paused node offline past
+  `max_outbox_age` is still forced to `needs_load` and excluded from the
+  floor once it needs a fresh load.
+- **Resume** (console `ResumeSpoke`): moves `disabled` to `active` only when
+  every cursor exists and still covers retained history. If the node never
+  loaded (no cursors), or any cursor is behind the oldest retained
+  `commit_no` for its channel, Resume selects `needs_load` instead so the
+  next `/hello` runs a snapshot load.
+- **Reload** (`hubsync admin node reload --node N`): moves any stored state
+  to `needs_load`, deletes the node's cursors and unacked batches, and leaves
+  acked batches in place.
+- **Rewind** (`hubsync admin rewind --node N --to TS` and
+  `hubsync admin rewind --local --to TS`): moves a cursor back to re-send
+  retained history. When the target predates purged partitions, both modes
+  clamp the cursor to the oldest retained transaction, set
+  `RewindResult.Truncated`, and list the channel in `TruncatedChannels`; the
+  CLI prints a warning to run `hubsync admin backfill --table T`.
+- **Decommission** (console `RemoveSpoke` with confirmation): removes
+  `hs_node`, cursors, batches, applied-batch rows and node metadata in one
+  transaction. It is refused while the node is `loading`. A decommissioned
+  node no longer appears in the purge floor or offline marking; use this only
+  when permanently retiring the node.
+
+## Purge safety
+
+The janitor drops a day only when all of these hold, and re-runs every check
+inside the detach/drop transaction after taking the janitor advisory lock and
+the `hs_outbox`/`hs_txn` parent locks:
+
+- The day is at least one full UTC day in the past.
+- No open transaction started before the end of the day (`min(xact_start)` in
+  `pg_stat_activity`).
+- No prepared transaction and no uncommitted `hs_txn` row (`commit_no` NULL)
+  exists for the day.
+- Every `hs_txn` row in the day is at or below the minimum `acked_no` of the
+  cursor-holding store peers for its channel. The floor includes `active`,
+  `disabled` and `blocked` store nodes, not just `active`. `needs_load` and
+  `loading` nodes are excluded because their next sync is a full snapshot
+  load; this is what lets an offline node past `max_outbox_age` stop holding
+  old partitions once it is forced to `needs_load`.
+
+The re-check fails closed: a new peer, cursor movement, open transaction,
+prepared transaction or uncommitted row appearing between the pre-check and
+the drop transaction retains the day for the next pass.
+
+### Incomplete statistics visibility
+
+`pg_stat_activity` hides other roles' `xact_start` unless the janitor role is
+a superuser or a member of `pg_read_all_stats`. If another user's backend is
+present and the janitor lacks that visibility, the purge fails closed: every
+candidate day is retained with reason `pg_stat_activity_incomplete`, a WARN is
+logged naming the privilege fix, and the metric
+`hubsync_purge_blocked_reason{reason="pg_stat_activity_incomplete"}` is set
+to 1. Grant `GRANT pg_read_all_stats TO <janitor_role>` or run the janitor
+with a superuser role. Other blockers are exposed on the same metric with
+normalized reasons such as `unacked`, `open_transaction`, `prepared_xact`,
+`uncommitted_ticket`, `lock_timeout`, `unknown_local_group`.
+
+## Delivery gaps
+
+When the cutter looks at a peer and channel it checks whether the cursor sits
+behind purged history:
+
+- After a purge, the janitor records the highest purged `commit_no` per
+  channel in `hs_meta` (`purge_watermark:<channel>` plus the
+  `purge_watermark` sentinel). A cursor below that watermark is a gap.
+- Before any watermark exists, the cutter compares `acked_no + 1` with the
+  oldest retained `commit_no` for the channel (a fresh channel with no cursor
+  row is not treated as a gap).
+
+On a gap, `Next` and `Ack` do not cut or ack an empty batch and do not advance
+the cursor. They mark the peer `needs_load` and return `outbox.ErrDeliveryGap`;
+the hub maps that to `409 reload_required`. Resume also selects `needs_load`
+for the same condition. Recover the missing history with `hubsync admin
+backfill --table T` after the reload, or use `hubsync admin rewind` if the
+data is still retained elsewhere.

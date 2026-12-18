@@ -13,13 +13,15 @@ import (
 	tokenauth "hubsync/internal/auth"
 	"hubsync/internal/console/dto"
 	"hubsync/internal/db"
+	"hubsync/internal/nodestate"
+	"hubsync/internal/outbox"
 	sqlfs "hubsync/sql"
 )
 
 var (
 	nodeLockSQL           = sqlfs.Must("console_ops_node_lock.sql")
 	nodeStatusSQL         = sqlfs.Must("console_ops_node_status.sql")
-	cursorExistsSQL       = sqlfs.Must("console_ops_cursor_exists.sql")
+	cursorChannelsSQL     = sqlfs.Must("console_ops_cursor_channels.sql")
 	nodeDeleteSQL         = sqlfs.Must("console_ops_node_delete.sql")
 	metaDeleteSQL         = sqlfs.Must("console_ops_meta_delete.sql")
 	deleteCursorsSQL      = sqlfs.Must("console_ops_delete_cursors.sql")
@@ -223,7 +225,8 @@ func checkSpokeID(id string) error {
 	return nil
 }
 
-// PauseSpoke sets a store node's status to disabled.
+// PauseSpoke sets a store node's status to disabled through the node state
+// machine.
 func (o *Ops) PauseSpoke(ctx context.Context, actor, id string) error {
 	if err := o.check(); err != nil {
 		return err
@@ -232,10 +235,19 @@ func (o *Ops) PauseSpoke(ctx context.Context, actor, id string) error {
 		return err
 	}
 	err := db.InTx(ctx, o.pool, func(tx pgx.Tx) error {
-		if _, err := lockStoreNode(ctx, tx, id); err != nil {
+		status, err := lockStoreNode(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, nodeStatusSQL, id, "disabled"); err != nil {
+		from, err := nodestate.Parse(status)
+		if err != nil {
+			return fmt.Errorf("%w: node %q has %v", dto.ErrConflict, id, err)
+		}
+		if err := nodestate.Transition(from, nodestate.Disabled); err != nil {
+			return fmt.Errorf("%w: cannot pause node %q from state %q: %v",
+				dto.ErrConflict, id, status, err)
+		}
+		if _, err := tx.Exec(ctx, nodeStatusSQL, id, string(nodestate.Disabled)); err != nil {
 			return fmt.Errorf("set status disabled: %w", err)
 		}
 		return nil
@@ -247,8 +259,10 @@ func (o *Ops) PauseSpoke(ctx context.Context, actor, id string) error {
 	return nil
 }
 
-// ResumeSpoke sets a store node active when it has cursors, otherwise
-// needs_load so its next /hello loads.
+// ResumeSpoke leaves disabled through the node state machine: active when it
+// has cursors that still cover the retained outbox history, otherwise
+// needs_load so its next /hello loads. A cursor behind the oldest retained
+// commit_no (a gap) always selects needs_load.
 func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 	if err := o.check(); err != nil {
 		return err
@@ -257,19 +271,24 @@ func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 		return err
 	}
 	err := db.InTx(ctx, o.pool, func(tx pgx.Tx) error {
-		if _, err := lockStoreNode(ctx, tx, id); err != nil {
+		status, err := lockStoreNode(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		var hasCursors bool
-		if err := tx.QueryRow(ctx, cursorExistsSQL, id).Scan(&hasCursors); err != nil {
-			return fmt.Errorf("check hs_cursor: %w", err)
+		from, err := nodestate.Parse(status)
+		if err != nil {
+			return fmt.Errorf("%w: node %q has %v", dto.ErrConflict, id, err)
 		}
-		status := "needs_load"
-		if hasCursors {
-			status = "active"
+		target, err := resumeTarget(ctx, tx, id)
+		if err != nil {
+			return err
 		}
-		if _, err := tx.Exec(ctx, nodeStatusSQL, id, status); err != nil {
-			return fmt.Errorf("set status %s: %w", status, err)
+		if err := nodestate.Transition(from, target); err != nil {
+			return fmt.Errorf("%w: cannot resume node %q from state %q to %q: %v",
+				dto.ErrConflict, id, status, target, err)
+		}
+		if _, err := tx.Exec(ctx, nodeStatusSQL, id, string(target)); err != nil {
+			return fmt.Errorf("set status %s: %w", target, err)
 		}
 		return nil
 	})
@@ -278,6 +297,40 @@ func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 	}
 	o.logAction(ctx, "spoke resumed", actor, id)
 	return nil
+}
+
+func resumeTarget(ctx context.Context, tx pgx.Tx, id string) (nodestate.State, error) {
+	rows, err := tx.Query(ctx, cursorChannelsSQL, id)
+	if err != nil {
+		return "", fmt.Errorf("read hs_cursor channels: %w", err)
+	}
+	var channels []string
+	for rows.Next() {
+		var channel string
+		if err := rows.Scan(&channel); err != nil {
+			rows.Close()
+			return "", fmt.Errorf("scan hs_cursor channel: %w", err)
+		}
+		channels = append(channels, channel)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", fmt.Errorf("read hs_cursor channels: %w", err)
+	}
+	rows.Close()
+	if len(channels) == 0 {
+		return nodestate.NeedsLoad, nil
+	}
+	for _, channel := range channels {
+		gap, err := outbox.ReadGap(ctx, tx, id, channel)
+		if err != nil {
+			return "", fmt.Errorf("gap check for channel %s: %w", channel, err)
+		}
+		if gap.Gapped() {
+			return nodestate.NeedsLoad, nil
+		}
+	}
+	return nodestate.Active, nil
 }
 
 // ReloadSpoke delegates to admin.ReloadNode.
@@ -339,8 +392,13 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		if err != nil {
 			return err
 		}
-		if status == "loading" {
-			return fmt.Errorf("%w: node %q is loading", dto.ErrConflict, id)
+		from, err := nodestate.Parse(status)
+		if err != nil {
+			return fmt.Errorf("%w: node %q has %v", dto.ErrConflict, id, err)
+		}
+		if err := nodestate.Transition(from, nodestate.Decommissioned); err != nil {
+			return fmt.Errorf("%w: cannot remove node %q from state %q: %v",
+				dto.ErrConflict, id, status, err)
 		}
 		if _, err := tx.Exec(ctx, deleteCursorsSQL, id); err != nil {
 			return fmt.Errorf("delete hs_cursor: %w", err)

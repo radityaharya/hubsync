@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/db"
+	"hubsync/internal/nodestate"
 	sqlfs "hubsync/sql"
 )
 
@@ -37,8 +38,8 @@ var (
 // stale commit range before the new load starts; acked batches are kept.
 func ReloadNode(ctx context.Context, pool *pgxpool.Pool, node string) error {
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		var group string
-		err := tx.QueryRow(ctx, adminReloadNodeSelectSQL, node).Scan(&group)
+		var group, status string
+		err := tx.QueryRow(ctx, adminReloadNodeSelectSQL, node).Scan(&group, &status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrNodeNotFound, node)
 		}
@@ -47,6 +48,13 @@ func ReloadNode(ctx context.Context, pool *pgxpool.Pool, node string) error {
 		}
 		if node == "hub" || group == "hub" {
 			return fmt.Errorf("%w: %s", ErrReloadHub, node)
+		}
+		from, err := nodestate.Parse(status)
+		if err != nil {
+			return fmt.Errorf("node %q has %v", node, err)
+		}
+		if err := nodestate.Transition(from, nodestate.NeedsLoad); err != nil {
+			return fmt.Errorf("node %q: %w", node, err)
 		}
 		if _, err := tx.Exec(ctx, adminReloadNodeStatusSQL, node); err != nil {
 			return fmt.Errorf("set status: %w", err)

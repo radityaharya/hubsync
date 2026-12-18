@@ -45,6 +45,11 @@ var (
 	ErrBatchBlocked = errors.New("outbox: batch blocked")
 	// ErrBatchNotFound is returned when a batch id does not exist.
 	ErrBatchNotFound = errors.New("outbox: batch not found")
+	// ErrDeliveryGap is returned (wrapped) when the cursor is behind outbox
+	// history that was already purged. The peer is marked needs_load so the
+	// hub can answer reload_required instead of cutting or acking an empty
+	// batch that would skip the missing transactions.
+	ErrDeliveryGap = errors.New("outbox: delivery gap")
 
 	errBatchConflict = errors.New("outbox: open batch conflict")
 )
@@ -61,7 +66,67 @@ var (
 	sqlCursorUpsert  = sqlfs.Must("outbox_cursor_upsert.sql")
 	sqlFailBatch     = sqlfs.Must("outbox_fail_batch.sql")
 	sqlBatchStatus   = sqlfs.Must("outbox_batch_status.sql")
+	sqlDeliveryGap   = sqlfs.Must("outbox_delivery_gap.sql")
+	sqlMarkNeedsLoad = sqlfs.Must("outbox_mark_needs_load.sql")
 )
+
+// QueryRower is the query surface needed by ReadGap; *pgxpool.Pool and
+// pgx.Tx implement it.
+type QueryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// GapInfo is the cursor and retained-history state used to detect a delivery
+// gap (cursor behind purged history) for one peer and channel.
+type GapInfo struct {
+	AckedNo        int64
+	HasCursor      bool
+	OldestRetained *int64
+	PurgeSeen      bool
+	PurgedThrough  int64
+}
+
+// Gapped reports whether the cursor sits behind purged history. When the
+// janitor has recorded purge watermarks, the per-channel watermark is exact:
+// any purged transaction for the channel above acked_no is a gap. Before any
+// purge watermark exists (an upgraded or manually damaged database), it falls
+// back to comparing acked_no+1 with the oldest retained commit_no for the
+// channel; a fresh channel with no cursor row is not treated as a gap.
+func (g GapInfo) Gapped() bool {
+	if g.PurgeSeen {
+		return g.PurgedThrough > g.AckedNo
+	}
+	if g.OldestRetained == nil {
+		return false
+	}
+	if !g.HasCursor && g.AckedNo == 0 {
+		return false
+	}
+	return g.AckedNo+1 < *g.OldestRetained
+}
+
+// ReadGap reads the gap check inputs for peer and channel.
+func ReadGap(ctx context.Context, q QueryRower, peer, channel string) (GapInfo, error) {
+	if q == nil {
+		return GapInfo{}, errors.New("outbox: gap check: nil queryer")
+	}
+	var g GapInfo
+	if err := q.QueryRow(ctx, sqlDeliveryGap, peer, channel).Scan(
+		&g.AckedNo, &g.HasCursor, &g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
+	); err != nil {
+		return GapInfo{}, fmt.Errorf("outbox: gap check: %w", err)
+	}
+	return g, nil
+}
+
+func deliveryGapError(peer, channel string, g GapInfo) error {
+	oldest := "none"
+	if g.OldestRetained != nil {
+		oldest = fmt.Sprintf("%d", *g.OldestRetained)
+	}
+	return fmt.Errorf("%w: peer %s channel %s acked_no %d oldest_retained %s purged_through %d",
+		ErrDeliveryGap, peer, channel, g.AckedNo, oldest, g.PurgedThrough)
+}
 
 // Batch is one hs_batch row.
 type Batch struct {
@@ -141,6 +206,15 @@ func (c *cutter) Next(ctx context.Context, peer, channel string) (*Batch, error)
 
 		b, err := c.openBatch(ctx, peer, channel)
 		if err == nil {
+			// Check the gap even for an open batch: an empty routed batch must
+			// not be acked past purged history.
+			gap, gerr := ReadGap(ctx, c.pool, peer, channel)
+			if gerr != nil {
+				return nil, fmt.Errorf("outbox: next: %w", gerr)
+			}
+			if gap.Gapped() {
+				return nil, c.markGap(ctx, peer, channel, gap)
+			}
 			return b, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -159,12 +233,33 @@ func (c *cutter) Next(ctx context.Context, peer, channel string) (*Batch, error)
 		// committed an open batch first. Return that batch if it is visible.
 		b, err = c.openBatch(ctx, peer, channel)
 		if err == nil {
+			gap, gerr := ReadGap(ctx, c.pool, peer, channel)
+			if gerr != nil {
+				return nil, fmt.Errorf("outbox: next: %w", gerr)
+			}
+			if gap.Gapped() {
+				return nil, c.markGap(ctx, peer, channel, gap)
+			}
 			return b, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("outbox: reread open batch: %w", err)
 		}
 	}
+}
+
+func (c *cutter) markGap(ctx context.Context, peer, channel string, gap GapInfo) error {
+	gerr := deliveryGapError(peer, channel, gap)
+	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, sqlMarkNeedsLoad, peer); err != nil {
+			return fmt.Errorf("mark node needs_load: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w (mark needs_load: %v)", gerr, err)
+	}
+	return gerr
 }
 
 func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, error) {
@@ -181,11 +276,12 @@ func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, e
 
 func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) {
 	var out *Batch
+	var gap *GapInfo
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-		// One statement returns the cursor, the channel's max_rows and the
-		// candidates (sql/outbox_cut_candidates.sql). It replaced three
-		// sequential reads; Next runs on every pull and push poll, so the
-		// round trips dominated the hub's statement count.
+		// One statement returns the cursor, max_rows, gap inputs and candidates
+		// (sql/outbox_cut_candidates.sql). The gap is re-checked in this same
+		// transaction so a concurrent purge or rewind cannot leave a batch that
+		// skips purged history.
 		rows, err := tx.Query(ctx, sqlCutCandidates, peer, channel)
 		if err != nil {
 			return fmt.Errorf("outbox: candidate query: %w", err)
@@ -193,13 +289,17 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		defer rows.Close()
 
 		var ackedNo, lastNo, lastRows int64
+		var g GapInfo
 		maxRows := defaultMaxRows
 		count := 0
 		for rows.Next() {
 			var chMaxRows, commitNo, rowsSoFar *int64
-			if err := rows.Scan(&ackedNo, &chMaxRows, &commitNo, &rowsSoFar); err != nil {
+			if err := rows.Scan(&ackedNo, &chMaxRows,
+				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
+				&commitNo, &rowsSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
+			g.AckedNo = ackedNo
 			if chMaxRows != nil {
 				maxRows = *chMaxRows
 			}
@@ -218,6 +318,14 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 			return fmt.Errorf("outbox: candidate rows: %w", err)
 		}
 		rows.Close()
+
+		if g.Gapped() {
+			gap = &g
+			if _, err := tx.Exec(ctx, sqlMarkNeedsLoad, peer); err != nil {
+				return fmt.Errorf("outbox: mark node needs_load: %w", err)
+			}
+			return nil
+		}
 
 		if count == 0 {
 			return nil
@@ -250,6 +358,9 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 	})
 	if err != nil {
 		return nil, err
+	}
+	if gap != nil {
+		return nil, deliveryGapError(peer, channel, *gap)
 	}
 	return out, nil
 }
@@ -372,10 +483,17 @@ func (c *cutter) MarkSent(ctx context.Context, id uuid.UUID) error {
 // transaction. Acking an already acked batch is a no-op success; an unknown
 // id is an error.
 func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
-	return db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+	var gap *GapInfo
+	var gapPeer, gapChannel string
+	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
 		var peer, channel, status string
 		var toNo int64
-		err := tx.QueryRow(ctx, sqlBatchForAck, id).Scan(&peer, &channel, &toNo, &status)
+		var g GapInfo
+		err := tx.QueryRow(ctx, sqlBatchForAck, id).Scan(
+			&peer, &channel, &toNo, &status,
+			&g.AckedNo, &g.HasCursor,
+			&g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
+		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrBatchNotFound, id)
 		}
@@ -383,6 +501,14 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 			return fmt.Errorf("outbox: ack read batch %s: %w", id, err)
 		}
 		if status == "acked" {
+			return nil
+		}
+		if g.Gapped() {
+			gap = &g
+			gapPeer, gapChannel = peer, channel
+			if _, err := tx.Exec(ctx, sqlMarkNeedsLoad, peer); err != nil {
+				return fmt.Errorf("outbox: mark node needs_load: %w", err)
+			}
 			return nil
 		}
 		now := c.clk.Now()
@@ -394,6 +520,13 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if gap != nil {
+		return deliveryGapError(gapPeer, gapChannel, *gap)
+	}
+	return nil
 }
 
 // Fail increments attempts, stores the truncated cause text and marks the
