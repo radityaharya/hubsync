@@ -121,6 +121,13 @@ func binaries(t testing.TB) (string, string) {
 			oldDir = "/tmp/hubsync/upgrade-old"
 		}
 		if _, err := os.Stat(filepath.Join(oldDir, "go.mod")); err != nil { //nolint:gosec // test-only path from an env override
+			// CI checkouts are shallow: fetch the old release commit if absent.
+			if _, err := runCmd(root, "git", "cat-file", "-e", oldSHA+"^{commit}"); err != nil {
+				if out, err := runCmd(root, "git", "fetch", "--no-tags", "--depth=1", "origin", oldSHA); err != nil {
+					buildErr = fmt.Errorf("git fetch %s: %v\n%s", oldSHA, err, out)
+					return
+				}
+			}
 			if out, err := runCmd(root, "git", "worktree", "add", "--detach", oldDir, oldSHA); err != nil {
 				buildErr = fmt.Errorf("git worktree add %s %s: %v\n%s", oldDir, oldSHA, err, out)
 				return

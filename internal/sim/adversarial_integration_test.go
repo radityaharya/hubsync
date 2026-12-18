@@ -151,7 +151,7 @@ func dbNowPlus(t *testing.T, pool *pgxpool.Pool, d time.Duration) time.Time {
 	t.Helper()
 	var ts time.Time
 	if err := pool.QueryRow(context.Background(),
-		`SELECT clock_timestamp() + $1::interval`, fmt.Sprintf("%d microseconds", d.Microseconds())).Scan(&ts); err != nil {
+		`SELECT clock_timestamp() + make_interval(secs => $1)`, d.Seconds()).Scan(&ts); err != nil {
 		t.Fatalf("read database clock: %v", err)
 	}
 	return ts.UTC()

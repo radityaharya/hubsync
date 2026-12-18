@@ -75,7 +75,10 @@ func TestWire_Stream1M(t *testing.T) {
 		if row.C != int64(count) {
 			t.Fatalf("row %d has c=%d", count, row.C)
 		}
-		if count%1000 == 0 {
+		if count%10000 == 0 {
+			// Live heap after a collection: HeapInuse between collections
+			// also counts garbage, which depends on GC timing on the runner.
+			runtime.GC()
 			var ms runtime.MemStats
 			runtime.ReadMemStats(&ms)
 			if ms.HeapInuse > peak {

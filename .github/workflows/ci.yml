@@ -71,9 +71,10 @@ jobs:
           cache: true
       - name: Build image and run smoke suite
         run: make image smoke
-      - name: Compose logs on failure
+      - name: Service logs on failure
         if: failure()
-        run: docker compose -f deploy/docker-compose.yml -p hubsync-smoke logs --no-color --tail 200 || true
+        run: |
+          for f in test/smoke/out/*.log; do echo "==== $f"; tail -n 80 "$f"; done || true
 
   sim-short:
     name: Short simulation
