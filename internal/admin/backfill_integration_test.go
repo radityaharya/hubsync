@@ -757,3 +757,86 @@ func TestBackfill_FutureTimestampGuard(t *testing.T) {
 		t.Fatalf("Backfill within skew = (%+v, %v), want 1 row", res, err)
 	}
 }
+
+func TestBackfill_NonTimestampUpdatedAtNotGuarded(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: fixed}
+
+	cases := []struct {
+		name      string
+		table     string
+		colType   string
+		insertSQL string
+		wantAt    []string
+	}{
+		{
+			name:    "text",
+			table:   "public.bf_text_updated",
+			colType: "text",
+			insertSQL: `INSERT INTO public.bf_text_updated (id, name, updated_at)
+				VALUES (1, 'a', 'not-a-date'), (2, 'b', '9999-12-31T23:59:59Z')`,
+			wantAt: []string{"not-a-date", "9999-12-31T23:59:59Z"},
+		},
+		{
+			name:    "integer",
+			table:   "public.bf_int_updated",
+			colType: "integer",
+			insertSQL: `INSERT INTO public.bf_int_updated (id, name, updated_at)
+				VALUES (1, 'a', -1), (2, 'b', 999999999)`,
+			wantAt: []string{"-1", "999999999"},
+		},
+		{
+			name:    "date",
+			table:   "public.bf_date_updated",
+			colType: "date",
+			insertSQL: `INSERT INTO public.bf_date_updated (id, name, updated_at)
+				VALUES (1, 'a', '2026-06-01'), (2, 'b', '9999-12-31')`,
+			wantAt: []string{"2026-06-01", "9999-12-31"},
+		},
+		{
+			name:    "timestamp without time zone",
+			table:   "public.bf_ts_updated",
+			colType: "timestamp without time zone",
+			insertSQL: `INSERT INTO public.bf_ts_updated (id, name, updated_at)
+				VALUES (1, 'a', '2026-06-01 12:00:00'), (2, 'b', '9999-12-31 23:59:59')`,
+			wantAt: []string{"2026-06-01T12:00:00", "9999-12-31T23:59:59"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bfExec(t, pool, fmt.Sprintf(`CREATE TABLE %s (
+				id int PRIMARY KEY, name text NOT NULL, updated_at %s NOT NULL)`, tc.table, tc.colType))
+			bfRegisterTable(t, pool, tc.table, "trading", "row", []string{"id"})
+			bfExec(t, pool, tc.insertSQL)
+
+			res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{
+				Table: tc.table, Clock: clk, MaxFutureSkew: 5 * time.Minute,
+			})
+			if err != nil {
+				t.Fatalf("Backfill %s updated_at: %v", tc.colType, err)
+			}
+			if res.Rows != 2 || res.Chunks != 1 {
+				t.Fatalf("Backfill result = %+v, want Rows=2 Chunks=1", res)
+			}
+			rows := bfReadOutbox(t, pool, tc.table)
+			if len(rows) != 2 {
+				t.Fatalf("outbox rows = %d, want 2", len(rows))
+			}
+			for i, want := range tc.wantAt {
+				var got string
+				if err := pool.QueryRow(ctx, `
+					SELECT row_data->>'updated_at'
+					  FROM hs_outbox
+					 WHERE table_name = $1 AND (pk->>'id')::int = $2`,
+					tc.table, i+1).Scan(&got); err != nil {
+					t.Fatalf("read outbox updated_at row %d: %v", i+1, err)
+				}
+				if got != want {
+					t.Errorf("row %d updated_at = %q, want %q", i+1, got, want)
+				}
+			}
+		})
+	}
+}

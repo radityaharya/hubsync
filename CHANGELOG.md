@@ -66,6 +66,12 @@ First public version.
   owned by the operator. Before, a file in a non-writable directory or a
   symlinked secret failed after the DB hash rotated (losing the plaintext), and
   atomic replacement replaced symlinks and changed ownership.
+- `hubsync admin backfill` applies its future-timestamp guard only when the
+  table's `updated_at` column is `timestamp with time zone` (the exact LWW
+  type), and compares that typed column directly. Before, any table with an
+  `updated_at` column of another type (text, integer, date, `timestamp without
+  time zone`) was cast from JSON text to `timestamptz`, so backfill either
+  failed with a cast error or refused rows using the wrong semantics.
 
 ### Upgrade notes
 
