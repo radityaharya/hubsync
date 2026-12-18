@@ -13,6 +13,7 @@ import (
 
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
+	"hubsync/internal/logaudit"
 	"hubsync/internal/logging"
 	sqlfs "hubsync/sql"
 )
@@ -176,5 +177,6 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		"to", toUTC.Format(time.RFC3339),
 		"truncated", res.Truncated,
 	)
+	logaudit.Log(ctx, slog.Default(), by, "rewind.node", node, "to", toUTC.Format(time.RFC3339))
 	return res, nil
 }

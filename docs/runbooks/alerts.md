@@ -193,11 +193,72 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Fix:** Fix NTP/time synchronization on the affected host; keep shared LWW tables few and review `hs_conflict_log` for wrong winners until skew returns within 2 seconds.
 
+
+### HubsyncNodeBlocked
+
+**Severity:** critical
+
+**Meaning:** `hubsync_node_blocked{peer} > 0`. The metric is exported by the hub collector as 1 for every store node whose `hs_node.status` is `blocked` (a failed batch reached `max_attempts` or an operator blocked the node). Disabled/paused nodes (`disabled`) are not included.
+
+**First check:**
+1. Find the blocked nodes and the failed batch that blocked them: `SELECT node_id, status, last_seen FROM hs_node WHERE status = 'blocked' ORDER BY node_id;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
+2. Read the node's `push_error` record and hub logs for the channel/failed ack; the hub rejects `/v1/hello`, `/v1/config`, `/v1/push`, `/v1/pull` and load endpoints for a blocked node with `403 node_blocked`.
+
+**Fix:** Follow runbook `blocked-channel.md`: fix the root cause from `last_error`, then `hubsync admin batch retry BATCH_ID` (or `hubsync admin batch skip BATCH_ID --confirm` if losing the poison transaction is accepted). The node's next `/hello` clears the blocked state. Do not edit `hs_node` by hand.
+
+### HubsyncPushError
+
+**Severity:** warning
+
+**Meaning:** `hubsync_push_error{peer} > 0`. The metric is exported as 1 for each store node with an `hs_meta` key `push_error:<node_id>`: the hub rejected that node's last `/v1/push` with `apply_failed`, `bad_batch` or `too_large` and has not yet seen a successful push to clear it. The stored record is JSON with `at`, `code`, `message`, `channel` and never contains row data.
+
+**First check:**
+1. Read the record on the hub: `SELECT key, value FROM hs_meta WHERE key LIKE 'push_error:%';` and the node's status: `SELECT node_id, status, last_seen FROM hs_node WHERE node_id = 'store-017';`.
+2. Check the console Errors page, `hubsync status`, failed batches and hub logs for the node; validate the sync config schema and any ownership/origin rejection messages.
+
+**Fix:** Fix the cause (schema mismatch, constraint, ownership/origin violation or oversized transaction), then retry or skip the failed batch per runbook `blocked-channel.md`. The hub deletes `push_error:<node>` automatically on the node's next successful push; do not delete the key by hand.
+
+### HubsyncRowsRejected
+
+**Severity:** critical
+
+**Meaning:** `sum by (channel, reason) (rate(hubsync_rows_rejected_total[5m])) > 0`. A pushed batch contained rows rejected by hub-side ownership/origin validation: `reason="origin_mismatch"` (row origin is not the authenticated pushing node) or `reason="owner_violation"` (an `owner_key` value is not the pushing node's owner id). The whole batch is rejected. The metric `hubsync_rows_rejected_total{channel,reason}` is defined by domain B (ownership); this alert references it.
+
+**First check:**
+1. Check the node's `push_error:<node>` record and hub logs for the rejected batch, channel and ownership/origin error; logs name the node, channel and SQLSTATE/constraint, never row values.
+2. Check the node's sync config and ownership setup (`hubsync admin ownership check`, `owner_key` routes) and whether a spoke agent is misconfigured or using a token/config for another node.
+
+**Fix:** Treat repeated rejections as a data-integrity or credential-leak signal: verify the spoke's node id/token pair and `admin ownership check`, fix the misconfigured node or route, then let the batch retry or follow runbook `blocked-channel.md`. Rotate the node token with `hubsync admin node token rotate --node N --grace 0` if the token may be compromised.
+
+### HubsyncDBPoolSaturated
+
+**Severity:** warning
+
+**Meaning:** `increase(hubsync_db_pool_saturated_total[5m]) > 0`. A hub database request class (`class` label: `apply`, `pull`, `control`, `admin`) was full and a request was rejected instead of queueing. The `hubsync_db_pool_*` metrics are defined by domain E (hub resilience); this alert references them.
+
+**First check:**
+1. Check which class is saturated: `hubsync_db_pool_in_use{class}`, `hubsync_db_pool_limit{class}`, `hubsync_db_pool_saturated_total{class}`, plus `hubsync_apply_workers_in_use` and `hubsync_admission_total{channel,result}`.
+2. Check active database sessions and slow queries (`pg_stat_activity`), long apply batches, and whether a stocktake burst or one channel is consuming the shared apply class.
+
+**Fix:** Reduce load on the saturated class (let the backlog drain, stagger bulk jobs, retry later); if the hub host and PostgreSQL have headroom, raise `hub.pull_pool_size`, `hub.hello_pool_size`, `hub.admin_pool_size` or `hub.apply_workers` as configured for the deployment. Do not skip batches or change priorities mid-burst.
+
+### HubsyncDBPoolPressure
+
+**Severity:** warning
+
+**Meaning:** `hubsync_db_pool_in_use / hubsync_db_pool_limit > 0.9` for 5 minutes for a class label (`apply`, `pull`, `control`, `admin`). The hub database request class has been under sustained pressure. The `hubsync_db_pool_*` metrics are defined by domain E (hub resilience); this alert references them.
+
+**First check:**
+1. Confirm the ratio and class in `hubsync_db_pool_in_use` and `hubsync_db_pool_limit`, and compare with `hubsync_admission_total` and `hubsync_apply_workers_in_use`.
+2. Check for slow applies, blocked channels or a backlog burst in `hs_batch`/`hs_cursor` and PostgreSQL wait events.
+
+**Fix:** Let the burst drain or throttle bulk publishers; raise the class limit only after checking PostgreSQL `max_connections` headroom (`hubsync doctor` checks `hub.apply_workers+8`). Follow runbook `stocktake-night.md` for stocktake pressure.
+
 ## Verification
 
 - For every alert, confirm the query result matches the metric value that fired.
 - SQL state cross-checks (spec section 10 metric names): `hs_batch` (failed), `hs_node` (status/last_seen), `hs_cursor` (acked progress), `hs_txn_default`/`hs_outbox_default` (must be empty), `hs_dead_letter`, `hs_conflict_log`.
-- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`.
+- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`, `hubsync_node_blocked`, `hubsync_push_error`, plus the sibling-domain metrics `hubsync_rows_rejected_total{channel,reason}` (domain B, ownership) and `hubsync_db_pool_in_use`, `hubsync_db_pool_limit`, `hubsync_db_pool_saturated_total` (domain E, hub resilience).
 
 ## Rollback and failure modes
 

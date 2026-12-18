@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -49,10 +51,12 @@ type LogConfig struct {
 type AgentConfig struct {
 	HubURL              string        `yaml:"hub_url"`
 	TokenFile           string        `yaml:"token_file"`
-	Token               string        `yaml:"-"`                  // filled by Load from TokenFile
-	TLSCAFile           string        `yaml:"tls_ca_file"`        // optional PEM bundle trusted for the hub cert, added to system roots
-	AdminListen         string        `yaml:"admin_listen"`       // /healthz /readyz /metrics
-	InsecurePlaintext   bool          `yaml:"insecure_plaintext"` // allow http:// hub_url (in-process tests only)
+	Token               string        `yaml:"-"`                    // filled by Load from TokenFile
+	TLSCAFile           string        `yaml:"tls_ca_file"`          // optional PEM bundle trusted for the hub cert, added to system roots
+	TLSClientCertFile   string        `yaml:"tls_client_cert_file"` // optional client certificate for hub mTLS
+	TLSClientKeyFile    string        `yaml:"tls_client_key_file"`  // optional client key paired with tls_client_cert_file
+	AdminListen         string        `yaml:"admin_listen"`         // /healthz /readyz /metrics
+	InsecurePlaintext   bool          `yaml:"insecure_plaintext"`   // allow http:// hub_url (in-process tests only)
 	PollInterval        time.Duration `yaml:"poll_interval"`
 	MaxParallelChannels int           `yaml:"max_parallel_channels"`
 	MaxAttempts         int           `yaml:"max_attempts"`
@@ -65,6 +69,7 @@ type HubConfig struct {
 	AdminListen           string        `yaml:"admin_listen"`
 	TLSCertFile           string        `yaml:"tls_cert_file"`
 	TLSKeyFile            string        `yaml:"tls_key_file"`
+	TLSClientCAFile       string        `yaml:"tls_client_ca_file"` // optional; require and verify agent client certs against this CA
 	InsecurePlaintext     bool          `yaml:"insecure_plaintext"` // serve plain HTTP (in-process tests only)
 	ApplyWorkers          int           `yaml:"apply_workers"`
 	ChannelBacklogLimit   int64         `yaml:"channel_backlog_limit"`
@@ -159,6 +164,12 @@ type ConsoleConfig struct {
 	Environment string        `yaml:"environment"` // sidebar label, default "prod"
 	LagTarget   time.Duration `yaml:"lag_target"`  // must be positive, default 30s
 	PublicURL   string        `yaml:"public_url"`  // empty: request host
+	// TrustedProxies lists CIDR ranges whose X-Forwarded-Proto and
+	// X-Forwarded-For headers are trusted. Empty means untrusted.
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// AllowPlaintextRemote permits the console to serve plaintext HTTP on a
+	// non-loopback listener. Off by default; the hub refuses to start otherwise.
+	AllowPlaintextRemote bool `yaml:"allow_plaintext_remote"`
 }
 
 // Default returns a Config with all default values applied.
@@ -255,8 +266,11 @@ func (c *Config) resolvePaths(baseDir string) {
 	c.DatabaseURLFile = resolve(c.DatabaseURLFile)
 	c.Agent.TokenFile = resolve(c.Agent.TokenFile)
 	c.Agent.TLSCAFile = resolve(c.Agent.TLSCAFile)
+	c.Agent.TLSClientCertFile = resolve(c.Agent.TLSClientCertFile)
+	c.Agent.TLSClientKeyFile = resolve(c.Agent.TLSClientKeyFile)
 	c.Hub.TLSCertFile = resolve(c.Hub.TLSCertFile)
 	c.Hub.TLSKeyFile = resolve(c.Hub.TLSKeyFile)
+	c.Hub.TLSClientCAFile = resolve(c.Hub.TLSClientCAFile)
 }
 
 func (c *Config) loadSecrets() error {
@@ -377,6 +391,20 @@ func setEnvField(f reflect.Value, val string) error {
 			return err
 		}
 		f.SetBool(b)
+	case reflect.Slice:
+		if f.Type().Elem().Kind() != reflect.String {
+			return fmt.Errorf("unsupported field type %s", f.Type())
+		}
+		sl := reflect.MakeSlice(f.Type(), 0, 0)
+		if strings.TrimSpace(val) != "" {
+			for _, part := range strings.Split(val, ",") {
+				part = strings.TrimSpace(part)
+				if part != "" {
+					sl = reflect.Append(sl, reflect.ValueOf(part).Convert(f.Type().Elem()))
+				}
+			}
+		}
+		f.Set(sl)
 	default:
 		return fmt.Errorf("unsupported field type %s", f.Type())
 	}
@@ -470,6 +498,13 @@ func (c *Config) validateAgent(add func(path, format string, args ...any)) {
 	if a.TLSCAFile != "" {
 		checkFile(add, "agent.tls_ca_file", a.TLSCAFile)
 	}
+	if (a.TLSClientCertFile == "") != (a.TLSClientKeyFile == "") {
+		add("agent.tls_client_cert_file", "tls_client_cert_file and tls_client_key_file must be set together")
+	}
+	if a.TLSClientCertFile != "" {
+		checkFile(add, "agent.tls_client_cert_file", a.TLSClientCertFile)
+		checkFile(add, "agent.tls_client_key_file", a.TLSClientKeyFile)
+	}
 }
 
 func (c *Config) validateHub(add func(path, format string, args ...any)) {
@@ -492,6 +527,12 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if h.TLSKeyFile != "" {
 		checkFile(add, "hub.tls_key_file", h.TLSKeyFile)
+	}
+	if h.TLSClientCAFile != "" {
+		if h.TLSCertFile == "" || h.TLSKeyFile == "" {
+			add("hub.tls_client_ca_file", "requires hub.tls_cert_file and hub.tls_key_file")
+		}
+		checkFile(add, "hub.tls_client_ca_file", h.TLSClientCAFile)
 	}
 	if h.ApplyWorkers < 1 {
 		add("hub.apply_workers", "must be at least 1")
@@ -549,6 +590,11 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if h.Console.LagTarget <= 0 {
 		add("hub.console.lag_target", "must be positive")
+	}
+	for i, raw := range h.Console.TrustedProxies {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			add(fmt.Sprintf("hub.console.trusted_proxies[%d]", i), "must be a CIDR prefix (got %q)", raw)
+		}
 	}
 }
 
@@ -701,4 +747,46 @@ func (c *Config) LogValue() slog.Value {
 	type plain Config
 	r := c.Redacted()
 	return slog.AnyValue(plain(r))
+}
+
+// IsLoopbackListen reports whether addr binds only to a loopback address
+// (localhost, 127.0.0.0/8, ::1). Wildcard and hostname listeners are not
+// loopback.
+func IsLoopbackListen(addr string) bool {
+	if addr == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ConsolePlaintextRemote reports whether the hub console is enabled and will
+// be served over plaintext HTTP on a non-loopback listener. The admin listener
+// is always plaintext, even when the public hub listener has TLS; a separate
+// hub.console.listen uses hub TLS when both TLS files are configured. The
+// returned listen is the effective plaintext listener address.
+func (c *Config) ConsolePlaintextRemote() (listen string, risky bool) {
+	if c == nil || c.Role != RoleHub || !c.Hub.Console.Enabled {
+		return "", false
+	}
+	if c.Hub.Console.Listen != "" {
+		if c.Hub.TLSCertFile != "" && c.Hub.TLSKeyFile != "" {
+			return c.Hub.Console.Listen, false
+		}
+		listen = c.Hub.Console.Listen
+	} else {
+		listen = c.Hub.AdminListen
+	}
+	if IsLoopbackListen(listen) {
+		return listen, false
+	}
+	return listen, true
 }

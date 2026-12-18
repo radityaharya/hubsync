@@ -253,3 +253,152 @@ func TestTTLS5_CAReloader_ReloadOnSignal(t *testing.T) {
 		t.Errorf("reload not logged:\n%s", buf.String())
 	}
 }
+
+type clientPKI struct {
+	caCert *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+	pool   *x509.CertPool
+}
+
+func newClientPKI(t *testing.T) *clientPKI {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(900),
+		Subject:               pkix.Name{CommonName: "client ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &clientPKI{caCert: cert, caKey: key, pool: pool}
+}
+
+func (p *clientPKI) issue(t *testing.T, cn string, serialVal int64) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serialVal),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, &key.PublicKey, p.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
+}
+
+func TestTTLS5_ClientCertReloader_SwapsAndRefusesBad(t *testing.T) {
+	serverCert, serverPEM := selfSigned(t, 1)
+	pki := newClientPKI(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "no client cert", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, r.TLS.PeerCertificates[0].SerialNumber.String())
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		MinVersion:   tls.VersionTLS12,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pki.pool,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "server-ca.pem")
+	certFile := filepath.Join(dir, "client.crt")
+	keyFile := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(caFile, serverPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	certA, keyA := pki.issue(t, "store1", 1)
+	certB, keyB := pki.issue(t, "store1", 2)
+	if err := os.WriteFile(certFile, certA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, keyA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := &safeBuf{}
+	client, rl, err := NewHTTPClientReloadableWithClientCert(caFile, certFile, keyFile, slog.New(slog.NewTextHandler(buf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	body := func() string {
+		t.Helper()
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if got := body(); got != "1" {
+		t.Fatalf("serial with cert A = %q, want 1", got)
+	}
+	if err := os.WriteFile(certFile, certB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, keyB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := body(); got != "1" {
+		t.Fatalf("serial before reload = %q, want old cert 1", got)
+	}
+	if err := rl.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got := body(); got != "2" {
+		t.Fatalf("serial after reload = %q, want new cert 2", got)
+	}
+	if !strings.Contains(buf.String(), "tls_client_cert reloaded") {
+		t.Errorf("reload not logged:\n%s", buf.String())
+	}
+	if err := os.WriteFile(certFile, []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Reload(); err == nil {
+		t.Fatal("bad client cert Reload = nil error")
+	}
+	if !strings.Contains(buf.String(), "level=ERROR") || !strings.Contains(buf.String(), "reload refused") {
+		t.Errorf("bad reload not logged as ERROR:\n%s", buf.String())
+	}
+	if got := body(); got != "2" {
+		t.Fatalf("serial after refused reload = %q, want old cert 2", got)
+	}
+	if _, _, err := NewHTTPClientReloadableWithClientCert("", certFile, "", nil); err == nil {
+		t.Fatal("cert without key = nil error")
+	}
+}

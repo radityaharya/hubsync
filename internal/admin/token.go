@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +29,8 @@ var (
 	authRotatePrevUpsertSQL = sqlfs.Must("auth_rotate_prev_upsert.sql")
 	authRotatePrevDeleteSQL = sqlfs.Must("auth_rotate_prev_delete.sql")
 	authRotateSetHashSQL    = sqlfs.Must("auth_rotate_set_hash.sql")
+	authRotateSetRotatedSQL = sqlfs.Must("auth_rotate_set_rotated.sql")
+	authTokenListSQL        = sqlfs.Must("auth_token_list.sql")
 	authNodeGetSQL          = sqlfs.Must("auth_node_get.sql")
 	authPrevLookupSQL       = sqlfs.Must("auth_prev_lookup.sql")
 
@@ -112,6 +112,9 @@ func RotateToken(ctx context.Context, pool *pgxpool.Pool, o RotateTokenOptions) 
 		if _, err := tx.Exec(ctx, authRotateSetHashSQL, o.NodeID, newHash); err != nil {
 			return fmt.Errorf("set token_hash: %w", err)
 		}
+		if _, err := tx.Exec(ctx, authRotateSetRotatedSQL, tokenauth.RotatedKey(o.NodeID), now.Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record token rotation time: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -175,11 +178,67 @@ func GetTokenStatus(ctx context.Context, pool *pgxpool.Pool, nodeID string, clk 
 	return st, nil
 }
 
+// TokenListEntry is one store node's token metadata for ListTokens. It never
+// carries hashes or tokens.
+type TokenListEntry struct {
+	NodeID     string
+	CreatedAt  time.Time
+	RotatedAt  *time.Time
+	LastUsedAt *time.Time
+}
+
+// ListTokens returns store nodes with a token and their token metadata:
+// creation time from hs_node.created_at, last rotation time from hs_meta
+// token_rotated:<node_id>, and last successful authentication time from
+// hs_meta token_last_used:<node_id>. It never returns hash or token material.
+func ListTokens(ctx context.Context, pool *pgxpool.Pool) ([]TokenListEntry, error) {
+	if pool == nil {
+		return nil, errors.New("admin: token list: nil pool")
+	}
+	rows, err := pool.Query(ctx, authTokenListSQL)
+	if err != nil {
+		return nil, fmt.Errorf("admin: token list: %w", err)
+	}
+	defer rows.Close()
+	out := make([]TokenListEntry, 0)
+	for rows.Next() {
+		var e TokenListEntry
+		var rotated, lastUsed string
+		if err := rows.Scan(&e.NodeID, &e.CreatedAt, &rotated, &lastUsed); err != nil {
+			return nil, fmt.Errorf("admin: token list: scan: %w", err)
+		}
+		e.CreatedAt = e.CreatedAt.UTC()
+		if t, ok := parseMetaTime(rotated); ok {
+			e.RotatedAt = &t
+		}
+		if t, ok := parseMetaTime(lastUsed); ok {
+			e.LastUsedAt = &t
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("admin: token list: rows: %w", err)
+	}
+	return out, nil
+}
+
+func parseMetaTime(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
 // Security issue kinds.
 const (
 	SecurityKindRolePrivilege     = "role_hs_privilege"
 	SecurityKindTokenHashReadable = "token_hash_readable"
 	SecurityKindHubPlaintext      = "hub_insecure_plaintext"
+	SecurityKindConsolePlaintext  = "hub_console_insecure_plaintext"
 	SecurityKindTokenFilePerms    = "token_file_permissions"
 )
 
@@ -286,10 +345,20 @@ func CheckConfigSecurity(cfg *config.Config) []SecurityIssue {
 		return nil
 	}
 	var issues []SecurityIssue
-	if cfg.Role == config.RoleHub && cfg.Hub.InsecurePlaintext && !isLoopbackListen(cfg.Hub.Listen) {
+	if cfg.Role == config.RoleHub && cfg.Hub.InsecurePlaintext && !config.IsLoopbackListen(cfg.Hub.Listen) {
 		issues = append(issues, SecurityIssue{
 			Kind:   SecurityKindHubPlaintext,
 			Detail: fmt.Sprintf("hub.insecure_plaintext is true on non-loopback listener %q", cfg.Hub.Listen),
+		})
+	}
+	if listen, risky := cfg.ConsolePlaintextRemote(); risky {
+		detail := fmt.Sprintf("console is enabled on non-loopback plaintext listener %q", listen)
+		if cfg.Hub.Console.AllowPlaintextRemote {
+			detail += " (explicitly overridden by hub.console.allow_plaintext_remote)"
+		}
+		issues = append(issues, SecurityIssue{
+			Kind:   SecurityKindConsolePlaintext,
+			Detail: detail,
 		})
 	}
 	if cfg.Role == config.RoleAgent && cfg.Agent.TokenFile != "" {
@@ -310,17 +379,4 @@ func CheckConfigSecurity(cfg *config.Config) []SecurityIssue {
 		}
 	}
 	return issues
-}
-
-func isLoopbackListen(listen string) bool {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen
-	}
-	host = strings.Trim(strings.TrimSpace(host), "[]")
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -70,7 +71,7 @@ func TestBuildTLSConfig(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, rl, err := buildTLSConfig(tc.certFile, tc.keyFile, tc.insecure, discardLogger())
+			got, rl, _, err := buildTLSConfig(tc.certFile, tc.keyFile, "", tc.insecure, discardLogger())
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("buildTLSConfig = (%v, nil), want error", got)
@@ -99,5 +100,31 @@ func TestBuildTLSConfig(t *testing.T) {
 				t.Errorf("GetCertificate = (%v, %v), want the loaded pair", c, err)
 			}
 		})
+	}
+}
+
+func TestHubCmd_ConsolePlaintextExposure(t *testing.T) {
+	newCfg := func(allow bool) *config.Config {
+		cfg := config.Default()
+		cfg.NodeID = "hub"
+		cfg.Role = config.RoleHub
+		cfg.Hub.AdminListen = ":9090"
+		cfg.Hub.Console.Enabled = true
+		cfg.Hub.Console.AllowPlaintextRemote = allow
+		return cfg
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	if err := enforceConsoleExposure(newCfg(false), logger); err == nil || !strings.Contains(err.Error(), "allow_plaintext_remote") {
+		t.Fatalf("refusal err = %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("refusal logged: %s", buf.String())
+	}
+	if err := enforceConsoleExposure(newCfg(true), logger); err != nil {
+		t.Fatalf("override err = %v", err)
+	}
+	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "plaintext HTTP") {
+		t.Errorf("override warning missing: %s", buf.String())
 	}
 }

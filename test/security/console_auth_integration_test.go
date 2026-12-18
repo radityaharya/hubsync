@@ -273,12 +273,21 @@ func TestSec_CookieAttributesAndForgery(t *testing.T) {
 	if !found {
 		t.Fatal("no cookie")
 	}
-	// X-Forwarded-Proto: https makes the cookie Secure (contract).
+	// X-Forwarded-Proto from an untrusted peer is ignored: not Secure.
 	rec = e.do(http.MethodPost, "/console/api/login", reqOpts{remote: "203.0.113.20:1", csrf: true,
 		body: loginBody("admin", fixturePassword), headers: map[string]string{"X-Forwarded-Proto": "https"}})
 	for _, c := range rec.Result().Cookies() {
+		if c.Name == cookieName && c.Secure {
+			t.Error("untrusted X-Forwarded-Proto: https made the cookie Secure")
+		}
+	}
+	// A configured trusted proxy may assert https through X-Forwarded-Proto.
+	te := newConsoleWithTrusted(t, "admin", false, []string{"10.0.0.0/8"})
+	rec = te.do(http.MethodPost, "/console/api/login", reqOpts{remote: "10.0.0.2:1", csrf: true,
+		body: loginBody("admin", fixturePassword), headers: map[string]string{"X-Forwarded-Proto": "https"}})
+	for _, c := range rec.Result().Cookies() {
 		if c.Name == cookieName && !c.Secure {
-			t.Error("cookie not Secure behind X-Forwarded-Proto: https")
+			t.Error("cookie not Secure behind a trusted proxy's X-Forwarded-Proto: https")
 		}
 	}
 	// Logout clears with the same attributes.

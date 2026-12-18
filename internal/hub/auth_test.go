@@ -3,10 +3,15 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -512,6 +517,73 @@ func TestAuth_StatusReusedOneLookupPerRequest(t *testing.T) {
 			}
 			if tc.status != "active" && rec.Code != tc.wantCode {
 				t.Fatalf("status %q: code = %d, want %d (%s)", tc.status, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestSecurity_ClientCertMatchesNode(t *testing.T) {
+	u, err := url.Parse("spiffe://hubsync/nodes/store-017")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		cert   *x509.Certificate
+		nodeID string
+		want   bool
+	}{
+		{"nil cert", nil, "store1", false},
+		{"empty node", &x509.Certificate{Subject: pkix.Name{CommonName: "store1"}}, "", false},
+		{"CN match", &x509.Certificate{Subject: pkix.Name{CommonName: "store1"}}, "store1", true},
+		{"CN mismatch", &x509.Certificate{Subject: pkix.Name{CommonName: "store2"}}, "store1", false},
+		{"DNS SAN match", &x509.Certificate{DNSNames: []string{"other", "store1"}}, "store1", true},
+		{"DNS SAN mismatch", &x509.Certificate{DNSNames: []string{"store1.example.com"}}, "store1", false},
+		{"URI SAN exact", &x509.Certificate{URIs: []*url.URL{u}}, "store-017", true},
+		{"URI SAN mismatch", &x509.Certificate{URIs: []*url.URL{u}}, "store-018", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := certMatchesNode(tc.cert, tc.nodeID); got != tc.want {
+				t.Fatalf("certMatchesNode = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSecurity_RequireNodeClientCert(t *testing.T) {
+	handler := RequireNodeClientCert(slog.New(slog.NewTextHandler(io.Discard, nil)))(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+
+	req := func(tlsState *tls.ConnectionState) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/v1/config", nil)
+		r = r.WithContext(context.WithValue(r.Context(), nodeContextKey{}, "store1"))
+		r.TLS = tlsState
+		return r
+	}
+	cases := []struct {
+		name string
+		tls  *tls.ConnectionState
+		want int
+	}{
+		{"missing tls", nil, http.StatusUnauthorized},
+		{"no peer cert", &tls.ConnectionState{}, http.StatusUnauthorized},
+		{"unverified cert", &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "store1"}}}}, http.StatusUnauthorized},
+		{"wrong node cert", &tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "store2"}}},
+			VerifiedChains:   [][]*x509.Certificate{{{}}},
+		}, http.StatusUnauthorized},
+		{"matching verified cert", &tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "store1"}}},
+			VerifiedChains:   [][]*x509.Certificate{{{}}},
+		}, http.StatusNoContent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req(tc.tls))
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
 			}
 		})
 	}

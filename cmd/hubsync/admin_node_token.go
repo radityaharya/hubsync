@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,7 +24,7 @@ func newAdminNodeTokenCmd() *cobra.Command {
 		Short: "Rotate or inspect node API tokens",
 		Args:  cobra.NoArgs,
 	}
-	cmd.AddCommand(newAdminNodeTokenRotateCmd(), newAdminNodeTokenShowCmd())
+	cmd.AddCommand(newAdminNodeTokenRotateCmd(), newAdminNodeTokenShowCmd(), newAdminNodeTokenListCmd())
 	return cmd
 }
 
@@ -73,6 +74,7 @@ The token is never logged.`,
 			if err := writeRotatedToken(cmd.OutOrStdout(), res.Token, tokenFile); err != nil {
 				return fmt.Errorf("admin node token rotate: %w", err)
 			}
+			auditCLI(cmd, currentOperator(), "node.token.rotate", node)
 			return nil
 		},
 	}
@@ -135,6 +137,64 @@ func writeTokenFile0400(path, token string) error {
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close token file %s: %w", path, err)
+	}
+	return nil
+}
+
+func newAdminNodeTokenListCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List store node tokens with created, rotated and last-used times (never secrets)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := loadConfig(cmd)
+			if err != nil {
+				return fmt.Errorf("admin node token list: %w", err)
+			}
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
+			if err != nil {
+				return fmt.Errorf("admin node token list: open database: %w", err)
+			}
+			defer pool.Close()
+			entries, err := admin.ListTokens(ctx, pool)
+			if err != nil {
+				return fmt.Errorf("admin node token list: %w", err)
+			}
+			if err := writeTokenList(cmd.OutOrStdout(), entries); err != nil {
+				return fmt.Errorf("admin node token list: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
+func formatTokenListTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return "never"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func writeTokenList(out io.Writer, entries []admin.TokenListEntry) error {
+	if out == nil {
+		out = io.Discard
+	}
+	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "NODE\tCREATED\tROTATED\tLAST USED"); err != nil {
+		return fmt.Errorf("write token list header: %w", err)
+	}
+	for _, e := range entries {
+		created := e.CreatedAt.UTC().Format(time.RFC3339)
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.NodeID, created, formatTokenListTime(e.RotatedAt), formatTokenListTime(e.LastUsedAt)); err != nil {
+			return fmt.Errorf("write token list row: %w", err)
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return fmt.Errorf("write token list: %w", err)
 	}
 	return nil
 }

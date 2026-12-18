@@ -109,7 +109,11 @@ func newAdminApplyCmd() *cobra.Command {
 				}
 				return fmt.Errorf("admin apply: %w", err)
 			}
-			return writeApply(cmd.OutOrStdout(), res)
+			if err := writeApply(cmd.OutOrStdout(), res); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "config.apply", "config", "config_version", res.ConfigVersion)
+			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&f.file, "file", "f", "", "sync config file")

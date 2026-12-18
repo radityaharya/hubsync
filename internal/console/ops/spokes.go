@@ -109,6 +109,7 @@ func (o *Ops) CreateSpoke(ctx context.Context, actor string, req dto.NewSpokeReq
 	if err := putNodeMeta(ctx, o.pool, req.ID, nodeMeta{Zone: zone, Tags: tags}); err != nil {
 		return dto.NewSpokeResult{}, fmt.Errorf("create spoke %q: %w", req.ID, err)
 	}
+	o.audit(ctx, actor, "spoke.create", req.ID)
 	o.logAction(ctx, "spoke created", actor, req.ID)
 	return dto.NewSpokeResult{
 		ID:        req.ID,
@@ -255,6 +256,7 @@ func (o *Ops) PauseSpoke(ctx context.Context, actor, id string) error {
 	if err != nil {
 		return fmt.Errorf("pause spoke %q: %w", id, err)
 	}
+	o.audit(ctx, actor, "spoke.pause", id)
 	o.logAction(ctx, "spoke paused", actor, id)
 	return nil
 }
@@ -295,6 +297,7 @@ func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 	if err != nil {
 		return fmt.Errorf("resume spoke %q: %w", id, err)
 	}
+	o.audit(ctx, actor, "spoke.resume", id)
 	o.logAction(ctx, "spoke resumed", actor, id)
 	return nil
 }
@@ -344,6 +347,7 @@ func (o *Ops) ReloadSpoke(ctx context.Context, actor, id string) error {
 	if err := admin.ReloadNode(ctx, o.pool, id); err != nil {
 		return fmt.Errorf("reload spoke %q: %w", id, mapAdminError(err))
 	}
+	o.audit(ctx, actor, "spoke.reload", id)
 	o.logAction(ctx, "spoke reload requested", actor, id)
 	return nil
 }
@@ -371,6 +375,7 @@ func (o *Ops) RotateToken(ctx context.Context, actor, id string) (dto.RotateResu
 		t := res.PreviousExpires.UTC()
 		prev = &t
 	}
+	o.audit(ctx, actor, "node.token.rotate", id)
 	o.logAction(ctx, "spoke token rotated", actor, id)
 	return dto.RotateResult{Token: res.Token, PreviousValidUntil: prev}, nil
 }
@@ -415,6 +420,11 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		if _, err := tx.Exec(ctx, metaDeleteSQL, tokenauth.PrevKey(id)); err != nil {
 			return fmt.Errorf("delete previous token entry: %w", err)
 		}
+		for _, key := range []string{tokenauth.RotatedKey(id), tokenauth.LastUsedKey(id)} {
+			if _, err := tx.Exec(ctx, metaDeleteSQL, key); err != nil {
+				return fmt.Errorf("delete %s: %w", key, err)
+			}
+		}
 		if _, err := tx.Exec(ctx, nodeDeleteSQL, id); err != nil {
 			return fmt.Errorf("delete hs_node: %w", err)
 		}
@@ -423,6 +433,7 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 	if err != nil {
 		return fmt.Errorf("remove spoke %q: %w", id, err)
 	}
+	o.audit(ctx, actor, "spoke.remove", id)
 	o.logAction(ctx, "spoke removed", actor, id)
 	return nil
 }

@@ -28,6 +28,8 @@ import (
 	"hubsync/internal/agent"
 	"hubsync/internal/clock"
 	"hubsync/internal/config"
+	"hubsync/internal/console/dto"
+	"hubsync/internal/console/ops"
 	"hubsync/internal/db"
 	"hubsync/internal/hub"
 	"hubsync/internal/janitor"
@@ -615,4 +617,48 @@ agent:
 	logaudit.AssertNoRowData(t, hubOut, canaryRow, canaryToken, canaryPassword)
 	agentOut := run("agent startup", "agent", "--config", agentCfgPath)
 	logaudit.AssertNoRowData(t, agentOut, canaryRow, canaryToken, canaryPassword)
+}
+
+func TestM4Security_LogAudit_ConsoleAuditEventsNoSecrets(t *testing.T) {
+	pool := newCanaryDB(t, "hub")
+	cap, logger := newCaptureLogger()
+	op := ops.New(pool, ops.Options{
+		Clock: &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
+		Log:   logger,
+	})
+	ctx := context.Background()
+	created, err := op.CreateSpoke(ctx, "CANARY-ACTOR", dto.NewSpokeRequest{ID: "store-a"}, "")
+	if err != nil {
+		t.Fatalf("CreateSpoke: %v", err)
+	}
+	rotated, err := op.RotateToken(ctx, "CANARY-ACTOR", "store-a")
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	if err := op.PauseSpoke(ctx, "CANARY-ACTOR", "store-a"); err != nil {
+		t.Fatalf("PauseSpoke: %v", err)
+	}
+	if err := op.ResumeSpoke(ctx, "CANARY-ACTOR", "store-a"); err != nil {
+		t.Fatalf("ResumeSpoke: %v", err)
+	}
+	if err := op.ReloadSpoke(ctx, "CANARY-ACTOR", "store-a"); err != nil {
+		t.Fatalf("ReloadSpoke: %v", err)
+	}
+	if err := op.RemoveSpoke(ctx, "CANARY-ACTOR", "store-a", true); err != nil {
+		t.Fatalf("RemoveSpoke: %v", err)
+	}
+
+	logs := cap.String()
+	for _, want := range []string{
+		`"msg":"audit event"`, `"audit":true`, `"actor":"CANARY-ACTOR"`,
+		`"action":"spoke.create"`, `"action":"node.token.rotate"`, `"action":"spoke.pause"`,
+		`"action":"spoke.resume"`, `"action":"spoke.reload"`, `"action":"spoke.remove"`,
+		`"target":"store-a"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("audit logs missing %q:\n%s", want, logs)
+		}
+	}
+	logaudit.AssertNoRowData(t, logs, canaryRow, canaryToken, canaryPassword, created.Token, rotated.Token)
+	logaudit.AssertNoCredentials(t, logs)
 }

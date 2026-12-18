@@ -72,22 +72,24 @@ type Options struct {
 	AdminPoolSize         int                        // console/admin DB request slots; default 2
 	// LWWMaxFutureSkew rejects LWW rows stamped further ahead than this;
 	// nil selects the 5m default, a pointer to 0 disables the guard.
-	LWWMaxFutureSkew *time.Duration
+	LWWMaxFutureSkew  *time.Duration
+	RequireClientCert bool // require a verified client cert bound to the node id (hub.tls_client_ca_file)
 }
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID     string
-	pool       *pgxpool.Pool
-	clock      clock.Clock
-	log        *slog.Logger
-	version    string
-	registry   *prometheus.Registry
-	lookup     NodeLookup
-	clockSkew  *prometheus.GaugeVec
-	handler    http.Handler
-	admin      http.Handler
-	adminExtra http.Handler
+	nodeID            string
+	pool              *pgxpool.Pool
+	clock             clock.Clock
+	log               *slog.Logger
+	version           string
+	registry          *prometheus.Registry
+	lookup            NodeLookup
+	clockSkew         *prometheus.GaugeVec
+	handler           http.Handler
+	admin             http.Handler
+	adminExtra        http.Handler
+	requireClientCert bool
 
 	applier               batchApplier
 	admission             *Admission
@@ -146,13 +148,14 @@ func New(o Options) (*Server, error) {
 		log = slog.Default()
 	}
 	s := &Server{
-		nodeID:     o.NodeID,
-		pool:       o.Pool,
-		clock:      clk,
-		log:        log,
-		version:    o.Version,
-		registry:   o.Registry,
-		adminExtra: o.AdminExtra,
+		nodeID:            o.NodeID,
+		pool:              o.Pool,
+		clock:             clk,
+		log:               log,
+		version:           o.Version,
+		registry:          o.Registry,
+		adminExtra:        o.AdminExtra,
+		requireClientCert: o.RequireClientCert,
 	}
 	workers := o.ApplyWorkers
 	if workers <= 0 {
@@ -417,6 +420,9 @@ func (s *Server) buildHandler() http.Handler {
 	r.Get("/readyz", s.handleReadyz)
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(authWithLimiter(s.controlLookup(), s.log, s.clock, s.authLimiter))
+		if s.requireClientCert {
+			r.Use(RequireNodeClientCert(s.log))
+		}
 		r.Post("/hello", s.handleHello)
 		r.Get("/config", s.handleConfig)
 		r.Post("/push", s.handlePush)

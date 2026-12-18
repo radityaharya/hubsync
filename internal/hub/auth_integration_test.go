@@ -147,3 +147,47 @@ func TestM4Security_AuthWithClock_PreviousTokenGrace_Integration(t *testing.T) {
 	check("malformed previous entry ignored", "store1", token2, 401)
 	check("current token with malformed previous", "store1", token3, 200)
 }
+
+func TestM4Security_TokenLastUsed_ThrottledOncePerMinute(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	token, err := admin.RegisterNode(ctx, pool, "store1", "store", rand.Reader)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: t0}
+	lookup := hub.NewPoolNodeLookup(pool)
+	handler := hub.AuthWithClock(lookup, slog.New(slog.NewJSONHandler(io.Discard, nil)), clk)(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	readUsed := func() string {
+		t.Helper()
+		var v string
+		err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'token_last_used:store1'`).Scan(&v)
+		if err != nil {
+			t.Fatalf("read token_last_used: %v", err)
+		}
+		return v
+	}
+	hello := func() {
+		t.Helper()
+		rec := doHello(t, handler, "store1", token, helloBody(t, "store1", 1))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("hello status = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	hello()
+	if got, want := readUsed(), t0.Format(time.RFC3339Nano); got != want {
+		t.Fatalf("last_used after first auth = %q, want %q", got, want)
+	}
+	clk.Advance(30 * time.Second)
+	hello()
+	if got := readUsed(); got != t0.Format(time.RFC3339Nano) {
+		t.Errorf("last_used rewritten within a minute: %q", got)
+	}
+	clk.Advance(31 * time.Second)
+	hello()
+	if got, want := readUsed(), clk.Now().UTC().Format(time.RFC3339Nano); got != want {
+		t.Errorf("last_used after minute = %q, want %q", got, want)
+	}
+}

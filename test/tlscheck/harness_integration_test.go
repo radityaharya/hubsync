@@ -223,6 +223,8 @@ type hubProc struct {
 	// consolePort, when non-zero, serves the console on its own listener
 	// (it uses the hub TLS configuration).
 	consolePort int
+	// clientCAFile enables hub mTLS when non-empty.
+	clientCAFile string
 }
 
 func (h *hubProc) addr() string { return fmt.Sprintf("127.0.0.1:%d", h.port) }
@@ -233,6 +235,10 @@ func hubConfigYAML(h *hubProc) string {
 	if h.consolePort != 0 {
 		console = fmt.Sprintf("  console:\n    enabled: true\n    listen: 127.0.0.1:%d\n", h.consolePort)
 	}
+	clientCA := ""
+	if h.clientCAFile != "" {
+		clientCA = "  tls_client_ca_file: " + h.clientCAFile + "\n"
+	}
 	return fmt.Sprintf(`node_id: hub
 role: hub
 database_url: %s
@@ -242,7 +248,7 @@ hub:
   admin_listen: 127.0.0.1:%d
   tls_cert_file: %s
   tls_key_file: %s
-%s`, h.dsn, h.addr(), h.adminPort, h.certFile, h.keyFile, console)
+%s%s`, h.dsn, h.addr(), h.adminPort, h.certFile, h.keyFile, clientCA, console)
 }
 
 func newHubProc(t testing.TB, dir, dsn, certFile, keyFile string) *hubProc {
@@ -273,19 +279,25 @@ func (h *hubProc) start(t testing.TB, name string, wait bool) {
 
 type agentProc struct {
 	*proc
-	dir       string
-	nodeID    string
-	dsn       string
-	hubURL    string
-	tokenFile string
-	caFile    string
-	adminPort int
+	dir            string
+	nodeID         string
+	dsn            string
+	hubURL         string
+	tokenFile      string
+	caFile         string
+	clientCertFile string
+	clientKeyFile  string
+	adminPort      int
 }
 
 func agentConfigYAML(a *agentProc) string {
 	ca := ""
 	if a.caFile != "" {
 		ca = "  tls_ca_file: " + a.caFile + "\n"
+	}
+	if a.clientCertFile != "" {
+		ca += "  tls_client_cert_file: " + a.clientCertFile + "\n"
+		ca += "  tls_client_key_file: " + a.clientKeyFile + "\n"
 	}
 	return fmt.Sprintf(`node_id: %s
 role: agent

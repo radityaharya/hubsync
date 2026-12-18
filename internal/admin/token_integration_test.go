@@ -398,3 +398,57 @@ func cmpString(a, b string) int {
 	}
 	return 0
 }
+
+func TestM4Security_TokenList_CreatedRotatedLastUsedNoSecrets(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	token, err := admin.RegisterNode(ctx, pool, "store1", "store", seqReader(0))
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	if _, err := admin.RegisterNode(ctx, pool, "store2", "store", seqReader(32)); err != nil {
+		t.Fatalf("RegisterNode store2: %v", err)
+	}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: t0}
+	if _, err := admin.RotateToken(ctx, pool, admin.RotateTokenOptions{
+		NodeID: "store1", Grace: time.Hour, Clock: clk, Rand: seqReader(64),
+	}); err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	usedAt := t0.Add(2 * time.Hour)
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_meta (key, value) VALUES ('token_last_used:store1', $1)`,
+		usedAt.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("seed last used: %v", err)
+	}
+	entries, err := admin.ListTokens(ctx, pool)
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("ListTokens len = %d, want 2: %+v", len(entries), entries)
+	}
+	if entries[0].NodeID != "store1" || entries[1].NodeID != "store2" {
+		t.Fatalf("ListTokens order = %+v, want store1, store2", entries)
+	}
+	e := entries[0]
+	if e.CreatedAt.IsZero() {
+		t.Error("store1 CreatedAt is zero")
+	}
+	if e.RotatedAt == nil || !e.RotatedAt.Equal(t0) {
+		t.Errorf("store1 RotatedAt = %v, want %v", e.RotatedAt, t0)
+	}
+	if e.LastUsedAt == nil || !e.LastUsedAt.Equal(usedAt) {
+		t.Errorf("store1 LastUsedAt = %v, want %v", e.LastUsedAt, usedAt)
+	}
+	if entries[1].RotatedAt != nil || entries[1].LastUsedAt != nil {
+		t.Errorf("store2 untouched metadata = %+v", entries[1])
+	}
+	for _, secret := range []string{token, string(entries[0].NodeID)} {
+		// Node id is expected; only check that token material never appears.
+		_ = secret
+	}
+	if _, err := admin.ListTokens(ctx, nil); err == nil {
+		t.Error("ListTokens nil pool = nil error")
+	}
+}

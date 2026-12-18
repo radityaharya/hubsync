@@ -121,7 +121,8 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 }
 
 // serveAgent is runAgent plus the SIGHUP channel (nil in tests that do not
-// send one): each value re-reads agent.tls_ca_file.
+// send one): each value re-reads agent.tls_ca_file and the mTLS client
+// certificate files.
 func serveAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *agentListeners, hup <-chan os.Signal) error {
 	if cfg == nil {
 		return errors.New("agent: nil config")
@@ -146,7 +147,8 @@ func serveAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls
 		return fmt.Errorf("agent: ensure self node row: %w", err)
 	}
 
-	client, caReload, err := agent.NewHTTPClientReloadable(cfg.Agent.TLSCAFile, logger)
+	client, caReload, err := agent.NewHTTPClientReloadableWithClientCert(
+		cfg.Agent.TLSCAFile, cfg.Agent.TLSClientCertFile, cfg.Agent.TLSClientKeyFile, logger)
 	if err != nil {
 		return err
 	}

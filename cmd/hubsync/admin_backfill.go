@@ -43,7 +43,11 @@ func newAdminBackfillCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("admin backfill: %w", err)
 			}
-			return writeBackfillResult(cmd.OutOrStdout(), table, res)
+			if err := writeBackfillResult(cmd.OutOrStdout(), table, res); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "backfill", table, "rows", res.Rows, "chunks", res.Chunks)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&table, "table", "", "schema-qualified table name (default schema public)")

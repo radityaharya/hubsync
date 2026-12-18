@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/clock"
+	"hubsync/internal/config"
 	"hubsync/internal/syncconf"
 )
 
@@ -482,7 +483,7 @@ func TestAdminSecuritySortAndLoopback(t *testing.T) {
 		{"not-an-ip", false},
 	}
 	for _, tc := range loopCases {
-		if got := isLoopbackListen(tc.listen); got != tc.want {
+		if got := config.IsLoopbackListen(tc.listen); got != tc.want {
 			t.Errorf("isLoopbackListen(%q) = %v, want %v", tc.listen, got, tc.want)
 		}
 	}

@@ -225,6 +225,22 @@ func (l *limitedLookup) PreviousTokenHash(ctx context.Context, nodeID string) ([
 	return pl.PreviousTokenHash(ctx, nodeID)
 }
 
+// RecordTokenUse forwards to the wrapped lookup when it records token use, so
+// the control-class wrapper does not hide last-used tracking. It is throttled
+// by the inner lookup and takes a control slot only when it may write.
+func (l *limitedLookup) RecordTokenUse(ctx context.Context, nodeID string, at time.Time) {
+	rec, ok := l.inner.(TokenUsageRecorder)
+	if !ok {
+		return
+	}
+	rel, acquired := l.pools.tryAcquire(classControl)
+	if !acquired {
+		return
+	}
+	defer rel()
+	rec.RecordTokenUse(ctx, nodeID, at)
+}
+
 // AdminGuard wraps an admin/console handler so it uses the admin request class
 // and cannot hold more than the configured admin pool connections.
 func (s *Server) AdminGuard(next http.Handler) http.Handler {

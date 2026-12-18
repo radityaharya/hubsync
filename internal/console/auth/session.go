@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -85,8 +86,40 @@ func parseSession(key []byte, value string) (sessionPayload, error) {
 	return p, nil
 }
 
+// remoteHost returns the host part of r.RemoteAddr without brackets.
+func remoteHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	return strings.Trim(host, "[]")
+}
+
+// trustedPeer reports whether the direct peer of r is inside one of the
+// configured trusted_proxies CIDRs.
+func (a *Auth) trustedPeer(r *http.Request) bool {
+	if a == nil || len(a.trusted) == 0 {
+		return false
+	}
+	ip, err := netip.ParseAddr(remoteHost(r))
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range a.trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // secureCookie reports whether the session cookie should carry Secure. The
-// default trusts only the request TLS state or X-Forwarded-Proto: https.
+// default trusts the request TLS state, and X-Forwarded-Proto: https only when
+// the direct peer is a configured trusted proxy.
 func (a *Auth) secureCookie(r *http.Request) bool {
 	if a.secure != nil {
 		return a.secure(r)
@@ -97,7 +130,14 @@ func (a *Auth) secureCookie(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if !a.trustedPeer(r) {
+		return false
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.LastIndexByte(proto, ','); i >= 0 {
+		proto = proto[i+1:]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
 func (a *Auth) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, now time.Time) {
@@ -129,8 +169,8 @@ func (a *Auth) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 }
 
 // clientIP returns the host part of r.RemoteAddr only. X-Forwarded-For is
-// deliberately ignored: behind a reverse proxy the throttle limit is then per
-// proxy rather than per real client.
+// deliberately ignored by this package-level helper; Auth.clientIP uses it
+// only when the direct peer is a configured trusted proxy.
 func clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -140,4 +180,49 @@ func clientIP(r *http.Request) string {
 		return strings.TrimSpace(r.RemoteAddr)
 	}
 	return host
+}
+
+// clientIP returns the real client address for throttling. When the direct
+// peer is a trusted proxy, X-Forwarded-For is walked from right to left
+// skipping trusted proxy hops; otherwise (or when the header is unusable) the
+// peer address from RemoteAddr is used.
+func (a *Auth) clientIP(r *http.Request) string {
+	remote := clientIP(r)
+	if a == nil || !a.trustedPeer(r) {
+		return remote
+	}
+	raw := r.Header.Get("X-Forwarded-For")
+	if strings.TrimSpace(raw) == "" {
+		return remote
+	}
+	parts := strings.Split(raw, ",")
+	leftmost := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		s := strings.TrimSpace(parts[i])
+		if s == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(strings.Trim(s, "[]"))
+		if err != nil {
+			return remote
+		}
+		ip = ip.Unmap()
+		leftmost = ip.String()
+		if !a.inTrusted(ip) {
+			return ip.String()
+		}
+	}
+	if leftmost != "" {
+		return leftmost
+	}
+	return remote
+}
+
+func (a *Auth) inTrusted(ip netip.Addr) bool {
+	for _, p := range a.trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

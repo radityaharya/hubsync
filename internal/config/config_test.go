@@ -819,3 +819,76 @@ func TestConfig_HubConsole_Validation(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_ConsolePlaintextRemote(t *testing.T) {
+	cases := []struct {
+		name        string
+		role        Role
+		enabled     bool
+		adminListen string
+		consoleList string
+		cert, key   string
+		wantListen  string
+		wantRisky   bool
+	}{
+		{"disabled", RoleHub, false, ":9090", "", "", "", "", false},
+		{"loopback admin", RoleHub, true, "127.0.0.1:9090", "", "", "", "127.0.0.1:9090", false},
+		{"localhost admin", RoleHub, true, "localhost:9090", "", "", "", "localhost:9090", false},
+		{"wildcard admin no tls", RoleHub, true, ":9090", "", "", "", ":9090", true},
+		{"wildcard admin with public tls still plaintext", RoleHub, true, ":9090", "", "c", "k", ":9090", true},
+		{"own listener tls", RoleHub, true, ":9090", "0.0.0.0:9443", "c", "k", "0.0.0.0:9443", false},
+		{"own listener plaintext loopback", RoleHub, true, ":9090", "127.0.0.1:9443", "", "", "127.0.0.1:9443", false},
+		{"own listener plaintext remote", RoleHub, true, "127.0.0.1:9090", "0.0.0.0:9443", "", "", "0.0.0.0:9443", true},
+		{"agent not applicable", RoleAgent, true, ":9090", "", "", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Role: tc.role, Hub: HubConfig{
+				AdminListen: tc.adminListen, TLSCertFile: tc.cert, TLSKeyFile: tc.key,
+				Console: ConsoleConfig{Enabled: tc.enabled, Listen: tc.consoleList},
+			}}
+			listen, risky := cfg.ConsolePlaintextRemote()
+			if listen != tc.wantListen || risky != tc.wantRisky {
+				t.Fatalf("ConsolePlaintextRemote = (%q, %v), want (%q, %v)", listen, risky, tc.wantListen, tc.wantRisky)
+			}
+		})
+	}
+}
+
+func TestConfig_Validate_TrustedProxiesAndClientTLS(t *testing.T) {
+	dir := t.TempDir()
+	ca := writeFile(t, dir, "ca.pem", "CA")
+	hub := Default()
+	hub.NodeID = "hub"
+	hub.Role = RoleHub
+	hub.DatabaseURL = "postgres://u:p@127.0.0.1:5432/db"
+	hub.Hub.InsecurePlaintext = true
+	hub.Hub.Console.TrustedProxies = []string{"10.0.0.0/8", "192.168.1.0/24"}
+	if err := hub.Validate(); err != nil {
+		t.Fatalf("valid trusted proxies: %v", err)
+	}
+	hub.Hub.Console.TrustedProxies = []string{"not-a-cidr"}
+	if err := hub.Validate(); err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+		t.Fatalf("invalid trusted proxy err = %v", err)
+	}
+	hub.Hub.Console.TrustedProxies = nil
+	hub.Hub.TLSClientCAFile = ca
+	if err := hub.Validate(); err == nil || !strings.Contains(err.Error(), "tls_client_ca_file") {
+		t.Fatalf("client CA without server TLS err = %v", err)
+	}
+
+	agent := Default()
+	agent.NodeID = "store1"
+	agent.Role = RoleAgent
+	agent.DatabaseURL = "postgres://u:p@127.0.0.1:5432/db"
+	agent.Agent.HubURL = "https://hub.example.com"
+	agent.Agent.Token = "tok"
+	agent.Agent.TLSClientCertFile = writeFile(t, dir, "client.crt", "CERT")
+	if err := agent.Validate(); err == nil || !strings.Contains(err.Error(), "tls_client_key_file") {
+		t.Fatalf("client cert without key err = %v", err)
+	}
+	agent.Agent.TLSClientKeyFile = writeFile(t, dir, "client.key", "KEY")
+	if err := agent.Validate(); err != nil {
+		t.Fatalf("client cert/key pair: %v", err)
+	}
+}

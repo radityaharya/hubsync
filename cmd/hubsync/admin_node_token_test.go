@@ -28,6 +28,13 @@ func TestM4Security_TokenCmd_FlagsAndTree(t *testing.T) {
 	if show.Name() != "show" {
 		t.Fatalf("subcommand = %q, want show", show.Name())
 	}
+	list, _, err := root.Find([]string{"node", "token", "list"})
+	if err != nil {
+		t.Fatalf("find admin node token list: %v", err)
+	}
+	if list.Name() != "list" {
+		t.Fatalf("subcommand = %q, want list", list.Name())
+	}
 	sec, _, err := root.Find([]string{"security", "check"})
 	if err != nil {
 		t.Fatalf("find admin security check: %v", err)
@@ -224,5 +231,30 @@ func TestM4Security_SecurityCmd_OutputAndExitCode(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], "role_hs_privilege") || !strings.Contains(lines[1], "hub_insecure_plaintext") {
 		t.Fatalf("issue output = %q", out.String())
+	}
+}
+
+func TestM4Security_TokenListOutput(t *testing.T) {
+	created := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	rotated := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	used := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	entries := []admin.TokenListEntry{
+		{NodeID: "store1", CreatedAt: created, RotatedAt: &rotated, LastUsedAt: &used},
+		{NodeID: "store2", CreatedAt: created},
+	}
+	var out bytes.Buffer
+	if err := writeTokenList(&out, entries); err != nil {
+		t.Fatalf("writeTokenList: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{"NODE", "CREATED", "ROTATED", "LAST USED",
+		"store1", "2026-12-16T10:00:00Z", "2026-12-16T11:00:00Z", "2026-12-16T12:00:00Z",
+		"store2", "never"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "never") != 2 {
+		t.Errorf("store2 never count = %d, want 2:\n%s", strings.Count(got, "never"), got)
 	}
 }

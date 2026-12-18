@@ -94,6 +94,106 @@ func (r *CertReloader) ReloadOnSignal(ctx context.Context, sigs <-chan os.Signal
 	}
 }
 
+// ConfigWithClientCA returns a server tls.Config that serves the reloadable
+// certificate and requires verified client certificates from the CA bundle
+// behind ca. When ca is nil it is identical to r.Config().
+func (r *CertReloader) ConfigWithClientCA(ca *ClientCAReloader) *tls.Config {
+	cfg := r.Config()
+	if ca == nil {
+		return cfg
+	}
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	cfg.ClientCAs = ca.Pool()
+	base := cfg
+	cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		cc := base.Clone()
+		cc.GetConfigForClient = nil
+		cc.ClientAuth = tls.RequireAndVerifyClientCert
+		cc.ClientCAs = ca.Pool()
+		return cc, nil
+	}
+	return cfg
+}
+
+// ClientCAReloader holds the hub mTLS client CA bundle behind an atomic
+// pointer so SIGHUP can replace it without a restart. An unreadable or invalid
+// file is refused with an ERROR log and the previous pool keeps serving.
+type ClientCAReloader struct {
+	caFile   string
+	logger   *slog.Logger
+	cur      atomic.Pointer[x509.CertPool]
+	reloadMu sync.Mutex
+}
+
+// NewClientCAReloader loads caFile once. It fails when the file cannot be read
+// or contains no PEM certificate.
+func NewClientCAReloader(caFile string, logger *slog.Logger) (*ClientCAReloader, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if caFile == "" {
+		return nil, errors.New("hub: tls_client_ca_file is empty")
+	}
+	pool, err := loadClientCAPool(caFile)
+	if err != nil {
+		return nil, err
+	}
+	r := &ClientCAReloader{caFile: caFile, logger: logger}
+	r.cur.Store(pool)
+	logger.Info("hub: TLS client CA loaded", "ca_file", caFile)
+	return r, nil
+}
+
+// Pool returns the client CA pool currently in use.
+func (r *ClientCAReloader) Pool() *x509.CertPool {
+	if r == nil {
+		return nil
+	}
+	return r.cur.Load()
+}
+
+// Reload re-reads the client CA file. On success new handshakes use the new
+// pool (the returned config reads Pool() per handshake); on failure an ERROR
+// is logged and the previous pool stays.
+func (r *ClientCAReloader) Reload() error {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	pool, err := loadClientCAPool(r.caFile)
+	if err != nil {
+		err = fmt.Errorf("hub: reload TLS client CA: %w", err)
+		r.logger.Error("hub: TLS client CA reload refused, the previous CA pool keeps serving",
+			"error", err.Error(), "ca_file", r.caFile)
+		return err
+	}
+	r.cur.Store(pool)
+	r.logger.Info("hub: TLS client CA reloaded", "ca_file", r.caFile)
+	return nil
+}
+
+// ReloadOnSignal reloads on every value received from sigs until ctx is done.
+func (r *ClientCAReloader) ReloadOnSignal(ctx context.Context, sigs <-chan os.Signal) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sigs:
+			_ = r.Reload()
+		}
+	}
+}
+
+func loadClientCAPool(caFile string) (*x509.CertPool, error) {
+	pemData, err := os.ReadFile(caFile) //nolint:gosec // path comes from operator config (hub.tls_client_ca_file)
+	if err != nil {
+		return nil, fmt.Errorf("hub: read client CA file: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, errors.New("hub: parse client CA file " + caFile + ": no certificates found")
+	}
+	return pool, nil
+}
+
 func loadCertPair(certFile, keyFile string) (*tls.Certificate, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {

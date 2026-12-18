@@ -313,6 +313,7 @@ func writeHubSection(w *cfgWriter, h config.HubConfig) {
 	w.kv(1, "admin_listen", yamlScalar(h.AdminListen), "/metrics, /healthz, /readyz and the console; never expose publicly")
 	w.kv(1, "tls_cert_file", "tls.crt", "PEM certificate; a relative path starts at this file's directory")
 	w.kv(1, "tls_key_file", "tls.key", "PEM private key for tls_cert_file")
+	w.optional(1, "tls_client_ca_file", "/etc/hubsync/client-ca.pem", "optional CA bundle for agent mTLS (requires hub TLS)")
 	w.kv(1, "insecure_plaintext", fmt.Sprint(h.InsecurePlaintext), "serve plain HTTP instead of TLS (in-process tests only)")
 	w.kv(1, "token_grace", durationText(h.TokenGrace), "how long the previous token stays valid after a rotation")
 	w.kv(1, "apply_workers", fmt.Sprint(h.ApplyWorkers), "concurrent batches applied from spokes")
@@ -340,6 +341,8 @@ func writeHubSection(w *cfgWriter, h config.HubConfig) {
 	w.kv(2, "environment", yamlScalar(c.Environment), "label in the console sidebar")
 	w.kv(2, "lag_target", durationText(c.LagTarget), "lag above this shows a spoke as behind; must be greater than 0")
 	w.optional(2, "public_url", "https://hub.example.com", "base URL in install snippets; empty uses the request host")
+	w.optional(2, "trusted_proxies", "[10.0.0.0/8]", "CIDR list whose X-Forwarded-Proto and X-Forwarded-For headers are trusted")
+	w.kv(2, "allow_plaintext_remote", fmt.Sprint(c.AllowPlaintextRemote), "allow plaintext console on a non-loopback listener (exposes credentials)")
 }
 
 func writeAgentSection(w *cfgWriter, a config.AgentConfig, hubURL string) {
@@ -347,6 +350,8 @@ func writeAgentSection(w *cfgWriter, a config.AgentConfig, hubURL string) {
 	w.kv(1, "hub_url", yamlScalar(hubURL), "https URL of the hub; TLS is never disabled")
 	w.kv(1, "token_file", "token", "file holding this node's token; mode 0400; relative paths start here")
 	w.optional(1, "tls_ca_file", "/etc/hubsync/ca.pem", "extra PEM CA bundle trusted for the hub certificate")
+	w.optional(1, "tls_client_cert_file", "/etc/hubsync/client.crt", "optional client certificate for hub mTLS")
+	w.optional(1, "tls_client_key_file", "/etc/hubsync/client.key", "optional client key paired with tls_client_cert_file")
 	w.kv(1, "admin_listen", yamlScalar(a.AdminListen), "/healthz, /readyz and /metrics; keep it on localhost")
 	w.kv(1, "insecure_plaintext", fmt.Sprint(a.InsecurePlaintext), "allow an http:// hub_url (in-process tests only)")
 	w.kv(1, "poll_interval", durationText(a.PollInterval), "how often the agent asks the hub for work (minimum 100ms)")
