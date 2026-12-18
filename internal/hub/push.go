@@ -32,6 +32,17 @@ type pushResponse struct {
 	Result string `json:"result"`
 }
 
+type byteCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *byteCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	nodeID, ok := NodeFromContext(r.Context())
 	if !ok {
@@ -53,33 +64,77 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	release, ok, retryAfter := s.admission.TryAcquire(nodeID, channel)
-	if !ok {
+	// Reject an already-busy channel before reading the body: reuploads of a
+	// duplicate/retried push must not waste WAN bandwidth or spool disk. The
+	// real admission acquire still happens after spooling.
+	if busy, retryAfter := s.admission.Busy(nodeID, channel); busy {
 		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
 		return
 	}
-	defer release()
 
 	enc, err := wire.ParseEncoding(r.Header.Get("Content-Encoding"))
 	if err != nil {
 		wire.WriteError(w, pushBodyError(err))
 		return
 	}
-	body, err := wire.NewDecompressReader(r.Body, enc)
+	if s.applier == nil {
+		wire.WriteError(w, fmt.Errorf("hub: push: no applier configured"))
+		return
+	}
+
+	maxDuration := s.pushMaxDuration
+	if maxDuration <= 0 {
+		maxDuration = defaultPushMaxDuration
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), maxDuration)
+	defer cancel()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(maxDuration))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+
+	// Spool and validate the body before taking an admission slot: a slow or
+	// hostile upload costs bounded memory/disk under deadlines, never an apply
+	// worker, a database connection or a transaction.
+	spool := newPushSpool(s.spoolDir)
+	defer func() { _ = spool.cleanup() }()
+
+	readWD := newReadWatchdog(w, r.Body, time.Now(), maxDuration, s.pushMinBytesPerSec)
+	compressed := http.MaxBytesReader(w, readWD, s.maxCompressedBody)
+	counted := &byteCounter{r: compressed}
+	body, err := wire.NewDecompressReaderLimit(counted, enc, s.maxPushBody)
 	if err != nil {
 		wire.WriteError(w, pushBodyError(err))
 		return
 	}
 	defer func() { _ = body.Close() }()
 
-	limit := s.maxPushBody
-	if limit <= 0 {
-		limit = wire.MaxUncompressedBody
+	readTimedOut := false
+	failBody := func(err error) {
+		if reason := readWD.abortReason(); reason != "" {
+			readTimedOut = true
+			s.recordStreamAbort("push", reason)
+		}
+		if readTimedOut {
+			w.Header().Set("Connection", "close")
+		}
+		wire.WriteError(w, pushBodyError(err))
 	}
-	limited := http.MaxBytesReader(w, body, limit)
-	dec := wire.NewDecoder(limited)
 
-	h, err := dec.Header()
+	if err := s.copyPushBody(body, counted, spool, enc); err != nil {
+		failBody(err)
+		return
+	}
+	// Body fully received: clear the read deadline so keep-alive connections
+	// are not left with an expiring deadline while apply runs.
+	_ = rc.SetReadDeadline(time.Time{})
+
+	reader, err := spool.Reader()
+	if err != nil {
+		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
+		return
+	}
+	h, err := wire.NewDecoderLimit(reader, s.maxPushBody).Header()
 	if err != nil {
 		wire.WriteError(w, pushBodyError(err))
 		return
@@ -95,12 +150,28 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	batchID := h.BatchID.String()
 	peer := h.Node
 
-	if s.applier == nil {
-		wire.WriteError(w, fmt.Errorf("hub: push: no applier configured"))
+	release, ok, retryAfter := s.admission.TryAcquire(nodeID, channel)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
 		return
 	}
+	defer release()
+
+	releaseDB, ok := s.pools.tryAcquire(classApply)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+
+	reader, err = spool.Reader()
+	if err != nil {
+		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
+		return
+	}
+	dec := wire.NewDecoderLimit(reader, s.maxPushBody)
 	start := s.pushNow()
-	res, err := s.applier.Apply(r.Context(), nodeID, dec)
+	res, err := s.applier.Apply(ctx, nodeID, dec)
 	elapsed := s.pushNow().Sub(start)
 	if s.pushDuration != nil {
 		s.pushDuration.WithLabelValues(channel).Observe(elapsed.Seconds())
@@ -143,6 +214,55 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const maxRatioSlack = int64(64 << 10)
+
+// copyPushBody streams the decompressed body into spool while enforcing the
+// uncompressed size cap and the decompression-ratio guard.
+func (s *Server) copyPushBody(body io.Reader, counted *byteCounter, spool *pushSpool, enc wire.Encoding) error {
+	limit := s.maxPushBody
+	if limit <= 0 {
+		limit = wire.MaxUncompressedBody
+	}
+	buf := make([]byte, 32<<10)
+	var out int64
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			out += int64(n)
+			if out > limit {
+				return wire.Errorf(wire.ErrTooLarge, 0, "batch body too large")
+			}
+			if s.maxDecompressionRatio > 0 {
+				allowed := maxRatioSlack
+				if counted.n > 0 {
+					ratio := int64(s.maxDecompressionRatio)
+					if counted.n > (1<<62)/ratio {
+						allowed = 1 << 62
+					} else if prod := ratio * counted.n; prod > allowed {
+						allowed = prod
+					}
+				}
+				if out > allowed {
+					return wire.Errorf(wire.ErrTooLarge, 0, "batch body too large")
+				}
+			}
+			if _, werr := spool.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(rerr, &maxErr) || errors.Is(rerr, errStreamSlow) || enc == wire.EncIdentity {
+				return rerr
+			}
+			return wire.DecompressError(rerr)
+		}
+	}
+}
+
 // checkPushNode maps the node's status to a wire error. It uses the status
 // Auth already read for this request and only queries hs_node when called
 // outside the Auth middleware.
@@ -153,7 +273,7 @@ func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
 			return fmt.Errorf("hub: push: no node lookup")
 		}
 		var err error
-		if _, status, err = s.lookup.TokenHash(ctx, nodeID); err != nil {
+		if _, status, err = s.controlLookup().TokenHash(ctx, nodeID); err != nil {
 			return pushLookupError(err)
 		}
 	}
@@ -163,6 +283,9 @@ func (s *Server) checkPushNode(ctx context.Context, nodeID string) error {
 func pushLookupError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized")
+	}
+	if status, _ := wire.Status(err); status == http.StatusTooManyRequests {
+		return err
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return wire.Errorf(wire.ErrUnavailable, 0, "unavailable")
@@ -211,7 +334,8 @@ func pushBodyError(err error) error {
 	if errors.As(err, &maxBytesErr) {
 		return wire.Errorf(wire.ErrTooLarge, 0, "batch body too large")
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) ||
+	if errors.Is(err, errStreamSlow) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return wire.Errorf(wire.ErrUnavailable, 0, "unavailable")
 	}

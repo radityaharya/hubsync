@@ -465,8 +465,9 @@ func TestAgent_RetryAfterOverride(t *testing.T) {
 	if err := a.Run(ctx); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// RetryAfter override does not advance the backoff either.
-	want := []time.Duration{30 * time.Second, time.Second, 3 * time.Second}
+	// RetryAfter override does not advance the backoff either. testOptions
+	// uses maxRand, so the additive 25% jitter (capped at 30s) is at its max.
+	want := []time.Duration{30*time.Second + 7500*time.Millisecond, time.Second, 3 * time.Second}
 	got := sl.got()
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("sleeps = %v, want %v", got, want)

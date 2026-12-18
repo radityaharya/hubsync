@@ -422,7 +422,7 @@ func TestDoctor_CheckMaxConnections(t *testing.T) {
 		wantDetail string
 		wantFix    string
 	}{
-		{name: "hub enough headroom", settings: Settings{MaxConnections: 24}, cfg: hubCfg, wantStatus: StatusOK, wantDetail: "24"},
+		{name: "hub enough headroom", settings: Settings{MaxConnections: 38}, cfg: hubCfg, wantStatus: StatusOK, wantDetail: "38"},
 		{name: "hub below headroom fails", settings: Settings{MaxConnections: 20}, cfg: hubCfg, wantStatus: StatusFail, wantDetail: "20", wantFix: "max_connections"},
 		{name: "agent not applicable", settings: Settings{MaxConnections: 5}, cfg: agentCfg, wantStatus: StatusOK, wantDetail: "not applicable"},
 		{name: "settings error fails", err: errors.New("boom"), cfg: hubCfg, wantStatus: StatusFail, wantDetail: "boom", wantFix: "privileges"},

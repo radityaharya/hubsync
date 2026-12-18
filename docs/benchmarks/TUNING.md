@@ -95,3 +95,42 @@ Caveats that specifically undercut the deltas:
    tuning runs. Record target-hardware numbers in a new `RESULTS.md`; this
    file only explains the tuning method and the inconclusive shared-host
    observations.
+
+## Hub resource isolation and stream limits (safety bounds, not benchmarked)
+
+The hub now reserves database request classes instead of letting every
+endpoint share one pool: apply (`apply_workers`, default 16), pull/ack/load
+(`pull_pool_size`, default 8), hello/config/auth (`hello_pool_size`, default
+8), console/admin (`admin_pool_size`, default 2), plus 4 background
+connections for the janitor, metrics scrape and console sampler. The hub's
+`max_connections` must cover
+`apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4`
+(default 38); `hubsync doctor` checks this total. The isolation removes the
+old "apply plus everything else" shared-pool contention that let pull streams
+or console queries starve auth during a stocktake burst.
+
+Push bodies are spooled to memory (up to 1 MiB per request) or a bounded temp
+file under `hub.spool_dir` (system temp dir when empty), under read/write
+deadlines, before taking an apply slot. `hub.max_compressed_body` (256 MiB)
+caps the wire body before decompression; `hub.max_uncompressed_body` (1 GiB)
+caps the decoded body; `hub.max_decompression_ratio` (500:1, 64 KiB floor;
+raised from 100:1 after a legitimate 10k-row repeated-value gzip batch
+measured 92.6:1 in `TestCompressionRatio_WorstCaseLegitimateBatch`) rejects
+compression bombs. The push and pull stream watchdogs default to
+4096 bytes/s sustained with a 30-minute maximum request duration; aborts are
+reported by `hubsync_stream_aborted_total{direction,reason}` and pool pressure
+by `hubsync_db_pool_in_use{class}`, `hubsync_db_pool_limit{class}` and
+`hubsync_db_pool_saturated_total{class}`.
+
+These numbers are safe defaults, not measured tuning results: none of the
+apply-throughput runs in this file exercised slow clients, spooling or the
+split pools. On target hardware, size `max_uncompressed_body` and the spool
+filesystem from the largest stocktake batch and available disk, and size
+`pull_pool_size` / `hello_pool_size` from the fleet's concurrent streaming
+and hello load. Keep total pool connections below PostgreSQL
+`max_connections` (other hub replicas and application connections share the
+server); if `hubsync_db_pool_saturated_total{class="control"}` stays above zero
+while apply workers are busy, raise `hello_pool_size` (and PostgreSQL
+`max_connections`) rather than lowering the apply count. The stream-bytes/s
+and max-duration floors are deliberately low enough for slow WAN links; only
+raise them after observing slow-client aborts on a link you trust.

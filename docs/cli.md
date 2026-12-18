@@ -888,7 +888,8 @@ Run read-only preflight checks against the configuration, the database and
 Checks include: config validity; role; database reachability and latency;
 PostgreSQL version (minimum 14) and wal_level; connection privileges; hs_
 control tables and migration version; capture verify drift and the stale
-function body reminder; max_connections headroom for hub.apply_workers+8;
+function body reminder; max_connections headroom for the hub database pool
+(apply_workers plus isolated pull, hello/auth and admin pools);
 track_functions and pg_stat_statements (informational); statement and idle
 transaction timeouts that could break long applies; for agents, hub /readyz
 reachability over TLS, clock skew from the Date header, token file permissions

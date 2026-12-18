@@ -39,6 +39,7 @@ func discardLogger() *slog.Logger {
 type hubOpts struct {
 	clock clock.Clock
 	pool  *pgxpool.Pool
+	opts  func(*hub.Options)
 }
 
 // HubOption configures StartHub.
@@ -52,6 +53,11 @@ func WithHubClock(c clock.Clock) HubOption {
 // WithHubPool uses p instead of a fresh migrated database for the hub.
 func WithHubPool(p *pgxpool.Pool) HubOption {
 	return func(o *hubOpts) { o.pool = p }
+}
+
+// WithHubOptions overrides hub.Options fields for the started hub.
+func WithHubOptions(fn func(*hub.Options)) HubOption {
+	return func(o *hubOpts) { o.opts = fn }
 }
 
 // Hub is a running in-process hub backed by a migrated database.
@@ -90,14 +96,18 @@ func StartHub(t testing.TB, opts ...HubOption) *Hub {
 		t.Fatalf("testutil: hub admin listen: %v", err)
 	}
 
-	srv, err := hub.New(hub.Options{
+	hopts := hub.Options{
 		NodeID:   "hub",
 		Pool:     pool,
 		Clock:    o.clock,
 		Logger:   discardLogger(),
 		Version:  "test",
 		Registry: prometheus.NewRegistry(),
-	})
+	}
+	if o.opts != nil {
+		o.opts(&hopts)
+	}
+	srv, err := hub.New(hopts)
 	if err != nil {
 		_ = pubLn.Close()
 		_ = admLn.Close()

@@ -147,9 +147,9 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		}()
 	}
 
-	maxConns := cfg.Hub.ApplyWorkers + 8
-	if maxConns < 8 || maxConns > math.MaxInt32 {
-		return fmt.Errorf("hub: apply_workers %d out of range", cfg.Hub.ApplyWorkers)
+	maxConns := cfg.Hub.DBPoolConns()
+	if maxConns < 1 || maxConns > math.MaxInt32 {
+		return fmt.Errorf("hub: database pool size %d out of range (apply_workers %d)", maxConns, cfg.Hub.ApplyWorkers)
 	}
 	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{
 		MaxConns: int32(maxConns),
@@ -187,17 +187,28 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 	}
 	lwwMaxFutureSkew := cfg.Hub.LWWMaxFutureSkew
 	srv, err := hub.New(hub.Options{
-		NodeID:             cfg.NodeID,
-		Pool:               pool,
-		Clock:              clk,
-		Logger:             logger,
-		Version:            version,
-		Registry:           reg,
-		ApplyWorkers:       cfg.Hub.ApplyWorkers,
-		MaxConcurrentLoads: cfg.Hub.MaxConcurrentLoads,
-		LoadTTL:            cfg.Hub.LoadTTL,
-		AdminExtra:         adminExtra,
-		LWWMaxFutureSkew:   &lwwMaxFutureSkew,
+		NodeID:                cfg.NodeID,
+		Pool:                  pool,
+		Clock:                 clk,
+		Logger:                logger,
+		Version:               version,
+		Registry:              reg,
+		ApplyWorkers:          cfg.Hub.ApplyWorkers,
+		MaxConcurrentLoads:    cfg.Hub.MaxConcurrentLoads,
+		LoadTTL:               cfg.Hub.LoadTTL,
+		AdminExtra:            adminExtra,
+		MaxUncompressedBody:   cfg.Hub.MaxUncompressedBody,
+		MaxCompressedBody:     cfg.Hub.MaxCompressedBody,
+		MaxDecompressionRatio: cfg.Hub.MaxDecompressionRatio,
+		PushMinBytesPerSec:    cfg.Hub.PushMinBytesPerSec,
+		PushMaxDuration:       cfg.Hub.PushMaxDuration,
+		PullMinBytesPerSec:    cfg.Hub.PullMinBytesPerSec,
+		PullMaxDuration:       cfg.Hub.PullMaxDuration,
+		SpoolDir:              cfg.Hub.SpoolDir,
+		PullPoolSize:          cfg.Hub.PullPoolSize,
+		HelloPoolSize:         cfg.Hub.HelloPoolSize,
+		AdminPoolSize:         cfg.Hub.AdminPoolSize,
+		LWWMaxFutureSkew:      &lwwMaxFutureSkew,
 	})
 	if err != nil {
 		return err
@@ -229,7 +240,7 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 
 	var consoleStop func() error
 	if consoleRT != nil && cfg.Hub.Console.Listen != "" {
-		stop, err := startConsoleListener(ctx, cfg.Hub.Console.Listen, consoleRT.handler, tlsConf, logger)
+		stop, err := startConsoleListener(ctx, cfg.Hub.Console.Listen, srv.AdminGuard(consoleRT.handler), tlsConf, logger)
 		if err != nil {
 			return fmt.Errorf("hub: console: %w", err)
 		}

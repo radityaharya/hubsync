@@ -65,6 +65,13 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseDB, ok := s.pools.tryAcquire(classControl)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+
 	now := s.clock.Now().UTC()
 	var status, cfgRaw string
 	err := db.InTx(r.Context(), s.pool, func(tx pgx.Tx) error {

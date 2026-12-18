@@ -56,7 +56,7 @@ func needsLoad(resp *wire.HelloResponse) bool {
 func (a *Agent) loadRetryWait(err error) time.Duration {
 	var we *wire.Error
 	if errors.As(err, &we) && we.RetryAfter > 0 {
-		return we.RetryAfter
+		return a.jitterRetryAfter(we.RetryAfter)
 	}
 	if a.pollInterval > 0 {
 		return a.pollInterval

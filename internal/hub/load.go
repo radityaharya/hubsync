@@ -65,8 +65,9 @@ func loadRegistryError(err error) error {
 // heldSnapshot owns the dedicated pool connection and REPEATABLE READ
 // transaction that exports and holds a load snapshot.
 type heldSnapshot struct {
-	conn *pgxpool.Conn
-	tx   pgx.Tx
+	conn    *pgxpool.Conn
+	tx      pgx.Tx
+	release func()
 }
 
 func (h *heldSnapshot) Release(ctx context.Context) {
@@ -81,6 +82,9 @@ func (h *heldSnapshot) Release(ctx context.Context) {
 	if h.conn != nil {
 		h.conn.Release()
 	}
+	if h.release != nil {
+		h.release()
+	}
 }
 
 func (s *Server) handleLoadBegin(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +97,17 @@ func (s *Server) handleLoadBegin(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	bequeathed := false
+	defer func() {
+		if !bequeathed {
+			releaseDB()
+		}
+	}()
 	ctx := r.Context()
 
 	var nodeGroup string
@@ -135,7 +150,7 @@ func (s *Server) handleLoadBegin(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load begin: begin snapshot: %w", err))
 		return
 	}
-	held := &heldSnapshot{conn: conn, tx: tx}
+	held := &heldSnapshot{conn: conn, tx: tx, release: releaseDB}
 	cleanup := func() { held.Release(context.Background()) }
 
 	var snapshot string
@@ -168,6 +183,8 @@ func (s *Server) handleLoadBegin(w http.ResponseWriter, r *http.Request) {
 	}, held)
 	if err != nil {
 		cleanup()
+		// cleanup already released the class slot; bequeathed stays false so
+		// the defer's second call is a no-op (release is sync.Once).
 		mapped := loadRegistryError(err)
 		if errors.Is(mapped, wire.ErrChannelBusy) {
 			s.log.Warn("load begin busy", logging.KeyNodeID, nodeID)
@@ -177,6 +194,7 @@ func (s *Server) handleLoadBegin(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, mapped)
 		return
 	}
+	bequeathed = true
 
 	resp := wire.LoadBeginResponse{
 		LoadID:   sess.ID,
@@ -243,6 +261,12 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
 	ctx := r.Context()
 
 	loadID := strings.TrimSpace(r.Header.Get("X-Load-Id"))
@@ -429,6 +453,12 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
 	ctx := r.Context()
 
 	req, err := wire.DecodeLoadFinishRequest(http.MaxBytesReader(w, r.Body, maxLoadFinishBody))

@@ -61,20 +61,95 @@ type AgentConfig struct {
 }
 
 type HubConfig struct {
-	Listen              string        `yaml:"listen"`
-	AdminListen         string        `yaml:"admin_listen"`
-	TLSCertFile         string        `yaml:"tls_cert_file"`
-	TLSKeyFile          string        `yaml:"tls_key_file"`
-	InsecurePlaintext   bool          `yaml:"insecure_plaintext"` // serve plain HTTP (in-process tests only)
-	ApplyWorkers        int           `yaml:"apply_workers"`
-	ChannelBacklogLimit int64         `yaml:"channel_backlog_limit"`
-	MaxOutboxAge        time.Duration `yaml:"max_outbox_age"`
-	MaxConcurrentLoads  int           `yaml:"max_concurrent_loads"`
-	LoadTTL             time.Duration `yaml:"load_ttl"`
-	OnRowError          string        `yaml:"on_row_error"`        // block | dead_letter
-	LWWMaxFutureSkew    time.Duration `yaml:"lww_max_future_skew"` // reject LWW rows stamped further ahead; 0 disables
-	TokenGrace          time.Duration `yaml:"token_grace"`
-	Console             ConsoleConfig `yaml:"console"`
+	Listen                string        `yaml:"listen"`
+	AdminListen           string        `yaml:"admin_listen"`
+	TLSCertFile           string        `yaml:"tls_cert_file"`
+	TLSKeyFile            string        `yaml:"tls_key_file"`
+	InsecurePlaintext     bool          `yaml:"insecure_plaintext"` // serve plain HTTP (in-process tests only)
+	ApplyWorkers          int           `yaml:"apply_workers"`
+	ChannelBacklogLimit   int64         `yaml:"channel_backlog_limit"`
+	MaxOutboxAge          time.Duration `yaml:"max_outbox_age"`
+	MaxConcurrentLoads    int           `yaml:"max_concurrent_loads"`
+	LoadTTL               time.Duration `yaml:"load_ttl"`
+	OnRowError            string        `yaml:"on_row_error"`        // block | dead_letter
+	LWWMaxFutureSkew      time.Duration `yaml:"lww_max_future_skew"` // reject LWW rows stamped further ahead; 0 disables
+	TokenGrace            time.Duration `yaml:"token_grace"`
+	PushMinBytesPerSec    int64         `yaml:"push_min_bytes_per_sec"`
+	PushMaxDuration       time.Duration `yaml:"push_max_duration"`
+	PullMinBytesPerSec    int64         `yaml:"pull_min_bytes_per_sec"`
+	PullMaxDuration       time.Duration `yaml:"pull_max_duration"`
+	SpoolDir              string        `yaml:"spool_dir"`
+	MaxCompressedBody     int64         `yaml:"max_compressed_body"`
+	MaxUncompressedBody   int64         `yaml:"max_uncompressed_body"`
+	MaxDecompressionRatio int           `yaml:"max_decompression_ratio"`
+	PullPoolSize          int           `yaml:"pull_pool_size"`
+	HelloPoolSize         int           `yaml:"hello_pool_size"`
+	AdminPoolSize         int           `yaml:"admin_pool_size"`
+	Console               ConsoleConfig `yaml:"console"`
+}
+
+const (
+	// DefaultPushMinBytesPerSec is the default minimum sustained upload rate
+	// for /v1/push before the stream deadline aborts it.
+	DefaultPushMinBytesPerSec = 4096
+	// DefaultPushMaxDuration bounds one /v1/push request including apply.
+	DefaultPushMaxDuration = 30 * time.Minute
+	// DefaultPullMinBytesPerSec is the default minimum sustained download rate
+	// for /v1/pull before the stream deadline aborts it.
+	DefaultPullMinBytesPerSec = 4096
+	// DefaultPullMaxDuration bounds one /v1/pull request.
+	DefaultPullMaxDuration = 30 * time.Minute
+	// DefaultMaxCompressedBody is the compressed wire-body cap for /v1/push.
+	DefaultMaxCompressedBody = 256 << 20
+	// DefaultMaxUncompressedBody is the decompressed batch-body cap.
+	DefaultMaxUncompressedBody = 1 << 30
+	// DefaultMaxDecompressionRatio is the decompressed/compressed ratio guard.
+	// It leaves headroom above the measured 92.6:1 gzip ratio of a legitimate
+	// 10k-row repeated-value batch while still rejecting typical zip bombs.
+	DefaultMaxDecompressionRatio = 500
+	// DefaultPullPoolSize, DefaultHelloPoolSize and DefaultAdminPoolSize are
+	// per-class request concurrency limits over the hub database pool.
+	DefaultPullPoolSize  = 8
+	DefaultHelloPoolSize = 8
+	DefaultAdminPoolSize = 2
+	// HubDBExtraConns reserves connections for background work (janitor,
+	// metrics scrape and console insight sampling) outside the request classes.
+	HubDBExtraConns = 4
+)
+
+// EffectivePullPoolSize returns PullPoolSize or its default when unset.
+func (h HubConfig) EffectivePullPoolSize() int {
+	if h.PullPoolSize > 0 {
+		return h.PullPoolSize
+	}
+	return DefaultPullPoolSize
+}
+
+// EffectiveHelloPoolSize returns HelloPoolSize or its default when unset.
+func (h HubConfig) EffectiveHelloPoolSize() int {
+	if h.HelloPoolSize > 0 {
+		return h.HelloPoolSize
+	}
+	return DefaultHelloPoolSize
+}
+
+// EffectiveAdminPoolSize returns AdminPoolSize or its default when unset.
+func (h HubConfig) EffectiveAdminPoolSize() int {
+	if h.AdminPoolSize > 0 {
+		return h.AdminPoolSize
+	}
+	return DefaultAdminPoolSize
+}
+
+// DBPoolConns returns the hub database pool size: apply_workers plus the
+// isolated classes (pull, hello/auth/config, admin/console) plus background
+// headroom. Zero-valued fields use their defaults.
+func (h HubConfig) DBPoolConns() int {
+	apply := h.ApplyWorkers
+	if apply <= 0 {
+		apply = 16
+	}
+	return apply + h.EffectivePullPoolSize() + h.EffectiveHelloPoolSize() + h.EffectiveAdminPoolSize() + HubDBExtraConns
 }
 
 // ConsoleConfig configures the optional web console served by the hub.
@@ -103,16 +178,26 @@ func Default() *Config {
 			OnRowError:          "block",
 		},
 		Hub: HubConfig{
-			Listen:              ":8443",
-			AdminListen:         "127.0.0.1:9090",
-			ApplyWorkers:        16,
-			ChannelBacklogLimit: 2000000,
-			MaxOutboxAge:        168 * time.Hour,
-			MaxConcurrentLoads:  2,
-			LoadTTL:             30 * time.Minute,
-			OnRowError:          "block",
-			LWWMaxFutureSkew:    5 * time.Minute,
-			TokenGrace:          24 * time.Hour,
+			Listen:                ":8443",
+			AdminListen:           "127.0.0.1:9090",
+			ApplyWorkers:          16,
+			ChannelBacklogLimit:   2000000,
+			MaxOutboxAge:          168 * time.Hour,
+			MaxConcurrentLoads:    2,
+			LoadTTL:               30 * time.Minute,
+			OnRowError:            "block",
+			LWWMaxFutureSkew:      5 * time.Minute,
+			TokenGrace:            24 * time.Hour,
+			PushMinBytesPerSec:    DefaultPushMinBytesPerSec,
+			PushMaxDuration:       DefaultPushMaxDuration,
+			PullMinBytesPerSec:    DefaultPullMinBytesPerSec,
+			PullMaxDuration:       DefaultPullMaxDuration,
+			MaxCompressedBody:     DefaultMaxCompressedBody,
+			MaxUncompressedBody:   DefaultMaxUncompressedBody,
+			MaxDecompressionRatio: DefaultMaxDecompressionRatio,
+			PullPoolSize:          DefaultPullPoolSize,
+			HelloPoolSize:         DefaultHelloPoolSize,
+			AdminPoolSize:         DefaultAdminPoolSize,
 			Console: ConsoleConfig{
 				Enabled:     true,
 				Environment: "prod",
@@ -431,6 +516,36 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if h.TokenGrace < 0 {
 		add("hub.token_grace", "must not be negative")
+	}
+	if h.PushMinBytesPerSec < 1 {
+		add("hub.push_min_bytes_per_sec", "must be at least 1")
+	}
+	if h.PushMaxDuration <= 0 {
+		add("hub.push_max_duration", "must be positive")
+	}
+	if h.PullMinBytesPerSec < 1 {
+		add("hub.pull_min_bytes_per_sec", "must be at least 1")
+	}
+	if h.PullMaxDuration <= 0 {
+		add("hub.pull_max_duration", "must be positive")
+	}
+	if h.MaxCompressedBody <= 0 {
+		add("hub.max_compressed_body", "must be positive")
+	}
+	if h.MaxUncompressedBody <= 0 {
+		add("hub.max_uncompressed_body", "must be positive")
+	}
+	if h.MaxDecompressionRatio < 0 {
+		add("hub.max_decompression_ratio", "must not be negative")
+	}
+	if h.PullPoolSize < 1 {
+		add("hub.pull_pool_size", "must be at least 1")
+	}
+	if h.HelloPoolSize < 1 {
+		add("hub.hello_pool_size", "must be at least 1")
+	}
+	if h.AdminPoolSize < 1 {
+		add("hub.admin_pool_size", "must be at least 1")
 	}
 	if h.Console.LagTarget <= 0 {
 		add("hub.console.lag_target", "must be positive")

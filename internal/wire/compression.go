@@ -13,6 +13,12 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// DecompressError classifies an error returned while reading a decompressed
+// stream using the same rules as Decoder (corrupt content is bad_batch;
+// truncated or transport failures are unavailable; decoder limits are
+// too_large).
+func DecompressError(err error) error { return compressionError(err) }
+
 // compressionError classifies an error from a decompressor or the transport
 // underneath it. Exceeding the decoder memory or window limit is too_large;
 // corrupt compressed content is a bad batch; transport errors (truncated
@@ -130,22 +136,37 @@ func NewCompressWriter(w io.Writer, enc Encoding) (io.WriteCloser, error) {
 // NewDecompressReader wraps r with the requested decoder. Close does not close
 // the underlying reader.
 func NewDecompressReader(r io.Reader, enc Encoding) (io.ReadCloser, error) {
+	return NewDecompressReaderLimit(r, enc, MaxUncompressedBody)
+}
+
+// NewDecompressReaderLimit is NewDecompressReader with a zstd decoder memory
+// limit of maxMemory bytes. A limit <= MaxUncompressedBody reuses the pooled
+// decoder; a larger limit builds an unpooled decoder with that memory cap.
+func NewDecompressReaderLimit(r io.Reader, enc Encoding, maxMemory int64) (io.ReadCloser, error) {
+	if maxMemory <= 0 {
+		maxMemory = MaxUncompressedBody
+	}
 	switch enc {
 	case EncZstd:
 		cr := &countingReader{r: r}
-		if zd, ok := zstdDecoders.Get().(*zstd.Decoder); ok {
-			if err := zd.Reset(cr); err == nil {
-				return &zstdReadCloser{d: zd, src: cr}, nil
+		if maxMemory <= MaxUncompressedBody {
+			if zd, ok := zstdDecoders.Get().(*zstd.Decoder); ok {
+				if err := zd.Reset(cr); err == nil {
+					return &zstdReadCloser{d: zd, src: cr}, nil
+				}
+				zd.Close() // could not be reset; drop it and build a fresh one
 			}
-			zd.Close() // could not be reset; drop it and build a fresh one
 		}
 		zd, err := zstd.NewReader(cr,
-			zstd.WithDecoderMaxMemory(uint64(MaxUncompressedBody)),
+			zstd.WithDecoderMaxMemory(uint64(maxMemory)),
 			zstd.WithDecoderMaxWindow(64<<20),
 			zstd.WithDecoderConcurrency(1),
 		)
 		if err != nil {
 			return nil, compressionError(err)
+		}
+		if maxMemory > MaxUncompressedBody {
+			return &ownedZstdReadCloser{d: zd, src: cr}, nil
 		}
 		return &zstdReadCloser{d: zd, src: cr}, nil
 	case EncGzip:
@@ -238,6 +259,34 @@ func (z *zstdReadCloser) Close() error {
 		return nil
 	}
 	zstdDecoders.Put(d)
+	return nil
+}
+
+// ownedZstdReadCloser is an unpooled zstd decoder; Close releases its
+// buffers instead of returning the decoder to the pool.
+type ownedZstdReadCloser struct {
+	d   *zstd.Decoder
+	src *countingReader
+}
+
+func (z *ownedZstdReadCloser) Read(p []byte) (int, error) {
+	if z.d == nil {
+		return 0, errors.New("wire: read on closed zstd stream")
+	}
+	n, err := z.d.Read(p)
+	if err == io.EOF && z.src.n == 0 { //nolint:errorlint // io.EOF is the decoder's clean end
+		return n, compressionError(io.ErrUnexpectedEOF)
+	}
+	return n, err
+}
+
+func (z *ownedZstdReadCloser) Close() error {
+	if z.d == nil {
+		return nil
+	}
+	d := z.d
+	z.d = nil
+	d.Close()
 	return nil
 }
 

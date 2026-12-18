@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -26,26 +27,49 @@ import (
 	"hubsync/internal/wire"
 )
 
-const maxHeaderBytes = 64 << 10
+const (
+	maxHeaderBytes = 64 << 10
+
+	defaultMaxCompressedBody     = 256 << 20
+	defaultMaxDecompressionRatio = 500
+	defaultPushMinBytesPerSec    = 4096
+	defaultPushMaxDuration       = 30 * time.Minute
+	defaultPullMinBytesPerSec    = 4096
+	defaultPullMaxDuration       = 30 * time.Minute
+	defaultPullPoolSize          = 8
+	defaultHelloPoolSize         = 8
+	defaultAdminPoolSize         = 2
+)
 
 // Options configures a hub Server.
 type Options struct {
-	NodeID             string
-	Pool               *pgxpool.Pool
-	Clock              clock.Clock
-	Logger             *slog.Logger
-	Version            string
-	Registry           *prometheus.Registry       // non-nil; caller creates; never the global default
-	ApplyWorkers       int                        // max concurrent applies; default 16
-	Applier            *apply.Applier             // optional; built from Pool/Clock/Logger when nil
-	Channels           map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
-	Router             pullRouter                 // optional; built from Pool when nil (tests)
-	Outbox             outbox.Cutter              // optional; built from Pool/Router when nil (tests)
-	MaxConcurrentLoads int                        // default 2
-	LoadTTL            time.Duration              // default 30 min
-	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
-	MaxAttempts        int                        // max failed attempts before a batch blocks; default 10
-	AdminExtra         http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
+	NodeID                string
+	Pool                  *pgxpool.Pool
+	Clock                 clock.Clock
+	Logger                *slog.Logger
+	Version               string
+	Registry              *prometheus.Registry       // non-nil; caller creates; never the global default
+	ApplyWorkers          int                        // max concurrent applies; default 16
+	Applier               *apply.Applier             // optional; built from Pool/Clock/Logger when nil
+	Channels              map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
+	Router                pullRouter                 // optional; built from Pool when nil (tests)
+	Outbox                outbox.Cutter              // optional; built from Pool/Router when nil (tests)
+	MaxConcurrentLoads    int                        // default 2
+	LoadTTL               time.Duration              // default 30 min
+	NewLoadID             func() (string, error)     // optional; default load.NewRandomID
+	MaxAttempts           int                        // max failed attempts before a batch blocks; default 10
+	AdminExtra            http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
+	MaxUncompressedBody   int64                      // decompressed push body cap; default 1 GiB
+	MaxCompressedBody     int64                      // compressed push body cap; default 256 MiB
+	MaxDecompressionRatio int                        // decompressed:compressed ratio guard; default 500
+	PushMinBytesPerSec    int64                      // minimum push upload rate; default 4096
+	PushMaxDuration       time.Duration              // maximum push request duration; default 30m
+	PullMinBytesPerSec    int64                      // minimum pull download rate; default 4096
+	PullMaxDuration       time.Duration              // maximum pull request duration; default 30m
+	SpoolDir              string                     // push spool directory; empty = os.TempDir()
+	PullPoolSize          int                        // pull/ack/load DB request slots; default 8
+	HelloPoolSize         int                        // hello/config/auth DB request slots; default 8
+	AdminPoolSize         int                        // console/admin DB request slots; default 2
 	// LWWMaxFutureSkew rejects LWW rows stamped further ahead than this;
 	// nil selects the 5m default, a pointer to 0 disables the guard.
 	LWWMaxFutureSkew *time.Duration
@@ -65,13 +89,23 @@ type Server struct {
 	admin      http.Handler
 	adminExtra http.Handler
 
-	applier      batchApplier
-	admission    *Admission
-	maxPushBody  int64
-	pushBatches  *prometheus.CounterVec
-	batches      *prometheus.CounterVec // spec hubsync_batches_total
-	pushDuration *prometheus.HistogramVec
-	loads        *load.Registry
+	applier               batchApplier
+	admission             *Admission
+	maxPushBody           int64
+	maxCompressedBody     int64
+	maxDecompressionRatio int
+	pushMinBytesPerSec    int64
+	pushMaxDuration       time.Duration
+	pullMinBytesPerSec    int64
+	pullMaxDuration       time.Duration
+	spoolDir              string
+	streamAborted         *prometheus.CounterVec
+	pools                 *dbPools
+	authLimiter           *authLimiter
+	pushBatches           *prometheus.CounterVec
+	batches               *prometheus.CounterVec // spec hubsync_batches_total
+	pushDuration          *prometheus.HistogramVec
+	loads                 *load.Registry
 
 	router            pullRouter
 	pullOutbox        outbox.Cutter
@@ -120,11 +154,29 @@ func New(o Options) (*Server, error) {
 		registry:   o.Registry,
 		adminExtra: o.AdminExtra,
 	}
-	s.lookup = NewPoolNodeLookup(o.Pool)
 	workers := o.ApplyWorkers
 	if workers <= 0 {
 		workers = defaultApplyWorkers
 	}
+	pullPool := o.PullPoolSize
+	if pullPool <= 0 {
+		pullPool = defaultPullPoolSize
+	}
+	helloPool := o.HelloPoolSize
+	if helloPool <= 0 {
+		helloPool = defaultHelloPoolSize
+	}
+	adminPool := o.AdminPoolSize
+	if adminPool <= 0 {
+		adminPool = defaultAdminPoolSize
+	}
+	pools, err := newDBPools(workers, pullPool, helloPool, adminPool, o.Registry)
+	if err != nil {
+		return nil, err
+	}
+	s.pools = pools
+	s.lookup = NewPoolNodeLookup(o.Pool)
+	s.authLimiter = newAuthLimiter(clk)
 	ap := o.Applier
 	if ap == nil {
 		maxFutureSkew, err := resolveLWWMaxFutureSkew(o.LWWMaxFutureSkew)
@@ -160,7 +212,40 @@ func New(o Options) (*Server, error) {
 		return nil, err
 	}
 	s.admission = admission
-	s.maxPushBody = wire.MaxUncompressedBody
+	s.maxPushBody = o.MaxUncompressedBody
+	if s.maxPushBody <= 0 {
+		s.maxPushBody = wire.MaxUncompressedBody
+	}
+	s.maxCompressedBody = o.MaxCompressedBody
+	if s.maxCompressedBody <= 0 {
+		s.maxCompressedBody = defaultMaxCompressedBody
+	}
+	s.maxDecompressionRatio = o.MaxDecompressionRatio
+	if s.maxDecompressionRatio <= 0 {
+		s.maxDecompressionRatio = defaultMaxDecompressionRatio
+	}
+	s.pushMinBytesPerSec = o.PushMinBytesPerSec
+	if s.pushMinBytesPerSec <= 0 {
+		s.pushMinBytesPerSec = defaultPushMinBytesPerSec
+	}
+	s.pushMaxDuration = o.PushMaxDuration
+	if s.pushMaxDuration <= 0 {
+		s.pushMaxDuration = defaultPushMaxDuration
+	}
+	s.pullMinBytesPerSec = o.PullMinBytesPerSec
+	if s.pullMinBytesPerSec <= 0 {
+		s.pullMinBytesPerSec = defaultPullMinBytesPerSec
+	}
+	s.pullMaxDuration = o.PullMaxDuration
+	if s.pullMaxDuration <= 0 {
+		s.pullMaxDuration = defaultPullMaxDuration
+	}
+	s.spoolDir = o.SpoolDir
+	if s.spoolDir != "" {
+		if err := os.MkdirAll(s.spoolDir, 0o700); err != nil {
+			return nil, fmt.Errorf("hub: spool dir: %w", err)
+		}
+	}
 
 	s.maxAttempts = o.MaxAttempts
 	if s.maxAttempts <= 0 {
@@ -261,6 +346,24 @@ func (s *Server) registerMetrics() error {
 	}
 	s.pushDuration = duration
 
+	streamAborted := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "hubsync_stream_aborted_total",
+		Help: "Push/pull streams aborted by the hub stream deadline watchdog, by direction and reason.",
+	}, []string{"direction", "reason"})
+	if err := s.registry.Register(streamAborted); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+			if !ok {
+				return fmt.Errorf("hub: register stream_aborted metric: %w", err)
+			}
+			streamAborted = existing
+		} else {
+			return fmt.Errorf("hub: register stream_aborted metric: %w", err)
+		}
+	}
+	s.streamAborted = streamAborted
+
 	pullBatches := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_pull_batches_total",
 		Help: "Deprecated: use hubsync_batches_total{direction=\"sent\"}. Pulled batches handled by the hub, by channel and result.",
@@ -313,7 +416,7 @@ func (s *Server) buildHandler() http.Handler {
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Route("/v1", func(r chi.Router) {
-		r.Use(AuthWithClock(s.lookup, s.log, s.clock))
+		r.Use(authWithLimiter(s.controlLookup(), s.log, s.clock, s.authLimiter))
 		r.Post("/hello", s.handleHello)
 		r.Get("/config", s.handleConfig)
 		r.Post("/push", s.handlePush)
@@ -328,8 +431,18 @@ func (s *Server) buildAdminHandler() http.Handler {
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Method(http.MethodGet, "/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}))
-	mountAdminExtra(r, s.adminExtra)
+	mountAdminExtra(r, s.AdminGuard(s.adminExtra))
 	return r
+}
+
+func (s *Server) recordStreamAbort(direction, reason string) {
+	if s == nil || s.streamAborted == nil {
+		return
+	}
+	if reason == "" {
+		reason = abortReasonError
+	}
+	s.streamAborted.WithLabelValues(direction, reason).Inc()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

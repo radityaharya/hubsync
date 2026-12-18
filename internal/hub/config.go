@@ -32,11 +32,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	// A paused or blocked node gets no configuration. needs_load and loading
 	// nodes still read it: they need the config to bootstrap.
-	if s.lookup != nil {
-		if _, status, err := s.lookup.TokenHash(r.Context(), nodeID); err == nil && (status == "blocked" || status == "disabled") {
-			wire.WriteError(w, wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked"))
+	status, haveStatus := nodeStatusFromContext(r.Context())
+	if !haveStatus && s.lookup != nil {
+		if _, readStatus, err := s.controlLookup().TokenHash(r.Context(), nodeID); err == nil {
+			status = readStatus
+		} else if wireStatus, _ := wire.Status(err); wireStatus == http.StatusTooManyRequests {
+			wire.WriteError(w, err)
 			return
 		}
+	}
+	if status == "blocked" || status == "disabled" {
+		wire.WriteError(w, wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked"))
+		return
 	}
 
 	since, err := parseConfigSince(r)
@@ -45,6 +52,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseDB, ok := s.pools.tryAcquire(classControl)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
 	ctx := r.Context()
 	var resp *wire.ConfigResponse
 	notModified := false

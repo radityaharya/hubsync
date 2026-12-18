@@ -136,8 +136,9 @@ func appendJSONString(dst []byte, s string) ([]byte, error) {
 // Decoder reads and verifies an NDJSON batch body one line at a time. Its
 // memory use is O(line), never O(batch).
 type Decoder struct {
-	br  *bufio.Reader
-	lim *io.LimitedReader
+	br    *bufio.Reader
+	lim   *io.LimitedReader
+	limit int64
 
 	headerDone bool
 	header     *Header
@@ -149,12 +150,23 @@ type Decoder struct {
 	prevSeq  int64
 }
 
-// NewDecoder wraps r (already decompressed) with a 1 GiB + 1 limit.
+// NewDecoder wraps r (already decompressed) with the default 1 GiB + 1 limit.
 func NewDecoder(r io.Reader) *Decoder {
-	lim := &io.LimitedReader{R: r, N: MaxUncompressedBody + 1}
+	return NewDecoderLimit(r, MaxUncompressedBody)
+}
+
+// NewDecoderLimit wraps r (already decompressed) with a limit of at most limit
+// bytes plus one, so exceeding the limit is detectable. A limit <= 0 uses
+// MaxUncompressedBody.
+func NewDecoderLimit(r io.Reader, limit int64) *Decoder {
+	if limit <= 0 {
+		limit = MaxUncompressedBody
+	}
+	lim := &io.LimitedReader{R: r, N: limit + 1}
 	return &Decoder{
-		br:  bufio.NewReaderSize(lim, 64<<10),
-		lim: lim,
+		br:    bufio.NewReaderSize(lim, 64<<10),
+		lim:   lim,
+		limit: limit,
 	}
 }
 
@@ -455,7 +467,7 @@ func (d *Decoder) readLine() ([]byte, error) {
 			line = frag
 		}
 		if d.lim.N <= 0 {
-			return nil, fmt.Errorf("%w: body exceeds %d bytes", ErrTooLarge, MaxUncompressedBody)
+			return nil, fmt.Errorf("%w: body exceeds %d bytes", ErrTooLarge, d.limit)
 		}
 		if err == bufio.ErrBufferFull {
 			if !owned {

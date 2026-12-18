@@ -44,7 +44,7 @@ Exit codes:
 | `schema` | All expected `hs_*` tables exist and the database migration version equals the binary's embedded version. | `ok` / `fail` |
 | `capture` | Capture verification reports no drift (trigger, mode, key columns, orphan triggers), requires `tgenabled = 'A'` (`ENABLE ALWAYS`) on capture and touch triggers, and flags `session_replication_role != origin` in role/database defaults (`pg_db_role_setting`), using the same check as `hubsync admin capture verify`. | `ok` / `fail` |
 | `capture_functions` | Reminder that capture verification does not compare generated function bodies (spec section 10, schema migrations step 5): re-run `hubsync admin capture install --all` after a release or table schema migration. | `ok` (informational) |
-| `max_connections` | For hubs, `max_connections` covers `hub.apply_workers + 8`, the pool size `hubsync hub` opens. | `ok` / `fail`; `ok` not applicable for agents |
+| `max_connections` | For hubs, `max_connections` covers the hub database pool: `apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4` (default 38), the pool size `hubsync hub` opens. | `ok` / `fail`; `ok` not applicable for agents |
 | `track_functions` | Reports `track_functions`; `capture_mean_ms` telemetry requires `pl` or `all`. | `ok` (informational, fix hint when off) |
 | `timeouts` | Warns when `statement_timeout` is non-zero (can cancel long applies) or `idle_in_transaction_session_timeout` is set below the spec's 60 s starting point (can drop long apply transactions). | `ok` / `warn` |
 | `pg_stat_statements` | Reports whether the extension is installed or available. | `ok` (informational) |
@@ -71,7 +71,7 @@ Exit codes:
 - **`schema` failed with missing tables:** run `hubsync admin migrate up` on that database. If the version is behind, run the same command. If the database version is ahead of the binary, upgrade the binary first (spec section 10, schema migrations).
 - **`privileges` failed:** grant create on schema `public` to the `hubsync` role (or run migrations as the owner role).
 - **`capture` failed:** after migrations, run `hubsync admin capture install --all`; `capture_functions` is a reminder to rerun it after releases that change generated trigger functions.
-- **`max_connections` failed:** raise PostgreSQL `max_connections` to `apply_workers + 8` or more, or lower `hub.apply_workers`.
+- **`max_connections` failed:** raise PostgreSQL `max_connections` to `apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4` or more, or lower `hub.apply_workers` / the pool sizes.
 - **`hub_reachability` failed:** check the URL, DNS, firewall and `agent.tls_ca_file`. `401`/`403` from `token_auth` mean the token or `hs_node` row does not match, not a network problem.
 - **A `tls_*` check or `hub_url_scheme` failed or warned:** follow its `fix:` line and see [TLS](tls.md); after replacing the files, reload the hub (certificate and key) or the agent (CA file) with `systemctl reload` or `kill -HUP <pid>`; a bad new file is refused and the old one keeps serving.
 - **`clock_skew` warned/failed:** point both hosts at the same NTP/chrony source; LWW tables alert when skew exceeds 2 s (spec section 10, alerts).
