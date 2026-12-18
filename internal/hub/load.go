@@ -30,6 +30,7 @@ var (
 	loadChannelsSQL          = sqlfs.Must("load_channels.sql")
 	loadTablesSQL            = sqlfs.Must("load_tables.sql")
 	loadColumnsSQL           = sqlfs.Must("load_columns.sql")
+	loadPKColsSQL            = sqlfs.Must("load_pk_cols.sql")
 	loadCursorUpsertSQL      = sqlfs.Must("load_cursor_upsert.sql")
 	loadDeleteOpenBatchesSQL = sqlfs.Must("load_delete_open_batches.sql")
 )
@@ -359,7 +360,13 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load table: columns: %w", err))
 		return
 	}
-	copySQL, err := buildLoadCopySQL(schema, name, cols, filter, nodeID)
+	pkCols, err := loadTablePKCols(ctx, tx, schema, name)
+	if err != nil {
+		s.log.Error("load table pk columns failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
+		wire.WriteError(w, fmt.Errorf("hub: load table: pk columns: %w", err))
+		return
+	}
+	copySQL, err := buildLoadCopySQL(schema, name, cols, pkCols, filter, nodeID)
 	if err != nil {
 		s.log.Error("load table build query failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
 		wire.WriteError(w, fmt.Errorf("hub: load table: query: %w", err))
@@ -443,10 +450,33 @@ func loadTableColumns(ctx context.Context, tx pgx.Tx, schema, name string) ([]st
 	return cols, nil
 }
 
+// loadTablePKCols returns the primary key columns of schema.name in index
+// order, so load filters over o.pk see the same JSON key a captured row has.
+func loadTablePKCols(ctx context.Context, tx pgx.Tx, schema, name string) ([]string, error) {
+	rows, err := tx.Query(ctx, loadPKColsSQL, schema, name)
+	if err != nil {
+		return nil, fmt.Errorf("query pk columns: %w", err)
+	}
+	defer rows.Close()
+	var pk []string
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return nil, fmt.Errorf("scan pk column: %w", err)
+		}
+		pk = append(pk, col)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pk columns: %w", err)
+	}
+	return pk, nil
+}
+
 // buildLoadCopySQL builds the CSV COPY query for one load table. The route
 // filter is evaluated over a lateral to_jsonb(t) row shaped like an outbox row
-// (o.row_data, o.pk, o.op) with :target replaced by the node id.
-func buildLoadCopySQL(schema, name string, cols []string, filter, nodeID string) (string, error) {
+// (o.row_data, o.pk built from the table primary key, o.op='I') with :target
+// replaced by the node id.
+func buildLoadCopySQL(schema, name string, cols, pkCols []string, filter, nodeID string) (string, error) {
 	quotedTable := pgx.Identifier{schema, name}.Sanitize()
 	quotedCols := make([]string, len(cols))
 	for i, col := range cols {
@@ -463,7 +493,20 @@ func buildLoadCopySQL(schema, name string, cols []string, filter, nodeID string)
 		if err != nil {
 			return "", fmt.Errorf("filter: %w", err)
 		}
-		b.WriteString(", LATERAL (SELECT to_jsonb(t) AS row_data, NULL::jsonb AS pk, 'I'::text AS op) o WHERE (")
+		pkExpr := "'{}'::jsonb"
+		if len(pkCols) > 0 {
+			parts := make([]string, 0, len(pkCols)*2)
+			for _, col := range pkCols {
+				parts = append(parts,
+					"'"+strings.ReplaceAll(col, "'", "''")+"'",
+					"t."+pgx.Identifier{col}.Sanitize(),
+				)
+			}
+			pkExpr = "jsonb_build_object(" + strings.Join(parts, ", ") + ")"
+		}
+		b.WriteString(", LATERAL (SELECT to_jsonb(t) AS row_data, ")
+		b.WriteString(pkExpr)
+		b.WriteString(" AS pk, 'I'::text AS op) o WHERE (")
 		b.WriteString(rewritten)
 		b.WriteString(")")
 	}

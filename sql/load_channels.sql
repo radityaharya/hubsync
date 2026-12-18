@@ -14,8 +14,10 @@ SELECT c.channel,
       FROM hs_route r
       JOIN hs_table t ON t.table_name = r.table_name
      WHERE r.enabled
-       AND r.from_group = 'hub'
-       AND r.to_group = $1
+       AND (
+         (r.from_group = 'hub' AND r.to_group = $1)
+         OR (r.from_group = 'store' AND r.to_group = 'store' AND $1 = 'store')
+       )
   ) c
   LEFT JOIN (
     SELECT channel, max(commit_no) AS max_no

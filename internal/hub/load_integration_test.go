@@ -610,6 +610,74 @@ func TestTLOAD_FilterAppliesToNode(t *testing.T) {
 	}
 }
 
+// A load filter over o.pk must see the table primary key, not NULL.
+func TestTLOAD_PKFilterAppliesToNode(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	setupLoadSchema(t, hubPool)
+	setupLoadSchema(t, spokePool)
+	registerLoadConfig(t, hubPool)
+	loadExec(t, hubPool, `UPDATE hs_route SET filter_expr = 'o.pk->>''store_id'' = :target' WHERE table_name = 'public.price' AND from_group = 'hub'`)
+	loadExec(t, hubPool, `INSERT INTO public.product (product_id, sku, name) VALUES
+		(1, 'sku-1', 'p1'), (2, 'sku-2', 'p2')`)
+	loadExec(t, hubPool, `INSERT INTO public.price (store_id, product_id, price) VALUES
+		('store1', 1, 10.00), ('store1', 2, 20.00),
+		('store2', 1, 30.00), ('store2', 2, 40.00)`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	prices := readTableMap(t, spokePool, "public.price", []string{"store_id", "product_id"})
+	if len(prices) != 2 {
+		t.Fatalf("spoke price rows = %d, want 2 (store1 only): %v", len(prices), prices)
+	}
+	for key := range prices {
+		if !strings.HasPrefix(key, "store1|") {
+			t.Fatalf("unexpected price row %q on spoke", key)
+		}
+	}
+}
+
+// A store initial load includes store->store relayed tables (and cursors for
+// their channels) even without a hub->store route.
+func TestTLOAD_StoreToStoreRelayTableAndCursor(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	ddl := `CREATE TABLE public.shared (id int PRIMARY KEY, v text NOT NULL)`
+	loadExec(t, hubPool, ddl)
+	loadExec(t, spokePool, ddl)
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+		('public.shared', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.shared', 'store', 'hub', NULL),
+		('public.shared', 'store', 'store', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'a'), (2, 'b')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got := readTableMap(t, spokePool, "public.shared", []string{"id"})
+	if len(got) != 2 {
+		t.Fatalf("spoke shared rows = %d, want 2 from store->store snapshot: %v", len(got), got)
+	}
+	var acked int64
+	if err := hubPool.QueryRow(ctx, `SELECT acked_no FROM hs_cursor WHERE peer = 'store1' AND channel = 'catalog'`).Scan(&acked); err != nil {
+		t.Fatalf("store->store channel cursor row missing: %v", err)
+	}
+	if acked != 0 {
+		t.Fatalf("cursor acked_no = %d, want 0 without transactions", acked)
+	}
+}
+
 type cutLoadTransport struct {
 	base     http.RoundTripper
 	cutAfter int64

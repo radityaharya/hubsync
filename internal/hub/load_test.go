@@ -232,23 +232,32 @@ func TestTLOAD_RegistryBusyMapsTo429ChannelBusy(t *testing.T) {
 }
 
 func TestTLOAD_BuildLoadCopySQL(t *testing.T) {
-	q, err := buildLoadCopySQL("public", "price", []string{"store_id", "price"},
+	q, err := buildLoadCopySQL("public", "price", []string{"store_id", "price"}, []string{"store_id", "product_id"},
 		"o.row_data->>'store_id' = :target AND o.op = 'I'", "store1")
 	if err != nil {
 		t.Fatalf("buildLoadCopySQL: %v", err)
 	}
-	want := `COPY (SELECT t."store_id", t."price" FROM "public"."price" t, LATERAL (SELECT to_jsonb(t) AS row_data, NULL::jsonb AS pk, 'I'::text AS op) o WHERE (o.row_data->>'store_id' = 'store1' AND o.op = 'I')) TO STDOUT (FORMAT csv)`
+	want := `COPY (SELECT t."store_id", t."price" FROM "public"."price" t, LATERAL (SELECT to_jsonb(t) AS row_data, jsonb_build_object('store_id', t."store_id", 'product_id', t."product_id") AS pk, 'I'::text AS op) o WHERE (o.row_data->>'store_id' = 'store1' AND o.op = 'I')) TO STDOUT (FORMAT csv)`
 	if q != want {
 		t.Fatalf("query mismatch:\n got: %s\nwant: %s", q, want)
 	}
-	q, err = buildLoadCopySQL("public", "product", []string{"product_id"}, "", "store1")
+	q, err = buildLoadCopySQL("public", "product", []string{"product_id"}, []string{"product_id"}, "", "store1")
 	if err != nil {
 		t.Fatalf("buildLoadCopySQL no filter: %v", err)
 	}
 	if strings.Contains(q, "LATERAL") {
 		t.Fatalf("unexpected lateral without filter: %s", q)
 	}
-	if _, err := buildLoadCopySQL("public", "price", []string{"store_id"}, "o.row_data->>'x' = :target; DROP TABLE x", "store1"); err == nil {
+	q, err = buildLoadCopySQL("public", "product", []string{"product_id"}, []string{"product_id"},
+		"o.pk->>'product_id' = :target", "store1")
+	if err != nil {
+		t.Fatalf("buildLoadCopySQL pk filter: %v", err)
+	}
+	if !strings.Contains(q, `jsonb_build_object('product_id', t."product_id") AS pk`) {
+		t.Fatalf("pk filter query missing pk object: %s", q)
+	}
+	if _, err := buildLoadCopySQL("public", "price", []string{"store_id"}, []string{"store_id", "product_id"},
+		"o.row_data->>'x' = :target; DROP TABLE x", "store1"); err == nil {
 		t.Fatal("buildLoadCopySQL accepted malicious filter")
 	}
 }
