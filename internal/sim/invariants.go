@@ -1709,3 +1709,16 @@ func checkI8(ctx context.Context, w *World) ([]Violation, error) {
 	}
 	return vs, nil
 }
+
+// CaptureCompleteness checks that hub and spoke tables agree after quiescence
+// (spec §12 invariants I1, I2, I3 and the LWW convergence bound). It is the
+// checker used by the adversarial capture-completeness scenarios.
+func CaptureCompleteness(ctx context.Context, w *World) ([]Violation, error) {
+	invs := []Invariant{
+		namedInvariant{name: "I1_spoke_rows_on_hub", check: checkI1},
+		namedInvariant{name: "I2_hub_rows_on_spokes", check: checkI2},
+		namedInvariant{name: "I3_shared_tables_identical", check: checkI3},
+		namedInvariant{name: "I8_lww_convergence", check: checkI8},
+	}
+	return checkInvariants(ctx, w, invs)
+}
