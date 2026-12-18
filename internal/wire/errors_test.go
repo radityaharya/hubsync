@@ -347,6 +347,12 @@ func TestWire_DecodeError(t *testing.T) {
 			wantMsg:  "unavailable",
 		},
 		{
+			name:     "plain http request to a TLS port",
+			resp:     makeResp(400, "Client sent an HTTP request to an HTTPS server.\n"),
+			wantKind: ErrUnavailable,
+			wantMsg:  "unavailable: the hub speaks TLS on this port; use an https:// hub_url",
+		},
+		{
 			name:     "known code with unknown status",
 			resp:     makeResp(500, `{"error":{"code":"schema_mismatch","message":"col"}}`),
 			wantKind: ErrSchemaMismatch,

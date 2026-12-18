@@ -320,14 +320,11 @@ func TestTTLS3b_HTTPSToPlaintextPort(t *testing.T) {
 	mustContain(t, "agent error", err.Error(), "http: server gave HTTP response to HTTPS client")
 }
 
-// TestTTLS3c_PlainAgentToTLSHubSaysUnavailable reproduces a message that does not
-// name the cause: an agent started with insecure_plaintext and an http:// hub_url
-// talking to the TLS port gets the hub's 400 turned into the bare word
-// "unavailable" by wire.DecodeError. Only reachable with agent.insecure_plaintext
-// (tests); config validation refuses http:// otherwise. Fixing it belongs in
-// internal/wire (errorKindFor), outside this task's scope: reported.
-func TestTTLS3c_PlainAgentToTLSHubSaysUnavailable(t *testing.T) {
-	t.Skip("reported, not fixed: wire.DecodeError maps the TLS port's plaintext 400 to \"unavailable\" (internal/wire/errors.go DecodeError/errorKindFor)")
+// TestTTLS3c_PlainAgentToTLSHubNamesTheCause: an agent started with
+// insecure_plaintext and an http:// hub_url talking to the TLS port must get an
+// error that names TLS, not the bare word "unavailable". Only reachable with
+// agent.insecure_plaintext (tests); config validation refuses http:// otherwise.
+func TestTTLS3c_PlainAgentToTLSHubNamesTheCause(t *testing.T) {
 	pool, _ := hubDB(t)
 	tok := registerNode(t, pool, "store1")
 	root := newRoot(t, "root")
