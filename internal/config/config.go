@@ -682,7 +682,9 @@ func splitPostgresScheme(raw string) (prefix, rest string, ok bool) {
 func redactPostgresURL(prefix, rest string) string {
 	var out strings.Builder
 	out.WriteString(prefix)
+	userinfoSeen := false
 	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		userinfoSeen = true
 		userinfo := rest[:i]
 		user, pass, hasPass := strings.Cut(userinfo, ":")
 		if _, ok := decodeURIComponent(user); !ok {
@@ -701,6 +703,12 @@ func redactPostgresURL(prefix, rest string) string {
 		rest = rest[i+1:]
 	}
 
+	// With no userinfo before the first '/', a raw '@' anywhere later (even
+	// inside the query) is a mistyped password containing '/' followed by a
+	// '?' that cut the userinfo scan short; fail closed on the whole value.
+	if !userinfoSeen && strings.Contains(rest, "@") {
+		return "REDACTED"
+	}
 	beforeQuery, query, hasQuery, ok := splitPostgresURIQuery(rest)
 	if !ok {
 		return "REDACTED"

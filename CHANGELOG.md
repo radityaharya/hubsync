@@ -152,7 +152,8 @@ First public version.
   or an `sslpassword` (URL query or keyword) survived in logs. Redaction now
   follows pgx's libpq-compatible URI and keyword/value grammar, recognises a
   URL after leading whitespace or with another scheme case, and replaces the
-  whole value when ambiguous raw `/` or extra `@` characters around userinfo,
+  whole value when ambiguous raw `/` or `@` characters around userinfo
+  (including any stray `@` when no userinfo was found before the first `/`),
   malformed query pairs, or any other unparseable structure could hide part of
   a password.
 

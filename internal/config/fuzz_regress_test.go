@@ -75,6 +75,8 @@ func TestConfig_FUZZ_RedactedFailsClosedOnAmbiguousURL(t *testing.T) {
 		{"raw slash in password", "postgres://u:pa/ss@h/d", "pa/ss"},
 		{"raw slash numeric port", "postgres://u:1234/ss@h/d", "1234/ss"},
 		{"extra at in password", "postgres://u:p@ss@h/d", "p@ss"},
+		{"raw slash before query with at", "postgres://u:1234/ss?a=b@h/d", "1234/ss?a=b"},
+		{"raw slash path before query with at", "postgres://u:ab/c?d=e@h/d", "ab/c?d=e"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
