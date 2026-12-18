@@ -49,8 +49,9 @@ type Session struct {
 	IssuedAt  time.Time
 	ExpiresAt time.Time
 
-	rel  Releaser
-	once sync.Once
+	rel      Releaser
+	once     sync.Once
+	finishMu sync.Mutex
 }
 
 func (s *Session) release(ctx context.Context) {
@@ -258,6 +259,54 @@ func (r *Registry) Complete(ctx context.Context, loadID, nodeID string) error {
 	}
 	r.mu.Unlock()
 	return ErrNotFound
+}
+
+// Abort removes and releases the active session loadID for nodeID without
+// recording it as finished. It is a no-op if the session is already gone or
+// belongs to another node.
+func (r *Registry) Abort(ctx context.Context, loadID, nodeID string) {
+	r.mu.Lock()
+	s, ok := r.sessions[loadID]
+	if !ok || s.NodeID != nodeID {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.sessions, loadID)
+	r.mu.Unlock()
+	s.release(ctx)
+}
+
+// Finish runs fn for the active session loadID belonging to nodeID, serialized
+// per session. If loadID was already completed within the idempotency window,
+// Finish returns nil without calling fn. When fn returns nil, Finish completes
+// and releases the session and records it as finished. When fn returns an
+// error, Finish returns it without marking the session finished.
+func (r *Registry) Finish(ctx context.Context, loadID, nodeID string, fn func(*Session) error) error {
+	s, err := r.Lookup(ctx, loadID, nodeID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && r.Finished(loadID, nodeID) {
+			return nil
+		}
+		return err
+	}
+	s.finishMu.Lock()
+	defer s.finishMu.Unlock()
+	if r.Finished(loadID, nodeID) {
+		return nil
+	}
+	if _, err := r.Lookup(ctx, loadID, nodeID); err != nil {
+		return err
+	}
+	if err := fn(s); err != nil {
+		return err
+	}
+	if err := r.Complete(context.WithoutCancel(ctx), loadID, nodeID); err != nil && errors.Is(err, ErrNotFound) {
+		now := r.clk.Now()
+		r.mu.Lock()
+		r.done[loadID] = finishedRecord{nodeID: nodeID, at: now}
+		r.mu.Unlock()
+	}
+	return nil
 }
 
 // Finished reports whether loadID was completed for nodeID within the

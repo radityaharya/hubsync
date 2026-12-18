@@ -182,6 +182,96 @@ func TestTLOAD_Registry_FinishIdempotencyWindow(t *testing.T) {
 	}
 }
 
+func TestTLOAD_Registry_AbortReleasesWithoutMarkingFinished(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	r := NewRegistry(RegistryOptions{
+		Clock: clk, TTL: time.Hour, MaxConcurrent: 1,
+		NewID: func() (string, error) { return "l1", nil },
+	})
+	rel := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), BeginSpec{
+		NodeID: "store1", Snapshot: "A", Channels: map[string]int64{}, Tables: map[string]string{},
+	}, rel); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	// Wrong node must not abort store1's session.
+	r.Abort(context.Background(), "l1", "store2")
+	if rel.count() != 0 {
+		t.Fatalf("wrong-node Abort released session")
+	}
+	r.Abort(context.Background(), "l1", "store1")
+	if rel.count() != 1 {
+		t.Fatalf("Abort release calls = %d, want 1", rel.count())
+	}
+	if r.Finished("l1", "store1") {
+		t.Fatal("Aborted load must not be marked Finished")
+	}
+	if _, err := r.Lookup(context.Background(), "l1", "store1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Lookup after Abort err = %v, want ErrNotFound", err)
+	}
+	// Repeated Abort is a safe no-op.
+	r.Abort(context.Background(), "l1", "store1")
+	if rel.count() != 1 {
+		t.Fatalf("second Abort release calls = %d, want 1", rel.count())
+	}
+}
+
+func TestTLOAD_Registry_FinishSerializesConcurrentCalls(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	r := NewRegistry(RegistryOptions{
+		Clock: clk, TTL: time.Hour,
+		NewID: func() (string, error) { return "l1", nil },
+	})
+	rel := &fakeReleaser{}
+	if _, err := r.Begin(context.Background(), BeginSpec{
+		NodeID: "store1", Snapshot: "A", Channels: map[string]int64{"catalog": 5}, Tables: map[string]string{},
+	}, rel); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = r.Finish(context.Background(), "l1", "store1", func(s *Session) error {
+				mu.Lock()
+				calls++
+				first := calls == 1
+				mu.Unlock()
+				if first {
+					close(entered)
+					<-release
+				}
+				return nil
+			})
+		}(i)
+	}
+	<-entered
+	close(release)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Finish[%d] err = %v, want nil", i, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fn called %d times, want 1", calls)
+	}
+	if rel.count() != 1 {
+		t.Fatalf("release calls = %d, want 1", rel.count())
+	}
+	if !r.Finished("l1", "store1") {
+		t.Fatal("Finished = false after Finish")
+	}
+}
+
 func TestTLOAD_SnapshotIDValidation(t *testing.T) {
 	valid := []string{"00000003-0000000A-1", "A", "0-9-F"}
 	for _, s := range valid {

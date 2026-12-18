@@ -684,7 +684,7 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 | `POST /v1/ack` | agent | Report the outcome of a pulled batch: `{"batch_id", "result": "applied", "duplicate" or "failed", "error"?}`. `error` is allowed only with `failed` (truncated to 500 characters, never row data). `failed` makes the hub count an attempt on the batch (section 8); the reply is `{"result":"failed"}`, or `{"result":"blocked"}` once attempts exceed `max_attempts` |
 | `POST /v1/load/begin` | agent | Start an initial load: the hub sets the node `loading`, holds a `REPEATABLE READ` transaction that exports a snapshot, reads `K` per hub-to-store channel in it, and returns `{"load_id","snapshot","channels":{"catalog":K},"tables":[{"table","filter"}]}`. A load not finished within `load_ttl` (default 30 min) is released. At most `max_concurrent_loads` (default 2) run at once; more get `429 channel_busy` |
 | `GET /v1/load/{table}?snapshot=ID` | agent | Stream a table for initial load (section 9); also needs the `X-Load-Id` header from `begin` |
-| `POST /v1/load/finish` | agent | `{"load_id"}`: the hub sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
+| `POST /v1/load/finish` | agent | `{"load_id"}`: verifies the node is still `loading` (rejecting with `403 node_blocked` if `disabled`/`blocked` or `409 reload_required` if `needs_load` and releasing the snapshot), retires any open `hs_batch` rows for the node, sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
 | `GET /healthz`, `GET /readyz` | probes | Liveness and readiness (hub: database reachable) |
 | `GET /metrics` | monitoring | Prometheus metrics, on the admin listener only |
 
@@ -870,7 +870,7 @@ A node enters `needs_load` when it is registered, when it was offline past `max_
 3. In the same snapshot the hub reads, for each hub-to-store channel, `K = max(commit_no)` of that channel. Because a snapshot that sees commit number K sees every lower one, the snapshot contains exactly the transactions up to K.
 4. For each hub-to-store table, the hub streams `COPY (SELECT ... WHERE <route filter for the node>) TO STDOUT (FORMAT csv)` through zstd.
 5. The agent, in one transaction, sets `hubsync.applying = on`, runs `TRUNCATE` on the hub-owned tables, and `COPY ... FROM STDIN` into them. The `hs_block_truncate` trigger allows this because `applying` is on.
-6. The hub creates the node's `hs_cursor` rows with `acked_no = K` per channel and sets the node to `active`. Transactions after K then flow through the normal path, with no gap and no overlap.
+6. In one transaction the hub verifies the node is still `loading`, retires any open `hs_batch` rows (`ready`, `sent`, `failed`) for the node, upserts the node's `hs_cursor` rows with `acked_no = K` per channel and sets the node to `active`. If an operator moved the node to `disabled`, `blocked` or `needs_load` while the load ran, finish is rejected without overwriting that status and the snapshot is released. Transactions after K then flow through the normal path, with no gap and no overlap.
 
 ### Spoke to hub: backfill
 

@@ -18,6 +18,7 @@ import (
 
 	"hubsync/internal/clock"
 	"hubsync/internal/load"
+	"hubsync/internal/nodestate"
 	"hubsync/internal/wire"
 )
 
@@ -161,6 +162,44 @@ func TestTLOAD_BeginNodeStatusChecks(t *testing.T) {
 				_ = code
 				if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
 					t.Errorf("err = %q, want message %q", err, tc.wantMsg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if next != tc.wantNext {
+				t.Errorf("next = %q, want %q", next, tc.wantNext)
+			}
+		})
+	}
+}
+
+func TestTLOAD_FinishNodeStatusChecks(t *testing.T) {
+	cases := []struct {
+		status     string
+		wantNext   nodestate.State
+		wantErr    error
+		wantStatus int
+		wantCode   string
+	}{
+		{"loading", nodestate.Active, nil, http.StatusOK, ""},
+		{"disabled", "", wire.ErrNodeBlocked, http.StatusForbidden, "node_blocked"},
+		{"blocked", "", wire.ErrNodeBlocked, http.StatusForbidden, "node_blocked"},
+		{"needs_load", "", wire.ErrReloadRequired, http.StatusConflict, "reload_required"},
+		{"active", "", wire.ErrBadBatch, http.StatusBadRequest, "bad_batch"},
+		{"bogus", "", nodestate.ErrInvalidState, http.StatusInternalServerError, "internal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.status, func(t *testing.T) {
+			next, err := loadFinishNodeStatus(tc.status)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				status, code := wire.Status(err)
+				if status != tc.wantStatus || code != tc.wantCode {
+					t.Fatalf("status/code = %d/%q, want %d/%q", status, code, tc.wantStatus, tc.wantCode)
 				}
 				return
 			}

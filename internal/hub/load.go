@@ -18,18 +18,20 @@ import (
 	"hubsync/internal/db"
 	"hubsync/internal/load"
 	"hubsync/internal/logging"
+	"hubsync/internal/nodestate"
 	"hubsync/internal/wire"
 	sqlfs "hubsync/sql"
 )
 
 var (
-	loadNodeForUpdateSQL  = sqlfs.Must("load_node_for_update.sql")
-	loadNodeSetStatusSQL  = sqlfs.Must("load_node_set_status.sql")
-	loadExportSnapshotSQL = sqlfs.Must("load_export_snapshot.sql")
-	loadChannelsSQL       = sqlfs.Must("load_channels.sql")
-	loadTablesSQL         = sqlfs.Must("load_tables.sql")
-	loadColumnsSQL        = sqlfs.Must("load_columns.sql")
-	loadCursorUpsertSQL   = sqlfs.Must("load_cursor_upsert.sql")
+	loadNodeForUpdateSQL     = sqlfs.Must("load_node_for_update.sql")
+	loadNodeSetStatusSQL     = sqlfs.Must("load_node_set_status.sql")
+	loadExportSnapshotSQL    = sqlfs.Must("load_export_snapshot.sql")
+	loadChannelsSQL          = sqlfs.Must("load_channels.sql")
+	loadTablesSQL            = sqlfs.Must("load_tables.sql")
+	loadColumnsSQL           = sqlfs.Must("load_columns.sql")
+	loadCursorUpsertSQL      = sqlfs.Must("load_cursor_upsert.sql")
+	loadDeleteOpenBatchesSQL = sqlfs.Must("load_delete_open_batches.sql")
 )
 
 const (
@@ -50,6 +52,32 @@ func loadBeginNodeStatus(status string) (string, error) {
 		return "", wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
 	default:
 		return "", fmt.Errorf("hub: load: unknown node status %q", status)
+	}
+}
+
+// loadFinishNodeStatus validates the node status for POST /v1/load/finish
+// against the node lifecycle state machine. Only a node still in loading may
+// transition to active; any operator status change made while the load ran is
+// preserved.
+func loadFinishNodeStatus(status string) (nodestate.State, error) {
+	cur, err := nodestate.Parse(status)
+	if err != nil {
+		return "", fmt.Errorf("hub: load finish: %w", err)
+	}
+	switch cur {
+	case nodestate.Loading:
+		if err := nodestate.Transition(cur, nodestate.Active); err != nil {
+			return "", fmt.Errorf("hub: load finish: %w", err)
+		}
+		return nodestate.Active, nil
+	case nodestate.Blocked, nodestate.Disabled:
+		return "", wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
+	case nodestate.NeedsLoad:
+		return "", wire.Errorf(wire.ErrReloadRequired, 0, "reload required")
+	case nodestate.Active:
+		return "", wire.Errorf(wire.ErrBadBatch, 0, "node already active")
+	default:
+		return "", fmt.Errorf("hub: load finish: unexpected node status %q", status)
 	}
 }
 
@@ -476,40 +504,57 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.loads.Lookup(ctx, req.LoadID, nodeID)
-	if err != nil {
-		if errors.Is(err, load.ErrNotFound) {
-			if s.loads.Finished(req.LoadID, nodeID) {
-				w.WriteHeader(http.StatusOK)
-				return
+	err = s.loads.Finish(ctx, req.LoadID, nodeID, func(sess *load.Session) error {
+		txErr := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+			var status, nodeGroup string
+			if err := tx.QueryRow(ctx, loadNodeForUpdateSQL, nodeID).Scan(&status, &nodeGroup); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized")
+				}
+				return fmt.Errorf("read hs_node: %w", err)
 			}
-			wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "load not found"))
-			return
-		}
-		s.log.Error("load finish lookup failed", logging.KeyNodeID, nodeID, "load_id", req.LoadID, "error", err)
-		wire.WriteError(w, fmt.Errorf("hub: load finish: lookup: %w", err))
-		return
-	}
-
-	err = db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
-		now := s.clock.Now()
-		for channel, k := range sess.Channels {
-			if _, err := tx.Exec(ctx, loadCursorUpsertSQL, nodeID, channel, k, now); err != nil {
-				return fmt.Errorf("upsert cursor %s: %w", channel, err)
+			_ = nodeGroup
+			next, err := loadFinishNodeStatus(status)
+			if err != nil {
+				return err
 			}
-		}
-		if _, err := tx.Exec(ctx, loadNodeSetStatusSQL, nodeID, "active"); err != nil {
-			return fmt.Errorf("set node active: %w", err)
+			// Retire any pre-reload open batches before advancing cursors and
+			// activating the node, so stop-and-wait never replays stale
+			// pre-snapshot ranges or stays locked out by a failed batch.
+			if _, err := tx.Exec(ctx, loadDeleteOpenBatchesSQL, nodeID); err != nil {
+				return fmt.Errorf("delete open batches: %w", err)
+			}
+			now := s.clock.Now()
+			for channel, k := range sess.Channels {
+				if _, err := tx.Exec(ctx, loadCursorUpsertSQL, nodeID, channel, k, now); err != nil {
+					return fmt.Errorf("upsert cursor %s: %w", channel, err)
+				}
+			}
+			if _, err := tx.Exec(ctx, loadNodeSetStatusSQL, nodeID, string(next)); err != nil {
+				return fmt.Errorf("set node active: %w", err)
+			}
+			return nil
+		})
+		if txErr != nil {
+			var we *wire.Error
+			if errors.As(txErr, &we) {
+				s.loads.Abort(context.WithoutCancel(ctx), req.LoadID, nodeID)
+			}
+			return txErr
 		}
 		return nil
 	})
 	if err != nil {
-		s.log.Error("load finish transaction failed", logging.KeyNodeID, nodeID, "load_id", req.LoadID, "error", err)
-		wire.WriteError(w, fmt.Errorf("hub: load finish: %w", err))
+		if errors.Is(err, load.ErrNotFound) {
+			wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "load not found"))
+			return
+		}
+		var we *wire.Error
+		if !errors.As(err, &we) {
+			s.log.Error("load finish transaction failed", logging.KeyNodeID, nodeID, "load_id", req.LoadID, "error", err)
+		}
+		wire.WriteError(w, err)
 		return
-	}
-	if err := s.loads.Complete(context.WithoutCancel(ctx), req.LoadID, nodeID); err != nil {
-		s.log.Warn("load finish release failed", logging.KeyNodeID, nodeID, "load_id", req.LoadID, "error", err)
 	}
 	w.WriteHeader(http.StatusOK)
 }
