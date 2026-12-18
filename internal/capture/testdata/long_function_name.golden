@@ -89,7 +89,14 @@ CREATE TRIGGER "hs_cap_del" AFTER DELETE ON "public"."very_long_table_name_that_
   REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_5414e51982f2e80b"();
 
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_ins";
+
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_upd";
+
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_del";
+
 -- NoTruncate
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
 CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_no_truncate";

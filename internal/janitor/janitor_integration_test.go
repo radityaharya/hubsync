@@ -349,7 +349,7 @@ func TestJanitorRunOnce_RepairsDefaultRows(t *testing.T) {
 	var disabled int
 	if err := pool.QueryRow(ctx, `
 		SELECT count(*) FROM pg_trigger
-		WHERE tgname = 'hs_commit_ticket' AND tgenabled <> 'O'`).Scan(&disabled); err != nil {
+		WHERE tgname = 'hs_commit_ticket' AND tgenabled <> 'A'`).Scan(&disabled); err != nil {
 		t.Fatalf("query pg_trigger: %v", err)
 	}
 	if disabled != 0 {

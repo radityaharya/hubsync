@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/admin"
+	"hubsync/internal/db"
+	"hubsync/internal/testutil"
 )
 
 func captureExec(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {
@@ -86,5 +89,213 @@ func TestPGCaptureInstaller_UnqualifiedTableName(t *testing.T) {
 	}
 	if n := captureTriggerCount(t, pool, "public", "items"); n != 0 {
 		t.Errorf("capture triggers after Remove = %d, want 0", n)
+	}
+}
+
+func TestPGCaptureInstaller_TriggersEnabledAlwaysAndVerifyFlagsOriginOnly(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+	captureExec(t, pool, `CREATE TABLE public.items (id int PRIMARY KEY, name text)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES ('public.items', 'trading', 'row', ARRAY['id'])`)
+
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT t.tgname, t.tgenabled::text
+		  FROM pg_trigger t
+		  JOIN pg_class c ON c.oid = t.tgrelid
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'items' AND NOT t.tgisinternal
+		   AND t.tgname IN ('hs_cap_row', 'hs_no_truncate')`)
+	if err != nil {
+		t.Fatalf("query triggers: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, state string
+		if err := rows.Scan(&name, &state); err != nil {
+			t.Fatalf("scan trigger: %v", err)
+		}
+		if state != "A" {
+			t.Errorf("%s tgenabled = %q, want A", name, state)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+
+	captureExec(t, pool, `ALTER TABLE public.items ENABLE TRIGGER hs_no_truncate`)
+	drifts, err := inst.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	found := false
+	for _, d := range drifts {
+		if d.Table == "public.items" && d.Kind == "trigger_disabled" &&
+			strings.Contains(d.Detail, "hs_no_truncate") && strings.Contains(d.Detail, "tgenabled=O") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Verify drifts = %+v, want trigger_disabled for tgenabled=O", drifts)
+	}
+}
+
+func TestPGCaptureInstaller_VerifyFlagsReplicationRoleDefaults(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+	captureExec(t, pool, `CREATE TABLE public.items (id int PRIMARY KEY, name text)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES ('public.items', 'trading', 'row', ARRAY['id'])`)
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	var dbName string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName); err != nil {
+		t.Fatalf("current_database: %v", err)
+	}
+	role := dbName + "_repl"
+	roleIdent := pgx.Identifier{role}.Sanitize()
+	captureExec(t, pool, `CREATE ROLE `+roleIdent)
+	defer func() {
+		_, _ = pool.Exec(ctx, `ALTER ROLE `+roleIdent+` RESET session_replication_role`)
+		_, _ = pool.Exec(ctx, `DROP ROLE IF EXISTS `+roleIdent)
+	}()
+	captureExec(t, pool, `ALTER ROLE `+roleIdent+` SET session_replication_role = replica`)
+
+	drifts, err := inst.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	foundRole := false
+	for _, d := range drifts {
+		if d.Kind == "session_replication_role" && strings.Contains(d.Detail, role) && strings.Contains(d.Detail, "replica") {
+			foundRole = true
+		}
+	}
+	if !foundRole {
+		t.Errorf("Verify drifts = %+v, want session_replication_role drift for role %s", drifts, role)
+	}
+
+	captureExec(t, pool, `ALTER ROLE `+roleIdent+` RESET session_replication_role`)
+	dbIdent := pgx.Identifier{dbName}.Sanitize()
+	captureExec(t, pool, `ALTER DATABASE `+dbIdent+` SET session_replication_role = replica`)
+	defer func() {
+		_, _ = pool.Exec(ctx, `ALTER DATABASE `+dbIdent+` RESET session_replication_role`)
+	}()
+	drifts, err = inst.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify after database default: %v", err)
+	}
+	foundDB := false
+	for _, d := range drifts {
+		if d.Kind == "session_replication_role" && strings.Contains(d.Detail, dbName) && strings.Contains(d.Detail, "replica") {
+			foundDB = true
+		}
+	}
+	if !foundDB {
+		t.Errorf("Verify drifts = %+v, want session_replication_role drift for database %s", drifts, dbName)
+	}
+}
+
+func TestCaptureTriggersFireInReplicaRole(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('shared')`)
+	captureExec(t, pool, `CREATE TABLE public.replica_items (
+		id int PRIMARY KEY, name text NOT NULL,
+		updated_at timestamptz NOT NULL, updated_by text NOT NULL, deleted_at timestamptz)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		 VALUES ('public.replica_items', 'shared', 'row', ARRAY['id'])`)
+	captureExec(t, pool,
+		`INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		 VALUES ('public.replica_items', 'store', 'hub', true)`)
+
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.replica_items"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.replica_items (id, name, updated_at, updated_by)
+			VALUES (1, 'a', '2000-01-01T00:00:00Z', 'caller')`)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("insert in replica role: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM hs_outbox
+		 WHERE table_name = 'public.replica_items' AND op = 'I'`).Scan(&n); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("outbox rows captured in replica role = %d, want 1", n)
+	}
+	var updatedBy string
+	var stamped bool
+	if err := pool.QueryRow(ctx, `
+		SELECT updated_by, updated_at > '2000-01-01T00:00:00Z'
+		  FROM public.replica_items WHERE id = 1`).Scan(&updatedBy, &stamped); err != nil {
+		t.Fatalf("read touched row: %v", err)
+	}
+	if updatedBy != "store-017" || !stamped {
+		t.Errorf("touch in replica role = (%q, %v), want (store-017, true)", updatedBy, stamped)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin truncate: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+		t.Fatalf("set replica for truncate: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `TRUNCATE public.replica_items`); err == nil {
+		t.Fatal("TRUNCATE in replica role succeeded, want block_truncate error")
+	} else if !strings.Contains(err.Error(), "TRUNCATE is not allowed") {
+		t.Errorf("TRUNCATE error = %q, want hs_block_truncate error", err.Error())
+	}
+
+	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.replica_items (id, name, updated_at, updated_by)
+			VALUES (2, 'b', '2001-02-03T04:05:06Z', 'incoming')`)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("applying insert in replica role: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM hs_outbox
+		 WHERE table_name = 'public.replica_items'`).Scan(&n); err != nil {
+		t.Fatalf("count outbox after applying: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("outbox rows after applying insert = %d, want 1 (no new capture)", n)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT updated_by FROM public.replica_items WHERE id = 2`).Scan(&updatedBy); err != nil {
+		t.Fatalf("read incoming row: %v", err)
+	}
+	if updatedBy != "incoming" {
+		t.Errorf("applying touch updated_by = %q, want incoming", updatedBy)
 	}
 }

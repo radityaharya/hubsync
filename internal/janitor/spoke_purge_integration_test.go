@@ -41,7 +41,7 @@ func spokeSeedDay(t *testing.T, ctx context.Context, pool *pgxpool.Pool, day tim
 		FROM generate_series(1, $3::int) g`, day, channel, n); err != nil {
 		t.Fatalf("seed hs_outbox: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE TRIGGER hs_commit_ticket`); err != nil {
+	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE ALWAYS TRIGGER hs_commit_ticket`); err != nil {
 		t.Fatalf("enable commit ticket: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

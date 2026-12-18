@@ -60,5 +60,10 @@ CREATE TRIGGER hs_cap_del AFTER DELETE ON public.stocktake_line
   REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_del();
 
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_ins;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_upd;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_del;
+
 CREATE TRIGGER hs_no_truncate BEFORE TRUNCATE ON public.stocktake_line
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_no_truncate;

@@ -89,7 +89,14 @@ CREATE TRIGGER "hs_cap_del" AFTER DELETE ON "public"."Odd Table"
   REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_Odd Table_del"();
 
+ALTER TABLE "public"."Odd Table" ENABLE ALWAYS TRIGGER "hs_cap_ins";
+
+ALTER TABLE "public"."Odd Table" ENABLE ALWAYS TRIGGER "hs_cap_upd";
+
+ALTER TABLE "public"."Odd Table" ENABLE ALWAYS TRIGGER "hs_cap_del";
+
 -- NoTruncate
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."Odd Table";
 CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "public"."Odd Table"
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE "public"."Odd Table" ENABLE ALWAYS TRIGGER "hs_no_truncate";

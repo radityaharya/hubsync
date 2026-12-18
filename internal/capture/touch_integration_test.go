@@ -470,6 +470,63 @@ func TestLWW_VerifyDetectsDroppedTrigger(t *testing.T) {
 		}
 		assertTouchDrift(t, drifts, "hs_lww_nodelete", "trigger_disabled")
 	})
+
+	t.Run("origin-only hs_touch", func(t *testing.T) {
+		install(t)
+		touchExec(t, pool, `ALTER TABLE public.lww_items ENABLE TRIGGER hs_touch`)
+		drifts, err := capture.VerifyTouch(ctx, pool, "public.lww_items")
+		if err != nil {
+			t.Fatalf("VerifyTouch: %v", err)
+		}
+		assertTouchDrift(t, drifts, "hs_touch", "trigger_disabled")
+	})
+
+	t.Run("origin-only hs_lww_nodelete", func(t *testing.T) {
+		install(t)
+		touchExec(t, pool, `ALTER TABLE public.lww_items ENABLE TRIGGER hs_lww_nodelete`)
+		drifts, err := capture.VerifyTouch(ctx, pool, "public.lww_items")
+		if err != nil {
+			t.Fatalf("VerifyTouch: %v", err)
+		}
+		assertTouchDrift(t, drifts, "hs_lww_nodelete", "trigger_disabled")
+	})
+}
+
+func TestLWW_TouchTriggersEnabledAlways(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	touchCreateLWWTables(t, pool, "lww_items")
+	if err := capture.InstallTouch(ctx, pool, "public.lww_items"); err != nil {
+		t.Fatalf("InstallTouch: %v", err)
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT t.tgname, t.tgenabled::text
+		  FROM pg_trigger t
+		  JOIN pg_class c ON c.oid = t.tgrelid
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'lww_items'
+		   AND t.tgname IN ('hs_touch', 'hs_lww_nodelete')
+		 ORDER BY t.tgname`)
+	if err != nil {
+		t.Fatalf("query triggers: %v", err)
+	}
+	defer rows.Close()
+	got := map[string]string{}
+	for rows.Next() {
+		var name, state string
+		if err := rows.Scan(&name, &state); err != nil {
+			t.Fatalf("scan trigger: %v", err)
+		}
+		got[name] = state
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	for _, name := range []string{"hs_lww_nodelete", "hs_touch"} {
+		if got[name] != "A" {
+			t.Errorf("%s tgenabled = %q, want A", name, got[name])
+		}
+	}
 }
 
 func assertTouchDrift(t *testing.T, drifts []capture.TouchDrift, trigger, kind string) {
@@ -510,14 +567,14 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 7 {
-		t.Errorf("migration version = %d, want 7", version)
+	if version != 10 {
+		t.Errorf("migration version = %d, want 10", version)
 	}
 	functionsExist(true)
 
-	// "down" reverts one step at a time: 7 -> 6 -> 5 -> 4 keep the touch
-	// functions (00004), a fourth step 4 -> 3 removes them.
-	for i := 0; i < 4; i++ {
+	// "down" reverts one step at a time: 10 -> 7 -> 6 -> 5 -> 4 keep the
+	// touch functions (00004), a fifth step 4 -> 3 removes them.
+	for i := 0; i < 5; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down step %d: %v", i+1, err)
 		}
@@ -538,8 +595,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 7 {
-		t.Errorf("migration version after re-up = %d, want 7", version)
+	if version != 10 {
+		t.Errorf("migration version after re-up = %d, want 10", version)
 	}
 	functionsExist(true)
 }

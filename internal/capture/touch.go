@@ -23,6 +23,7 @@ var (
 	captureTouchDropSQL         = sqlfs.Must("capture_touch_drop.sql")
 	captureTouchCreateUpsertSQL = sqlfs.Must("capture_touch_create_upsert.sql")
 	captureTouchCreateNodelSQL  = sqlfs.Must("capture_touch_create_nodelete.sql")
+	captureTouchEnableAlwaysSQL = sqlfs.Must("capture_touch_enable_always.sql")
 )
 
 // Querier is the subset of a connection, pool or transaction the touch
@@ -167,6 +168,8 @@ func InstallTouch(ctx context.Context, q Querier, table string) error {
 		dropTouchTriggerSQL(lwwNoDeleteTriggerName, ident),
 		fmt.Sprintf(captureTouchCreateUpsertSQL, touchTriggerIdent(touchTriggerName), ident),
 		fmt.Sprintf(captureTouchCreateNodelSQL, touchTriggerIdent(lwwNoDeleteTriggerName), ident),
+		fmt.Sprintf(captureTouchEnableAlwaysSQL, ident, touchTriggerIdent(touchTriggerName)),
+		fmt.Sprintf(captureTouchEnableAlwaysSQL, ident, touchTriggerIdent(lwwNoDeleteTriggerName)),
 	} {
 		if _, err := q.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("capture: touch install %s: %w", table, err)
@@ -225,7 +228,7 @@ func VerifyTouch(ctx context.Context, q Querier, table string) ([]TouchDrift, er
 			})
 			continue
 		}
-		if enabled != "O" {
+		if enabled != "A" {
 			drifts = append(drifts, TouchDrift{
 				Trigger: trigger,
 				Kind:    "trigger_disabled",

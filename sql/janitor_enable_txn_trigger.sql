@@ -1,1 +1,1 @@
-ALTER TABLE hs_txn ENABLE TRIGGER hs_commit_ticket
+ALTER TABLE hs_txn ENABLE ALWAYS TRIGGER hs_commit_ticket
