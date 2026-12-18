@@ -43,7 +43,7 @@ The spec names `admin node token rotate --node N` but does not define its flags;
    chmod 0400 /etc/hubsync/token
    ```
 
-   The `--node`, `--group` and `--token-file` flags are not defined in the spec beyond the CLI description (see spec section 13). Then run the first `/hello` snapshot load; this is also the path if you choose a new node id instead of reloading a restored node.
+   The `--node`, `--group` and `--token-file` flags are not defined in the spec beyond the CLI description. Then run the first `/hello` snapshot load; this is also the path if you choose a new node id instead of reloading a restored node.
 
 4. **Rotate the token** for a node whose token may have been exposed or whose old host is being retired. On the hub (spec section 7; `hubsync admin node token rotate` is implemented with `--node`, `--grace` and `--token-file`):
 
@@ -92,4 +92,4 @@ The spec names `admin node token rotate --node N` but does not define its flags;
 - **Old token leaked:** rotate immediately with `hubsync admin node token rotate --node N --grace 0` (implemented; `--grace 0` revokes the old token immediately); do not wait for grace to expire (spec sections 7, 10).
 - **Old node decommission gap:** the spec defines no node delete/disable command; keep the token file removed and the agent stopped, do not edit `hs_node` by hand, and escalate the requirement as a spec question.
 - **Agent `401 unauthorized`:** token or node id mismatch; check the mode `0400` file, `agent.token_file`, and the hub `hs_node` row; the agent backs off 5 minutes (spec section 7).
-- **No extra flags:** use only flags shown in spec sections 7 and 9/10 or the current CLI help (`admin node register` flags are not spelled out in the spec; see spec section 13).
+- **No extra flags:** use only flags shown in spec sections 7 and 9/10 or the current CLI help (`admin node register` flags are not spelled out in the spec).

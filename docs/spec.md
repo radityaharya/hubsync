@@ -1,6 +1,8 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya
+Dec 16, 2026 · @Raditya Harya · as built, schema version 11 (December 2026)
+
+This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
 ## 1. Overview
 
@@ -22,7 +24,9 @@ Hubsync is a Go service that replicates row-level changes between one central Po
 - Tables without a primary key, partitioned tables, large objects and `TRUNCATE`.
 - A general-purpose web application or end-user UI (an optional embedded operations console ships on the hub; section 10), multiple hubs or cascading hubs, CRDTs, sub-second latency.
 
-### Design targets (assumed, confirm before M2)
+### Design targets
+
+These are the sizing assumptions the system was built and tested against; section 12 records what was measured.
 
 | Target | Value |
 | --- | --- |
@@ -52,8 +56,8 @@ Hubsync is a Go service that replicates row-level changes between one central Po
 
 | Decision | Choice | Reason | Status |
 | --- | --- | --- | --- |
-| Capture | Triggers write to a day-partitioned outbox table: row-level triggers for small tables, statement-level triggers with transition tables for bulk tables | Works on managed Postgres; no replication slot retaining WAL during outages; bulk statements cost one set-based insert instead of one call per row | accepted; capture bypass risk open (section 15, [logical-decoding backend](design/logical-decoding-backend.md)) |
-| Ordering | A commit ticket, taken at commit under a per-node lock, gives each capturing transaction a commit number in true commit order | Sequence and transaction-id cursors can skip rows or reorder writes to the same row (section 5); this avoids both without logical decoding | accepted; throughput ceiling tracked in section 15 |
+| Capture | Triggers write to a day-partitioned outbox table: row-level triggers for small tables, statement-level triggers with transition tables for bulk tables | Works on managed Postgres; no replication slot retaining WAL during outages; bulk statements cost one set-based insert instead of one call per row | accepted; replica-role bypass fixed, trigger DDL by a privileged role is detect-only (section 15, [logical-decoding backend](design/logical-decoding-backend.md)) |
+| Ordering | A commit ticket, taken at commit under a per-node lock, gives each capturing transaction a commit number in true commit order | Sequence and transaction-id cursors can skip rows or reorder writes to the same row (section 5); this avoids both without logical decoding | accepted; ceiling measured at 1,340 to 3,000 commits/s (section 12) |
 | Batch boundaries | A batch holds whole transactions only, never part of one | The receiver never applies half a transaction, for example half a stocktake posting | accepted |
 | Channels | Each synced table belongs to one channel with its own cursor, priority and workers | A stocktake burst cannot delay sales; channels sync in parallel | accepted |
 | Transport | Spoke-initiated HTTPS, newline-delimited JSON, zstd (gzip fallback), streamed | Passes NAT and firewalls; large batches never sit in memory | accepted |
@@ -478,7 +482,7 @@ Why it is correct:
 - An open transaction has no number and does not hold back later commits. Long transactions delay only themselves.
 - Asynchronous commit is safe: WAL is flushed in order, so a crash loses only a suffix of commit numbers.
 
-Cost: the lock serializes the commit step, including the WAL flush, of transactions that write synced tables. Expect a ceiling of roughly 500 to 2,000 capturing commits per second per node, depending on storage flush latency; M1 measures it. A store is far below that. The hub applier commits one transaction per batch, so 10,000 rows/s needs only a few commits per second. Transactions that capture nothing are not affected.
+Cost: the lock serializes the commit step, including the WAL flush, of transactions that write synced tables. The measured ceiling is 1,340 capturing commits per second on a loaded development host and 2,000 to 3,000 on the GitHub runner, depending on storage flush latency (section 12). A store is far below that. The hub applier commits one transaction per batch, so 10,000 rows/s needs only a few commits per second. Transactions that capture nothing are not affected.
 
 ### Cutting a batch: `Next(peer, channel)`
 
@@ -666,7 +670,7 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 - Each node has a random 256-bit API token. The hub stores only its SHA-256 (`hs_node.token_hash`).
 - Requests carry `Authorization: Bearer <token>` and `X-Node-Id: <node_id>`. The hub rejects a token used with another node id.
-- Optional mTLS can be added in front (load balancer or `tls.Config.ClientAuth`); it is not required for v1.
+- Optional agent mTLS: with `hub.tls_client_ca_file` set, the hub also requires a client certificate whose CN, DNS SAN or URI SAN equals the node id (`docs/runbooks/tls.md`). The bearer token is required either way.
 - `hubsync admin node token rotate --node N` issues a new token; the old one stays valid for `token_grace` (default 24 h).
 
 ### Endpoints
@@ -881,7 +885,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 | `hubsync admin lww purge-tombstones --older-than DUR [--confirm]` | Dry-run or hard-delete old LWW tombstones proven acked by every live peer |
 | `hubsync admin rewind --node N --to TS` | Run against the hub: move the hub's send cursors for spoke N back to transaction time TS, so the hub re-sends its changes to N (hub restored from backup) |
 | `hubsync admin rewind --local --to TS` | Run against a spoke's own database: move the spoke's push cursor (`hs_cursor` peer `hub`) back to TS so it re-pushes its changes to the hub. Covers only outbox data still retained; older rows need `admin backfill` |
-| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke (M4) |
+| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke; exit 0 equal, 3 differences, 1 error |
 
 ### Rules
 
@@ -946,7 +950,9 @@ The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
 Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed.
 
-### PostgreSQL settings (starting points, tune after M4 benchmarks)
+### PostgreSQL settings
+
+Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each.
 
 | Setting | Hub | Spoke | Why |
 | --- | --- | --- | --- |
@@ -1088,18 +1094,18 @@ The failures that matter (skipped rows, reordered writes, half-applied transacti
 
 Every change, by the agent or a person, follows the same short test-first loop. Feedback comes from tests, not from reading code.
 
-1. Pick one checklist task from section 13. Write the failing test first: a unit test for pure logic, an integration test when Postgres is involved, and the matching test ID from the table below when one applies.
+1. Write the failing test first: a unit test for pure logic, an integration test when Postgres is involved, and the matching test ID from the table below when one applies.
 2. Make it pass with the smallest change. Run `make test` (unit, under 30 s) on every edit and `make itest PKG=<package>` for the package touched.
 3. Run `make smoke` (Docker Compose stack, under 3 minutes) before every commit that touches `capture`, `outbox`, `wire`, `apply`, `route` or `hub`.
 4. Commit only when green. One task per pull request, listing the test IDs it adds or closes.
-5. At each milestone gate: `make ci` and `make sim SEEDS=200` green, then an engineer reviews the ordering and apply changes before the next milestone starts.
+5. Changes to ordering or apply code (`outbox`, `apply`, `capture`) get a second reviewer before merge.
 
 Rules:
 
 - Every bug and every failing simulator seed becomes a regression test before it is fixed.
 - A flaky test is fixed or quarantined with a tracked issue the same day; tests are never retried to make CI pass.
 - Line coverage of at least 85% on `outbox`, `apply`, `wire`, `route` and `capture` (`go test -cover`), checked in CI.
-- Every milestone's done-when condition also requires `make smoke` and the full CI pipeline to be green.
+- `m0` only moves when the `CI result` check is green.
 
 ### Layers
 
@@ -1197,13 +1203,17 @@ Performance is tracked between runs. Each guardrail test logs its measurements a
 | T-OPS-1 | Spoke offline past `max_outbox_age` | Excluded from purge; marked `needs_load`; recovers by load |
 | T-OPS-2 | Partition purge with an open old transaction and an unacked peer | Partition kept until both clear; then dropped |
 
-### Benchmarks and thresholds (adjust after M1)
+### Benchmarks and thresholds
 
-- Row-mode capture on a 10-column single-row insert: at most 3x the bare insert time, measured on a quiet host and reported with the absolute added latency.
-- Statement-mode capture on a 30,000-row update that changes every row: at most 3x the bare statement time, measured on a quiet host (F-003). Rows that do not change add no outbox row, and the profile measured 2.2x to 2.5x for those.
-- Commit ticket ceiling on target spoke and hub hardware: measured and recorded; must exceed 500 capturing commits per second.
-- Batch cut plus stream: 20,000 rows in under 1 s on an outbox holding 10 million rows.
-- Hub apply: at least 10,000 rows/s sustained across 16 workers, with 100 spokes posting stocktakes at once.
+Full-scale results from `scripts/bench-full.sh` on a shared, loaded 12-CPU development host with `fsync=off` (`docs/benchmarks/RESULTS.md`). They are indicative, not target hardware.
+
+| Threshold | Measured | Result |
+| --- | --- | --- |
+| Row-mode capture, 10-column single-row insert: at most 3x bare | 2.44x (1 connection) | pass |
+| Statement-mode capture, 30,000-row update: at most 3x bare (F-003) | 2.95x | pass |
+| Commit ticket ceiling: above 500 capturing commits/s | 1,341 commits/s peak | pass |
+| Batch cut plus stream: 20,000 rows in under 1 s from a 10-million-row outbox | p95 186 ms | pass |
+| Hub apply: 10,000 rows/s across 16 workers, 100 spokes posting stocktakes | 8,554 rows/s (13 million rows in 25 min) | miss on this host; re-measure on hub hardware before sizing a 100-store night |
 
 CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail on a more than 25% regression against `m0` history):
 
@@ -1214,72 +1224,38 @@ CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail
 | `hs_applying_vs_flag_only` | at most 1.5x the flag-only check | applied rows through capture and `hs_touch` with `hubsync.applying = on`; the 00009 table lookup measured about 9x |
 | `apply_fast_path_speedup` | at least 2x the sequential path | 100,000 rows |
 
-## 13. Milestones and tasks
+## 13. Delivery status
 
-Five milestones, about 3 to 4 weeks with an AI coding agent writing the code and tests and one engineer reviewing (an estimate; adjust after M1). The agent's coding speed is not the limit. The pace is set by human review of the ordering and apply code at each milestone gate, by runs against real Postgres and target hardware, and by the 72-hour soak in M4, which cannot be shortened. Each milestone ends in a demo and a green test set. Do them in order; a milestone's tests from section 12 are its definition of done. Correctness work (ordering, whole transactions, idempotency) always lands before speed work.
+All five milestones are built. M0 to M3 met their gates. M4 met every gate except the 72-hour soak, which has not been run. The full history is in `CHANGELOG.md`; work after the milestones (December 2026 hardening) is listed at the end.
 
-### M0. Foundations and test harness (1 to 2 days)
+| Milestone | Delivered | Gate evidence | Status |
+| --- | --- | --- | --- |
+| M0. Foundations and test harness | Repo layout (section 11), config, `db` with embedded migrations, testcontainers harness with in-process hub and agents, Dockerfile and Compose stack with HAProxy and toxiproxy, smoke suite, CI pipeline and coverage gate, simulator skeleton, `Clock` and slog | `make ci` green; smoke suite matches checksums across all nodes in the Compose stack | done |
+| M1. Capture, ordering, spoke-to-hub push | Commit ticket, row and statement capture, `admin init`, `admin capture install\|verify\|remove`, janitor partition creation, outbox cutter and resend, NDJSON wire with zstd and gzip, `/hello` and `/push`, token auth, sequential applier, agent push loop, capture and ceiling benchmarks | T-ORD-1 to 5, T-CAP-1 to 9, T-BATCH-1 to 3, T-APPLY-1 and 2; 100,000-line stocktake in one statement (`test/m1`); SIGKILL at random points while writers run (`test/chaos`) | done |
+| M2. Channels, hub-to-spoke, routing, load | Per-channel cursors and priority, `cross_channel` policy, route predicates and `config_version`, `admin plan\|apply`, `/pull` and `/ack`, snapshot load, `admin backfill` and `node reload`, fast-path apply with sequential fallback, `schema_mismatch`, lag and skew metrics | T-APPLY-3 and 4, T-ROUTE-2, T-LOAD-1, T-CAP-10; 1 million hub rows loaded, then live changes at p95 under 30 s (`test/m2`) | done |
+| M3. Relay, conflicts, admission, failures | Hub relay with original origin, LWW apply, `hs_touch`, `hs_conflict_log`, apply worker pool with `reserved_workers` and `429 channel_busy`, `max_attempts` and blocked channels, `admin batch retry\|skip`, dead letter by whole transaction, `admin ownership check`, `admin rewind`, partition purge | T-ROUTE-1, T-LWW-1, T-APPLY-5, T-CHAN-1 and 2, T-OPS-1 and 2 | done |
+| M4. Hardening and release | Full simulator with every section 12 fault, 200 seeds nightly; full-scale benchmarks and tuning notes; `admin verify`; hub HA failover test and restore rehearsal; token rotation, TLS, privileges and log scrubbing; runbooks; release packaging | Simulator and nightly run green; HA failover test green (`test/ha`); restore rehearsal green (`test/restore`); benchmarks recorded (section 12) | done except the 72-hour soak |
 
-- [ ] Repo scaffold per section 11, Makefile with every target in section 12, `golangci-lint` config.
-- [ ] `config` package: YAML plus env overlay, validation, secrets from files.
-- [ ] `db` package: `pgxpool`, `InTx`, embedded goose migrations for all `hs_*` objects including partitioned tables (section 3).
-- [ ] Integration harness: testcontainers Postgres, helper to start a hub and N agents in-process.
-- [ ] Dockerfile, `deploy/docker-compose.yml` with toxiproxy and HAProxy, demo POS schema in `deploy/seed/`.
-- [ ] Smoke suite skeleton: stack up, health checks, node-to-node checksum comparison; scenarios fill in as milestones land.
-- [ ] CI pipeline with all pull-request stages from section 12, coverage gate, and `make ci` locally.
-- [ ] Simulator skeleton in `internal/sim`: seed handling, node setup, invariant checker stub.
-- [ ] `Clock` interface and slog setup.
-- [ ] Check `ALTER DATABASE ... SET`, trigger creation and advisory locks on each target managed Postgres service.
+### Open release gate
 
-Done when: `make ci` is green on an empty hub and two agents that complete `/hello`, both in-process and in the Compose stack, and the smoke suite reports matching checksums across all nodes.
+The M4 gate is a 72-hour soak with 20 simulated spokes, nightly stocktakes and random faults, ending with every invariant holding and no manual intervention. The driver, `make soak` and the manual Soak workflow are built (`docs/runbooks/soak.md`) and 15-minute soaks pass; the 72-hour run itself has not been recorded. Run it with `make soak HOURS=72` or the Soak workflow before tagging a release.
 
-### M1. Capture, ordering and spoke-to-hub push (4 to 5 days)
+### Not verified on target environments
 
-- [ ] `hs_register`, `hs_commit_ticket`, row-mode `hs_capture_row`, `hs_block_truncate`, `admin init`, `admin apply -f` for channels and tables, `admin capture install|verify|remove` for row mode.
-- [ ] Statement-mode code generator and install for one bulk table.
-- [ ] Janitor partition creation (drop comes in M3).
-- [ ] `outbox` package: cursor, `Next`, streaming content query, `Ack`, resend, single default channel.
-- [ ] `wire` package: streaming NDJSON, zstd and gzip, error envelope.
-- [ ] Hub handlers: `/hello`, `/push`; token auth; node registration CLI.
-- [ ] Applier v1: staging with `COPY`, sequential path only, `hs_applied_batch`, deferred constraints.
-- [ ] Agent loop with backoff; push only.
-- [ ] Benchmarks: row and statement capture overhead, commit ticket ceiling.
+- Managed PostgreSQL services: Hubsync needs `ALTER DATABASE ... SET`, trigger creation and advisory locks. It is tested on self-managed PostgreSQL 14, 16 and 18 only; check each managed service before deploying there (section 15).
+- Hub apply throughput on hub hardware (section 12).
 
-Done when: T-ORD-1 to T-ORD-5, T-CAP-1 to T-CAP-9, T-BATCH-1 to T-BATCH-3, T-APPLY-1, T-APPLY-2 pass; one spoke pushes 3 tables, including a 100,000-line stocktake, and survives `kill -9` at random points in a 30-minute run with no loss.
+### Hardening after the milestones (December 2026)
 
-### M2. Channels, hub-to-spoke, routing and load (3 to 4 days)
-
-- [ ] `hs_channel`, `hs_table` distribution; per-channel cursors and batches; `max_parallel_channels`; `cross_channel` policy (T-CAP-10).
-- [ ] `route` package: `hs_route`, predicate builder, `config_version`, `/v1/config`; `admin plan` with database checks; `admin apply` for routes with `--confirm` handling.
-- [ ] Hub `Next(node, channel)`; `/pull` and `/ack`; agent pull loop.
-- [ ] Snapshot load with per-channel `K` (section 9); `admin backfill`; `admin node reload`.
-- [ ] Fast-path apply (collapse plus set-based) with sequential fallback (T-APPLY-6, T-APPLY-7).
-- [ ] `schema_mismatch` handling and column-list intersection.
-- [ ] Metrics: per-channel lag and backlog, last seen, clock skew.
-
-Done when: T-APPLY-3, T-APPLY-4, T-ROUTE-2, T-LOAD-1 pass; a new spoke loads 1 million hub rows and then follows live changes with p95 under 30 s.
-
-### M3. Relay, conflicts, admission control and failure handling (3 to 4 days)
-
-- [ ] Relay by the applier with original origin; router exclusion of the origin.
-- [ ] LWW apply path, `hs_touch()`, `hs_conflict_log`, soft-delete enforcement.
-- [ ] Hub apply worker pool with `reserved_workers`; `429 channel_busy` admission control.
-- [ ] Failure handling: `max_attempts`, `failed` and `blocked` per channel, `admin batch retry|skip`, `dead_letter` by whole transaction.
-- [ ] `admin ownership check`, `admin rewind`.
-- [ ] Janitor: partition drop per the purge rule, batch and applied-batch cleanup.
-
-Done when: T-ROUTE-1, T-LWW-1, T-APPLY-5, T-CHAN-1, T-CHAN-2, T-OPS-1, T-OPS-2 pass.
-
-### M4. Hardening and release (1 to 1.5 weeks, including the 72-hour soak)
-
-- [ ] Full simulator with every fault in section 12, including stocktake bursts; 200 seeds green; nightly long run.
-- [ ] Benchmarks against every threshold in section 12, at stocktake-night scale (100 spokes posting at once); tune PostgreSQL settings (section 10).
-- [ ] `admin verify` (row counts and key-range checksums).
-- [ ] Hub HA test (kill the primary, promote the standby, agents recover) and hub-restore runbook rehearsed.
-- [ ] Security pass: token rotation, TLS config, role privileges, log scrubbing.
-- [ ] Runbooks in `docs/`: add a spoke, schema migration (including regenerating statement triggers), blocked channel, stocktake night, hub restore, spoke replacement.
-
-Done when: a 72-hour soak with 20 simulated spokes, nightly stocktakes and random faults ends with all invariants holding and no manual intervention.
+| Change | Where |
+| --- | --- |
+| Declarative ownership: pushed rows must carry the authenticated origin and, with `owner_key`, the node's `owner_id` | migration 00008, `internal/apply/ownership.go` |
+| Capture cannot be silenced by `session_replication_role`; `hubsync.applying` honoured only for the recorded applier role | migration 00009 |
+| LWW convergence: monotonic `hs_touch`, hub relays its winner back to a losing sender, future-timestamp guard | migration 00010, `internal/apply/relay.go` |
+| Applier role check without a per-row table read | migration 00011 |
+| Push ingress spools under deadlines before taking an apply slot; per-class request pools; failed-auth limiter | `internal/hub/push.go`, `pools.go`, `ratelimit.go` |
+| Paused and blocked peers hold the purge floor; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `internal/outbox/cutter.go` |
+| CI split into 12 parallel integration jobs; performance tracked against `m0` history | section 12, `.github/workflows/` |
 
 ## 14. High-throughput workloads: stocktake
 
@@ -1299,7 +1275,9 @@ A stocktake is the peak load: each store scans about 100,000 count lines on hand
 - **Adjustments, not overwrites**: syncing deltas (`stock_adjustment`) instead of mass-updating `stock_on_hand` keeps the burst append-only, avoids last-write-wins on stock levels, and lets the hub recompute stock exactly.
 - **HHT ingest**: the store service writes count lines in chunks of 500 to 2,000 lines per transaction (multi-row `INSERT` or `COPY`), not one transaction per scan. That keeps capturing commits far below the commit ticket ceiling.
 
-### Throughput budget (estimates, verified in M4)
+### Throughput budget
+
+Design estimates. The measured hub apply rate on the development host was 8,554 rows/s (section 12), which puts a 100-store night at about 25 minutes instead of 22.
 
 | Step | Volume | Expected time |
 | --- | --- | --- |
@@ -1322,49 +1300,41 @@ A stocktake is the peak load: each store scans about 100,000 count lines on hand
 - Retries, duplicates and crashes at any point are absorbed by `hs_applied_batch` and the immutable batch ranges.
 - Capacity limits push back (`429`, `max_txn_rows`) instead of dropping or splitting data.
 
-## 15. Risks and open questions
+## 15. Risks and operator decisions
 
 ### Risks
 
-| Risk | Impact | Mitigation |
-| --- | --- | --- |
-| Ordering logic skips or reorders writes | Silent data loss or wrong final values | Commit ticket (section 5); T-ORD tests and simulator commit-order invariant gate every milestone |
-| Commit ticket ceiling reached | Capturing commits queue up | Batch HHT writes; one hub commit per batch; benchmark in M1; alert on waiters |
-| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints; automatic fallback; T-APPLY-6 property test |
-| Stocktake burst delays sales | Late sales data at HQ | Channels, reserved workers, `429 channel_busy` (section 14) |
-| Cross-channel transactions rejected | Application errors after rollout | Review channel layout with the POS team before M2; `admin plan`; `split` only for unrelated channels |
-| Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; benchmark in M1 |
-| Offline spoke blocks outbox purge | Disk growth | `max_outbox_age` then forced reload (sections 5, 9) |
-| LWW with clock skew picks a surprising winner | Lost edits on shared tables | NTP, skew alert, `hs_conflict_log`, keep shared tables few |
-| Schema drift between nodes | Held batches, stalled sync | Expand and contract migrations; `schema_mismatch` holds instead of dropping; regenerate statement triggers |
-| Poison transactions | Channel blocked | `blocked` alert, `batch skip`, `dead_letter` by whole transaction |
-| Hub restored from older backup | Spokes ahead of hub | `admin rewind` and `reload` runbook; idempotent apply makes replays safe |
-| Scope growth toward full SymmetricDS | Schedule slips | Non-goals in section 1; extra features need a written decision |
-| Managed Postgres restrictions | Install friction | Verify on each target service in M0 |
-
-### Newly identified risks (all status: open)
-
-These risks were found in the December 2026 review; the status column records
-what the code does now. Design notes for the remaining work are in
-`docs/design/`.
-
-| Risk | Impact | Current mitigation | Status |
+| Risk | Impact | Mitigation | Status |
 | --- | --- | --- | --- |
-| Origin trust | A spoke could put another node id in row `origin` to hide rows from it or misattribute conflicts. | The hub rejects any batch whose row `origin` is not the authenticated node, and enforces `owner_key` where declared (`internal/apply/ownership.go`, `sql/apply_check_origin.sql`, `sql/apply_check_owner.sql`). Tables without `owner_key` still accept any row from any authenticated store. | fixed (origin); partial (ownership is opt-in per table) |
-| Purge vs paused nodes | A paused or blocked node used to be excluded from the purge minimum, so its unsent history could be dropped and skipped on resume. | The floor includes `active`, `disabled` and `blocked` peers (`sql/janitor_purge_peer_acked.sql`); safety checks re-run inside the drop transaction; the cutter and ack refuse cursors behind the per-channel purge watermark and mark the node `needs_load`. | fixed |
-| Capture bypass via `session_replication_role` | With `replica`, ordinary triggers do not fire, so writes and `TRUNCATE` went uncaptured. | Capture, touch, TRUNCATE-guard and commit-ticket triggers are `ENABLE ALWAYS` (migration 00009, `internal/capture/gen.go`); `capture verify` requires `tgenabled = 'A'` and flags role/database defaults; `hubsync.applying` is honoured only for `hs_meta.applying_role`. Dropping or disabling triggers by a privileged role is still only detectable, not preventable. | fixed (replica role); detect-only (trigger DDL) |
-| Applier check cost | The role-checked `hs_applying()` (migration 00009) read `hs_meta` on every applied row, about 23 µs per row locally and 49 µs on the CI runner. | Migration 00011 compiles the recorded role into an inlinable one-line SQL function regenerated by a trigger on `hs_meta`; the role is not cached in a session setting, which any client could set. CI guardrail `hs_applying_vs_flag_only` at most 1.5x. | fixed |
-| LWW skew non-convergence | A node whose clock is behind could make a local edit that loses at the hub and is never reconciled; a far-future stamp could pin a key. | `hs_touch` never moves `updated_at` backwards (migration 00010); the hub relays its winning row back when an incoming row loses (`internal/apply/relay.go`); `updated_at` beyond `hub.lww_max_future_skew` is rejected. Skew within the bound still decides winners. | fixed (non-convergence); accepted (skew decides winners) |
-| Slow-client pinning | A slow push used to hold an apply slot, connection and transaction while the body streamed. | Push spools under min-throughput and max-duration deadlines before admission; compressed, uncompressed and ratio caps; per-class request slots; failed-auth limiter (`internal/hub/push.go`, `stream.go`, `pools.go`, `ratelimit.go`). Apply is still synchronous in the request and a slow pull holds a pull-class slot and snapshot until its deadline. | mitigated |
+| Ordering logic skips or reorders writes | Silent data loss or wrong final values | Commit ticket (section 5); T-ORD tests; simulator commit-order invariant I4 | mitigated |
+| Commit ticket ceiling reached | Capturing commits queue up | Batched HHT writes; one hub commit per batch; `hubsync_commit_ticket_waiters` alert; ceiling measured at 1,340 to 3,000 commits/s | mitigated |
+| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints; automatic fallback; T-APPLY-6 property test | mitigated |
+| Stocktake burst delays sales | Late sales data at head office | Channels, reserved workers, `429 channel_busy` (section 14); T-CHAN-1 | mitigated |
+| Cross-channel transactions rejected | Application errors after rollout | `admin plan` reports the layout; `split` for unrelated channels | depends on the application's channel layout |
+| Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; capture ratio gated in CI | mitigated |
+| Offline spoke blocks outbox purge | Disk growth | `max_outbox_age`, then forced reload (sections 5, 9) | mitigated |
+| LWW clock skew picks a surprising winner | Lost edits on shared tables | NTP, skew alert, `hs_conflict_log`, `admin conflicts accept`; monotonic `hs_touch` and winner relay (migration 00010); future-timestamp guard | non-convergence fixed; skew within the bound still decides winners ([hub-assigned versions](design/hub-assigned-versions.md)) |
+| Schema drift between nodes | Held batches, stalled sync | Expand and contract migrations; `schema_mismatch` holds instead of dropping; regenerate statement triggers | mitigated |
+| Poison transactions | Channel blocked | `blocked` alert, `batch skip`, `dead_letter` by whole transaction, `deadletter replay\|discard` | mitigated |
+| Hub restored from an older backup | Spokes ahead of the hub | `admin rewind` (both directions) and `reload`; idempotent apply; restore rehearsal test | mitigated |
+| Origin spoofing | A spoke hides rows from another node or misattributes conflicts | The hub rejects any batch whose row `origin` is not the authenticated node and enforces `owner_key` where declared (migration 00008) | origin fixed; ownership is opt-in per table |
+| Paused node loses history to purge | Unsent rows dropped and skipped on resume | `active`, `disabled` and `blocked` peers hold the purge floor; the cutter and ack refuse cursors behind purged history | fixed |
+| Capture bypass | Writes or `TRUNCATE` go uncaptured | Triggers are `ENABLE ALWAYS`; `capture verify` and `doctor` check `tgenabled` and role defaults; `hubsync.applying` honoured only for the recorded role (migrations 00009, 00011) | replica-role bypass fixed; dropping or disabling triggers by a privileged role is detectable, not preventable ([logical-decoding backend](design/logical-decoding-backend.md)) |
+| Slow client pins hub resources | A slow link holds an apply slot, connection and transaction | Push spools under throughput and duration deadlines before admission; size and ratio caps; per-class request slots; failed-auth limiter | mitigated; apply still runs inside the push request and a slow pull holds a pull slot until its deadline ([ingest/apply split](design/ingest-apply-split.md)) |
+| Auth limiter order and negative cache | Token lookups happen before rate limiting; a new node can be refused for up to 30 s | Documented in `docs/runbooks/limits.md` | accepted |
+| Scope growth toward full SymmetricDS | Complexity | Non-goals in section 1; new features need a written design (`docs/design/`) | ongoing |
 
-### Open questions (need an owner before M2)
+### Operator decisions
 
-- [ ] How many spokes, SKUs per store, and count lines per stocktake? Sections 1 and 14 assume 500 spokes, 100,000 lines and 30,000 adjustments.
-- [ ] How many stores run a stocktake on the same night, and what are store link speeds?
-- [ ] Do HHTs write into the store's Postgres through a store service, or work offline and upload later? Offline HHTs need their own sync layer, which is out of scope here.
-- [ ] Does any application transaction today write tables that would sit in two channels (for example a sale and a stocktake adjustment together)?
-- [ ] Which tables are spoke-owned, which are hub-owned, and which are genuinely shared by both?
-- [ ] Is last-write-wins acceptable for the shared tables, or do any need business-specific merge rules?
-- [ ] Where do spoke databases run (self-managed or a managed service), and can the `hubsync` role create triggers and set database-level settings there?
-- [ ] Is a bearer token over TLS enough, or is mTLS required from day one?
-- [ ] Do we need spoke-to-spoke relay at all, or only spoke to hub and hub to spoke?
+These are deployment choices, not open work. Each has a shipped default and is set in configuration.
+
+| Decision | Shipped default | Where it is set |
+| --- | --- | --- |
+| Fleet size: spokes, stocktake size, stores per stocktake night | Built for the section 1 targets; tested with a 100,000-line stocktake, 100 spokes posting at once and 20 soak spokes | Channel `max_rows`, `reserved_workers`, priorities (`sync.yaml`); hub `apply_workers`, `channel_backlog_limit` |
+| How HHTs write | Through the store's Postgres, in chunks of 500 to 2,000 lines (section 14). Offline HHTs need their own sync layer and are out of scope | Store application |
+| Cross-channel transactions | `reject` | `hubsync.cross_channel` via `admin init` |
+| Which tables are spoke-owned, hub-owned or shared | Declared per table and route; privileges enforce it, `admin ownership check` reports drift | `sync.yaml` routes, optional `owner_key` |
+| Conflict rule for shared tables | Last-write-wins on `(updated_at, updated_by)`; a custom merge rule would be new work | Route `lww: true` |
+| Where spoke databases run | Self-managed PostgreSQL 14 to 18 is tested; no extensions or logical decoding needed. A managed service must allow `ALTER DATABASE ... SET`, triggers and advisory locks | Deployment |
+| Agent authentication | Bearer token over TLS; mTLS optional | `hub.tls_client_ca_file`, `agent.tls_client_cert_file` (`docs/runbooks/tls.md`) |
+| Spoke-to-spoke relay | Off unless a route declares `store->store` | `sync.yaml` route `flows` |

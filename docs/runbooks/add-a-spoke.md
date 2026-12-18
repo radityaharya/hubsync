@@ -16,7 +16,7 @@ Register a new store node on the hub, deliver its API token as a mode `0400` fil
 
 Status: `hubsync admin init` — implemented; `hubsync admin node register` — implemented (`--node`, `--group`, `--token-file`); `hubsync admin node reload` — implemented; `hubsync admin backfill` — implemented; `hubsync admin plan -f` / `admin apply -f` — implemented; `hubsync admin verify` — implemented; `hubsync admin node token rotate` — implemented (`--node`, `--grace`, `--token-file`; `admin node token show` reports the previous token's grace window); `hubsync agent` — implemented.
 
-The spec names `admin node register` at the CLI level but does not define its flags; `--node`, `--group` and `--token-file` are the flags exposed by the current binary (see spec section 13 and `hubsync admin node register --help`).
+The spec names `admin node register` at the CLI level but does not define its flags; `--node`, `--group` and `--token-file` are the flags exposed by the current binary (see `hubsync admin node register --help`).
 
 ## Steps
 
@@ -28,7 +28,7 @@ The spec names `admin node register` at the CLI level but does not define its fl
    chmod 0400 /etc/hubsync/token
    ```
 
-   To register an existing token instead, pass it from a file (mode `0400`) with `--token-file`; its flags are not defined in the spec beyond the CLI (see spec section 13).
+   To register an existing token instead, pass it from a file (mode `0400`) with `--token-file`; its flags are not defined in the spec beyond the CLI.
 
 2. Copy the token file to the spoke host with mode `0400` (spec section 10: tokens are file-mounted, mode `0400`).
 

@@ -61,7 +61,7 @@ where the code adds a concrete field or file, it is linked.
 | **Snapshot load** | Hub-to-spoke initial load: the hub exports one `REPEATABLE READ` snapshot, reads `K = max(commit_no)` per hub-to-store channel in that snapshot, streams each table, and sets the spoke's cursors to `acked_no = K` when the load finishes, leaving no gap or overlap. | spec §7, §9; `internal/hub/load.go`, `internal/agent/load.go` |
 | **`needs_load`, `loading`, `active`, `blocked`, `disabled`** | Node status values in `hs_node.status`. `needs_load`/`loading` nodes neither push nor pull batches; they leave only through a completed load. A peer that fails past `max_attempts` is `blocked` for that channel; a node offline past `max_outbox_age` is set `needs_load`. | spec §3, §5, §8, §9; `hs_node` |
 | **Rewind** | `hubsync admin rewind`: on the hub (`--node N --to TS`) moves a spoke's sending cursor back so hub changes are re-sent; on a spoke's own database (`--local --to TS`) moves the spoke's push cursor so it re-pushes; uses `hs_txn.started_at`. | spec §9, §10; `internal/admin/rewind.go`, `rewind_local.go` |
-| **Verify** | `hubsync admin verify --table T --node N`: compares row counts and per-key-range checksums between hub and spoke. Exit codes: 0 equal, 3 differences, 1 error. | spec §9, §13; `internal/verify/` |
+| **Verify** | `hubsync admin verify --table T --node N`: compares row counts and per-key-range checksums between hub and spoke. Exit codes: 0 equal, 3 differences, 1 error. | spec §9; `internal/verify/` |
 
 ## Operations and transport
 
