@@ -25,6 +25,7 @@ A single red run is a finding. Past failures here turned out to be real product 
 | --- | --- | --- |
 | Conflict log recorded two "winners" for one key under concurrent pushes | The conflict query read local rows without a lock, so both batches saw the same old row | `FOR UPDATE OF t` in the conflict CTE (`internal/apply/lww.go`) and `lww_concurrent_integration_test.go` |
 | Pull test sees an old hub cursor | The spoke commits its apply before it acks, so the hub cursor moves later | Wait up to 30 s for the cursor to reach the value (`TestTROUTE2_HubToStoreEndToEnd`) |
+| Chaos `converge` passes but `assertNothingStuck` sees a hub unacked batch | The spoke commits its apply before its ack POST is processed by the hub, so hub->store `hs_batch` is still `sent` when spoke rows match | `converge` waits for that spoke's hub outbox to drain (`hubDrained` in `test/chaos/rig_integration_test.go`) |
 | HA tests "address already in use" | Default port base 55932 sat in the Linux ephemeral range and collided with outbound or TIME_WAIT sockets | Port base 29930, below 32768 (`test/ha`) |
 | Capture overhead guardrail flapped | Single-shot ratio on a noisy runner | Median of 5 alternating rounds, limit 3.75x (see `hubsync-perf`) |
 | PG 14 `TestSimDB_Seeds1To5Green` seed 4, `I1_spoke_rows_on_hub` | Seen once, never reproduced. It may be the conflict-log race above. Not confirmed | Open. Loop seed 4 on PG 14 in CI before closing it |
