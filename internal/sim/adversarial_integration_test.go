@@ -763,9 +763,6 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 			w := env.world
 			hubID := w.Hub.ID
 			op := ops.New(w.Hub.Pool, ops.Options{Clock: clock.Real{}})
-			// Re-seed a local deterministic RNG stream derived from the seed so
-			// lifecycle decisions replay exactly.
-			lc := newLifecycleRNG(uint64(seed))
 			var writes []*lifecycleWrite
 			var nextProduct int64 = 10000
 			var nextSale int64 = 10000
@@ -884,20 +881,24 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 				})
 			}
 
-			steps := 8
-			for step := 0; step < steps; step++ {
-				action := lc.intn(7)
-				spokeIdx := lc.intn(len(w.Spokes))
+			for stepIdx, step := range GenerateLifecycleSteps(w, 10) {
+				spokeIdx := step.Spoke
+				if spokeIdx < 0 {
+					spokeIdx = 0
+				}
 				spoke := w.Spokes[spokeIdx]
-				switch action {
-				case 0, 1: // hub or spoke write
-					writeProduct()
-					writeSale(lc.intn(len(w.Spokes)))
-				case 2: // pause (hub status disabled; agent still running)
+				switch step.Action {
+				case LifecycleWrite:
+					if step.Spoke < 0 {
+						writeProduct()
+					} else {
+						writeSale(spokeIdx)
+					}
+				case LifecyclePause:
 					if err := op.PauseSpoke(ctx, "sim", spoke.ID); err != nil {
 						t.Fatalf("PauseSpoke: %v", err)
 					}
-				case 3: // disable (stop agent and set disabled)
+				case LifecycleDisable:
 					if !stop[spokeIdx] {
 						if err := env.stopAgent(env.agents[spokeIdx]); err != nil {
 							t.Fatalf("stop agent: %v", err)
@@ -907,7 +908,7 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 					if err := op.PauseSpoke(ctx, "sim", spoke.ID); err != nil {
 						t.Fatalf("disable spoke: %v", err)
 					}
-				case 4: // resume
+				case LifecycleResume:
 					if err := op.ResumeSpoke(ctx, "sim", spoke.ID); err != nil {
 						t.Fatalf("ResumeSpoke: %v", err)
 					}
@@ -917,7 +918,7 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 						}
 						stop[spokeIdx] = false
 					}
-				case 5: // force needs_load (agent runs and loads snapshot)
+				case LifecycleNeedsLoad:
 					if stop[spokeIdx] {
 						if err := env.startAgent(env.agents[spokeIdx]); err != nil {
 							t.Fatalf("restart agent before reload: %v", err)
@@ -935,7 +936,7 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 						}
 						return st == "active", nil
 					})
-				case 6: // janitor purge + rewind mixed
+				case LifecyclePurge:
 					j, err := janitor.New(janitor.Options{
 						Pool: w.Hub.Pool, Clock: clock.Real{}, LocalGroup: "hub",
 					})
@@ -945,13 +946,13 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 					if _, _, err := j.PurgePartitions(ctx); err != nil {
 						t.Fatalf("PurgePartitions: %v", err)
 					}
-					if lc.intn(2) == 0 {
-						to := time.Now().UTC().Add(-time.Second)
+				case LifecycleRewind:
+					to := time.Now().UTC().Add(-time.Second)
+					if stepIdx%2 == 0 {
 						if _, err := admin.Rewind(ctx, w.Hub.Pool, spoke.ID, to, "sim"); err != nil {
 							t.Fatalf("Rewind %s: %v", spoke.ID, err)
 						}
 					} else {
-						to := time.Now().UTC().Add(-time.Second)
 						if _, err := admin.RewindLocal(ctx, spoke.Pool, to, "sim"); err != nil {
 							t.Fatalf("RewindLocal %s: %v", spoke.ID, err)
 						}
@@ -1008,27 +1009,4 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 			t.Logf("lifecycle seed=%d phase=done writes=%d", seed, len(writes))
 		})
 	}
-}
-
-// lifecycleRNG is a small deterministic LCG so lifecycle choices replay from
-// the seed independently of workload RNG consumption.
-type lifecycleRNG struct{ state uint64 }
-
-func newLifecycleRNG(seed uint64) *lifecycleRNG {
-	if seed == 0 {
-		seed = 1
-	}
-	return &lifecycleRNG{state: seed*6364136223846793005 + 1442695040888963407}
-}
-
-func (r *lifecycleRNG) next() uint64 {
-	r.state = r.state*6364136223846793005 + 1442695040888963407
-	return r.state >> 33
-}
-
-func (r *lifecycleRNG) intn(n int) int {
-	if n <= 0 {
-		return 0
-	}
-	return int(r.next() % uint64(n))
 }
