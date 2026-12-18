@@ -22,8 +22,22 @@ dev-secrets:
 test: dev-secrets
 	go test -race -count=1 ./...
 
+# RACE=0 drops -race (CI runs the race detector on one PostgreSQL version only).
+RACE ?= 1
+# ITEST_GROUP splits itest for parallel CI jobs: core, apply-sim, e2e or cluster.
+ITEST_CLUSTER = ./test/ha/... ./test/upgrade/... ./test/chaos/...
+ifeq ($(ITEST_GROUP),core)
+PKG = ./cmd/... $(shell go list -e -tags integration ./internal/... | grep -v -e '/internal/apply$$' -e '/internal/sim')
+else ifeq ($(ITEST_GROUP),apply-sim)
+PKG = ./internal/apply/... ./internal/sim/...
+else ifeq ($(ITEST_GROUP),e2e)
+PKG = $(shell go list -e -tags integration ./test/... | grep -v -e '/test/ha$$' -e '/test/upgrade$$' -e '/test/chaos$$')
+else ifeq ($(ITEST_GROUP),cluster)
+PKG = $(ITEST_CLUSTER)
+endif
+ITEST_TIMEOUT ?= 25m
 itest: dev-secrets
-	go test -race -count=1 -tags integration $(PKG)
+	go test $(if $(filter 1,$(RACE)),-race,) -count=1 -timeout $(ITEST_TIMEOUT) -tags integration $(PKG)
 
 itest-pg-up:
 	scripts/itest-shared.sh up

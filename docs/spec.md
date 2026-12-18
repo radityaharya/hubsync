@@ -1136,13 +1136,15 @@ Rules:
 
 | Stage | Command | Trigger | Budget |
 | --- | --- | --- | --- |
-| Lint and unit | `make lint test` | Every push | 3 min |
-| Integration and property | `make itest` on Postgres 14, 16, 18 | Every pull request | 30 min |
-| Image and smoke | `make image smoke` | Every pull request | 15 min |
-| Short simulation | `make sim SEEDS=20` | Every pull request | 5 min |
+| Lint and unit | `make lint test`, `go vet -tags integration` | Every push | 5 min |
+| Integration and property | `make itest ITEST_GROUP=…` on Postgres 14, 16, 18 x core / apply-sim / e2e / cluster (12 parallel jobs); `-race` on 18 only | Every pull request that changes code | 30 min per job |
+| Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
+| Short simulation | `make sim SEEDS=20` | Every pull request that changes code | 5 min |
 | Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only) | Every pull request | 30 min |
 | Long simulation and benchmarks | `make sim SEEDS=200 bench` | Nightly | 60 min |
 | Soak | `make soak HOURS=72` | Before release | 72 h |
+
+A final `CI result` job passes only when every stage above it passed or was skipped because the pull request changes only documentation; it is the one check branch protection requires.
 
 `make ci` runs every pull-request stage locally in the same order, so the agent gets the same feedback before it pushes, except the performance guardrails: their rates and ratios depend on the machine, so they run only on the GitHub runner.
 

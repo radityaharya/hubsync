@@ -1,5 +1,17 @@
 name: CI
 
+# Pipeline (pull requests):
+#
+#   plan ──┬─ lint, unit, coverage ────────────────────────────┐
+#          ├─ integration: Postgres {14,16,18} x {core,        │
+#          │    apply-sim, e2e, cluster} (12 parallel jobs) ───┤
+#          ├─ image ── smoke ──────────────────────────────────┼─ CI result
+#          └─ sim-short ───────────────────────────────────────┘
+#
+# plan skips the Postgres, image and simulation jobs when a pull request only
+# touches documentation. Pushes run lint, unit and coverage only. "CI result"
+# is the single check to require in branch protection.
+
 on:
   push:
   pull_request:
@@ -7,11 +19,48 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      heavy: ${{ steps.plan.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide which stages run
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          heavy=false
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --name-only "$BASE" "$HEAD")
+            code=$(printf '%s\n' "$changed" | grep -v -E '^docs/|\.md$|^LICENSE' || true)
+            if [ -n "$code" ]; then heavy=true; fi
+            {
+              echo "### Plan"
+              echo "$(printf '%s\n' "$changed" | grep -c .) files changed; Postgres, image and simulation stages: **$heavy**"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "heavy=$heavy" >> "$GITHUB_OUTPUT"
+
   lint-unit:
     name: Lint and unit
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -22,6 +71,8 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: latest
+      - name: Vet integration-tagged code
+        run: go vet -tags integration ./...
       - name: Unit tests
         run: make test
 
@@ -39,14 +90,19 @@ jobs:
         run: bash scripts/coverage-gate.sh
 
   integration:
-    name: Integration (Postgres ${{ matrix.pg }})
-    if: github.event_name == 'pull_request'
+    name: Integration (Postgres ${{ matrix.pg }}, ${{ matrix.group }})
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         pg: ["14", "16", "18"]
+        # core: cmd and internal packages; apply-sim: the two slowest
+        # packages; e2e: test/ suites; cluster: HA, upgrade and chaos, which
+        # start several Postgres instances and hubsync processes each.
+        group: [core, apply-sim, e2e, cluster]
     env:
       HS_PG_VERSION: ${{ matrix.pg }}
     steps:
@@ -55,12 +111,59 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # The race detector runs against the newest PostgreSQL only; 14 and 16
+      # check version compatibility without its slowdown.
       - name: Integration tests
-        run: make itest
+        run: |
+          make itest RACE=${{ matrix.pg == '18' && '1' || '0' }} ITEST_GROUP=${{ matrix.group }} 2>&1 | tee itest.out
+      - name: Package timings
+        if: always()
+        run: |
+          [ -f itest.out ] || exit 0
+          {
+            echo "### Postgres ${{ matrix.pg }}, ${{ matrix.group }} (race: ${{ matrix.pg == '18' }})"
+            echo "| Result | Package | Time |"
+            echo "|---|---|---|"
+            grep -E '^(ok|FAIL|---)[[:space:]]' itest.out | grep -v '^--- ' \
+              | awk 'NF>=3 {t=$3; sub(/s$/,"",t); print t"\t"$1"\t"$2}' | sort -rn \
+              | awk -F'\t' '{printf "| %s | %s | %ss |\n", $2, $3, $1}'
+            fails=$(grep -E '^--- FAIL' itest.out || true)
+            if [ -n "$fails" ]; then echo; echo '```'; echo "$fails"; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: itest-pg${{ matrix.pg }}-${{ matrix.group }}
+          path: itest.out
+          retention-days: 7
+
+  image:
+    name: Image
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build hubsync:dev
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: hubsync:dev
+          outputs: type=docker,dest=/tmp/hubsync-image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hubsync-image
+          path: /tmp/hubsync-image.tar
+          retention-days: 1
 
   smoke:
     name: Image and smoke
-    if: github.event_name == 'pull_request'
+    needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -69,16 +172,30 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build image and run smoke suite
-        run: make image smoke
+      - uses: actions/download-artifact@v4
+        with:
+          name: hubsync-image
+          path: /tmp
+      - name: Load hubsync:dev
+        run: docker load -i /tmp/hubsync-image.tar
+      - name: Smoke suite
+        run: make smoke
       - name: Service logs on failure
         if: failure()
         run: |
           for f in test/smoke/out/*.log; do echo "==== $f"; tail -n 80 "$f"; done || true
+      - name: Keep the service logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: test/smoke/out/
+          retention-days: 7
 
   sim-short:
     name: Short simulation
-    if: github.event_name == 'pull_request'
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -89,3 +206,23 @@ jobs:
           cache: true
       - name: Short simulation (20 seeds)
         run: make sim SEEDS=20
+
+  result:
+    name: CI result
+    if: always()
+    needs: [plan, lint-unit, coverage, integration, image, smoke, sim-short]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every stage passed or was skipped by plan
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "### CI result"
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<<"$NEEDS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key' <<<"$NEEDS")
+          if [ -n "$bad" ]; then echo "failed stages: $bad"; exit 1; fi
