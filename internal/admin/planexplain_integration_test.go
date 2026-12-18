@@ -157,6 +157,40 @@ routes:
 		}
 		assertProblems(t, problems, nil)
 	})
+
+	t.Run("wrong case column is unknown", func(t *testing.T) {
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.good:
+    channel: c
+routes:
+  - tables: [public.good]
+    flows: [hub->store]
+    filter: "o.row_data->>'Store_Id' = :target"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired: %v", err)
+		}
+		assertProblems(t, problems, []wantProblem{{
+			severity: admin.SeverityError,
+			code:     "filter_unknown_column",
+			table:    "public.good",
+			contains: []string{"Store_Id"},
+		}})
+		_, err = admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+		if !errors.Is(err, admin.ErrPlanErrors) {
+			t.Fatalf("Apply error = %v, want errors.Is(err, admin.ErrPlanErrors)", err)
+		}
+		if v := syncVersion(t, pool); v != 0 {
+			t.Errorf("config_version after refused apply = %d, want 0", v)
+		}
+	})
 }
 
 func explainBigConfig(table string) *syncconf.File {
@@ -298,6 +332,46 @@ routes:
 			{severity: admin.SeverityError, code: "lww_columns_missing", table: "public.cust_bad", contains: []string{"updated_by"}},
 			{severity: admin.SeverityError, code: "lww_columns_missing", table: "public.cust_bad", contains: []string{"deleted_at"}},
 		})
+	})
+
+	t.Run("mixed case columns are missing", func(t *testing.T) {
+		pool := testutil.NewMigratedDB(t, "hub")
+		plancheckExec(t, pool, `CREATE TABLE public.cust_case (
+			id int PRIMARY KEY,
+			"Updated_At" timestamptz NOT NULL,
+			"Updated_By" text NOT NULL,
+			"Deleted_At" timestamptz
+		)`)
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.cust_case:
+    channel: c
+routes:
+  - tables: [public.cust_case]
+    flows: [store->hub, hub->store, store->store]
+    lww: true
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired: %v", err)
+		}
+		assertProblems(t, problems, []wantProblem{
+			{severity: admin.SeverityError, code: "lww_columns_missing", table: "public.cust_case", contains: []string{"updated_at"}},
+			{severity: admin.SeverityError, code: "lww_columns_missing", table: "public.cust_case", contains: []string{"updated_by"}},
+			{severity: admin.SeverityError, code: "lww_columns_missing", table: "public.cust_case", contains: []string{"deleted_at"}},
+		})
+		_, err = admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+		if !errors.Is(err, admin.ErrPlanErrors) {
+			t.Fatalf("Apply error = %v, want errors.Is(err, admin.ErrPlanErrors)", err)
+		}
+		if v := syncVersion(t, pool); v != 0 {
+			t.Errorf("config_version after refused apply = %d, want 0", v)
+		}
 	})
 
 	t.Run("complete columns apply", func(t *testing.T) {

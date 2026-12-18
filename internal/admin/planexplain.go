@@ -308,13 +308,15 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
+			// row_data is to_jsonb(t): its keys are the exact column names,
+			// so a wrong-case key silently matches no row and must be reported.
 			known := make(map[string]bool, len(columns[routeKey]))
 			for _, col := range columns[routeKey] {
-				known[strings.ToLower(col.Name)] = true
+				known[col.Name] = true
 			}
 			hasUnknown := false
 			for _, col := range filterCols {
-				if known[strings.ToLower(col)] {
+				if known[col] {
 					continue
 				}
 				hasUnknown = true
@@ -341,7 +343,7 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 			firstCol := filterCols[0]
 			supported := false
 			for _, idxCol := range stat.IndexFirstCols {
-				if strings.EqualFold(idxCol, firstCol) {
+				if idxCol == firstCol {
 					supported = true
 					break
 				}
@@ -424,9 +426,11 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 			if !relations[key].present {
 				continue
 			}
+			// Apply and hs_touch require these exact column names; a quoted
+			// "Updated_At" is not updated_at.
 			byName := make(map[string]tableColumn, len(columns[key]))
 			for _, col := range columns[key] {
-				byName[strings.ToLower(col.Name)] = col
+				byName[col.Name] = col
 			}
 			for _, req := range required {
 				col, ok := byName[req.name]

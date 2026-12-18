@@ -179,6 +179,21 @@ func TestM2Explain_FilterUnknownColumn(t *testing.T) {
 			wantCols: []string{"product_id"},
 			wantCode: "filter_unknown_column",
 		},
+		{
+			name:     "row_data key is case sensitive",
+			table:    "public.price",
+			filter:   `o.row_data->>'Store_Id' = :target`,
+			columns:  []tableColumn{{Name: "store_id", Type: "text", NotNull: true}},
+			wantCols: []string{"Store_Id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "quoted mixed case column matches exact key",
+			table:    "public.price",
+			filter:   `o.row_data->>'Store_Id' = :target`,
+			columns:  []tableColumn{{Name: "Store_Id", Type: "text", NotNull: true}},
+			wantCode: "",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -376,6 +391,16 @@ func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 			columns: []tableColumn{
 				{Name: "id", Type: "int", NotNull: true},
 			},
+		},
+		{
+			name: "mixed case lww column names are missing",
+			lww:  true,
+			columns: []tableColumn{
+				{Name: "Updated_At", Type: "timestamptz", NotNull: true},
+				{Name: "Updated_By", Type: "text", NotNull: true},
+				{Name: "Deleted_At", Type: "timestamptz", NotNull: false},
+			},
+			wantCols: []string{"updated_at", "updated_by", "deleted_at"},
 		},
 	}
 	for _, tc := range tests {
