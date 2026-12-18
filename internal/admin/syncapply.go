@@ -103,7 +103,7 @@ func ReadCurrent(ctx context.Context, q pgxQuerier) (syncconf.Desired, error) {
 	d.Tables = make([]syncconf.TableRow, 0)
 	for rows.Next() {
 		var t syncconf.TableRow
-		if err := rows.Scan(&t.Table, &t.Channel, &t.Capture); err != nil {
+		if err := rows.Scan(&t.Table, &t.Channel, &t.Capture, &t.OwnerKey); err != nil {
 			rows.Close()
 			return syncconf.Desired{}, fmt.Errorf("scan hs_table: %w", err)
 		}
@@ -305,6 +305,11 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanRes
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
 	problems = append(problems, eligibility...)
+	ownershipProblems, err := planOwnershipProblems(ctx, pool, desired)
+	if err != nil {
+		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
+	}
+	problems = append(problems, ownershipProblems...)
 	sort.SliceStable(problems, func(i, j int) bool {
 		a, b := problems[i], problems[j]
 		if a.Table != b.Table {
@@ -471,7 +476,7 @@ func applyChanges(ctx context.Context, tx pgx.Tx, desired syncconf.Desired, chan
 			return fmt.Errorf("read primary key columns for %s: %w", t.Table, err)
 		}
 		if _, err := tx.Exec(ctx, adminSyncUpsertTableSQL,
-			t.Table, t.Channel, t.Capture, pkCols); err != nil {
+			t.Table, t.Channel, t.Capture, pkCols, t.OwnerKey); err != nil {
 			return fmt.Errorf("upsert table %s: %w", t.Table, err)
 		}
 	}

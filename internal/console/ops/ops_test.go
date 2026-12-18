@@ -453,3 +453,23 @@ func TestSynthesizeChecks_PassLines(t *testing.T) {
 		}
 	}
 }
+
+func TestRender_OwnerKeyRoundTrip(t *testing.T) {
+	d := syncconf.Desired{
+		Channels: []syncconf.ChannelRow{{Channel: "c", Priority: 100, MaxRows: 20000, MaxBytes: 33554432, Enabled: true}},
+		Tables:   []syncconf.TableRow{{Table: "public.a", Channel: "c", Capture: "row", OwnerKey: "store_id"}},
+		Routes:   []syncconf.RouteRow{{Table: "public.a", FromGroup: "store", ToGroup: "hub", Enabled: true}},
+	}
+	rendered := Render(d)
+	if !strings.Contains(rendered, "owner_key: store_id") {
+		t.Fatalf("rendered YAML missing owner_key:\n%s", rendered)
+	}
+	f, err := syncconf.Parse([]byte(rendered))
+	if err != nil {
+		t.Fatalf("parse rendered: %v", err)
+	}
+	got := f.Normalize()
+	if !reflect.DeepEqual(got, d) {
+		t.Fatalf("round trip mismatch: want %+v got %+v\n%s", d, got, rendered)
+	}
+}

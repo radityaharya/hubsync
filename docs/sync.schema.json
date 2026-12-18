@@ -111,6 +111,11 @@
           "type": "string",
           "enum": ["row", "statement"],
           "default": "row"
+        },
+        "owner_key": {
+          "description": "Optional column name. On every pushed row the hub requires this column's value to equal the pushing node's hs_node.owner_id (defaults to node_id); a mismatch rejects the whole batch with bad_batch and reason owner_violation. The column must exist, be NOT NULL and be part of the primary key.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },

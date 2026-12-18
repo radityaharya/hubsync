@@ -201,6 +201,12 @@ func CheckDesired(ctx context.Context, q pgxQuerier, d syncconf.Desired) ([]Prob
 	}
 	problems = append(problems, uniqueProblems...)
 
+	ownerProblems, err := checkOwnerKeys(ctx, q, tables, relations)
+	if err != nil {
+		return nil, err
+	}
+	problems = append(problems, ownerProblems...)
+
 	explainProblems, err := checkPlanExplain(ctx, q, d, relations)
 	if err != nil {
 		return nil, err
@@ -338,6 +344,101 @@ func checkUniqueSecondary(ctx context.Context, q pgxQuerier, keys []string) ([]P
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read unique constraints: %w", err)
+	}
+	return problems, nil
+}
+
+// checkOwnerKeys validates tables.<name>.owner_key: the column must exist,
+// be NOT NULL, and be part of the primary key so the owner of a row cannot be
+// changed by an update. It returns no problems for missing tables, which
+// CheckDesired already reports as table_missing.
+func checkOwnerKeys(ctx context.Context, q pgxQuerier, tables []syncconf.TableRow, relations map[string]relationInfo) ([]Problem, error) {
+	hasOwnerKey := false
+	for _, t := range tables {
+		if t.OwnerKey != "" {
+			hasOwnerKey = true
+			break
+		}
+	}
+	if !hasOwnerKey {
+		return nil, nil
+	}
+	var schemas, names []string
+	for _, t := range tables {
+		if t.OwnerKey == "" {
+			continue
+		}
+		schema, name, err := parseTableName(t.Table)
+		if err != nil {
+			return nil, fmt.Errorf("plancheck: table %q: %w", t.Table, err)
+		}
+		key := qualifiedKey(schema, name)
+		if !relations[key].present {
+			continue
+		}
+		schemas = append(schemas, schema)
+		names = append(names, name)
+	}
+	if len(schemas) == 0 {
+		return nil, nil
+	}
+	columns, err := newExplainStore(q).tableColumns(ctx, schemas, names)
+	if err != nil {
+		return nil, err
+	}
+	var problems []Problem
+	for _, t := range tables {
+		if t.OwnerKey == "" {
+			continue
+		}
+		schema, name, err := parseTableName(t.Table)
+		if err != nil {
+			return nil, fmt.Errorf("plancheck: table %q: %w", t.Table, err)
+		}
+		key := qualifiedKey(schema, name)
+		ri := relations[key]
+		if !ri.present {
+			continue
+		}
+		var col *tableColumn
+		for i := range columns[key] {
+			if columns[key][i].Name == t.OwnerKey {
+				col = &columns[key][i]
+				break
+			}
+		}
+		if col == nil {
+			problems = append(problems, Problem{
+				Severity: SeverityError,
+				Code:     "owner_key_unknown_column",
+				Table:    key,
+				Message:  fmt.Sprintf("owner_key column %q does not exist", t.OwnerKey),
+			})
+			continue
+		}
+		if !col.NotNull {
+			problems = append(problems, Problem{
+				Severity: SeverityError,
+				Code:     "owner_key_nullable",
+				Table:    key,
+				Message:  fmt.Sprintf("owner_key column %q must be NOT NULL", t.OwnerKey),
+			})
+		}
+		pk := false
+		for _, c := range ri.pkCols {
+			if c == t.OwnerKey {
+				pk = true
+				break
+			}
+		}
+		if !pk {
+			problems = append(problems, Problem{
+				Severity: SeverityError,
+				Code:     "owner_key_not_pk",
+				Table:    key,
+				Message:  fmt.Sprintf("owner_key column %q must be part of the primary key so a row cannot change owner", t.OwnerKey),
+			})
+		}
 	}
 	return problems, nil
 }

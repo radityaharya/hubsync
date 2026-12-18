@@ -409,6 +409,15 @@ func tableChangeText(c syncconf.Change) string {
 		return fmt.Sprintf("move table %s from channel %s to %s", c.Key, c.Old, c.New)
 	case "pk_cols":
 		return fmt.Sprintf("primary key columns for %s change from %s to %s", c.Key, c.Old, c.New)
+	case "owner_key":
+		oldKey, newKey := c.Old, c.New
+		if oldKey == "" {
+			oldKey = "none"
+		}
+		if newKey == "" {
+			newKey = "none"
+		}
+		return fmt.Sprintf("owner_key for %s changes from %s to %s", c.Key, oldKey, newKey)
 	default:
 		return fmt.Sprintf("table %s %s changes from %s to %s", c.Key, c.Field, c.Old, c.New)
 	}
