@@ -109,6 +109,9 @@ behind purged history:
   oldest retained `commit_no` for the channel (a fresh channel with no cursor
   row is not treated as a gap).
 
+An initial load sets the channel cursor to at least the channel's purge
+watermark, so a node loaded after a purge does not immediately appear gapped.
+
 On a gap, `Next` and `Ack` do not cut or ack an empty batch and do not advance
 the cursor. They mark the peer `needs_load` and return `outbox.ErrDeliveryGap`;
 the hub maps that to `409 reload_required`. Resume also selects `needs_load`

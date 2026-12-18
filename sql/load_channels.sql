@@ -1,4 +1,14 @@
-SELECT c.channel, COALESCE(m.max_no, 0)::bigint
+SELECT c.channel,
+       GREATEST(
+         COALESCE(m.max_no, 0),
+         COALESCE(
+           (SELECT value::bigint
+              FROM hs_meta
+             WHERE key = 'purge_watermark:' || c.channel
+               AND value ~ '^[0-9]+$'),
+           0
+         )
+       )::bigint
   FROM (
     SELECT DISTINCT t.channel
       FROM hs_route r

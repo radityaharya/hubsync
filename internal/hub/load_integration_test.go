@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"hubsync/internal/agent"
 	"hubsync/internal/db"
 	"hubsync/internal/hub"
+	"hubsync/internal/outbox"
 	"hubsync/internal/testutil"
 	"hubsync/internal/wire"
 )
@@ -847,6 +849,122 @@ func TestTLOAD_BeginErrorsAndFinishIdempotency(t *testing.T) {
 	}
 	if code, body := postLoadFinish(t, hubURL, loadTestToken2, "store2", begin2.LoadID); code != http.StatusOK {
 		t.Fatalf("store2 finish status = %d: %s", code, body)
+	}
+}
+
+func insertLoadTxn(t *testing.T, pool *pgxpool.Pool, channel string, commitNo int64) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed txn: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', $1, true)`,
+		strconv.FormatInt(commitNo, 10)); err != nil {
+		t.Fatalf("set commit_no: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hs_txn (channel) VALUES ($1)`, channel); err != nil {
+		t.Fatalf("insert hs_txn: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed txn: %v", err)
+	}
+}
+
+// The initial load cursor must cover purged history for the channel:
+// otherwise the first cut sees a delivery gap and marks the node needs_load
+// forever. K = greatest(max retained commit_no, per-channel purge watermark).
+func TestTLOAD_CursorCoversPurgeWatermark(t *testing.T) {
+	cases := []struct {
+		name       string
+		seedTxns   []int64
+		deleteTxns bool
+		meta       map[string]string
+		wantK      int64
+	}{
+		{
+			name:       "all_txns_purged_with_watermark",
+			seedTxns:   []int64{5, 7},
+			deleteTxns: true,
+			meta:       map[string]string{"purge_watermark": "1", "purge_watermark:catalog": "8"},
+			wantK:      8,
+		},
+		{
+			name:     "watermark_below_max_retained",
+			seedTxns: []int64{20},
+			meta:     map[string]string{"purge_watermark": "1", "purge_watermark:catalog": "8"},
+			wantK:    20,
+		},
+		{
+			name:     "sentinel_without_channel_watermark",
+			seedTxns: []int64{12},
+			meta:     map[string]string{"purge_watermark": "1"},
+			wantK:    12,
+		},
+		{
+			name:     "no_watermark",
+			seedTxns: []int64{12},
+			wantK:    12,
+		},
+		{
+			name:     "malformed_watermark_ignored",
+			seedTxns: []int64{12},
+			meta:     map[string]string{"purge_watermark": "1", "purge_watermark:catalog": "not-a-number"},
+			wantK:    12,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, hubPool, hubURL := startLoadHub(t, nil)
+			setupLoadSchema(t, hubPool)
+			registerLoadConfig(t, hubPool)
+			for _, no := range tc.seedTxns {
+				insertLoadTxn(t, hubPool, "catalog", no)
+			}
+			if tc.deleteTxns {
+				loadExec(t, hubPool, `DELETE FROM hs_txn WHERE channel = 'catalog'`)
+			}
+			for k, v := range tc.meta {
+				loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ($1, $2)`, k, v)
+			}
+			if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+				t.Fatalf("register store1: %v", err)
+			}
+
+			begin := postLoadBegin(t, hubURL, loadTestToken, "store1")
+			if got := begin.Channels["catalog"]; got != tc.wantK {
+				t.Fatalf("begin channel K = %d, want %d", got, tc.wantK)
+			}
+			if code, body := postLoadFinish(t, hubURL, loadTestToken, "store1", begin.LoadID); code != http.StatusOK {
+				t.Fatalf("finish status = %d: %s", code, body)
+			}
+			waitNodeStatus(t, hubPool, "store1", "active", 5*time.Second)
+
+			var acked int64
+			if err := hubPool.QueryRow(ctx,
+				`SELECT acked_no FROM hs_cursor WHERE peer = 'store1' AND channel = 'catalog'`).Scan(&acked); err != nil {
+				t.Fatalf("read cursor: %v", err)
+			}
+			if acked != tc.wantK {
+				t.Fatalf("cursor acked_no = %d, want %d", acked, tc.wantK)
+			}
+			gap, err := outbox.ReadGap(ctx, hubPool, "store1", "catalog")
+			if err != nil {
+				t.Fatalf("ReadGap: %v", err)
+			}
+			if gap.Gapped() {
+				t.Fatalf("gap after load = %+v, want not gapped", gap)
+			}
+			c := outbox.New(outbox.Options{Pool: hubPool})
+			if _, err := c.Next(ctx, "store1", "catalog"); err != nil {
+				t.Fatalf("Next after load: %v", err)
+			}
+			if status := nodeStatus(t, hubPool, "store1"); status != "active" {
+				t.Fatalf("node status after Next = %q, want active", status)
+			}
+		})
 	}
 }
 
