@@ -23,6 +23,7 @@ import (
 
 var (
 	hubHelloSQL           = sqlfs.Must("hub_hello.sql")
+	hubHelloStatusSQL     = sqlfs.Must("hub_hello_status.sql")
 	hubTelemetryUpsertSQL = sqlfs.Must("hub_telemetry_upsert.sql")
 	hubAgentVersionSQL    = sqlfs.Must("hub_hello_agent_version.sql")
 	reAgentVersion        = regexp.MustCompile(`^[0-9A-Za-z._+-]{1,40}$`)
@@ -65,6 +66,13 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reject blocked/disabled nodes before touching hs_node so their periodic
+	// /hello polls never refresh last_seen or defeat max_outbox_age eviction.
+	if status, ok := nodeStatusFromContext(r.Context()); ok && (status == "blocked" || status == "disabled") {
+		wire.WriteError(w, wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked"))
+		return
+	}
+
 	releaseDB, ok := s.pools.tryAcquire(classControl)
 	if !ok {
 		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
@@ -75,21 +83,34 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	now := s.clock.Now().UTC()
 	var status, cfgRaw string
 	err := db.InTx(r.Context(), s.pool, func(tx pgx.Tx) error {
-		return tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status, &cfgRaw)
+		for range 2 {
+			err := tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status, &cfgRaw)
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			// Conditional UPDATE skipped the row (or it was removed); read the
+			// current status to distinguish blocked/disabled from missing node.
+			if err := tx.QueryRow(r.Context(), hubHelloStatusSQL, nodeID).Scan(&status); err != nil {
+				return err
+			}
+			if status != "needs_load" && status != "loading" && status != "active" {
+				return nil
+			}
+		}
+		return wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "node state changed")
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
 			return
 		}
+		var wireErr *wire.Error
+		if errors.As(err, &wireErr) {
+			wire.WriteError(w, err)
+			return
+		}
 		s.log.Error("hello update failed", logging.KeyNodeID, nodeID, "error", err)
 		wire.WriteError(w, fmt.Errorf("hub: hello: %w", err))
-		return
-	}
-	cfgVersion, err := strconv.ParseInt(cfgRaw, 10, 64)
-	if err != nil {
-		s.log.Error("invalid config_version in hs_meta", logging.KeyNodeID, nodeID, "error", err)
-		wire.WriteError(w, fmt.Errorf("hub: config_version: %w", err))
 		return
 	}
 
@@ -101,6 +122,13 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.log.Error("unknown node status", logging.KeyNodeID, nodeID, "status", status)
 		wire.WriteError(w, fmt.Errorf("hub: unknown node status %q", status))
+		return
+	}
+
+	cfgVersion, err := strconv.ParseInt(cfgRaw, 10, 64)
+	if err != nil {
+		s.log.Error("invalid config_version in hs_meta", logging.KeyNodeID, nodeID, "error", err)
+		wire.WriteError(w, fmt.Errorf("hub: config_version: %w", err))
 		return
 	}
 

@@ -719,7 +719,7 @@ Errors are `{"error": {"code": "...", "message": "...", "retry_after_s": 30}}`.
 | --- | --- | --- | --- |
 | 400 | `bad_batch` | Malformed body, count or range mismatch | Mark batch `failed`, alert; do not retry blindly |
 | 401 | `unauthorized` | Bad token or node id | Back off 5 min, log loudly |
-| 403 | `node_blocked` | Node disabled or blocked | Stop syncing, keep retrying `/hello` every 5 min |
+| 403 | `node_blocked` | Node disabled or blocked (rejected `/hello` does not update `last_seen` or `schema_version`) | Stop syncing, keep retrying `/hello` every 5 min |
 | 409 | `schema_mismatch` | Payload has a column the receiver lacks | Hold the batch, retry after `retry_after_s`; never drop columns |
 | 409 | `reload_required` | Node must run an initial load | Start the load flow |
 | 413 | `too_large` | Compressed body over `hub.max_compressed_body`, decompressed body over `hub.max_uncompressed_body` (default 1 GiB), or decompression ratio over `hub.max_decompression_ratio` | Cannot happen within `max_txn_rows`; alert |

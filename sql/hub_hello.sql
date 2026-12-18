@@ -4,6 +4,7 @@ WITH updated AS (
          schema_version = $2,
          status = CASE WHEN status = 'needs_load' THEN 'loading' ELSE status END
    WHERE node_id = $3
+     AND status IN ('needs_load', 'loading', 'active')
   RETURNING status
 )
 SELECT status,

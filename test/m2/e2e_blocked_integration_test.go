@@ -38,9 +38,10 @@ func TestM2_BlockedNodeCannotLoadOrPull(t *testing.T) {
 			if got := m2NodeStatus(t, h.Pool, nodeID); got != status {
 				t.Fatalf("hub node status after hello = %q, want %q", got, status)
 			}
-			// D-017: liveness is still recorded for a blocked node.
-			if lastSeen := m2LastSeen(t, h.Pool, nodeID); lastSeen == nil {
-				t.Fatalf("hub node last_seen = NULL after blocked hello, want recorded")
+			// Blocked/disabled /v1/hello must not refresh last_seen so janitor
+			// MarkOfflineNodes can still evict long-paused nodes past max_outbox_age.
+			if lastSeen := m2LastSeen(t, h.Pool, nodeID); lastSeen != nil {
+				t.Fatalf("hub node last_seen = %v after %s hello, want NULL (unchanged)", lastSeen, status)
 			}
 
 			// /v1/load/begin: 403 node_blocked.
