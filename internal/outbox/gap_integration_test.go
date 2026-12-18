@@ -128,3 +128,39 @@ func TestAck_DeliveryGapDoesNotAdvanceCursorOrAckBatch(t *testing.T) {
 		t.Fatalf("node status = %q, want needs_load", got)
 	}
 }
+
+// An open batch cut before a purge must not be returned once the cursor is
+// behind purged history: Next marks the peer needs_load instead.
+func TestNext_OpenBatchBehindPurgeMarksNeedsLoad(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := setup(t)
+	mustExec(t, ctx, pool, `
+		INSERT INTO hs_node (node_id, node_group, status) VALUES ('store1', 'store', 'active')`)
+	seedTxn(t, ctx, pool, testChannel, 1, 1)
+	seedTxn(t, ctx, pool, testChannel, 2, 1)
+
+	c := outbox.New(outbox.Options{Pool: pool})
+	b, err := c.Next(ctx, "store1", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("first Next = (%+v, %v), want an open batch", b, err)
+	}
+	mustExec(t, ctx, pool, `
+		INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', $1, 0)
+		ON CONFLICT (peer, channel) DO UPDATE SET acked_no = 0`, testChannel)
+	mustExec(t, ctx, pool, `
+		INSERT INTO hs_meta (key, value) VALUES ('purge_watermark', '1'), ('purge_watermark:trading', '1')`)
+
+	again, err := c.Next(ctx, "store1", testChannel)
+	if again != nil || !errors.Is(err, outbox.ErrDeliveryGap) {
+		t.Fatalf("Next on open batch behind purge = (%+v, %v), want ErrDeliveryGap", again, err)
+	}
+	if got := mustQueryString(t, ctx, pool, `SELECT status FROM hs_node WHERE node_id = 'store1'`); got != "needs_load" {
+		t.Fatalf("node status = %q, want needs_load", got)
+	}
+}
+
+func TestReadGap_NilQueryer(t *testing.T) {
+	if _, err := outbox.ReadGap(context.Background(), nil, "store1", testChannel); err == nil {
+		t.Fatal("ReadGap(nil) = nil error, want error")
+	}
+}
