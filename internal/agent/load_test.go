@@ -360,3 +360,14 @@ func TestTLOAD_LoadTableIntegrityTrailers(t *testing.T) {
 		})
 	}
 }
+
+func TestTLOAD_RejectsNULColumnNames(t *testing.T) {
+	h := http.Header{}
+	h.Set(loadColumnsJSONHeader, `["id\u0000"]`)
+	if cols, err := parseLoadColumnsHeader(h); err == nil {
+		t.Fatalf("parseLoadColumnsHeader accepted NUL column: %v", cols)
+	}
+	if _, err := buildAgentCopySQL("public.price", []string{"id\x00"}); err == nil {
+		t.Fatal("buildAgentCopySQL accepted NUL column")
+	}
+}

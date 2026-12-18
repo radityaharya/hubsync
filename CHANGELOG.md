@@ -143,6 +143,16 @@ First public version.
   `updated_at` column of another type (text, integer, date, `timestamp without
   time zone`) was cast from JSON text to `timestamptz`, so backfill either
   failed with a cast error or refused rows using the wrong semantics.
+- `admin verify` and the snapshot loader keep legal identifiers intact:
+  verify's SQL template substitution no longer rescans inserted table or
+  primary-key column names (a table whose name contained `/*where*/`,
+  `/*table*/` or `/*pk_expr*/` could silently compare a different relation or
+  fail), and both verify read transactions pin
+  `standard_conforming_strings = on` so a primary-key column containing a
+  backslash hashes the same when one database or role defaults it off. The
+  loader's column quoting now rejects NUL bytes instead of silently dropping
+  them through pgx identifier sanitizing (which could rename a column in the
+  COPY statement), and verify rejects NUL bytes in requested table names.
 
 - Configuration log redaction removes every password form pgx accepts. Before,
   `Config.Redacted` (also used by `String` and `slog.LogValue`) used Go's

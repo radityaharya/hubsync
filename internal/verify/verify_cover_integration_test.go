@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"hubsync/internal/testutil"
 	"hubsync/internal/verify"
 )
 
@@ -206,5 +207,68 @@ func TestM4Verify_KeyPaginationAndDiffCap(t *testing.T) {
 	}
 	if strings.Contains(string(tr.Keys[0].PK), "1006") == false {
 		t.Errorf("first differing key = %s, want first extra id 1006", tr.Keys[0].PK)
+	}
+}
+
+// A legal table name can contain the literal text verify uses as SQL template
+// placeholders. Substitution must not rescan the inserted identifier (which
+// silently compared a different table and could hide drift).
+func TestM4Verify_PlaceholderTextInIdentifiers(t *testing.T) {
+	hub, node := newPair(t)
+	ctx := context.Background()
+	// The decoy table is equal on both sides, while the requested table differs.
+	execBoth(t, hub, node, `CREATE TABLE public.odd (id int PRIMARY KEY, v text)`)
+	execBoth(t, hub, node, `CREATE TABLE "public"."odd/*where*/" (id int PRIMARY KEY, v text)`)
+	execBoth(t, hub, node, `INSERT INTO public.odd VALUES (1, 'same')`)
+	if _, err := hub.Exec(ctx, `INSERT INTO "public"."odd/*where*/" VALUES (1, 'hub')`); err != nil {
+		t.Fatalf("insert hub odd: %v", err)
+	}
+	if _, err := node.Exec(ctx, `INSERT INTO "public"."odd/*where*/" VALUES (1, 'node')`); err != nil {
+		t.Fatalf("insert node odd: %v", err)
+	}
+
+	rep, err := verify.Compare(ctx, hub, node, verify.Options{
+		Tables: []string{"public.odd/*where*/"},
+		Ranges: 4,
+	})
+	if err != nil {
+		t.Fatalf("Compare placeholder-named table: %v", err)
+	}
+	if len(rep.Tables) != 1 || rep.Tables[0].Table != "public.odd/*where*/" {
+		t.Fatalf("report = %+v, want public.odd/*where*/", rep)
+	}
+	if rep.Equal() {
+		t.Fatalf("Compare placeholder-named table = equal (compared decoy?), want changed key: %+v", rep)
+	}
+	if tr := rep.Tables[0]; tr.RowsA != 1 || tr.RowsB != 1 || len(tr.Keys) != 1 || tr.Keys[0].Reason != verify.ReasonChanged {
+		t.Fatalf("table report = %+v, want one changed key", tr)
+	}
+}
+
+// A legal primary-key column name can contain a backslash. Verify must parse
+// its generated SQL string literal the same way regardless of either session's
+// standard_conforming_strings default.
+func TestM4Verify_BackslashKeyColumnWithNonstandardStrings(t *testing.T) {
+	hub, node := newPair(t)
+	ctx := context.Background()
+	const ddl = `CREATE TABLE public.bs_keys ("a\b" int PRIMARY KEY, v text)`
+	execBoth(t, hub, node, ddl)
+	execBoth(t, hub, node, `INSERT INTO public.bs_keys VALUES (1, 'same')`)
+
+	hubSession := sessionPool(t, testutil.DSN(t, hub), map[string]string{
+		"standard_conforming_strings": "on",
+	})
+	nodeSession := sessionPool(t, testutil.DSN(t, node), map[string]string{
+		"standard_conforming_strings": "off",
+	})
+	rep, err := verify.Compare(ctx, hubSession, nodeSession, verify.Options{
+		Tables: []string{"public.bs_keys"},
+		Ranges: 4,
+	})
+	if err != nil {
+		t.Fatalf("Compare backslash key column: %v", err)
+	}
+	if !rep.Equal() || rep.Tables[0].RowsA != 1 || rep.Tables[0].RowsB != 1 {
+		t.Fatalf("Compare backslash key column = %+v, want equal row", rep)
 	}
 }

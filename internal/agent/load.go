@@ -717,6 +717,9 @@ func parseLoadColumnsHeader(h http.Header) ([]string, error) {
 			if c == "" {
 				return nil, fmt.Errorf("empty column in %s header", loadColumnsJSONHeader)
 			}
+			if strings.IndexByte(c, 0) >= 0 {
+				return nil, fmt.Errorf("NUL byte in column name in %s header", loadColumnsJSONHeader)
+			}
 		}
 		return cols, nil
 	}
@@ -734,6 +737,9 @@ func parseLoadColumns(header string) ([]string, error) {
 		if p == "" {
 			return nil, errors.New("empty column in X-Columns header")
 		}
+		if strings.IndexByte(p, 0) >= 0 {
+			return nil, errors.New("NUL byte in column name in X-Columns header")
+		}
 		cols = append(cols, p)
 	}
 	return cols, nil
@@ -746,7 +752,11 @@ func buildAgentCopySQL(table string, cols []string) (string, error) {
 	}
 	quoted := make([]string, len(cols))
 	for i, c := range cols {
-		quoted[i] = load.QuoteColumn(c)
+		q, err := load.QuoteColumnChecked(c)
+		if err != nil {
+			return "", err
+		}
+		quoted[i] = q
 	}
 	return "COPY " + q + " (" + strings.Join(quoted, ", ") + ") FROM STDIN (FORMAT csv)", nil
 }

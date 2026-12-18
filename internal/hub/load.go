@@ -556,7 +556,11 @@ func buildLoadCopySQL(schema, name string, cols, pkCols []string, filter, nodeID
 	quotedTable := pgx.Identifier{schema, name}.Sanitize()
 	quotedCols := make([]string, len(cols))
 	for i, col := range cols {
-		quotedCols[i] = "t." + load.QuoteColumn(col)
+		q, err := load.QuoteColumnChecked(col)
+		if err != nil {
+			return "", fmt.Errorf("column %q: %w", col, err)
+		}
+		quotedCols[i] = "t." + q
 	}
 	var b strings.Builder
 	b.WriteString("COPY (SELECT ")

@@ -904,7 +904,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 | `hubsync admin lww purge-tombstones --older-than DUR [--confirm]` | Dry-run or hard-delete old LWW tombstones proven acked by every active peer, and every disabled/blocked peer still within `hub.max_outbox_age` or whose cursor is at or above the channel purge watermark |
 | `hubsync admin rewind --node N --to TS` | Run against the hub: move the hub's send cursors for spoke N back to transaction time TS, so the hub re-sends its changes to N (hub restored from backup) |
 | `hubsync admin rewind --local --to TS` | Run against a spoke's own database: move the spoke's push cursor (`hs_cursor` peer `hub`) back to TS so it re-pushes its changes to the hub. Covers only outbox data still retained; older rows need `admin backfill` |
-| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke; both read transactions pin `TimeZone` (UTC) and the other value-rendering session GUCs (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`) so checksums and key text do not depend on either database's defaults; exit 0 equal, 3 differences, 1 error |
+| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke; both read transactions pin `TimeZone` (UTC), the other value-rendering session GUCs (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`) and `standard_conforming_strings = on` so checksums, key text and generated key-name literals do not depend on either database's defaults; exit 0 equal, 3 differences, 1 error |
 
 ### Rules
 

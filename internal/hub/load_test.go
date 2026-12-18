@@ -394,3 +394,9 @@ func TestTLOAD_LegacyLoadColumnsRejectsDELAndControl(t *testing.T) {
 		t.Fatal("legacyLoadColumnsSafe rejected ordinary columns")
 	}
 }
+
+func TestTLOAD_BuildLoadCopySQLRejectsNULColumn(t *testing.T) {
+	if q, err := buildLoadCopySQL("public", "price", []string{"id\x00"}, []string{"id"}, "", "store1"); err == nil {
+		t.Fatalf("buildLoadCopySQL accepted NUL column: %s", q)
+	}
+}

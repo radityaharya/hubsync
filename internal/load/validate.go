@@ -73,9 +73,20 @@ func QuoteTable(raw string) (string, error) {
 	return pgx.Identifier{schema, name}.Sanitize(), nil
 }
 
-// QuoteColumn quotes a single column identifier for SQL.
+// QuoteColumn quotes a single column identifier for SQL. Callers handling a
+// name from outside the catalog should use QuoteColumnChecked: PostgreSQL names
+// cannot contain NUL, and pgx.Identifier.Sanitize drops NUL bytes silently.
 func QuoteColumn(col string) string {
 	return pgx.Identifier{col}.Sanitize()
+}
+
+// QuoteColumnChecked validates and quotes a column identifier for SQL,
+// rejecting NUL bytes rather than quoting to a different, valid identifier.
+func QuoteColumnChecked(col string) (string, error) {
+	if strings.IndexByte(col, 0) >= 0 {
+		return "", errors.New("load: column name contains a NUL byte")
+	}
+	return QuoteColumn(col), nil
 }
 
 // RewriteFilter replaces every :target lexer token in a validated route filter
