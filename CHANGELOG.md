@@ -47,6 +47,11 @@ First public version.
   (`retries_total / attempts_total`, clamped to 0..1, null when either count
   is missing or `attempts_total` is 0) from fresh `/v1/hello` telemetry. Before,
   the row always reported `retry_rate` as not collected.
+- A paced spoke (fresh telemetry with `paced_seconds > 0`) is counted with
+  behind spokes in the Overview banner/tile/worst-behind and in-memory behind
+  history, matching the Spokes page filter/counts. Before, only the Spokes page
+  counted paced as behind, so Overview could report 0 behind and no worst
+  spoke while the Spokes page showed paced spokes under behind.
 - Console reads of growing history tables are bounded. The Errors view returns
   the newest 200 dead letters and newest 1000 failed batches, Overview groups
   at most the newest 1000 failed batches, and a spoke detail event log reads
