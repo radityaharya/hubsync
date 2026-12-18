@@ -152,7 +152,11 @@ First public version.
   backslash hashes the same when one database or role defaults it off. The
   loader's column quoting now rejects NUL bytes instead of silently dropping
   them through pgx identifier sanitizing (which could rename a column in the
-  COPY statement), and verify rejects NUL bytes in requested table names.
+  COPY statement), and verify rejects NUL bytes in requested table names. The
+  hub's per-table snapshot COPY transaction also pins
+  `standard_conforming_strings = on`, so generated column-name keys and
+  route-filter literals containing backslashes load unchanged when the hub
+  role or database defaults it off.
 
 - Configuration log redaction removes every password form pgx accepts. Before,
   `Config.Redacted` (also used by `String` and `slog.LogValue`) used Go's

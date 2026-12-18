@@ -88,8 +88,14 @@ func insertLocalAgentNode(t *testing.T, pool *pgxpool.Pool, nodeID string) {
 
 func startLoadHub(t *testing.T, mutate func(*hub.Options)) (*hub.Server, *pgxpool.Pool, string) {
 	t.Helper()
-	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "hub")
+	srv, hubURL := startLoadHubOnPool(t, pool, mutate)
+	return srv, pool, hubURL
+}
+
+func startLoadHubOnPool(t *testing.T, pool *pgxpool.Pool, mutate func(*hub.Options)) (*hub.Server, string) {
+	t.Helper()
+	ctx := context.Background()
 	if _, err := admin.RegisterNode(ctx, pool, "hub", "hub", nil); err != nil && !errors.Is(err, admin.ErrNodeExists) {
 		t.Fatalf("register hub node: %v", err)
 	}
@@ -134,7 +140,7 @@ func startLoadHub(t *testing.T, mutate func(*hub.Options)) (*hub.Server, *pgxpoo
 		_ = pub.Close()
 		_ = adm.Close()
 	})
-	return srv, pool, "http://" + pub.Addr().String()
+	return srv, "http://" + pub.Addr().String()
 }
 
 func newLoadAgent(t *testing.T, hubURL string, pool *pgxpool.Pool, nodeID, token string, mod func(*agent.Options)) *agent.Agent {
@@ -1932,5 +1938,76 @@ func TestTLOAD_LoadSerializesConcurrentWriter(t *testing.T) {
 	}
 	if !maps.Equal(spokeRows, hubRows) {
 		t.Fatalf("spoke and hub diverged after concurrent writer: spoke=%d hub=%d", len(spokeRows), len(hubRows))
+	}
+}
+
+// The hub's per-table COPY query embeds column names and route-filter literals
+// as SQL string literals. A hub connection whose role/database defaults
+// standard_conforming_strings to off must still parse backslash identifiers
+// and filter values literally.
+func TestTLOAD_HubCopyPinsStandardConformingStrings(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.NewMigratedDB(t, "hub")
+	cfg, err := pgxpool.ParseConfig(testutil.DSN(t, base))
+	if err != nil {
+		t.Fatalf("parse hub DSN: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["standard_conforming_strings"] = "off"
+	hubPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open off hub pool: %v", err)
+	}
+	t.Cleanup(hubPool.Close)
+	var setting string
+	if err := hubPool.QueryRow(ctx, `SHOW standard_conforming_strings`).Scan(&setting); err != nil {
+		t.Fatalf("show standard_conforming_strings: %v", err)
+	}
+	if setting != "off" {
+		t.Fatalf("hub session standard_conforming_strings = %q, want off", setting)
+	}
+
+	_, hubURL := startLoadHubOnPool(t, hubPool, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	const ddl = `CREATE TABLE public."bs\tbl" ("id\key" int PRIMARY KEY, "v\col" text NOT NULL)`
+	const table = `public.bs\tbl`
+	const keyCol = `id\key`
+	const valCol = `v\col`
+	loadExec(t, hubPool, ddl)
+	loadExec(t, spokePool, ddl)
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ($1, 'catalog', 'row', ARRAY[$2])`, table, keyCol)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr)
+		VALUES ($1, 'hub', 'store', $2)`, table, `o.row_data->>'v\col' = 'v\al'`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	loadExec(t, hubPool, `INSERT INTO "public"."bs\tbl" ("id\key", "v\col") VALUES (1, $1)`, `v\al`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load with standard_conforming_strings=off hub session: %v", err)
+	}
+	var js string
+	q := "SELECT to_jsonb(t)::text FROM " + pgx.Identifier{"public", `bs\tbl`}.Sanitize() + " t"
+	if err := spokePool.QueryRow(ctx, q).Scan(&js); err != nil {
+		t.Fatalf("read loaded row: %v", err)
+	}
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(js), &row); err != nil {
+		t.Fatalf("decode loaded row %q: %v", js, err)
+	}
+	var gotKey int
+	if err := json.Unmarshal(row[keyCol], &gotKey); err != nil || gotKey != 1 {
+		t.Fatalf("loaded %q = %s (%v), want 1", keyCol, row[keyCol], err)
+	}
+	var colVal string
+	if err := json.Unmarshal(row[valCol], &colVal); err != nil {
+		t.Fatalf("decode %q: %v", valCol, err)
+	}
+	if colVal != `v\al` {
+		t.Fatalf("loaded %q = %q, want backslash literal", valCol, colVal)
 	}
 }

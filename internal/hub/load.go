@@ -31,6 +31,7 @@ var (
 	loadTablesSQL            = sqlfs.Must("load_tables.sql")
 	loadColumnsSQL           = sqlfs.Must("load_columns.sql")
 	loadPKColsSQL            = sqlfs.Must("load_pk_cols.sql")
+	loadPinStringsSQL        = sqlfs.Must("load_standard_conforming_strings.sql")
 	loadCursorUpsertSQL      = sqlfs.Must("load_cursor_upsert.sql")
 	loadDeleteOpenBatchesSQL = sqlfs.Must("load_delete_open_batches.sql")
 	loadConsumeSkipDrainSQL  = sqlfs.Must("hub_load_consume_skip_outbox_drain.sql")
@@ -353,6 +354,11 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	if _, err := tx.Exec(ctx, "SET TRANSACTION SNAPSHOT '"+snapshot+"'"); err != nil {
 		s.log.Error("load table import snapshot failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
 		wire.WriteError(w, fmt.Errorf("hub: load table: snapshot: %w", err))
+		return
+	}
+	if _, err := tx.Exec(ctx, loadPinStringsSQL); err != nil {
+		s.log.Error("load table pin strings failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
+		wire.WriteError(w, fmt.Errorf("hub: load table: standard_conforming_strings: %w", err))
 		return
 	}
 	cols, err := loadTableColumns(ctx, tx, schema, name)
