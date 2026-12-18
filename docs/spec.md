@@ -1086,7 +1086,7 @@ No ORM. No global mutable state. Add other dependencies only with a one-line jus
 
 ### Makefile targets
 
-`make lint`, `make test`, `make itest` (`ITEST_GROUP=core|apply-sim|e2e|cluster` runs one CI group, `RACE=0` drops `-race`), `make bench-check` (performance guardrails, meaningful only on the CI runner), `make sim-db SEEDS=3` (real-Postgres simulator; `make sim SEEDS=200` is the in-memory skeleton), `make build`, `make migrate-up`.
+`make lint`, `make test`, `make itest` (`ITEST_GROUP=core|apply-sim|e2e|cluster` runs one CI group, `RACE=0` drops `-race`), `make bench-check` (performance guardrails, meaningful only on the CI runner), `make sim-db SEEDS=3` (real-Postgres simulator; `make sim` is the in-memory skeleton), `make build`, `make migrate-up`.
 
 ## 12. Testing strategy
 
@@ -1151,7 +1151,7 @@ Rules:
 | Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
 | Short Postgres simulation | `make sim-db SEEDS=3` against a PostgreSQL 18 service | Every pull request that changes code | 10 min |
 | Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only); `perfreport` compares every metric with the median of the last 10 `main` runs (history on the `perf-data` branch) and fails when a gated metric is more than 25% worse; the table goes to the job summary and a PR comment | Every pull request and push to `main` | 30 min |
-| Long simulation and benchmarks | `make sim SEEDS=200 bench` (`make sim` is the in-memory skeleton) | Nightly | 60 min |
+| Benchmarks | `make bench` | Nightly | 60 min |
 | Real-Postgres simulation | `make sim-db SEEDS=20 SPOKES=6` against a PostgreSQL 18 service | Nightly | 60 min |
 | Soak | `make soak HOURS=72` | Before release | 72 h |
 
@@ -1238,7 +1238,7 @@ All five milestones are built. M0 to M3 met their gates. M4 met every gate excep
 | M1. Capture, ordering, spoke-to-hub push | Commit ticket, row and statement capture, `admin init`, `admin capture install\|verify\|remove`, janitor partition creation, outbox cutter and resend, NDJSON wire with zstd and gzip, `/hello` and `/push`, token auth, sequential applier, agent push loop, capture and ceiling benchmarks | T-ORD-1 to 5, T-CAP-1 to 9, T-BATCH-1 to 3, T-APPLY-1 and 2; 100,000-line stocktake in one statement (`test/m1`); SIGKILL at random points while writers run (`test/chaos`) | done |
 | M2. Channels, hub-to-spoke, routing, load | Per-channel cursors and priority, `cross_channel` policy, route predicates and `config_version`, `admin plan\|apply`, `/pull` and `/ack`, snapshot load, `admin backfill` and `node reload`, fast-path apply with sequential fallback, `schema_mismatch`, lag and skew metrics | T-APPLY-3 and 4, T-ROUTE-2, T-LOAD-1, T-CAP-10; 1 million hub rows loaded, then live changes at p95 under 30 s (`test/m2`) | done |
 | M3. Relay, conflicts, admission, failures | Hub relay with original origin, LWW apply, `hs_touch`, `hs_conflict_log`, apply worker pool with `reserved_workers` and `429 channel_busy`, `max_attempts` and blocked channels, `admin batch retry\|skip`, dead letter by whole transaction, `admin ownership check`, `admin rewind`, partition purge | T-ROUTE-1, T-LWW-1, T-APPLY-5, T-CHAN-1 and 2, T-OPS-1 and 2 | done |
-| M4. Hardening and release | Full simulator with every section 12 fault, 200 seeds nightly; full-scale benchmarks and tuning notes; `admin verify`; hub HA failover test and restore rehearsal; token rotation, TLS, privileges and log scrubbing; runbooks; release packaging | Simulator and nightly run green; HA failover test green (`test/ha`); restore rehearsal green (`test/restore`); benchmarks recorded (section 12) | done except the 72-hour soak |
+| M4. Hardening and release | Full simulator with every section 12 fault; nightly real-Postgres simulation (20 seeds, 6 spokes); full-scale benchmarks and tuning notes; `admin verify`; hub HA failover test and restore rehearsal; token rotation, TLS, privileges and log scrubbing; runbooks; release packaging | Simulator and nightly run green; HA failover test green (`test/ha`); restore rehearsal green (`test/restore`); benchmarks recorded (section 12) | done except the 72-hour soak |
 
 ### Open release gate
 
