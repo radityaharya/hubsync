@@ -41,8 +41,8 @@ where the code adds a concrete field or file, it is linked.
 | **Flow** | The direction of a route in `sync.yaml`: `store->hub`, `hub->store` or `store->store`. `store->store` means hub relay and requires `store->hub`; filters are allowed only on flows into stores. | spec §6; `internal/syncconf/` |
 | **Filter expression** | SQL boolean over `o.row_data`, `o.pk`, `o.op` and bound `:target` (the target node id), for example `o.row_data->>'store_id' = :target`. Columns used must be immutable after insert. | spec §3, §6 |
 | **Sync config (`sync.yaml`)** | The declarative YAML file kept in git listing channels, tables and routes; applied to the hub with `admin plan -f` / `admin apply -f`. Channels, tables and routes live in the hub database, not in process YAML. | spec §6, §10; `deploy/sync.yaml`; `internal/syncconf/` |
-| **`config_version`** | Counter in hub `hs_meta` bumped on every `admin apply` (not on node registration); agents report their version in `/v1/hello` and fetch `/v1/config` when behind. | spec §6; `internal/hub/config.go`, `internal/agent/config.go` |
-| **`schema_version`** | Schema version recorded in `hs_meta` by embedded migrations and reported in `/v1/hello`; used to spot schema drift between nodes. | spec §3, §10; `internal/db/migrate.go` |
+| **`config_version`** | Counter in hub `hs_meta` bumped by one when `admin apply` changes something (a no-op apply leaves it unchanged; node registration does not bump it); agents report their version in `/v1/hello` and fetch `/v1/config` when behind. | spec §6; `internal/hub/config.go`, `internal/agent/config.go` |
+| **`schema_version`** | Goose schema version set in `hs_meta` after migrations run (and at node start) and reported in `/v1/hello`; used to spot schema drift between nodes. | spec §3, §10; `internal/db/migrate.go` |
 
 ## Apply, conflicts and resync
 

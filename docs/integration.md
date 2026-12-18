@@ -282,8 +282,8 @@ in order:
    `hubsync admin capture install` on every node so generated functions are
    current. `capture verify` checks triggers, mode, key columns and relation
    kind but does **not** compare function bodies (spec §10 step 5).
-6. `hs_meta.schema_version` is bumped by each migration and reported in
-   `/v1/hello` (spec §10 step 6). On this branch use
+6. `hs_meta.schema_version` is set to the goose schema version after
+   migrations run and reported in `/v1/hello` (spec §10 step 6). On this branch use
    `hubsync admin migrate status` as the authority for a database's embedded
    migration version; see [`upgrade.md`](runbooks/upgrade.md).
 

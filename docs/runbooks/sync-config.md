@@ -39,7 +39,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
    | Table channel change | blocked; the drained channel-move procedure is NOT YET implemented, and `apply` refuses this even with `--confirm` |
    | Channel remove | blocked while a table in the desired file still uses it; otherwise confirm (the undelivered-backlog check is NOT YET implemented) |
 
-4. Apply on the hub. `apply` is declarative: an object absent from the file is removed; it writes everything in one transaction and bumps `hs_meta.config_version` by one (node registration does not bump it). For any `confirm`-risk change, pass `--confirm` explicitly:
+4. Apply on the hub. `apply` is declarative: an object absent from the file is removed; it writes the changes in one transaction and bumps `hs_meta.config_version` by one when there is at least one change (a no-op apply prints `no changes` and leaves it unchanged; node registration does not bump it). For any `confirm`-risk change, pass `--confirm` explicitly:
 
    ```sh
    hubsync admin apply -f sync.yaml

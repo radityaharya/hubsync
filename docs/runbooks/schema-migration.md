@@ -26,7 +26,7 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
    hubsync admin migrate up
    ```
 
-2. Roll out the new **hub** binaries (`hubsync hub`), then confirm hub readiness. The hub reports its `schema_version` in `/v1/hello`; `hs_meta.schema_version` is bumped by each migration (spec section 10, step 6):
+2. Roll out the new **hub** binaries (`hubsync hub`), then confirm hub readiness. The hub reports its `schema_version` in `/v1/hello`; `hs_meta.schema_version` is set to the goose schema version after migrations run (spec section 10, step 6):
 
    ```sql
    SELECT key, value FROM hs_meta WHERE key = 'schema_version';
