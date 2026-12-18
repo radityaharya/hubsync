@@ -675,14 +675,12 @@ func TestAdvGeneratedColumns(t *testing.T) {
 
 // ---- documented divergences (see the task report QUESTIONS) ---------------
 
-// TestAdvKnown_TimestampPKTextDiffersIsNotCollapsed documents that the fast
-// path collapses by the pk jsonb text, not by the key value. The same instant
-// in two textual spellings (two sessions with different TimeZone produce them
-// via to_jsonb) is two "keys" to the collapse, so a later delete of the
-// second spelling does not remove a row written under the first spelling, and
-// an insert+update pair raises 21000. The sequential path is correct.
-func TestAdvKnown_TimestampPKTextDiffersIsNotCollapsed(t *testing.T) {
-	t.Skip("QUESTION: fast path collapses on pk jsonb text; timestamptz pk spelled with different offsets diverges from sequential (spec section 8 fast path: last change per primary key). Fix needs a change to the collapse key in fastpath.go/lww.go/relay SQL: advisor ruling required")
+// TestAdvTimestampPK_DeleteSpelledDifferently: the same instant in two textual
+// spellings (two sessions with different TimeZone produce them via to_jsonb)
+// is one key. A delete of the second spelling removes the row written under the
+// first, on both paths. The collapse groups by the decoded key, not by its text
+// (collapse.go); more shapes are in timestamp_pk_integration_test.go.
+func TestAdvTimestampPK_DeleteSpelledDifferently(t *testing.T) {
 	for _, p := range advPaths {
 		t.Run(p.name, func(t *testing.T) {
 			pool := setupDB(t)
