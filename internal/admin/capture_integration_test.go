@@ -543,3 +543,79 @@ func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 		t.Errorf("existing install gained applying_role during migration; old installs should fall back until admin init is re-run")
 	}
 }
+
+// TestPGCaptureInstaller_ModeChangeReplacesOldTriggers: changing a table's
+// hs_table.capture_mode and re-running capture install (which is what the
+// agent config reconciler and `capture install --all` do) must replace the
+// triggers of the old mode with the triggers of the new mode. Leaving both
+// sets installed captures every write twice, makes capture verify report
+// mode_mismatch, and keeps the statement-mode immutable-primary-key check
+// alive after a switch back to row mode.
+func TestPGCaptureInstaller_ModeChangeReplacesOldTriggers(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+	captureExec(t, pool, `CREATE TABLE public.items (id int PRIMARY KEY, name text)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		 VALUES ('public.items', 'trading', 'row', ARRAY['id'])`)
+	inst := admin.NewCaptureInstaller(pool)
+
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install row: %v", err)
+	}
+	captureExec(t, pool, `UPDATE hs_table SET capture_mode = 'statement' WHERE table_name = 'public.items'`)
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install statement: %v", err)
+	}
+	drifts, err := inst.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify statement: %v", err)
+	}
+	if len(drifts) != 0 {
+		t.Fatalf("Verify after row->statement = %+v, want clean", drifts)
+	}
+	if n := captureTriggerCount(t, pool, "public", "items"); n != 4 {
+		t.Errorf("capture triggers after row->statement = %d, want 4 (ins, upd, del, no_truncate)", n)
+	}
+
+	captureExec(t, pool, `INSERT INTO public.items VALUES (1, 'a')`)
+	var outboxRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.items'`).Scan(&outboxRows); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if outboxRows != 1 {
+		t.Errorf("outbox rows for one insert after row->statement = %d, want 1", outboxRows)
+	}
+	captureExec(t, pool, `DELETE FROM public.items`)
+	captureExec(t, pool, `DELETE FROM hs_outbox`)
+
+	captureExec(t, pool, `UPDATE hs_table SET capture_mode = 'row' WHERE table_name = 'public.items'`)
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install row again: %v", err)
+	}
+	drifts, err = inst.Verify(ctx)
+	if err != nil {
+		t.Fatalf("Verify row: %v", err)
+	}
+	if len(drifts) != 0 {
+		t.Fatalf("Verify after statement->row = %+v, want clean", drifts)
+	}
+	if n := captureTriggerCount(t, pool, "public", "items"); n != 2 {
+		t.Errorf("capture triggers after statement->row = %d, want 2 (row, no_truncate)", n)
+	}
+	// A primary-key update is allowed in row mode; a leftover statement
+	// trigger would still reject it.
+	if _, err := pool.Exec(ctx, `INSERT INTO public.items VALUES (1, 'a')`); err != nil {
+		t.Fatalf("insert after statement->row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.items SET id = 2 WHERE id = 1`); err != nil {
+		t.Fatalf("primary-key update after statement->row: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.items'`).Scan(&outboxRows); err != nil {
+		t.Fatalf("count outbox after mode round trip: %v", err)
+	}
+	if outboxRows != 3 {
+		t.Errorf("outbox rows after insert + key change in row mode = %d, want 3", outboxRows)
+	}
+}

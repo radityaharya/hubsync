@@ -71,6 +71,8 @@ BEGIN
 END $$;
 
 -- Triggers
+DROP TRIGGER IF EXISTS "hs_cap_row" ON "public"."Odd Table";
+
 DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."Odd Table";
 
 DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."Odd Table";
