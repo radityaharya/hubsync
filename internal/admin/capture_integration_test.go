@@ -299,3 +299,221 @@ func TestCaptureTriggersFireInReplicaRole(t *testing.T) {
 		t.Errorf("applying touch updated_by = %q, want incoming", updatedBy)
 	}
 }
+
+func TestApplyingGuardRoleCheck(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('shared')`)
+	captureExec(t, pool, `CREATE TABLE public.apply_guard (
+		id int PRIMARY KEY, name text NOT NULL,
+		updated_at timestamptz NOT NULL, updated_by text NOT NULL, deleted_at timestamptz)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		 VALUES ('public.apply_guard', 'shared', 'row', ARRAY['id'])`)
+	captureExec(t, pool,
+		`INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		 VALUES ('public.apply_guard', 'store', 'hub', true)`)
+
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.apply_guard"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	var dbName string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName); err != nil {
+		t.Fatalf("current_database: %v", err)
+	}
+	role := dbName + "_attacker"
+	roleIdent := pgx.Identifier{role}.Sanitize()
+	captureExec(t, pool, `CREATE ROLE `+roleIdent+` SUPERUSER`)
+	defer func() { _, _ = pool.Exec(ctx, `DROP ROLE IF EXISTS `+roleIdent) }()
+
+	t.Run("hubsync role may apply without capture", func(t *testing.T) {
+		err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO public.apply_guard (id, name, updated_at, updated_by)
+				VALUES (1, 'incoming', '2001-02-03T04:05:06Z', 'incoming')`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("allowed applying insert: %v", err)
+		}
+		var outbox int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.apply_guard' AND pk = '{"id":1}'::jsonb`).Scan(&outbox); err != nil {
+			t.Fatalf("count outbox: %v", err)
+		}
+		if outbox != 0 {
+			t.Errorf("outbox rows for allowed applying insert = %d, want 0", outbox)
+		}
+		var updatedBy string
+		if err := pool.QueryRow(ctx, `SELECT updated_by FROM public.apply_guard WHERE id = 1`).Scan(&updatedBy); err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+		if updatedBy != "incoming" {
+			t.Errorf("updated_by for allowed applying insert = %q, want incoming", updatedBy)
+		}
+	})
+
+	t.Run("non-hubsync role cannot skip capture or touch", func(t *testing.T) {
+		err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO public.apply_guard (id, name, updated_at, updated_by)
+				VALUES (2, 'local', '2000-01-01T00:00:00Z', 'caller')`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("non-hubsync applying insert: %v", err)
+		}
+		var outbox int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.apply_guard' AND pk = '{"id":2}'::jsonb`).Scan(&outbox); err != nil {
+			t.Fatalf("count outbox: %v", err)
+		}
+		if outbox != 1 {
+			t.Errorf("outbox rows for non-hubsync applying insert = %d, want 1 (capture must not be skipped)", outbox)
+		}
+		var updatedBy string
+		if err := pool.QueryRow(ctx, `SELECT updated_by FROM public.apply_guard WHERE id = 2`).Scan(&updatedBy); err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+		if updatedBy != "store-017" {
+			t.Errorf("updated_by for non-hubsync applying insert = %q, want store-017 (touch must stamp)", updatedBy)
+		}
+	})
+
+	t.Run("non-hubsync role cannot bypass truncate or LWW delete guards", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
+			t.Fatalf("set role: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			t.Fatalf("set applying: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `TRUNCATE public.apply_guard`); err == nil {
+			t.Fatal("TRUNCATE succeeded for non-hubsync role with applying=on, want error")
+		} else if !strings.Contains(err.Error(), "TRUNCATE is not allowed") {
+			t.Errorf("TRUNCATE error = %q, want hs_block_truncate error", err.Error())
+		}
+		_ = tx.Rollback(ctx)
+
+		tx, err = pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
+			t.Fatalf("set role: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			t.Fatalf("set applying: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM public.apply_guard WHERE id = 2`); err == nil {
+			t.Fatal("hard DELETE succeeded for non-hubsync role with applying=on, want error")
+		} else if !strings.Contains(err.Error(), "hard DELETE on last-write-wins table") {
+			t.Errorf("DELETE error = %q, want LWW no-delete error", err.Error())
+		}
+	})
+
+	t.Run("old install without applying_role falls back to allowing any role", func(t *testing.T) {
+		captureExec(t, pool, `DELETE FROM hs_meta WHERE key = 'applying_role'`)
+		err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO public.apply_guard (id, name, updated_at, updated_by)
+				VALUES (3, 'legacy', '2001-02-03T04:05:06Z', 'incoming')`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("legacy fallback insert: %v", err)
+		}
+		var outbox int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.apply_guard' AND pk = '{"id":3}'::jsonb`).Scan(&outbox); err != nil {
+			t.Fatalf("count outbox: %v", err)
+		}
+		if outbox != 0 {
+			t.Errorf("outbox rows for legacy fallback = %d, want 0 (old behaviour)", outbox)
+		}
+	})
+}
+
+// TestMigration00010_UpgradesExistingTriggers simulates an old install with
+// installed capture triggers and an existing node_id: down/up of 00010 leaves
+// the old install's applying_role fallback (missing key) but upgrades every
+// existing trigger to ENABLE ALWAYS.
+func TestMigration00010_UpgradesExistingTriggers(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	captureExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store-017')`)
+	captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+	captureExec(t, pool, `CREATE TABLE public.items (id int PRIMARY KEY, name text)`)
+	captureExec(t, pool, `CREATE TABLE public.items_stmt (id int PRIMARY KEY, name text)`)
+	captureExec(t, pool,
+		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		 VALUES ('public.items', 'trading', 'row', ARRAY['id']),
+		        ('public.items_stmt', 'trading', 'statement', ARRAY['id'])`)
+	inst := admin.NewCaptureInstaller(pool)
+	if err := inst.Install(ctx, "public.items"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if err := inst.Install(ctx, "public.items_stmt"); err != nil {
+		t.Fatalf("Install statement: %v", err)
+	}
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00010: %v", err)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `
+		SELECT tgenabled::text FROM pg_trigger
+		 WHERE tgrelid = 'public.items'::regclass AND tgname = 'hs_no_truncate'`).Scan(&state); err != nil {
+		t.Fatalf("read tgenabled after down: %v", err)
+	}
+	if state != "O" {
+		t.Fatalf("hs_no_truncate tgenabled after down = %q, want O", state)
+	}
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up 00010: %v", err)
+	}
+	var notAlways int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_trigger t
+		  JOIN pg_class c ON c.oid = t.tgrelid
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'items' AND NOT t.tgisinternal
+		   AND t.tgname IN ('hs_cap_row', 'hs_no_truncate')
+		   AND t.tgenabled <> 'A'`).Scan(&notAlways); err != nil {
+		t.Fatalf("count triggers not always: %v", err)
+	}
+	if notAlways != 0 {
+		t.Errorf("%d trigger(s) not ENABLE ALWAYS after migration up", notAlways)
+	}
+	var stmtGuard bool
+	if err := pool.QueryRow(ctx, `
+		SELECT prosrc LIKE '%IF hs_applying() THEN RETURN NULL; END IF;%'
+		  FROM pg_proc
+		 WHERE proname = 'hs_cap_items_stmt_ins'`).Scan(&stmtGuard); err != nil {
+		t.Fatalf("read statement function guard: %v", err)
+	}
+	if !stmtGuard {
+		t.Errorf("statement-mode generated function was not upgraded to hs_applying()")
+	}
+	var hasRole bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'applying_role')`).Scan(&hasRole); err != nil {
+		t.Fatalf("check applying_role: %v", err)
+	}
+	if hasRole {
+		t.Errorf("existing install gained applying_role during migration; old installs should fall back until admin init is re-run")
+	}
+}

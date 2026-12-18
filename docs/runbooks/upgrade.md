@@ -35,10 +35,11 @@ Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-
    ```
 
    This step is optional in the sense that `hubsync hub` and `hubsync agent` both run `migrate up` themselves at start; running it first lets you see a migration failure before the hub is serving.
-3. Regenerate the capture functions, then verify (spec section 10 step 5; `capture verify` does not compare function bodies):
+3. Regenerate the capture functions, re-run the idempotent `admin init` to record `hs_meta.applying_role` for the applying-role guard (doctor warns until it is set), then verify (spec section 10 step 5; `capture verify` does not compare function bodies):
 
    ```sh
    hubsync admin capture install --all --config /etc/hubsync/hub.yaml
+   hubsync admin init                --config /etc/hubsync/hub.yaml
    hubsync admin capture verify      --config /etc/hubsync/hub.yaml
    ```
 4. Start the new hub. Wait for `GET <admin_listen>/readyz` to answer 200.

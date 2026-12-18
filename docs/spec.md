@@ -293,7 +293,7 @@ DECLARE
   tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
   jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; i int;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
   IF TG_OP <> 'INSERT' THEN jo := to_jsonb(OLD); END IF;
   IF TG_OP = 'UPDATE' AND jo = jn
@@ -331,7 +331,7 @@ END $$;
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
     SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
     FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
@@ -352,7 +352,7 @@ END $$;
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
                SELECT 1 FROM new_rows hs__n
                WHERE (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no) = (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no))) THEN
@@ -388,24 +388,28 @@ CREATE TRIGGER hs_cap_upd AFTER UPDATE ON public.stocktake_line
   FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_upd();
 CREATE TRIGGER hs_cap_del AFTER DELETE ON public.stocktake_line
   REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_del();
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_ins;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_upd;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_del;
 
 -- Both modes: block TRUNCATE outside the loader.
 CREATE FUNCTION hs_block_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') <> 'on' THEN
+  IF NOT hs_applying() THEN
     RAISE EXCEPTION 'hubsync: TRUNCATE is not allowed on synced table %', TG_TABLE_NAME;
   END IF;
   RETURN NULL;
 END $$;
 CREATE TRIGGER hs_no_truncate BEFORE TRUNCATE ON public.stocktake_line
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_no_truncate;
 ```
 
 This is a reference implementation. It must pass the capture tests in section 12 before it is trusted.
 
 ### Behaviour that must hold
 
-- Loop prevention: while the applier runs it sets `hubsync.applying = on`, so no capture trigger fires; the router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
+- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
@@ -414,7 +418,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 - `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. Capture fails closed: until `admin init` has set them, every capturing statement raises. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
 - `hs_outbox_seq` may cache values because `seq` orders rows only inside one transaction; order between transactions comes from commit numbers.
 - Deletes store the full old row in `row_data`, so route filters can evaluate them. Generated columns appear in `row_data`; the applier skips them.
-- Never use `session_replication_role = replica` on synced tables outside the loader; it silences capture.
+- Capture, touch, TRUNCATE-guard and commit-ticket triggers are `ENABLE ALWAYS`, so `session_replication_role = replica` does not silence capture or bypass the guard; `admin capture verify` and `doctor` flag triggers whose `tgenabled` is not `A` and any `session_replication_role != origin` in `pg_db_role_setting` role/database defaults.
 
 ### Admin commands
 
@@ -422,7 +426,7 @@ This is a reference implementation. It must pass the capture tests in section 12
 | --- | --- |
 | `hubsync admin init` | Create control tables and functions, set database-level settings, register the node |
 | `hubsync admin capture install --table T` (or `--all`) | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, generate and create the triggers for its `capture_mode`; idempotent. `--all` does this for every `hs_table` row and prints `rewrote capture: <table>` for each table it rewrote |
-| `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog; non-zero exit on drift |
+| `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog, require `tgenabled = 'A'` on capture/touch triggers, and flag `session_replication_role != origin` in role/database defaults (`pg_db_role_setting`); non-zero exit on drift |
 | `hubsync admin capture remove --table T` | Drop the triggers and the generated functions |
 
 ## 5. Ordering and batching
@@ -530,7 +534,7 @@ It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURR
 
 - Long or idle transactions no longer delay sync, but they block partition drops. Keep `idle_in_transaction_session_timeout` (suggested 60 s) on application roles.
 - Applications must not run `SET CONSTRAINTS ALL IMMEDIATE` in capturing transactions; it fires the commit ticket early and holds the ticket lock for the rest of the transaction.
-- Prepared (two-phase) transactions are not supported on synced databases: the commit ticket would hold the lock from `PREPARE` until `COMMIT PREPARED` and stall every capturing commit.
+- Prepared (two-phase) transactions are not supported on synced databases: the commit ticket would hold the lock from `PREPARE` until `COMMIT PREPARED` and stall every capturing commit. `hubsync doctor` warns when `max_prepared_transactions > 0` or `pg_prepared_xacts` is non-empty.
 
 ## 6. Channels and routing
 
@@ -837,7 +841,7 @@ A node enters `needs_load` when it is registered, when it was offline past `max_
 
 ### Spoke to hub: backfill
 
-Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`.
+Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`.
 
 ### Resync commands
 
@@ -898,7 +902,7 @@ hub:                             # used when role: hub
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
-Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`).
+Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00010 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then).
 
 ### PostgreSQL settings (starting points, tune after M4 benchmarks)
 

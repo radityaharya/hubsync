@@ -42,12 +42,14 @@ Exit codes:
 | `server_version` | `server_version_num` is at least 14 (spec minimum). `wal_level` is reported but not required. | `ok` / `fail` |
 | `privileges` | The `hs_*` tables exist, or the connection role can `CREATE` in schema `public` so migrations can create them. | `ok` / `fail` |
 | `schema` | All expected `hs_*` tables exist and the database migration version equals the binary's embedded version. | `ok` / `fail` |
-| `capture` | Capture verification reports no drift (trigger, mode, key columns, orphan triggers), using the same check as `hubsync admin capture verify`. | `ok` / `fail` |
+| `capture` | Capture verification reports no drift (trigger, mode, key columns, orphan triggers), requires `tgenabled = 'A'` (`ENABLE ALWAYS`) on capture and touch triggers, and flags `session_replication_role != origin` in role/database defaults (`pg_db_role_setting`), using the same check as `hubsync admin capture verify`. | `ok` / `fail` |
 | `capture_functions` | Reminder that capture verification does not compare generated function bodies (spec section 10, schema migrations step 5): re-run `hubsync admin capture install --all` after a release or table schema migration. | `ok` (informational) |
 | `max_connections` | For hubs, `max_connections` covers `hub.apply_workers + 8`, the pool size `hubsync hub` opens. | `ok` / `fail`; `ok` not applicable for agents |
 | `track_functions` | Reports `track_functions`; `capture_mean_ms` telemetry requires `pl` or `all`. | `ok` (informational, fix hint when off) |
 | `timeouts` | Warns when `statement_timeout` is non-zero (can cancel long applies) or `idle_in_transaction_session_timeout` is set below the spec's 60 s starting point (can drop long apply transactions). | `ok` / `warn` |
 | `pg_stat_statements` | Reports whether the extension is installed or available. | `ok` (informational) |
+| `applying_role` | Reads `hs_meta.applying_role`, the hubsync role allowed to use `hubsync.applying = 'on'`. Warns when the key is missing (an old install before `admin init` is re-run; applying falls back to allowing any role). | `ok` / `warn` / `fail` |
+| `prepared_transactions` | Warns when `max_prepared_transactions > 0` or `pg_prepared_xacts` is non-empty; `PREPARE TRANSACTION` holds the commit-ticket lock until `COMMIT/ROLLBACK PREPARED` and stalls capturing commits. | `ok` / `warn` / `fail` |
 | `hub_reachability` | For agents: `GET <agent.hub_url>/readyz` with the agent TLS settings. | `ok` / `fail`; `ok` not applicable for hubs |
 | `clock_skew` | Local time minus the hub response `Date` header: `warn` above 5 s, `fail` above 60 s, `warn` if the header is missing. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
 | `token_file` | The token file is a non-empty regular file, owner-readable and not world-readable; group/other permission bits produce a `warn`, world-readable produces a `fail`. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
@@ -74,9 +76,11 @@ Exit codes:
 - **A `tls_*` check or `hub_url_scheme` failed or warned:** follow its `fix:` line and see [TLS](tls.md); after replacing the files, reload the hub (certificate and key) or the agent (CA file) with `systemctl reload` or `kill -HUP <pid>`; a bad new file is refused and the old one keeps serving.
 - **`clock_skew` warned/failed:** point both hosts at the same NTP/chrony source; LWW tables alert when skew exceeds 2 s (spec section 10, alerts).
 - **`timeouts` warned:** unset `statement_timeout` for the hubsync role or database, and keep `idle_in_transaction_session_timeout` at the spec starting point of `60s`.
+- **`applying_role` warned:** run `hubsync admin init` (idempotent) on that node to record the hubsync role in `hs_meta.applying_role`; until then `hubsync.applying = 'on'` is honoured for every role.
+- **`prepared_transactions` warned:** disable prepared transactions (`max_prepared_transactions = 0`, restart PostgreSQL) and finish any entries in `pg_prepared_xacts`; see [limits](limits.md#prepared-transactions-and-deferred-constraints).
 - **`disk_free` warned/failed:** free space on the filesystem holding the PostgreSQL data directory before it fills; partition drops and vacuum need headroom.
 
 ## Notes
 
-- The checks and their fix hints live in `internal/doctor`; SQL for the read-only settings and catalog queries lives in `sql/doctor_settings.sql`, `sql/doctor_privileges.sql`, `sql/doctor_hs_tables.sql` and `sql/doctor_pg_stat_statements.sql`.
+- The checks and their fix hints live in `internal/doctor`; SQL for the read-only settings and catalog queries lives in `sql/doctor_settings.sql`, `sql/doctor_privileges.sql`, `sql/doctor_hs_tables.sql`, `sql/doctor_pg_stat_statements.sql`, `sql/doctor_applying_role.sql` and `sql/doctor_prepared_xacts.sql`.
 - `hubsync doctor` does not replace `hubsync admin verify` (data comparison between hub and node) or the add-a-spoke verification steps in [add a spoke](add-a-spoke.md).

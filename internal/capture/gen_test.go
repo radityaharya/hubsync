@@ -553,8 +553,11 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 				if !strings.HasPrefix(fn, "CREATE OR REPLACE FUNCTION ") {
 					t.Errorf("Functions[%d] is not CREATE OR REPLACE FUNCTION: %q", i, fn)
 				}
-				if !strings.Contains(fn, "current_setting('hubsync.applying', true)") {
-					t.Errorf("Functions[%d] lacks applying guard", i)
+				if !strings.Contains(fn, "IF hs_applying() THEN RETURN NULL; END IF;") {
+					t.Errorf("Functions[%d] lacks role-aware applying guard", i)
+				}
+				if strings.Contains(fn, "current_setting('hubsync.applying', true)") {
+					t.Errorf("Functions[%d] checks hubsync.applying directly instead of hs_applying()", i)
 				}
 				if strings.Count(fn, "hs_register(") != 1 || !strings.Contains(fn, "IF hs__cnt > 0 THEN") {
 					t.Errorf("Functions[%d] does not call hs_register only when cnt > 0", i)

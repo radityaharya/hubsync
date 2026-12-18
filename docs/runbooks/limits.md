@@ -25,6 +25,18 @@ Status: measured on the chaos suite. Items marked **bug** are open: they fail to
 | Primary key update | row mode: captured as delete of the old key plus insert of the new key, including a key swap through a temporary key in one transaction | statement mode: the `UPDATE` is refused at write time | `ERROR: hubsync: primary key of public.hv cannot change in statement mode (SQLSTATE P0001)` | capture mode per table |
 | `TRUNCATE` of a synced table | blocked in both modes, also in a multi-table `TRUNCATE`, with `RESTART IDENTITY`; a table referenced by a foreign key is refused by PostgreSQL first | The statement fails, data stays; a non-synced table in the same database is not affected. The initial load is the only caller allowed to truncate. | `ERROR: hubsync: TRUNCATE is not allowed on synced table hv (SQLSTATE P0001)`; for a referenced table `ERROR: cannot truncate a table referenced in a foreign key constraint (SQLSTATE 0A000)` | none |
 
+## Prepared transactions and deferred constraints
+
+Prepared transactions (two-phase commit) are not supported on synced databases. `PREPARE TRANSACTION` runs the deferred commit ticket (`hs_commit_ticket`) and keeps the `hubsync.commit_ticket` advisory lock until `COMMIT PREPARED` or `ROLLBACK PREPARED`. Every capturing commit on that node queues behind it for as long as the prepared transaction stays open, which can stall all sync writes. The same happens if an application runs `SET CONSTRAINTS ALL IMMEDIATE` inside a capturing transaction: the deferred ticket trigger fires mid-transaction and holds the ticket lock for the rest of the transaction instead of releasing it at commit.
+
+- Keep `max_prepared_transactions = 0` (the PostgreSQL default) on hub and spoke databases, and do not use two-phase commit for transactions that write synced tables.
+- Do not run `SET CONSTRAINTS ALL IMMEDIATE` in transactions that write synced tables; leave the commit ticket deferred until commit.
+- `hubsync doctor` warns when `max_prepared_transactions > 0` and when `pg_prepared_xacts` is non-empty (`prepared_transactions` check). Clear an accidental prepared transaction with `COMMIT PREPARED` or `ROLLBACK PREPARED`, and disable prepared transactions with `ALTER SYSTEM SET max_prepared_transactions = 0` plus a PostgreSQL restart.
+
+## Concurrent backfill
+
+`hubsync admin backfill` locks each chunk's source rows `FOR SHARE` for the chunk transaction. A concurrent application update to a row in that chunk waits until the backfill chunk commits and then captures its own change with a higher commit number, so a stale backfill image can never commit after a newer application update.
+
 ## Values that travel
 
 Round-trip checked table by table (`admin verify` equality plus a text-form digest) in row and statement mode: control characters 0x01 to 0x1F and 0x7F, `\`, `\N`, `\.`, quotes and `$$`; 4-byte emoji, RTL text and bidi overrides, noncharacters; a text value of 1 MiB minus 4 KiB; jsonb nested 200 levels deep (arrays and objects), duplicate keys, unicode escapes, numbers up to 1000 digits; numeric with 1000 digits, `1e308`, `1e100000`, `-0`, `NaN`, `Infinity`; bytea of all 256 byte values and 256 KiB; `timestamptz`, `timestamp`, `date`, `interval`, `time`, `timetz` at `infinity`, `-infinity`, year 1, year 4713 BC and year 9999; float4/float8 `NaN`, `Infinity`, `5e-324`; arrays with NULL elements, empty arrays and 3-dimensional arrays; enum (with quote and unicode labels), domain, range, multirange, citext, composite and `hstore`-free misc types (uuid, inet, cidr, macaddr, money, bit, tsvector, point, box); primary keys of text with control characters, numeric/bytea/timestamptz/float composites.

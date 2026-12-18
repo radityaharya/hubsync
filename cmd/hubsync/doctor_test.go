@@ -31,6 +31,8 @@ type fakeDoctorDB struct {
 	captureErr    error
 	pgStat        doctor.PGStatStatements
 	pgStatErr     error
+	applyingRole  string
+	applyingErr   error
 	pingErr       error
 }
 
@@ -60,6 +62,10 @@ func (f *fakeDoctorDB) PGStatStatements(context.Context) (doctor.PGStatStatement
 	return f.pgStat, f.pgStatErr
 }
 
+func (f *fakeDoctorDB) ApplyingRole(context.Context) (string, error) {
+	return f.applyingRole, f.applyingErr
+}
+
 type fakeDoctorHTTP struct {
 	fn func(*http.Request) (*http.Response, error)
 }
@@ -87,10 +93,11 @@ func healthyDoctorDB() *fakeDoctorDB {
 			TrackFunctions:                    "pl",
 			IdleInTransactionSessionTimeoutMS: 60000,
 		},
-		privileges: doctor.Privileges{CanCreateSchema: true},
-		hs:         doctor.HSTables{Present: []string{"hs_meta", "hs_node"}},
-		migration:  doctor.BinaryMigrationVersion(),
-		pgStat:     doctor.PGStatStatements{Installed: true, Available: true},
+		privileges:   doctor.Privileges{CanCreateSchema: true},
+		hs:           doctor.HSTables{Present: []string{"hs_meta", "hs_node"}},
+		migration:    doctor.BinaryMigrationVersion(),
+		pgStat:       doctor.PGStatStatements{Installed: true, Available: true},
+		applyingRole: "postgres",
 	}
 }
 

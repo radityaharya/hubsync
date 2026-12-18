@@ -113,6 +113,16 @@ func TestAdminInit_SetsSettingsMetaAndSelfRow(t *testing.T) {
 			if metaVersion != strconv.FormatInt(version, 10) {
 				t.Errorf("hs_meta schema_version = %q, want %d", metaVersion, version)
 			}
+			var currentRole, applyingRole string
+			if err := fresh.QueryRow(ctx, `SELECT current_user`).Scan(&currentRole); err != nil {
+				t.Fatalf("read current_user: %v", err)
+			}
+			if err := fresh.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'applying_role'`).Scan(&applyingRole); err != nil {
+				t.Fatalf("read hs_meta applying_role: %v", err)
+			}
+			if applyingRole != currentRole {
+				t.Errorf("hs_meta applying_role = %q, want current_user %q", applyingRole, currentRole)
+			}
 
 			var count int
 			if err := fresh.QueryRow(ctx, `SELECT count(*) FROM hs_node`).Scan(&count); err != nil {

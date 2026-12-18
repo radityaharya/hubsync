@@ -333,7 +333,7 @@ func statementInsertFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
     FROM new_rows %[2]s, %[3]s
@@ -369,7 +369,7 @@ func statementUpdateFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
                SELECT 1 FROM new_rows %[2]s
                WHERE %[16]s = %[17]s)) THEN
@@ -402,7 +402,7 @@ func statementDeleteFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, to_jsonb(%[2]s.*) AS %[7]srow, pg_column_size(to_jsonb(%[2]s.*)) AS %[7]ssz
     FROM old_rows %[2]s
