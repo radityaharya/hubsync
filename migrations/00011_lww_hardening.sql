@@ -28,7 +28,36 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
+-- Conflict operability: accepting a losing incoming row records who accepted
+-- it and when. Dead letters track pending/replayed/discarded resolution.
+ALTER TABLE hs_conflict_log
+  ADD COLUMN resolution  text,
+  ADD COLUMN resolved_at timestamptz,
+  ADD COLUMN resolved_by text;
+ALTER TABLE hs_conflict_log
+  ADD CONSTRAINT hs_conflict_log_resolution_check
+  CHECK (resolution IS NULL OR resolution = 'accepted');
+
+ALTER TABLE hs_dead_letter
+  ADD COLUMN status      text NOT NULL DEFAULT 'pending',
+  ADD COLUMN resolved_at timestamptz,
+  ADD COLUMN resolved_by text;
+ALTER TABLE hs_dead_letter
+  ADD CONSTRAINT hs_dead_letter_status_check
+  CHECK (status IN ('pending', 'replayed', 'discarded'));
+
 -- +goose Down
+ALTER TABLE hs_dead_letter DROP CONSTRAINT IF EXISTS hs_dead_letter_status_check;
+ALTER TABLE hs_dead_letter
+  DROP COLUMN IF EXISTS resolved_by,
+  DROP COLUMN IF EXISTS resolved_at,
+  DROP COLUMN IF EXISTS status;
+ALTER TABLE hs_conflict_log DROP CONSTRAINT IF EXISTS hs_conflict_log_resolution_check;
+ALTER TABLE hs_conflict_log
+  DROP COLUMN IF EXISTS resolved_by,
+  DROP COLUMN IF EXISTS resolved_at,
+  DROP COLUMN IF EXISTS resolution;
+
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION hs_touch() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

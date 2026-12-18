@@ -1,0 +1,256 @@
+//go:build integration
+
+package admin_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hubsync/internal/admin"
+	"hubsync/internal/clock"
+	"hubsync/internal/db"
+	"hubsync/internal/testutil"
+)
+
+func setupConflictDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	lwwPurgeExec(t, pool, `CREATE TABLE public.customer (
+		customer_id text PRIMARY KEY,
+		name text NOT NULL,
+		updated_at timestamptz NOT NULL,
+		updated_by text NOT NULL,
+		deleted_at timestamptz
+	)`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('shared')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.customer', 'shared', 'row', ARRAY['customer_id'])`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		VALUES ('public.customer', 'store', 'hub', true),
+		       ('public.customer', 'store', 'store', true),
+		       ('public.customer', 'hub', 'store', true)`)
+	if err := admin.NewCaptureInstaller(pool).Install(ctx, "public.customer"); err != nil {
+		t.Fatalf("install capture: %v", err)
+	}
+	return pool
+}
+
+func seedConflict(t *testing.T, pool *pgxpool.Pool, decision, incomingName string) int64 {
+	t.Helper()
+	local := `{"customer_id":"c1","name":"local","note":"n","updated_at":"2026-06-02T00:00:00Z","updated_by":"hub","deleted_at":null}`
+	incoming := `{"customer_id":"c1","name":"` + incomingName + `","note":"n","updated_at":"2026-06-01T00:00:00Z","updated_by":"store1","deleted_at":null}`
+	var id int64
+	err := pool.QueryRow(context.Background(), `
+		INSERT INTO hs_conflict_log (table_name, pk, origin, decision, local_row, incoming)
+		VALUES ('public.customer', '{"customer_id":"c1"}'::jsonb, 'store1', $1, $2::jsonb, $3::jsonb)
+		RETURNING id`, decision, local, incoming).Scan(&id)
+	if err != nil {
+		t.Fatalf("insert conflict: %v", err)
+	}
+	return id
+}
+
+func TestConflicts_ListShowAndAccept(t *testing.T) {
+	ctx := context.Background()
+	pool := setupConflictDB(t)
+	if err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.customer (customer_id, name, updated_at, updated_by)
+			VALUES ('c1', 'local', '2026-06-02T00:00:00Z', 'hub')`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed local row: %v", err)
+	}
+	id := seedConflict(t, pool, "local_won", "incoming")
+	other := seedConflict(t, pool, "incoming_won", "won")
+
+	rows, err := admin.ListConflicts(ctx, pool, 10)
+	if err != nil {
+		t.Fatalf("ListConflicts: %v", err)
+	}
+	if len(rows) != 2 || rows[0].ID != other || rows[1].ID != id {
+		t.Fatalf("ListConflicts = %+v, want newest first ids %d,%d", rows, other, id)
+	}
+	one, err := admin.GetConflict(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("GetConflict: %v", err)
+	}
+	if one.TableName != "public.customer" || one.Origin != "store1" || one.Decision != "local_won" ||
+		one.Resolution != nil || string(one.PK) != `{"customer_id": "c1"}` && string(one.PK) != `{"customer_id":"c1"}` {
+		t.Fatalf("GetConflict = %+v", one)
+	}
+	if _, err := admin.GetConflict(ctx, pool, 999999); !errors.Is(err, admin.ErrConflictNotFound) {
+		t.Fatalf("missing conflict err = %v, want ErrConflictNotFound", err)
+	}
+	if err := admin.AcceptConflict(ctx, pool, other, "alice", &clock.Fake{T: time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC)}); !errors.Is(err, admin.ErrConflictNotLoser) {
+		t.Fatalf("accept incoming_won err = %v, want ErrConflictNotLoser", err)
+	}
+
+	fixed := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	if err := admin.AcceptConflict(ctx, pool, id, "alice", &clock.Fake{T: fixed}); err != nil {
+		t.Fatalf("AcceptConflict: %v", err)
+	}
+	var name, updatedBy string
+	var updatedAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT name, updated_by, updated_at FROM public.customer WHERE customer_id = 'c1'`).
+		Scan(&name, &updatedBy, &updatedAt); err != nil {
+		t.Fatalf("read accepted row: %v", err)
+	}
+	wantFresh := fixed.Add(time.Microsecond)
+	if name != "incoming" || updatedBy != "hub" || !updatedAt.Equal(wantFresh) {
+		t.Fatalf("accepted row = (%q, %q, %v), want (incoming, hub, %v)", name, updatedBy, updatedAt, wantFresh)
+	}
+
+	var outboxCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.customer'`).Scan(&outboxCount); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if outboxCount != 1 {
+		t.Fatalf("outbox rows after accept = %d, want exactly 1 (manual emit, no capture duplicate)", outboxCount)
+	}
+	var origin, op string
+	var rowData string
+	if err := pool.QueryRow(ctx, `SELECT origin, op, row_data::text FROM hs_outbox
+		WHERE table_name = 'public.customer'`).Scan(&origin, &op, &rowData); err != nil {
+		t.Fatalf("read outbox: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(rowData), &obj); err != nil {
+		t.Fatalf("decode outbox row_data: %v", err)
+	}
+	if origin != "hub" || op != "U" || obj["name"] != "incoming" || obj["updated_by"] != "hub" {
+		t.Fatalf("outbox row = origin=%q op=%q row=%s", origin, op, rowData)
+	}
+
+	after, err := admin.GetConflict(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("GetConflict after accept: %v", err)
+	}
+	if after.Resolution == nil || *after.Resolution != "accepted" || after.ResolvedBy == nil ||
+		*after.ResolvedBy != "alice" || after.ResolvedAt == nil || !after.ResolvedAt.Equal(fixed) {
+		t.Fatalf("conflict resolution = %+v", after)
+	}
+	if err := admin.AcceptConflict(ctx, pool, id, "bob", &clock.Fake{T: fixed}); !errors.Is(err, admin.ErrConflictAlreadyResolved) {
+		t.Fatalf("second accept err = %v, want ErrConflictAlreadyResolved", err)
+	}
+	if err := admin.AcceptConflict(ctx, pool, 999999, "bob", &clock.Fake{T: fixed}); !errors.Is(err, admin.ErrConflictNotFound) {
+		t.Fatalf("accept missing err = %v, want ErrConflictNotFound", err)
+	}
+}
+
+func insertDeadLetterRow(t *testing.T, pool *pgxpool.Pool, batchID uuid.UUID, commitNo int64, rows string) int64 {
+	t.Helper()
+	var id int64
+	err := pool.QueryRow(context.Background(), `
+		INSERT INTO hs_dead_letter (batch_id, commit_no, error, rows)
+		VALUES ($1, $2, 'apply: apply_failed', $3::jsonb)
+		RETURNING id`, batchID, commitNo, rows).Scan(&id)
+	if err != nil {
+		t.Fatalf("insert dead letter: %v", err)
+	}
+	return id
+}
+
+func TestDeadletter_ReplayAndDiscard(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	lwwPurgeExec(t, pool, `CREATE SCHEMA app`)
+	lwwPurgeExec(t, pool, `CREATE TABLE app.items (id int PRIMARY KEY, name text NOT NULL)`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+		('hub', 'hub', 'active'), ('store1', 'store', 'active')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('app.items', 'trading', 'row', ARRAY['id'])`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group)
+		VALUES ('app.items', 'store', 'hub'), ('app.items', 'store', 'store')`)
+	oldBatch := uuid.New()
+	lwwPurgeExec(t, pool, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts)
+		VALUES ($1, 'store1', 'trading', 0, 7, 1, 1, 'acked', 0)`, oldBatch)
+
+	validRows := `[{"c":7,"seq":1,"origin":"store1","t":"app.items","op":"I","pk":{"id":1},"row":{"id":1,"name":"replayed"}}]`
+	id := insertDeadLetterRow(t, pool, oldBatch, 7, validRows)
+
+	fixed := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	if err := admin.ReplayDeadLetter(ctx, pool, id, "bob", &clock.Fake{T: fixed}); err != nil {
+		t.Fatalf("ReplayDeadLetter: %v", err)
+	}
+	var name string
+	if err := pool.QueryRow(ctx, `SELECT name FROM app.items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("read replayed row: %v", err)
+	}
+	if name != "replayed" {
+		t.Fatalf("replayed row name = %q, want replayed", name)
+	}
+	// Replay used a fresh batch id, not oldBatch.
+	var oldApplied, newApplied int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM hs_applied_batch WHERE peer = 'store1' AND batch_id = $1),
+		(SELECT count(*) FROM hs_applied_batch WHERE peer = 'store1' AND batch_id <> $1)`, oldBatch).Scan(&oldApplied, &newApplied); err != nil {
+		t.Fatalf("read applied batches: %v", err)
+	}
+	if oldApplied != 0 || newApplied != 1 {
+		t.Fatalf("applied batches old=%d new=%d, want 0/1", oldApplied, newApplied)
+	}
+	// Replay on the hub relays store->store rows with their original origin.
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox WHERE table_name = 'app.items' AND origin = 'store1' AND op = 'I'`); got != 1 {
+		t.Fatalf("relayed outbox rows after replay = %d, want 1", got)
+	}
+	dl, err := admin.Get(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("Get after replay: %v", err)
+	}
+	if dl.Status != admin.DeadLetterReplayed || dl.ResolvedBy == nil || *dl.ResolvedBy != "bob" ||
+		dl.ResolvedAt == nil || !dl.ResolvedAt.Equal(fixed) {
+		t.Fatalf("dead letter after replay = %+v", dl)
+	}
+	if err := admin.ReplayDeadLetter(ctx, pool, id, "bob", &clock.Fake{T: fixed}); !errors.Is(err, admin.ErrDeadLetterResolved) {
+		t.Fatalf("second replay err = %v, want ErrDeadLetterResolved", err)
+	}
+
+	// Discard records who did it.
+	discardID := insertDeadLetterRow(t, pool, oldBatch, 8,
+		`[{"c":8,"seq":1,"origin":"store1","t":"app.items","op":"I","pk":{"id":2},"row":{"id":2,"name":"discard"}}]`)
+	if err := admin.DiscardDeadLetter(ctx, pool, discardID, "carol", &clock.Fake{T: fixed}); err != nil {
+		t.Fatalf("DiscardDeadLetter: %v", err)
+	}
+	dl, err = admin.Get(ctx, pool, discardID)
+	if err != nil {
+		t.Fatalf("Get after discard: %v", err)
+	}
+	if dl.Status != admin.DeadLetterDiscarded || dl.ResolvedBy == nil || *dl.ResolvedBy != "carol" {
+		t.Fatalf("discarded dead letter = %+v", dl)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM app.items WHERE id = 2`); got != 0 {
+		t.Fatalf("discarded row was applied")
+	}
+	if err := admin.DiscardDeadLetter(ctx, pool, discardID, "carol", &clock.Fake{T: fixed}); !errors.Is(err, admin.ErrDeadLetterResolved) {
+		t.Fatalf("second discard err = %v, want ErrDeadLetterResolved", err)
+	}
+	if err := admin.DiscardDeadLetter(ctx, pool, 999999, "carol", &clock.Fake{T: fixed}); !errors.Is(err, admin.ErrDeadLetterNotFound) {
+		t.Fatalf("discard missing err = %v, want ErrDeadLetterNotFound", err)
+	}
+
+	// A replay that still fails leaves the dead letter pending.
+	badID := insertDeadLetterRow(t, pool, oldBatch, 9,
+		`[{"c":9,"seq":1,"origin":"store1","t":"app.items","op":"I","pk":{"id":3},"row":{"id":3,"name":null}}]`)
+	if err := admin.ReplayDeadLetter(ctx, pool, badID, "dave", &clock.Fake{T: fixed}); err == nil {
+		t.Fatal("replay of still-failing transaction succeeded, want error")
+	}
+	dl, err = admin.Get(ctx, pool, badID)
+	if err != nil {
+		t.Fatalf("Get after failed replay: %v", err)
+	}
+	if dl.Status != admin.DeadLetterPending || dl.ResolvedBy != nil {
+		t.Fatalf("failed replay changed dead letter to %+v, want pending", dl)
+	}
+}

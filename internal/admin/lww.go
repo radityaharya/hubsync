@@ -24,11 +24,11 @@ var (
 	// ErrTombstoneNotHub is returned when purge-tombstones runs on a spoke.
 	ErrTombstoneNotHub = errors.New("admin: lww purge-tombstones requires the hub database")
 
-	adminLWWTablesSQL        = sqlfs.Must("admin_lww_tables.sql")
-	adminLWWDeleteCommitSQL  = sqlfs.Must("admin_lww_delete_commit.sql")
-	adminLWWTablesPendingSQL = sqlfs.Must("admin_lww_peer_cursors.sql")
-	adminLWWApplyingOnSQL    = sqlfs.Must("admin_lww_applying_on.sql")
-	adminLWWIdentitySQL      = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminLWWTablesSQL       = sqlfs.Must("admin_lww_tables.sql")
+	adminLWWDeleteCommitSQL = sqlfs.Must("admin_lww_delete_commit.sql")
+	adminLWWPeerCursorsSQL  = sqlfs.Must("admin_lww_peer_cursors.sql")
+	adminLWWApplyingOnSQL   = sqlfs.Must("admin_lww_applying_on.sql")
+	adminLWWIdentitySQL     = sqlfs.Must("admin_rewind_local_identity.sql")
 )
 
 // PurgeTombstonesOptions controls PurgeTombstones.
@@ -114,7 +114,7 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 				return b, nil
 			}
 			b := peerBound{minAcked: int64(^uint64(0) >> 1)}
-			rows, err := tx.Query(ctx, adminLWWTablesPendingSQL, channel, localNode)
+			rows, err := tx.Query(ctx, adminLWWPeerCursorsSQL, channel, localNode)
 			if err != nil {
 				return b, fmt.Errorf("read peer cursors for channel %s: %w", channel, err)
 			}

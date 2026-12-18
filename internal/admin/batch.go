@@ -290,16 +290,19 @@ type DeadLetter struct {
 // DeadLetterRow is one hs_dead_letter row with peer and channel from hs_batch
 // (left join) and list summaries derived from rows.
 type DeadLetterRow struct {
-	ID       int64
-	At       time.Time
-	BatchID  uuid.UUID
-	Peer     string
-	Channel  string
-	CommitNo int64
-	Error    string
-	Rows     json.RawMessage
-	RowCount int
-	Tables   []string
+	ID         int64
+	At         time.Time
+	BatchID    uuid.UUID
+	Peer       string
+	Channel    string
+	CommitNo   int64
+	Error      string
+	Rows       json.RawMessage
+	Status     string
+	ResolvedAt *time.Time
+	ResolvedBy *string
+	RowCount   int
+	Tables     []string
 }
 
 func validateDeadLetterRows(rows []json.RawMessage) error {
@@ -397,13 +400,24 @@ func scanDeadLetters(rows pgx.Rows) ([]DeadLetterRow, error) {
 	for rows.Next() {
 		var d DeadLetterRow
 		var rawRows []byte
+		var resolvedAt sql.NullTime
+		var resolvedBy sql.NullString
 		if err := rows.Scan(
 			&d.ID, &d.At, &d.BatchID, &d.Peer, &d.Channel,
-			&d.CommitNo, &d.Error, &rawRows, &d.RowCount, &d.Tables,
+			&d.CommitNo, &d.Error, &rawRows, &d.Status, &resolvedAt, &resolvedBy,
+			&d.RowCount, &d.Tables,
 		); err != nil {
 			return nil, fmt.Errorf("admin: scan dead letter: %w", err)
 		}
 		d.Rows = json.RawMessage(rawRows)
+		if resolvedAt.Valid {
+			t := resolvedAt.Time
+			d.ResolvedAt = &t
+		}
+		if resolvedBy.Valid {
+			v := resolvedBy.String
+			d.ResolvedBy = &v
+		}
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {

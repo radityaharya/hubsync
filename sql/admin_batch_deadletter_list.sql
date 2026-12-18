@@ -1,5 +1,5 @@
 SELECT d.id, d.at, d.batch_id, coalesce(b.peer, ''), coalesce(b.channel, ''),
-       d.commit_no, d.error, d.rows,
+       d.commit_no, d.error, d.rows, d.status, d.resolved_at, d.resolved_by,
        jsonb_array_length(d.rows) AS row_count,
        coalesce(
          (SELECT array_agg(DISTINCT e->>'t' ORDER BY e->>'t')
