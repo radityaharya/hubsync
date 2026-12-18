@@ -162,18 +162,34 @@ func TestDX4_TokenFileModeWarning(t *testing.T) {
 	if _, ok := tokenFileWarning(p); ok {
 		t.Errorf("mode 0400 must not warn")
 	}
-	if err := os.Chmod(p, 0o644); err != nil { //nolint:gosec // wide mode on purpose
-		t.Fatal(err)
-	}
-	h, ok := tokenFileWarning(p)
-	if !ok {
-		t.Fatal("mode 0644 must warn")
-	}
-	if want := "token file " + p + " is readable by other users (mode 0644)"; h.Cause != want {
-		t.Errorf("cause = %q, want %q", h.Cause, want)
-	}
-	if want := "chmod 0400 " + p; h.Fix != want {
-		t.Errorf("fix = %q, want %q", h.Fix, want)
+	for _, tc := range []struct {
+		mode  os.FileMode
+		cause string
+	}{
+		{0o644, "readable by other users (mode 0644)"},
+		{0o640, "readable by other users (mode 0640)"},
+		{0o604, "readable by other users (mode 0604)"},
+		{0o0440, "readable by other users (mode 0440)"},
+		{0o0040, "readable by other users (mode 0040)"},
+		{0o004, "readable by other users (mode 0004)"},
+		{0o620, "accessible by other users (mode 0620)"},
+		{0o602, "accessible by other users (mode 0602)"},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			if err := os.Chmod(p, tc.mode); err != nil { //nolint:gosec // wide mode on purpose
+				t.Fatal(err)
+			}
+			h, ok := tokenFileWarning(p)
+			if !ok {
+				t.Fatalf("mode %04o must warn", tc.mode)
+			}
+			if want := "token file " + p + " is " + tc.cause; h.Cause != want {
+				t.Errorf("cause = %q, want %q", h.Cause, want)
+			}
+			if want := "chmod 0400 " + p; h.Fix != want {
+				t.Errorf("fix = %q, want %q", h.Fix, want)
+			}
+		})
 	}
 	if _, ok := tokenFileWarning(filepath.Join(dir, "absent")); ok {
 		t.Errorf("a missing file is the config loader's error, not a mode warning")

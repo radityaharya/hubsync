@@ -422,8 +422,9 @@ func hintMisc(_ error, msg string) (hint, bool) {
 	return hint{}, false
 }
 
-// tokenFileWarning reports an agent token file that other users can read. A
-// missing or unreadable file is the config loader's error, not a warning.
+// tokenFileWarning reports an agent token file that group or other users can
+// access. A missing or unreadable file is the config loader's error, not a
+// warning.
 func tokenFileWarning(path string) (hint, bool) {
 	if path == "" {
 		return hint{}, false
@@ -433,11 +434,15 @@ func tokenFileWarning(path string) (hint, bool) {
 		return hint{}, false
 	}
 	perm := info.Mode().Perm()
-	if perm&0o004 == 0 {
+	if perm&0o077 == 0 {
 		return hint{}, false
 	}
+	access := "accessible"
+	if perm&0o044 != 0 {
+		access = "readable"
+	}
 	return hint{
-		Cause: fmt.Sprintf("token file %s is readable by other users (mode %04o)", path, perm),
+		Cause: fmt.Sprintf("token file %s is %s by other users (mode %04o)", path, access, perm),
 		Fix:   "chmod 0400 " + path,
 	}, true
 }

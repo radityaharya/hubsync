@@ -179,6 +179,17 @@ First public version.
   table-filter `EXPLAIN` rewrite now keeps `$1::text` a separate token, as the
   runtime route and load rewrites already did; previously `AND:target` became
   `AND$1::text`, which PostgreSQL rejects.
+- The pre-start agent warning about token file permissions now covers group
+  read/write/execute as well as other permissions (for example mode `0040`,
+  `0440` or `0640`), matching `doctor`, which already warned on group or other
+  bits. Before, only world-readable files (mode bit `0004`) triggered the
+  warning. `0400` and the empty `0600` init placeholder still do not warn.
+- `hubsync init` writes config.yaml and the agent token placeholder through a
+  mode-`0600` temporary sibling installed atomically (rename with `--force`,
+  hard-link without it) and creates the token placeholder before touching an
+  existing config. A failure creating the token or replacing the config no
+  longer truncates or replaces the old config; a wider-mode old config no
+  longer exposes the new contents between the write and `chmod 0600`.
 
 ### Upgrade notes
 

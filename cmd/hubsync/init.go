@@ -152,15 +152,26 @@ func runInit(role config.Role, f initFlags, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSecretFile(cfgPath, []byte(doc), f.force); err != nil {
-		return err
-	}
-	var msg strings.Builder
-	fmt.Fprintf(&msg, "wrote %s (mode 0600)\n", cfgPath)
+	// Create the token placeholder before touching config.yaml so a failure
+	// there (for example a dangling symlink at token) leaves an existing
+	// config untouched. If replacing the config then fails, remove the
+	// placeholder we just created.
+	createdToken := false
 	if role == config.RoleAgent && !tokenExists {
 		if err := writeSecretFile(tokenPath, nil, false); err != nil {
 			return err
 		}
+		createdToken = true
+	}
+	if err := writeSecretFile(cfgPath, []byte(doc), f.force); err != nil {
+		if createdToken {
+			_ = os.Remove(tokenPath)
+		}
+		return err
+	}
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "wrote %s (mode 0600)\n", cfgPath)
+	if createdToken {
 		fmt.Fprintf(&msg, "wrote %s (empty placeholder, mode 0600)\n", tokenPath)
 	}
 	writeInitNextSteps(&msg, role, f, cfgPath, tokenPath)
@@ -170,16 +181,24 @@ func runInit(role config.Role, f initFlags, out io.Writer) error {
 	return nil
 }
 
+// writeSecretFile writes through a mode-0600 temporary sibling and installs it
+// atomically: an existing file is never truncated and its wider mode is never
+// visible on the new contents.
 func writeSecretFile(path string, data []byte, replace bool) error {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	if replace {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	fh, err := os.OpenFile(path, flags, 0o600) //nolint:gosec // path is the operator's --dir plus a fixed name
+	dir := filepath.Dir(path)
+	fh, err := os.CreateTemp(dir, ".hubsync-init-*") //nolint:gosec // path is the operator's --dir plus a fixed name
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return initHint("refusing to overwrite "+path, "use --force to replace it, or choose another --dir")
+		return fmt.Errorf("init: write %s: %w", path, err)
+	}
+	tmpPath := fh.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
 		}
+	}()
+	if err := fh.Chmod(0o600); err != nil {
+		_ = fh.Close()
 		return fmt.Errorf("init: write %s: %w", path, err)
 	}
 	if _, err := fh.Write(data); err != nil {
@@ -189,9 +208,23 @@ func writeSecretFile(path string, data []byte, replace bool) error {
 	if err := fh.Close(); err != nil {
 		return fmt.Errorf("init: write %s: %w", path, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("init: chmod %s: %w", path, err)
+	if replace {
+		if err := os.Rename(tmpPath, path); err != nil { //nolint:gosec // path is the operator's --dir plus a fixed name
+			return fmt.Errorf("init: write %s: %w", path, err)
+		}
+		committed = true
+		return nil
 	}
+	if err := os.Link(tmpPath, path); err != nil { //nolint:gosec // path is the operator's --dir plus a fixed name
+		if errors.Is(err, os.ErrExist) {
+			return initHint("refusing to overwrite "+path, "use --force to replace it, or choose another --dir")
+		}
+		return fmt.Errorf("init: write %s: %w", path, err)
+	}
+	if err := os.Remove(tmpPath); err != nil {
+		return fmt.Errorf("init: write %s: remove temporary file: %w", path, err)
+	}
+	committed = true
 	return nil
 }
 

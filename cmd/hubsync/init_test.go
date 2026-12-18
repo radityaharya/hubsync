@@ -257,6 +257,87 @@ func TestDX3_Init_TokenAloneBlocksWithoutForce(t *testing.T) {
 	}
 }
 
+func TestDX3_Init_ForceTokenFailureKeepsExistingConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	const old = "node_id: precious\n"
+	dxWrite(t, cfgPath, old)
+	// A dangling symlink at token makes placeholder creation fail (O_EXCL sees
+	// EEXIST) after the precheck, which stats through the link and sees no file.
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), filepath.Join(dir, "token")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := dxInit(t, "agent", "--dir", dir, "--node-id", "s2", "--force")
+	if err == nil {
+		t.Fatal("init --force succeeded although token placeholder creation failed")
+	}
+	if b, _ := os.ReadFile(cfgPath); string(b) != old {
+		t.Errorf("config changed despite failed token creation: %q", b)
+	}
+	if info, statErr := os.Stat(cfgPath); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("existing config mode/stat = %v, %v; want unchanged 0600", info, statErr)
+	}
+}
+
+func TestDX3_Init_ForceUnwritableDirKeepsExistingConfig(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	const old = "node_id: precious\n"
+	dxWrite(t, cfgPath, old)
+	if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // deliberately unwritable directory for the test
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }() //nolint:gosec // restore directory mode for cleanup
+	_, err := dxInit(t, "hub", "--dir", dir, "--force")
+	if err == nil {
+		t.Fatal("init --force in an unwritable directory succeeded")
+	}
+	if b, _ := os.ReadFile(cfgPath); string(b) != old {
+		t.Errorf("existing config was truncated or replaced despite the failure: %q", b)
+	}
+}
+
+func TestDX3_Init_ForceReplacesModeWith0600(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	dxWrite(t, cfgPath, "node_id: precious\n")
+	if err := os.Chmod(cfgPath, 0o644); err != nil { //nolint:gosec // wide mode on purpose
+		t.Fatal(err)
+	}
+	tokPath := filepath.Join(dir, "token")
+	dxWrite(t, tokPath, "real-token\n")
+	if _, err := dxInit(t, "agent", "--dir", dir, "--node-id", "s2", "--force"); err != nil {
+		t.Fatalf("init --force: %v", err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("replaced config mode = %04o, want 0600", info.Mode().Perm())
+	}
+	if b, _ := os.ReadFile(cfgPath); !strings.Contains(string(b), "node_id: s2") {
+		t.Errorf("--force did not replace the config:\n%s", b)
+	}
+	if b, _ := os.ReadFile(tokPath); string(b) != "real-token\n" {
+		t.Errorf("--force destroyed a real token: %q", b)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("init left extra files behind: %v", names)
+	}
+}
+
 func TestDX3_Init_FlagValidation(t *testing.T) {
 	cases := []struct {
 		name  string
