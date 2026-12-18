@@ -328,6 +328,10 @@ func TestM4Security_LogAudit_Load(t *testing.T) {
 	registerTable(t, spokePool, "public.product", "catalog")
 	execSQL(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, enabled)
 		VALUES ('public.product', 'hub', 'store', true)`)
+	// Mirrors the synced spoke config (the load locks the tables its local
+	// routes say the hub will return).
+	execSQL(t, spokePool, `INSERT INTO hs_route (table_name, from_group, to_group, enabled)
+		VALUES ('public.product', 'hub', 'store', true)`)
 	registerStoreNode(t, hubPool, "store1", "needs_load")
 	execSQL(t, spokePool, `INSERT INTO hs_node (node_id, node_group, status) VALUES ('store1', 'store', 'needs_load')
 		ON CONFLICT (node_id) DO NOTHING`)
