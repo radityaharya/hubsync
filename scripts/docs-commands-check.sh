@@ -107,7 +107,7 @@ while IFS= read -r prefix; do
     if [ "$rest" = "$tok" ]; then rest=""; else rest=${rest#* }; fi
     if [ -n "$path" ]; then path="$path $tok"; else path="$tok"; fi
     subs=$(available_subcommands "$cur_out")
-    if printf '%s\n' "$subs" | grep -qx -- "$tok"; then
+    if grep -qx -- "$tok" <<<"$subs"; then
       cur_out=$("$tmp_bin" $path --help 2>&1)
       continue
     fi
