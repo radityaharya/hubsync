@@ -62,7 +62,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
    hubsync admin capture verify
    ```
 
-7. For a table channel change, note that the spec currently marks it **blocked until the drain procedure is available, then confirm**; that procedure is NOT YET implemented on this branch, so `apply` refuses a table channel change even with `--confirm`. The intended behavior pauses capture for the table, waits until both channels are fully acked by every active peer, then switches (spec section 6).
+7. For a table channel change, `admin plan` classifies the change as **blocked** and `admin apply` refuses it even with `--confirm`: the drained channel-move procedure is not implemented (spec section 6). The intended behavior pauses capture for the table, waits until both channels are fully acked by every active peer, then switches; do not move the table by editing `hs_table` by hand.
 
 ## Verification
 
