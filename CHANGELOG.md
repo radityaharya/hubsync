@@ -66,6 +66,11 @@ First public version.
   non-ASCII characters (including surrogate pairs above U+FFFF) are `\uXXXX`
   escaped, so valid PostgreSQL column names with those characters no longer
   fail the agent's HTTP client with a malformed-header error.
+- The simulator's I6 final-row lookup and its negative-test restore helper
+  decode `jsonb` primary-key columns as apply does: a key holding the JSON null
+  literal is looked up, deleted and restored as JSON null, not SQL NULL. Before,
+  the I6 check could report a false violation and the restore helper using
+  `jsonb_populate_record` alone could match no row.
 - Apply treats a primary key whose JSON text differs between sessions
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its

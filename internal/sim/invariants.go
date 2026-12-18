@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/apply"
 	"hubsync/internal/db"
 	"hubsync/internal/load"
 	"hubsync/internal/route"
@@ -1539,7 +1540,7 @@ func buildRowByPKSQL(table string, pkCols []string) (string, error) {
 	for i, col := range pkCols {
 		q := pgx.Identifier{col}.Sanitize()
 		left[i] = "t." + q
-		right[i] = "r." + q
+		right[i] = apply.PKColExpr("r", col, "$1::jsonb")
 	}
 	return fmt.Sprintf(
 		"SELECT to_jsonb(t)::text FROM %s WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
