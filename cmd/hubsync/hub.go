@@ -87,23 +87,34 @@ func enforceConsoleExposure(cfg *config.Config, logger *slog.Logger) error {
 	return nil
 }
 
-// buildTLSConfig returns the hub's server tls.Config and the reloader behind
-// its GetCertificate. Both are nil when the hub serves plaintext.
-func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool, logger *slog.Logger) (*tls.Config, *hub.CertReloader, error) {
+// buildTLSConfig returns the hub's server tls.Config, the reloader behind its
+// GetCertificate and the optional client CA reloader for mTLS. All are nil
+// when the hub serves plaintext.
+func buildTLSConfig(certFile, keyFile, clientCAFile string, insecurePlaintext bool, logger *slog.Logger) (*tls.Config, *hub.CertReloader, *hub.ClientCAReloader, error) {
 	if certFile == "" && keyFile == "" {
-		if insecurePlaintext {
-			return nil, nil, nil
+		if clientCAFile != "" {
+			return nil, nil, nil, errors.New("hub: tls_client_ca_file requires tls_cert_file and tls_key_file")
 		}
-		return nil, nil, errors.New("hub: tls_cert_file and tls_key_file are required unless insecure_plaintext is set")
+		if insecurePlaintext {
+			return nil, nil, nil, nil
+		}
+		return nil, nil, nil, errors.New("hub: tls_cert_file and tls_key_file are required unless insecure_plaintext is set")
 	}
 	if certFile == "" || keyFile == "" {
-		return nil, nil, errors.New("hub: tls_cert_file and tls_key_file must both be set")
+		return nil, nil, nil, errors.New("hub: tls_cert_file and tls_key_file must both be set")
 	}
 	rl, err := hub.NewCertReloader(certFile, keyFile, logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("hub: load TLS key pair: %w", err)
+		return nil, nil, nil, fmt.Errorf("hub: load TLS key pair: %w", err)
 	}
-	return rl.Config(), rl, nil
+	var ca *hub.ClientCAReloader
+	if clientCAFile != "" {
+		ca, err = hub.NewClientCAReloader(clientCAFile, logger)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("hub: load TLS client CA: %w", err)
+		}
+	}
+	return rl.ConfigWithClientCA(ca), rl, ca, nil
 }
 
 // applyOnRowError writes hub.on_row_error to hs_meta on_row_error (D-029), the
@@ -147,22 +158,35 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 	if err := enforceConsoleExposure(cfg, logger); err != nil {
 		return err
 	}
-	tlsConf, certs, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.InsecurePlaintext, logger)
+	tlsConf, certs, clientCA, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.TLSClientCAFile, cfg.Hub.InsecurePlaintext, logger)
 	if err != nil {
 		return err
 	}
 	if hup != nil {
 		go func() {
-			if certs != nil {
-				certs.ReloadOnSignal(ctx, hup)
-				return
+			if certs == nil && clientCA == nil {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-hup:
+						logger.Info("hub: SIGHUP received; the hub serves plaintext, there is no TLS certificate to reload")
+					}
+				}
 			}
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-hup:
-					logger.Info("hub: SIGHUP received; the hub serves plaintext, there is no TLS certificate to reload")
+					if certs != nil {
+						logger.Info("hub: SIGHUP received, reloading the TLS certificate")
+						_ = certs.Reload()
+					}
+					if clientCA != nil {
+						logger.Info("hub: SIGHUP received, reloading the TLS client CA")
+						_ = clientCA.Reload()
+					}
 				}
 			}
 		}()
@@ -217,6 +241,7 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		MaxConcurrentLoads: cfg.Hub.MaxConcurrentLoads,
 		LoadTTL:            cfg.Hub.LoadTTL,
 		AdminExtra:         adminExtra,
+		RequireClientCert:  cfg.Hub.TLSClientCAFile != "",
 	})
 	if err != nil {
 		return err

@@ -46,21 +46,23 @@ type Options struct {
 	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
 	MaxAttempts        int                        // max failed attempts before a batch blocks; default 10
 	AdminExtra         http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
+	RequireClientCert  bool                       // require a verified client cert bound to the node id (hub.tls_client_ca_file)
 }
 
 // Server is the hub HTTP server.
 type Server struct {
-	nodeID     string
-	pool       *pgxpool.Pool
-	clock      clock.Clock
-	log        *slog.Logger
-	version    string
-	registry   *prometheus.Registry
-	lookup     NodeLookup
-	clockSkew  *prometheus.GaugeVec
-	handler    http.Handler
-	admin      http.Handler
-	adminExtra http.Handler
+	nodeID            string
+	pool              *pgxpool.Pool
+	clock             clock.Clock
+	log               *slog.Logger
+	version           string
+	registry          *prometheus.Registry
+	lookup            NodeLookup
+	clockSkew         *prometheus.GaugeVec
+	handler           http.Handler
+	admin             http.Handler
+	adminExtra        http.Handler
+	requireClientCert bool
 
 	applier      batchApplier
 	admission    *Admission
@@ -109,13 +111,14 @@ func New(o Options) (*Server, error) {
 		log = slog.Default()
 	}
 	s := &Server{
-		nodeID:     o.NodeID,
-		pool:       o.Pool,
-		clock:      clk,
-		log:        log,
-		version:    o.Version,
-		registry:   o.Registry,
-		adminExtra: o.AdminExtra,
+		nodeID:            o.NodeID,
+		pool:              o.Pool,
+		clock:             clk,
+		log:               log,
+		version:           o.Version,
+		registry:          o.Registry,
+		adminExtra:        o.AdminExtra,
+		requireClientCert: o.RequireClientCert,
 	}
 	s.lookup = NewPoolNodeLookup(o.Pool)
 	workers := o.ApplyWorkers
@@ -302,6 +305,9 @@ func (s *Server) buildHandler() http.Handler {
 	r.Get("/readyz", s.handleReadyz)
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(AuthWithClock(s.lookup, s.log, s.clock))
+		if s.requireClientCert {
+			r.Use(RequireNodeClientCert(s.log))
+		}
 		r.Post("/hello", s.handleHello)
 		r.Get("/config", s.handleConfig)
 		r.Post("/push", s.handlePush)

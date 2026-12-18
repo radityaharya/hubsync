@@ -71,7 +71,7 @@ func TestBuildTLSConfig(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, rl, err := buildTLSConfig(tc.certFile, tc.keyFile, tc.insecure, discardLogger())
+			got, rl, _, err := buildTLSConfig(tc.certFile, tc.keyFile, "", tc.insecure, discardLogger())
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("buildTLSConfig = (%v, nil), want error", got)

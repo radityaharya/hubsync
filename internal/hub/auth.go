@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -189,4 +190,73 @@ func previousTokenMatches(ctx context.Context, l NodeLookup, nodeID string, toke
 		return false, nil
 	}
 	return subtle.ConstantTimeCompare(prevHash, tokenHash) == 1, nil
+}
+
+// certMatchesNode reports whether cert identifies nodeID through its Subject
+// CommonName, a DNS SAN equal to nodeID, or a URI SAN equal to nodeID or whose
+// path last segment is nodeID.
+func certMatchesNode(cert *x509.Certificate, nodeID string) bool {
+	if cert == nil || nodeID == "" {
+		return false
+	}
+	if cert.Subject.CommonName == nodeID {
+		return true
+	}
+	for _, dns := range cert.DNSNames {
+		if dns == nodeID {
+			return true
+		}
+	}
+	for _, u := range cert.URIs {
+		if u == nil {
+			continue
+		}
+		if u.String() == nodeID {
+			return true
+		}
+		path := strings.Trim(u.Path, "/")
+		if i := strings.LastIndexByte(path, '/'); i >= 0 {
+			path = path[i+1:]
+		}
+		if path == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// RequireNodeClientCert enforces that a request already authenticated by Auth
+// carries a verified TLS client certificate whose subject/SAN matches the
+// authenticated node id. It must run after Auth. Failures get the same 401
+// unauthorized body as bearer token failures.
+func RequireNodeClientCert(log *slog.Logger) func(http.Handler) http.Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nodeID, ok := NodeFromContext(r.Context())
+			if !ok {
+				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
+				return
+			}
+			fail := func(reason string) {
+				log.Warn("auth failed", logging.KeyNodeID, nodeID, "reason", reason)
+				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
+			}
+			if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+				fail("client certificate required")
+				return
+			}
+			if len(r.TLS.VerifiedChains) == 0 {
+				fail("client certificate not verified")
+				return
+			}
+			if !certMatchesNode(r.TLS.PeerCertificates[0], nodeID) {
+				fail("client certificate does not match node")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

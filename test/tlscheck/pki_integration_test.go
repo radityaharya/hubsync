@@ -18,6 +18,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,6 +42,8 @@ type leafSpec struct {
 	cn        string
 	dns       []string
 	ips       []net.IP
+	uris      []*url.URL
+	client    bool // issue an mTLS client-auth certificate instead of server-auth
 	noSAN     bool
 	notBefore time.Time
 	notAfter  time.Time
@@ -145,15 +148,20 @@ type bundle struct {
 
 func leafTemplate(t testing.TB, s leafSpec) *x509.Certificate {
 	t.Helper()
+	eku := x509.ExtKeyUsageServerAuth
+	if s.client {
+		eku = x509.ExtKeyUsageClientAuth
+	}
 	tpl := &x509.Certificate{
 		SerialNumber: serial(t),
 		Subject:      pkix.Name{CommonName: s.cn},
 		NotBefore:    s.notBefore,
 		NotAfter:     s.notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{eku},
 		DNSNames:     s.dns,
 		IPAddresses:  s.ips,
+		URIs:         s.uris,
 	}
 	if s.rsa {
 		tpl.KeyUsage |= x509.KeyUsageKeyEncipherment

@@ -290,3 +290,44 @@ func TestTTLS5_CertReloader_ReloadOnSignal(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestTTLS5_ClientCAReloader_ReloadSwapsAndRefusesBad(t *testing.T) {
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "client-ca.pem")
+	a := newPair(t, 101, "ca-a")
+	b := newPair(t, 102, "ca-b")
+	if err := os.WriteFile(caFile, a.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := &lockedBuf{}
+	r, err := NewClientCAReloader(caFile, slog.New(slog.NewTextHandler(buf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := r.Pool()
+	if err := os.WriteFile(caFile, b.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if r.Pool() == first {
+		t.Error("Reload did not swap the client CA pool")
+	}
+	if !strings.Contains(buf.String(), "TLS client CA reloaded") {
+		t.Errorf("reload not logged:\n%s", buf.String())
+	}
+	good := r.Pool()
+	if err := os.WriteFile(caFile, []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Reload(); err == nil || !strings.Contains(err.Error(), "no certificates found") {
+		t.Fatalf("bad Reload err = %v", err)
+	}
+	if r.Pool() != good {
+		t.Error("refused reload changed the client CA pool")
+	}
+	if !strings.Contains(buf.String(), "level=ERROR") || !strings.Contains(buf.String(), "reload refused") {
+		t.Errorf("refused reload not logged as ERROR:\n%s", buf.String())
+	}
+}
