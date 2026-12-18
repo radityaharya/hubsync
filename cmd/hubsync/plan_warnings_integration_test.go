@@ -43,9 +43,15 @@ routes:
 		t.Errorf("stderr = %q, want the one warning line", errOut)
 	}
 
+	// The test database role owns the table, so admin plan also reports the
+	// ownership warning owner_not_hubsync (stdout); --strict counts both, and
+	// the eligibility warning is still counted once.
+	if !strings.Contains(out, "owner_not_hubsync") {
+		t.Errorf("stdout lacks the ownership warning:\n%s", out)
+	}
 	_, strictErrOut, err := runCLI(t, cfg, newAdminPlanCmd(), "-f", syncPath, "--strict")
-	if err == nil || !strings.Contains(err.Error(), "--strict: 1 warning(s)") {
-		t.Errorf("--strict error = %v, want one warning counted", err)
+	if err == nil || !strings.Contains(err.Error(), "--strict: 2 warning(s)") {
+		t.Errorf("--strict error = %v, want two warnings counted (table_unlogged once, owner_not_hubsync)", err)
 	}
 	if got := strings.Count(strictErrOut, "table_unlogged"); got != 1 {
 		t.Errorf("--strict stderr has %d table_unlogged lines, want 1:\n%s", got, strictErrOut)
