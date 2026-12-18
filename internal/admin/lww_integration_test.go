@@ -1,0 +1,222 @@
+//go:build integration
+
+package admin_test
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hubsync/internal/admin"
+	"hubsync/internal/clock"
+	"hubsync/internal/db"
+	"hubsync/internal/testutil"
+)
+
+func lwwPurgeExec(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func lwwPurgeCount(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return n
+}
+
+func lwwSeedDeleteTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, commitNo int64, id string, deletedAt, updatedAt time.Time, updatedBy string) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', $1, true)`, strconv.FormatInt(commitNo, 10)); err != nil {
+		t.Fatalf("set commit_no: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.rows_shared', '1', true)`); err != nil {
+		t.Fatalf("set rows: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hs_txn (channel) VALUES ('shared')`); err != nil {
+		t.Fatalf("insert hs_txn: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+		VALUES ('shared', 'store1', 'public.customer', 'U',
+		        jsonb_build_object('customer_id', $1::text),
+		        jsonb_build_object('customer_id', $1::text, 'name', 'x',
+		                           'updated_at', $2::timestamptz,
+		                           'updated_by', $3::text,
+		                           'deleted_at', $4::timestamptz))`,
+		id, updatedAt, updatedBy, deletedAt); err != nil {
+		t.Fatalf("insert hs_outbox: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+}
+
+func lwwInsertTombstone(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id string, deletedAt, updatedAt time.Time, updatedBy string) {
+	t.Helper()
+	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.customer
+			(customer_id, name, updated_at, updated_by, deleted_at)
+			VALUES ($1, 'x', $3, $4, $2)`, id, deletedAt, updatedAt, updatedBy)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("insert tombstone %s: %v", id, err)
+	}
+}
+
+func setupLWWPurgeDB(t *testing.T, nodeID string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, nodeID)
+	lwwPurgeExec(t, pool, `CREATE TABLE public.customer (
+		customer_id text PRIMARY KEY,
+		name text NOT NULL,
+		updated_at timestamptz NOT NULL,
+		updated_by text NOT NULL,
+		deleted_at timestamptz
+	)`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('shared')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.customer', 'shared', 'row', ARRAY['customer_id'])`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		VALUES ('public.customer', 'store', 'hub', true),
+		       ('public.customer', 'store', 'store', true),
+		       ('public.customer', 'hub', 'store', true)`)
+	if nodeID == "hub" {
+		if err := admin.NewCaptureInstaller(pool).Install(ctx, "public.customer"); err != nil {
+			t.Fatalf("install capture: %v", err)
+		}
+	}
+	return pool
+}
+
+func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
+	ctx := context.Background()
+	pool := setupLWWPurgeDB(t, "hub")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+	oldVersion := oldDeleted
+	recent := now.Add(-time.Hour)
+
+	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+		('hub', 'hub', 'active'), ('store1', 'store', 'active'),
+		('store2', 'store', 'active'), ('store3', 'store', 'disabled')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
+		('store1', 'shared', 6), ('store2', 'shared', 5), ('store3', 'shared', 0)`)
+
+	lwwInsertTombstone(t, ctx, pool, "c1", oldDeleted, oldVersion, "store1")
+	lwwInsertTombstone(t, ctx, pool, "c2", oldDeleted, oldVersion, "store1")
+	lwwInsertTombstone(t, ctx, pool, "c3", recent, recent, "store1")
+	lwwInsertTombstone(t, ctx, pool, "c4", oldDeleted, oldVersion, "store1")
+	lwwSeedDeleteTxn(t, ctx, pool, 5, "c1", oldDeleted, oldVersion, "store1")
+	lwwSeedDeleteTxn(t, ctx, pool, 6, "c2", oldDeleted, oldVersion, "store1")
+	lwwSeedDeleteTxn(t, ctx, pool, 7, "c3", recent, recent, "store1")
+	// c4 has no retained deletion commit: cannot be proven.
+
+	outboxBefore := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox`)
+	txnBefore := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_txn`)
+
+	// Dry run is the default: nothing is deleted.
+	res, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("dry run PurgeTombstones: %v", err)
+	}
+	if res.Scanned != 3 || res.WouldDelete != 1 || res.Deleted != 0 || res.Refused != 2 {
+		t.Fatalf("dry run result = %+v, want scanned=3 would=1 deleted=0 refused=2", res)
+	}
+	if res.Refusals["peer_unacked:store2"] != 1 || res.Refusals["delete_commit_not_retained"] != 1 {
+		t.Fatalf("dry run refusals = %+v", res.Refusals)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer`); got != 4 {
+		t.Fatalf("customer rows after dry run = %d, want 4", got)
+	}
+
+	// Confirm deletes only c1: c2 is not acked by store2, c4 unprovable, c3 recent.
+	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("confirm PurgeTombstones: %v", err)
+	}
+	if res.Deleted != 1 || res.WouldDelete != 1 || res.Refused != 2 {
+		t.Fatalf("confirm result = %+v, want deleted=1 refused=2", res)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c1'`); got != 0 {
+		t.Fatalf("c1 still present after purge")
+	}
+	for _, id := range []string{"c2", "c3", "c4"} {
+		if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = $1`, id); got != 1 {
+			t.Fatalf("%s rows = %d, want still present", id, got)
+		}
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != outboxBefore {
+		t.Fatalf("hs_outbox rows after hard delete = %d, want %d (must not be captured)", got, outboxBefore)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_txn`); got != txnBefore {
+		t.Fatalf("hs_txn rows after hard delete = %d, want %d (must not be captured)", got, txnBefore)
+	}
+
+	// Once store2 acks commit 6, c2 becomes provable and safe; disabled store3
+	// does not block.
+	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 6 WHERE peer = 'store2'`)
+	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "bob", Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("second confirm PurgeTombstones: %v", err)
+	}
+	if res.Deleted != 1 || res.Refusals["delete_commit_not_retained"] != 1 {
+		t.Fatalf("second confirm result = %+v, want deleted=1 with only c4 refused", res)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c2'`); got != 0 {
+		t.Fatalf("c2 still present after store2 acked")
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c4'`); got != 1 {
+		t.Fatalf("unprovable c4 was deleted")
+	}
+}
+
+func TestPurgeTombstones_RefusesSpokeAndInvalidRetention(t *testing.T) {
+	ctx := context.Background()
+	hub := setupLWWPurgeDB(t, "hub")
+	if _, err := admin.PurgeTombstones(ctx, hub, admin.PurgeTombstonesOptions{OlderThan: 0}); !errors.Is(err, admin.ErrTombstoneRetentionInvalid) {
+		t.Fatalf("zero retention err = %v, want ErrTombstoneRetentionInvalid", err)
+	}
+	spoke := setupLWWPurgeDB(t, "store1")
+	_, err := admin.PurgeTombstones(ctx, spoke, admin.PurgeTombstonesOptions{OlderThan: 24 * time.Hour, Confirm: true})
+	if !errors.Is(err, admin.ErrTombstoneNotHub) {
+		t.Fatalf("spoke purge err = %v, want ErrTombstoneNotHub", err)
+	}
+	if !strings.Contains(err.Error(), "hub") {
+		t.Fatalf("spoke purge err = %q, want mention of hub", err)
+	}
+
+	// Shared helper sanity: no LWW table routes means a no-op dry run.
+	empty := testutil.NewMigratedDB(t, "hub")
+	res, err := admin.PurgeTombstones(ctx, empty, admin.PurgeTombstonesOptions{OlderThan: 24 * time.Hour})
+	if err != nil || res.Scanned != 0 {
+		t.Fatalf("empty hub purge = (%+v, %v), want no-op", res, err)
+	}
+}

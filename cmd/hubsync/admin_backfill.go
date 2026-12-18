@@ -14,6 +14,7 @@ import (
 func newAdminBackfillCmd() *cobra.Command {
 	var table, node string
 	var chunkRows int
+	var allowFutureTimestamps bool
 	cmd := &cobra.Command{
 		Use:   "backfill",
 		Short: "Re-emit every current row of a table as I rows from this node",
@@ -33,9 +34,11 @@ func newAdminBackfillCmd() *cobra.Command {
 			}
 			defer pool.Close()
 			res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{
-				Table:     table,
-				Node:      node,
-				ChunkRows: chunkRows,
+				Table:                 table,
+				Node:                  node,
+				ChunkRows:             chunkRows,
+				MaxFutureSkew:         cfg.Hub.LWWMaxFutureSkew,
+				AllowFutureTimestamps: allowFutureTimestamps,
 			})
 			if err != nil {
 				return fmt.Errorf("admin backfill: %w", err)
@@ -46,6 +49,7 @@ func newAdminBackfillCmd() *cobra.Command {
 	cmd.Flags().StringVar(&table, "table", "", "schema-qualified table name (default schema public)")
 	cmd.Flags().StringVar(&node, "node", "", "informational target node id")
 	cmd.Flags().IntVar(&chunkRows, "chunk-rows", 5000, "rows per transaction")
+	cmd.Flags().BoolVar(&allowFutureTimestamps, "allow-future-timestamps", false, "emit rows whose updated_at is beyond hub.lww_max_future_skew")
 	return cmd
 }
 

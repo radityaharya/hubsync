@@ -321,6 +321,7 @@ func writeHubSection(w *cfgWriter, h config.HubConfig) {
 	w.kv(1, "max_concurrent_loads", fmt.Sprint(h.MaxConcurrentLoads), "initial loads running at once; more get 429")
 	w.kv(1, "load_ttl", durationText(h.LoadTTL), "an initial load not finished in this time is released")
 	w.kv(1, "on_row_error", h.OnRowError, "block | dead_letter: what a row that cannot be applied does")
+	w.kv(1, "lww_max_future_skew", durationText(h.LWWMaxFutureSkew), "reject LWW rows stamped further ahead; 0 disables")
 	w.raw("  console:\n")
 	c := h.Console
 	w.kv(2, "enabled", fmt.Sprint(c.Enabled), "serve the web console")

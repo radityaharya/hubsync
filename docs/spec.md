@@ -560,7 +560,7 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 - Filter columns must be immutable after insert (section 3), because an update that moves a row between targets is not detected.
 - The hub is the only node that evaluates filters for hub to store traffic. A spoke pushes every row of a table that has a route from its group to `hub`.
 - The hub enforces that rule on every pushed batch and never trusts the agent: it applies and relays a pushed row only when an enabled route sends its table from the pushing node's group to `hub`. Any other row (a table with no such route, including a table routed only `hub to store`) is skipped, not applied, not relayed and not failed; the batch is still acknowledged and the skip is counted in `hubsync_rows_skipped_total{channel,table,reason}`.
-- A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store.
+- A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store. For a losing LWW row (`local_won`) the hub instead relays its winning row with origin = the hub node id so the sender converges; ordinary rows never go back to their origin.
 - Filters are written by trusted administrators. `hubsync admin plan` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
 - In the sync config a route lists `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); each table x flow becomes one `hs_route` row. `store->store` means hub relay and requires `store->hub`. Filters are allowed only on flows into stores.
 
@@ -791,7 +791,7 @@ T-APPLY-6 checks that both paths produce identical tables for random change sequ
 
 ### Relay
 
-On the hub, after the data steps, the applier copies the collapsed rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n)`. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order.
+On the hub, after the data steps, the applier copies the collapsed rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n)`. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order. On an LWW table, a row that took effect keeps its origin; when the incoming row loses at the hub (`local_won`) the hub relays its post-apply winning row with `origin = hub` so the sender receives it and converges. Ordinary relayed rows still never go back to their origin.
 
 ### Conflict policy by table class
 
@@ -810,9 +810,12 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 ```
 
 - Before that upsert, one statement joins the collapsed rows to existing local rows that differ and writes each one to `hs_conflict_log` with both versions and the decision. Losing writes are never silent.
-- `hs_touch()` is a `BEFORE INSERT OR UPDATE` row trigger that sets `updated_at = clock_timestamp()` and `updated_by = current_setting('hubsync.node_id')`, and does nothing while `hubsync.applying = on`.
+- `hs_touch()` is a `BEFORE INSERT OR UPDATE` row trigger that sets `updated_by = current_setting('hubsync.node_id')`, and does nothing while `hubsync.applying = on`. On INSERT it sets `updated_at = clock_timestamp()`; on UPDATE it is monotonic: `updated_at = greatest(clock_timestamp(), OLD.updated_at + interval '1 microsecond')`, so a lagging node clock never moves a row's version backwards after it applied a newer remote row.
 - Shared tables use soft delete (`deleted_at`). A hard `DELETE` on an LWW table fails the batch as `apply_failed`.
 - Clock skew decides LWW winners. Run NTP on every node and alert when a node's clock differs from the hub's by more than 2 s (reported in `/v1/hello`).
+- Future timestamp guard: the hub rejects an LWW row whose `updated_at` is greater than hub now plus `hub.lww_max_future_skew` (default 5m; 0 disables). Rejection goes through the existing `on_row_error` path (`block` or `dead_letter`) with the distinct internal classification `future_updated_at`; timestamps are never clamped, because clamping would make nodes disagree. `hubsync admin backfill` applies the same guard and refuses to emit such rows unless `--allow-future-timestamps` is given.
+- Conflict operability: `hubsync admin conflicts list|show` inspect `hs_conflict_log`; `hubsync admin conflicts accept ID` re-emits the losing incoming row of a `local_won` conflict with a fresh version stamped by the node (and relays it) so it wins everywhere, recording the operator in the conflict row.
+- Tombstone GC: `hubsync admin lww purge-tombstones --older-than DUR` is a dry run by default. With `--confirm` it hard-deletes LWW rows whose `deleted_at` is older than the retention only when every non-decommissioned (`status <> 'disabled'`) store peer's hub cursor has passed the hub commit that carried the deletion; if that commit cannot be proven from retained outbox history the row is refused. Hard delete runs with `hubsync.applying = 'on'` and `hs_lww_nodelete` permits it, so it is not captured.
 - Other unique constraints (for example a unique email) can still conflict across nodes. They surface as `apply_failed`; v1 does not resolve them.
 
 ### Failed batches
@@ -821,6 +824,7 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 - For a batch pulled by a spoke the batch state lives on the hub, so the spoke reports an apply failure with `POST /v1/ack` result `failed`; the hub counts the attempt, and after `max_attempts` the batch is `failed` and the hub stops serving that channel to that node (`204`) until an operator runs `admin batch retry` or `skip`.
 - `on_row_error` setting: `block` (default) keeps the channel blocked until an operator acts; `dead_letter` bisects the batch by transaction, writes failing transactions whole to `hs_dead_letter`, and applies the rest. A transaction is never partly applied.
 - `hubsync admin batch retry ID` clears `failed` and retries; `hubsync admin batch skip ID` marks it acked and advances the cursor, and records who did it. Skipping loses data on purpose and is logged at `WARN`.
+- `hubsync admin deadletter replay ID` re-applies the stored transaction through the normal applier path with a fresh batch id (relaying on the hub) and marks it `replayed` with the operator; `hubsync admin deadletter discard ID` marks it `discarded` with the operator. Both refuse a dead letter that is no longer `pending`.
 
 ### Hub apply capacity
 
@@ -841,14 +845,17 @@ A node enters `needs_load` when it is registered, when it was offline past `max_
 
 ### Spoke to hub: backfill
 
-Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`.
+Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`. It refuses rows whose `updated_at` exceeds now plus `hub.lww_max_future_skew` unless `--allow-future-timestamps` is passed.
 
 ### Resync commands
 
 | Command | Effect |
 | --- | --- |
 | `hubsync admin node reload --node N` | Set `needs_load`; the next `/hello` triggers the snapshot load |
-| `hubsync admin backfill --table T [--node N]` | Re-emit every current row of T from the local node as `I` rows |
+| `hubsync admin backfill --table T [--node N] [--allow-future-timestamps]` | Re-emit every current row of T from the local node as `I` rows; refuse future `updated_at` unless allowed |
+| `hubsync admin conflicts list\|show\|accept ID` | Inspect LWW conflicts and re-emit a losing incoming row to accept it |
+| `hubsync admin deadletter replay\|discard ID` | Re-apply a dead-lettered transaction or discard it (recording the operator) |
+| `hubsync admin lww purge-tombstones --older-than DUR [--confirm]` | Dry-run or hard-delete old LWW tombstones proven acked by every live peer |
 | `hubsync admin rewind --node N --to TS` | Run against the hub: move the hub's send cursors for spoke N back to transaction time TS, so the hub re-sends its changes to N (hub restored from backup) |
 | `hubsync admin rewind --local --to TS` | Run against a spoke's own database: move the spoke's push cursor (`hs_cursor` peer `hub`) back to TS so it re-pushes its changes to the hub. Covers only outbox data still retained; older rows need `admin backfill` |
 | `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke (M4) |
@@ -890,6 +897,7 @@ hub:                             # used when role: hub
   max_outbox_age: 168h
   max_concurrent_loads: 2
   on_row_error: block            # block | dead_letter
+  lww_max_future_skew: 5m        # reject LWW rows stamped further ahead; 0 disables
   console:                       # web console (D-026)
     enabled: true
     listen: ""                   # empty: served on admin_listen under /console/
@@ -902,7 +910,7 @@ hub:                             # used when role: hub
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
-Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00010 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then).
+Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then).
 
 ### PostgreSQL settings (starting points, tune after M4 benchmarks)
 
@@ -931,6 +939,7 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 | `hubsync_apply_duration_seconds{channel}` | histogram | Time to apply one batch |
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |
+| `hubsync_lww_future_rejected_total{table}` | counter | LWW rows rejected by the future timestamp guard |
 | `hubsync_clock_skew_seconds{peer}` | gauge | Peer clock minus hub clock |
 
 ### Alerts

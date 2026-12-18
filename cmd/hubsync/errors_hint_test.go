@@ -293,7 +293,7 @@ func TestDX4_Hint_UnknownKey(t *testing.T) {
 
 	err = dxParse(t, "node_id: hub\nrole: hub\ndatabase_url: postgres://u@h/db\nhub:\n  aply_workers: 4\n")
 	dxHint(t, err, `config file line 5: unknown key "aply_workers" under hub`,
-		`did you mean "apply_workers"? Keys allowed here: listen, admin_listen, tls_cert_file, tls_key_file, insecure_plaintext, apply_workers, channel_backlog_limit, max_outbox_age, max_concurrent_loads, load_ttl, on_row_error, token_grace, console`)
+		`did you mean "apply_workers"? Keys allowed here: listen, admin_listen, tls_cert_file, tls_key_file, insecure_plaintext, apply_workers, channel_backlog_limit, max_outbox_age, max_concurrent_loads, load_ttl, on_row_error, lww_max_future_skew, token_grace, console`)
 }
 
 func TestDX4_Friendly_WrapsAndKeepsOriginal(t *testing.T) {

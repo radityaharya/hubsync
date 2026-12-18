@@ -153,6 +153,8 @@ func newAdminDeadletterCmd() *cobra.Command {
 	cmd.AddCommand(
 		newAdminDeadletterListCmd(),
 		newAdminDeadletterShowCmd(),
+		newAdminDeadletterReplayCmd(),
+		newAdminDeadletterDiscardCmd(),
 	)
 	return cmd
 }
@@ -204,6 +206,62 @@ func newAdminDeadletterShowCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&showRows, "rows", false, "also print the stored rows JSON (may contain business data)")
+	return cmd
+}
+
+func newAdminDeadletterReplayCmd() *cobra.Command {
+	var byFlag string
+	cmd := &cobra.Command{
+		Use:   "replay DEAD_LETTER_ID",
+		Short: "Re-apply a stored dead-lettered transaction through the normal apply path",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := strconv.ParseInt(args[0], 10, 64)
+			if err != nil {
+				return fmt.Errorf("admin deadletter replay: invalid id %q: %w", args[0], err)
+			}
+			by := resolveBatchBy(byFlag, os.Getenv)
+			ops, closeFn, err := openAdminBatchOps(cmd)
+			if err != nil {
+				return fmt.Errorf("admin deadletter replay: %w", err)
+			}
+			defer closeFn()
+			if err := admin.ReplayDeadLetter(cmd.Context(), ops.Pool, id, by, ops.Clock); err != nil {
+				return fmt.Errorf("admin deadletter replay: %w", err)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "dead letter %d replayed\n", id)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&byFlag, "by", "", "operator identity (default $USER)")
+	return cmd
+}
+
+func newAdminDeadletterDiscardCmd() *cobra.Command {
+	var byFlag string
+	cmd := &cobra.Command{
+		Use:   "discard DEAD_LETTER_ID",
+		Short: "Mark a dead-lettered transaction discarded and record who did it",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := strconv.ParseInt(args[0], 10, 64)
+			if err != nil {
+				return fmt.Errorf("admin deadletter discard: invalid id %q: %w", args[0], err)
+			}
+			by := resolveBatchBy(byFlag, os.Getenv)
+			ops, closeFn, err := openAdminBatchOps(cmd)
+			if err != nil {
+				return fmt.Errorf("admin deadletter discard: %w", err)
+			}
+			defer closeFn()
+			if err := admin.DiscardDeadLetter(cmd.Context(), ops.Pool, id, by, ops.Clock); err != nil {
+				return fmt.Errorf("admin deadletter discard: %w", err)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "dead letter %d discarded\n", id)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&byFlag, "by", "", "operator identity (default $USER)")
 	return cmd
 }
 
@@ -270,9 +328,13 @@ func writeDeadLetterSummary(w io.Writer, d admin.DeadLetterRow) error {
 	if d.Error != "" {
 		msg = truncateRunes(d.Error, 120)
 	}
-	if _, err := fmt.Fprintf(w, "%d %s %s %s %s %d %d %s %s\n",
+	status := d.Status
+	if status == "" {
+		status = admin.DeadLetterPending
+	}
+	if _, err := fmt.Fprintf(w, "%d %s %s %s %s %d %d %s %s %s\n",
 		d.ID, d.At.UTC().Format(time.RFC3339), d.BatchID, peer, channel,
-		d.CommitNo, d.RowCount, tables, msg,
+		d.CommitNo, d.RowCount, tables, msg, status,
 	); err != nil {
 		return fmt.Errorf("write dead letter: %w", err)
 	}

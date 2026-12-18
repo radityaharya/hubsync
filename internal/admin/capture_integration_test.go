@@ -384,6 +384,30 @@ func TestApplyingGuardRoleCheck(t *testing.T) {
 		if updatedBy != "store-017" {
 			t.Errorf("updated_by for non-hubsync applying insert = %q, want store-017 (touch must stamp)", updatedBy)
 		}
+
+		// UPDATE goes through the monotonic hs_touch (migration 00010); it
+		// must still stamp for a role that is not the recorded applying_role.
+		err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE public.apply_guard
+				SET name = 'forged', updated_at = '1999-01-01T00:00:00Z', updated_by = 'forger' WHERE id = 2`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("non-hubsync applying update: %v", err)
+		}
+		var stampedOld bool
+		if err := pool.QueryRow(ctx, `SELECT updated_by, updated_at < '2000-01-02'::timestamptz FROM public.apply_guard WHERE id = 2`).Scan(&updatedBy, &stampedOld); err != nil {
+			t.Fatalf("read updated row: %v", err)
+		}
+		if updatedBy != "store-017" || stampedOld {
+			t.Errorf("non-hubsync applying update kept forged stamp (updated_by=%q, old=%v), want hs_touch to stamp store-017 now", updatedBy, stampedOld)
+		}
 	})
 
 	t.Run("non-hubsync role cannot bypass truncate or LWW delete guards", func(t *testing.T) {
@@ -449,11 +473,11 @@ func TestApplyingGuardRoleCheck(t *testing.T) {
 	})
 }
 
-// TestMigration00010_UpgradesExistingTriggers simulates an old install with
-// installed capture triggers and an existing node_id: down/up of 00010 leaves
+// TestMigration00009_UpgradesExistingTriggers simulates an old install with
+// installed capture triggers and an existing node_id: down/up of 00010 and 00009 leaves
 // the old install's applying_role fallback (missing key) but upgrades every
 // existing trigger to ENABLE ALWAYS.
-func TestMigration00010_UpgradesExistingTriggers(t *testing.T) {
+func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "store-017")
 	ctx := context.Background()
 	captureExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store-017')`)
@@ -471,8 +495,10 @@ func TestMigration00010_UpgradesExistingTriggers(t *testing.T) {
 	if err := inst.Install(ctx, "public.items_stmt"); err != nil {
 		t.Fatalf("Install statement: %v", err)
 	}
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00010: %v", err)
+	for _, v := range []string{"00010", "00009"} {
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down %s: %v", v, err)
+		}
 	}
 	var state string
 	if err := pool.QueryRow(ctx, `
@@ -484,7 +510,7 @@ func TestMigration00010_UpgradesExistingTriggers(t *testing.T) {
 		t.Fatalf("hs_no_truncate tgenabled after down = %q, want O", state)
 	}
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
-		t.Fatalf("migrate up 00010: %v", err)
+		t.Fatalf("migrate up 00009 and 00010: %v", err)
 	}
 	var notAlways int
 	if err := pool.QueryRow(ctx, `

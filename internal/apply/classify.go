@@ -26,6 +26,9 @@ func classifyError(err error) error {
 	if status, _ := wire.Status(err); status != http.StatusInternalServerError {
 		return err
 	}
+	if errors.Is(err, ErrFutureTimestamp) {
+		return fmt.Errorf("apply: %w: %w", wire.ErrApplyFailed, err)
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if retryableSQLState(pgErr.Code) {

@@ -149,17 +149,34 @@ every node (spec §8 "Conflict policy by table class"):
   last row, because the LWW rule overrides the ordinary collapse rule (spec §8,
   D-028 item 2).
 - `hs_touch()` is a `BEFORE INSERT OR UPDATE` row trigger that sets
-  `updated_at = clock_timestamp()` and
   `updated_by = current_setting('hubsync.node_id')`, and does nothing while
-  `hubsync.applying = on`. Application writes must let `hs_touch()` stamp the
-  row; `hubsync admin capture install` also installs the touch triggers for an
-  LWW table (spec §8).
+  `hubsync.applying = on`. On INSERT it uses `clock_timestamp()`; on UPDATE it
+  is monotonic: `greatest(clock_timestamp(), OLD.updated_at + interval '1
+  microsecond')`, so a lagging node clock never moves a row's version
+  backwards. Application writes must let `hs_touch()` stamp the row;
+  `hubsync admin capture install` also installs the touch triggers for an LWW
+  table (spec §8).
 - Shared tables use soft delete (`deleted_at`). A hard `DELETE` on an LWW table
   fails the batch as `apply_failed` (spec §8).
 - Every differing decision is written to `hs_conflict_log` with the local row,
   the incoming row and the decision `incoming_won` or `local_won`; losing
   writes are never silent (spec §3, §8). The counter
   `hubsync_conflicts_total{table,decision}` counts those rows (spec §10).
+- A losing incoming row at the hub (`local_won`) causes the hub to relay its
+  winning row with origin `hub` so the sender converges; ordinary relayed rows
+  keep their origin and never echo back to it (spec §6, §8).
+- The hub rejects LWW rows whose `updated_at` is further in the future than
+  `hub.lww_max_future_skew` (default 5m; 0 disables) through `on_row_error`
+  (block or dead_letter), counted in `hubsync_lww_future_rejected_total{table}`;
+  timestamps are never clamped. `hubsync admin backfill` refuses future-stamped
+  rows unless `--allow-future-timestamps` is given (spec §8, §9).
+- Operate on conflicts with `hubsync admin conflicts list`, `show ID` (add
+  `--rows` only when business data is acceptable) and `accept ID --by USER`
+  (re-emits the losing incoming row with a fresh version so it wins everywhere
+  and records the operator). Old soft-deleted rows are hard-deleted only by
+  `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
+  non-disabled peer's cursor has passed the deletion commit; without
+  `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
 - In the sync config, `lww: true` requires `capture: row` for every table in
   the route and flows exactly `store->hub`, `hub->store` and `store->store`
   (spec §6, §8; enforced by `internal/syncconf` and `admin plan`).
@@ -205,7 +222,11 @@ never partly applied (spec §8 "Failed batches"). The failure behaviour is:
   logs at `WARN`; without `--confirm` it only previews and exits 2). Inspect
   dead letters with `hubsync admin deadletter list` and
   `hubsync admin deadletter show DEAD_LETTER_ID` (add `--rows` only when you
-  need the row JSON; never paste it into tickets or logs) (spec §8; runbook
+  need the row JSON; never paste it into tickets or logs), then either
+  `hubsync admin deadletter replay ID` (re-applies the stored transaction
+  through the normal path; use after fixing the cause) or
+  `hubsync admin deadletter discard ID` (records the operator and leaves the
+  data unapplied) (spec §8; runbook
   [`blocked-channel.md`](runbooks/blocked-channel.md)).
 - Avoid poison rows by design: keep check/unique/foreign-key constraints
   satisfiable on every node for every synced row, and note that a disagreeing
@@ -377,6 +398,7 @@ operators watch are:
 | `hubsync_peer_backlog_rows{peer,channel}` | Rows waiting for the peer; it should drain after a burst. A growing backlog with low lag means a large flow; a growing backlog with lag means the peer is not applying. |
 | `hubsync_batches_total{channel,direction,result}` | Batches sent, applied, duplicate and failed. Any sustained `failed` means a blocked channel (spec §10 "Alerts"); never sum across `direction` (`sent`, `received`, `applied`) (D-030; blocked counts as failed). |
 | `hubsync_conflicts_total{table,decision}` | Rows written to `hs_conflict_log` (`incoming_won` / `local_won`), for LWW tables you share; inspect `hs_conflict_log` when this moves unexpectedly. |
+| `hubsync_lww_future_rejected_total{table}` | LWW rows rejected because `updated_at` was beyond `hub.lww_max_future_skew`; check NTP and look for a misconfigured writer. |
 
 Operators must also keep `hubsync_default_partition_rows` at `0` (alert above
 0, or fewer than 2 future partitions), and watch

@@ -206,7 +206,7 @@ func TestApply_RelayOnlyForRelayTables(t *testing.T) {
 	}
 }
 
-func TestApply_RelayLWWLoserNotRelayed(t *testing.T) {
+func TestApply_RelayLWWLoserSendsHubWinnerToSender(t *testing.T) {
 	pool := setupLWWDB(t)
 	mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
 		VALUES ($1, 'store', 'store', true)`, lwwTable)
@@ -224,11 +224,22 @@ func TestApply_RelayLWWLoserNotRelayed(t *testing.T) {
 	if row.name != "local" {
 		t.Fatalf("local row changed to %q, want local kept", row.name)
 	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 0 {
-		t.Fatalf("hs_outbox rows after losing LWW row = %d, want 0", got)
+	// The hub's winning row is relayed with origin=hub so the sender gets it
+	// back and converges; it is not the losing incoming row.
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 1 {
+		t.Fatalf("hs_outbox rows after losing LWW row = %d, want 1", got)
 	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn`); got != 0 {
-		t.Fatalf("hs_txn rows after losing LWW row = %d, want 0", got)
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox
+		WHERE origin = 'hub' AND table_name = $1 AND op = 'U'
+		  AND row_data->>'name' = 'local' AND row_data->>'updated_by' = 'hub'`, lwwTable); got != 1 {
+		t.Fatalf("relayed hub winning row count = %d, want 1", got)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox o
+		WHERE o.row_data = (SELECT to_jsonb(t) FROM app.customer t WHERE t.customer_id = 'c1')`); got != 1 {
+		t.Fatalf("relayed LWW row_data does not match post-apply local row")
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn WHERE channel = 'trading' AND commit_no IS NOT NULL AND row_count = 1`); got != 1 {
+		t.Fatalf("committed hs_txn rows after losing row = %d, want 1", got)
 	}
 
 	winner := encodeBatch(t, header(batchID2, 0, 1, 1, 1),
@@ -238,8 +249,8 @@ func TestApply_RelayLWWLoserNotRelayed(t *testing.T) {
 	if err != nil || res != apply.Applied {
 		t.Fatalf("apply winner = (%q, %v), want applied", res, err)
 	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 1 {
-		t.Fatalf("hs_outbox rows after winning LWW row = %d, want 1", got)
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 2 {
+		t.Fatalf("hs_outbox rows after winning LWW row = %d, want 2", got)
 	}
 	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox
 		WHERE origin = 'store1' AND table_name = $1 AND op = 'U'
@@ -251,8 +262,8 @@ func TestApply_RelayLWWLoserNotRelayed(t *testing.T) {
 		WHERE o.row_data = (SELECT to_jsonb(t) FROM app.customer t WHERE t.customer_id = 'c1')`); got != 1 {
 		t.Fatalf("relayed LWW row_data does not match post-apply local row")
 	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn WHERE channel = 'trading' AND commit_no IS NOT NULL AND row_count = 1`); got != 1 {
-		t.Fatalf("committed hs_txn rows after winner = %d, want 1", got)
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn WHERE channel = 'trading' AND commit_no IS NOT NULL AND row_count = 1`); got != 2 {
+		t.Fatalf("committed hs_txn rows after winner = %d, want 2", got)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,6 +16,11 @@ import (
 	"hubsync/internal/db"
 	sqlfs "hubsync/sql"
 )
+
+// ErrBackfillFutureTimestamp is returned when backfill would emit rows whose
+// updated_at is further in the future than the configured skew allows and
+// --allow-future-timestamps was not given.
+var ErrBackfillFutureTimestamp = errors.New("admin: backfill: rows have updated_at in the future")
 
 const defaultBackfillChunkRows = 5000
 
@@ -26,14 +32,18 @@ var (
 	adminBackfillApplyingOff   = sqlfs.Must("admin_backfill_applying_off.sql")
 	adminBackfillChunk         = sqlfs.Must("admin_backfill_chunk.sql")
 	adminBackfillRegisterSQL   = sqlfs.Must("admin_backfill_register.sql")
+	adminBackfillHasUpdatedSQL = sqlfs.Must("admin_backfill_has_updated_at.sql")
+	adminBackfillFutureCount   = sqlfs.Must("admin_backfill_future_count.sql")
 )
 
 // BackfillOptions controls Backfill.
 type BackfillOptions struct {
-	Table     string
-	Node      string // informational; rows go to the local outbox and the router chooses recipients
-	ChunkRows int    // default 5000
-	Clock     clock.Clock
+	Table                 string
+	Node                  string // informational; rows go to the local outbox and the router chooses recipients
+	ChunkRows             int    // default 5000
+	Clock                 clock.Clock
+	MaxFutureSkew         time.Duration // reject rows with updated_at > now()+skew; 0 disables
+	AllowFutureTimestamps bool          // emit future-stamped rows instead of refusing
 }
 
 // BackfillResult reports the rows re-emitted and the transactions committed.
@@ -61,6 +71,9 @@ func validateBackfillOptions(o BackfillOptions) error {
 	}
 	if o.ChunkRows < 0 {
 		return fmt.Errorf("admin: backfill: chunk rows must be positive, got %d", o.ChunkRows)
+	}
+	if o.MaxFutureSkew < 0 {
+		return fmt.Errorf("admin: backfill: max future skew must not be negative, got %s", o.MaxFutureSkew)
 	}
 	return nil
 }
@@ -106,6 +119,11 @@ func buildBackfillChunkSQL(schema, name string, pkCols []string) (string, error)
 		"{{cursor_set}}", strings.Join(cursorSet, ", "),
 	)
 	return replacer.Replace(adminBackfillChunk), nil
+}
+
+func buildBackfillFutureCountSQL(schema, name string) string {
+	table := pgx.Identifier{schema, name}.Sanitize()
+	return strings.ReplaceAll(adminBackfillFutureCount, "{{table}}", table)
 }
 
 func buildBackfillCreateCursorSQL(schema, name string, pkCols []string) (string, error) {
@@ -174,6 +192,25 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 			key, opts.ChunkRows, *maxTxnRows)
 	}
 	limit := min(int64(opts.ChunkRows), *maxTxnRows)
+
+	if opts.MaxFutureSkew > 0 && !opts.AllowFutureTimestamps {
+		var hasUpdated bool
+		if err := pool.QueryRow(ctx, adminBackfillHasUpdatedSQL, schema, name).Scan(&hasUpdated); err != nil {
+			return BackfillResult{}, fmt.Errorf("admin: backfill %s: check updated_at column: %w", key, err)
+		}
+		if hasUpdated {
+			cutoff := opts.Clock.Now().Add(opts.MaxFutureSkew).UTC()
+			var futureRows int64
+			if err := pool.QueryRow(ctx, buildBackfillFutureCountSQL(schema, name), cutoff).Scan(&futureRows); err != nil {
+				return BackfillResult{}, fmt.Errorf("admin: backfill %s: check future updated_at: %w", key, err)
+			}
+			if futureRows > 0 {
+				return BackfillResult{}, fmt.Errorf(
+					"%w: %s has %d rows with updated_at after %s (max future skew %s); pass --allow-future-timestamps to emit them",
+					ErrBackfillFutureTimestamp, key, futureRows, cutoff.Format(time.RFC3339), opts.MaxFutureSkew)
+			}
+		}
+	}
 
 	chunkSQL, err := buildBackfillChunkSQL(schema, name, pkCols)
 	if err != nil {

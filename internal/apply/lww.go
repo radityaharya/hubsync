@@ -20,7 +20,48 @@ var (
 	lwwColumnTypesSQL    = sqlfs.Must("apply_lww_column_types.sql")
 	lwwMissingColumnsSQL = sqlfs.Must("apply_lww_missing_columns.sql")
 	lwwDeletePKSQL       = sqlfs.Must("apply_lww_delete_pk.sql")
+	lwwFutureRowsSQL     = sqlfs.Must("apply_lww_future_rows.sql")
 )
+
+// ErrFutureTimestamp is the distinct classification for an LWW row whose
+// updated_at is further in the future than the configured skew allows. It is
+// mapped to wire.ErrApplyFailed so the existing block/dead_letter machinery
+// handles it, while callers and metrics can identify it specifically.
+var ErrFutureTimestamp = errors.New("future_updated_at")
+
+type futureTimestampError struct {
+	table string
+	count int64
+}
+
+func (e *futureTimestampError) Error() string {
+	return fmt.Sprintf("%s: LWW table %s: updated_at is beyond max future skew", ErrFutureTimestamp, e.table)
+}
+
+func (e *futureTimestampError) Unwrap() error { return ErrFutureTimestamp }
+
+func (a *Applier) futureCutoff() time.Time {
+	if a.maxFutureSkew <= 0 {
+		return time.Time{}
+	}
+	return a.clk.Now().Add(a.maxFutureSkew)
+}
+
+// checkLWWFutureRows rejects staged LWW rows stamped after cutoff. It never
+// clamps timestamps: clamping would make nodes disagree on the version.
+func checkLWWFutureRows(ctx context.Context, tx pgx.Tx, tableName string, cutoff time.Time) error {
+	if cutoff.IsZero() {
+		return nil
+	}
+	var n int64
+	if err := tx.QueryRow(ctx, lwwFutureRowsSQL, tableName, cutoff).Scan(&n); err != nil {
+		return fmt.Errorf("apply: check %s future updated_at: %w", tableName, err)
+	}
+	if n == 0 {
+		return nil
+	}
+	return &futureTimestampError{table: tableName, count: n}
+}
 
 // lwwVersion is the last-write-wins ordering key: timestamp first, then the
 // writer's node id as text.

@@ -161,6 +161,10 @@ func TestDeadLetter_ErrorHandling(t *testing.T) {
 	if !strings.Contains(text, "23514") || !strings.Contains(text, "chk_ok") {
 		t.Fatalf("dead letter error = %q, want code and constraint name", text)
 	}
+	fut := deadLetterErrorText(&futureTimestampError{table: "app.t", count: 1})
+	if fut != "apply: future_updated_at" {
+		t.Fatalf("future dead letter error = %q, want distinct future classification", fut)
+	}
 	lww := deadLetterErrorText(fmt.Errorf("%w: LWW table app.t: hard delete for pk %s", wire.ErrApplyFailed, secret))
 	if strings.Contains(lww, secret) {
 		t.Fatalf("dead letter error leaked pk value: %q", lww)
