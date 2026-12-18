@@ -181,6 +181,34 @@ func TestBackfill_D037_FidelityEqualsCapture(t *testing.T) {
 	}
 }
 
+// TestBackfill_ByteCountMatchesOutbox: each backfill chunk registers the byte
+// total of the outbox rows it inserted, so max_bytes bounds backfilled batches.
+func TestBackfill_ByteCountMatchesOutbox(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	bfExec(t, pool, `CREATE TABLE public.bf_bytes (id int PRIMARY KEY, v text)`)
+	bfExec(t, pool, `INSERT INTO public.bf_bytes VALUES (1, 'a'), (2, 'bb'), (3, repeat('x', 100))`)
+	bfRegisterTable(t, pool, "public.bf_bytes", "trading", "row", []string{"id"})
+	if _, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: "public.bf_bytes"}); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	var rows, bytes, outboxBytes int64
+	if err := pool.QueryRow(ctx, `SELECT t.row_count, t.byte_count,
+		(SELECT coalesce(sum(pg_column_size(o.row_data)), 0)
+		   FROM hs_outbox o
+		  WHERE o.day = t.day AND o.txid = t.txid AND o.channel = t.channel)
+		  FROM hs_txn t
+		 WHERE t.channel = 'trading' AND t.commit_no IS NOT NULL`).Scan(&rows, &bytes, &outboxBytes); err != nil {
+		t.Fatalf("read hs_txn: %v", err)
+	}
+	if rows != 3 {
+		t.Fatalf("row_count = %d, want 3", rows)
+	}
+	if bytes <= 0 || bytes != outboxBytes {
+		t.Fatalf("byte_count = %d, outbox bytes = %d", bytes, outboxBytes)
+	}
+}
+
 func TestBackfill_ChunksAndCommitNumbers(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "store-017")
 	ctx := context.Background()

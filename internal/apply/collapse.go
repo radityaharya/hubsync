@@ -77,8 +77,12 @@ func (c stageCollapse) lwwLastPerKey(cols ...string) string {
 // canonical; tables with a canonical key use sql/apply_relay_insert.sql.
 func buildRelaySQL(m *tableMeta) string {
 	sc := m.stageCollapse()
-	return "INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)\n" +
+	return "WITH ins AS (\n" +
+		"INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)\n" +
 		"SELECT $2, c.origin, c.table_name, c.op, c.pk, c.row_data\n" +
 		"  FROM (" + sc.lastPerKey("origin", "table_name", "op", "pk", "row_data", "commit_no", "seq") + ") c\n" +
-		" ORDER BY c.commit_no, c.seq"
+		" ORDER BY c.commit_no, c.seq\n" +
+		"RETURNING pg_column_size(row_data) AS sz\n" +
+		")\n" +
+		"SELECT count(*)::bigint, coalesce(sum(sz), 0)::bigint FROM ins"
 }

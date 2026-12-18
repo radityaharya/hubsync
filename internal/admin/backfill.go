@@ -257,14 +257,14 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("admin: backfill %s: %w", key, err)
 		}
-		var chunkRows int64
+		var chunkRows, chunkBytes int64
 		err := db.InTx(ctx, conn, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, adminBackfillApplyingOff); err != nil {
 				return fmt.Errorf("set applying off: %w", err)
 			}
-			err := tx.QueryRow(ctx, chunkSQL, limit, channel, schema, name).Scan(&chunkRows)
+			err := tx.QueryRow(ctx, chunkSQL, limit, channel, schema, name).Scan(&chunkRows, &chunkBytes)
 			if errors.Is(err, pgx.ErrNoRows) {
-				chunkRows = 0
+				chunkRows, chunkBytes = 0, 0
 				return nil
 			}
 			if err != nil {
@@ -276,7 +276,7 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 			if chunkRows > *maxTxnRows {
 				return fmt.Errorf("chunk has %d rows, exceeds hubsync.max_txn_rows %d", chunkRows, *maxTxnRows)
 			}
-			if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, chunkRows); err != nil {
+			if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, chunkRows, chunkBytes); err != nil {
 				return fmt.Errorf("register chunk: %w", err)
 			}
 			return nil

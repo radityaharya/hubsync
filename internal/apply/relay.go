@@ -116,6 +116,7 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 	}
 
 	channelRows := make(map[string]int64)
+	channelBytes := make(map[string]int64)
 	var counts []relayCount
 	for _, name := range tables {
 		meta, err := a.metaFor(ctx, tx, name)
@@ -134,15 +135,15 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		} else if meta.pkTyped {
 			stmt = buildRelaySQL(meta)
 		}
-		tag, err := tx.Exec(ctx, stmt, name, meta.channel)
-		if err != nil {
+		var n, bytes int64
+		if err := tx.QueryRow(ctx, stmt, name, meta.channel).Scan(&n, &bytes); err != nil {
 			return nil, fmt.Errorf("apply: relay table %s: %w", name, err)
 		}
-		n := tag.RowsAffected()
 		if n == 0 {
 			continue
 		}
 		channelRows[meta.channel] += n
+		channelBytes[meta.channel] += bytes
 		counts = append(counts, relayCount{channel: meta.channel, table: name, rows: n})
 	}
 	if len(counts) == 0 {
@@ -177,7 +178,7 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		if n == 0 {
 			continue
 		}
-		if _, err := tx.Exec(ctx, relayRegisterSQL, channel, n); err != nil {
+		if _, err := tx.Exec(ctx, relayRegisterSQL, channel, n, channelBytes[channel]); err != nil {
 			return nil, fmt.Errorf("apply: register relayed rows for channel %s: %w", channel, err)
 		}
 	}
@@ -225,11 +226,15 @@ func buildLWWRelaySQL(m *tableMeta) string {
      AND ((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")
           OR ((t.updated_at, t.updated_by COLLATE "C") = (i.updated_at, i.updated_by COLLATE "C")
               AND to_jsonb(t) IS DISTINCT FROM i.inc_row))
-)
+),
+ins AS (
 INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
 SELECT $2, origin, table_name, op, pk, row_data
   FROM relayed
- ORDER BY commit_no, seq, branch`,
+ ORDER BY commit_no, seq, branch
+RETURNING pg_column_size(row_data) AS sz
+)
+SELECT count(*)::bigint, coalesce(sum(sz), 0)::bigint FROM ins`,
 		m.stageCollapse().lwwLastPerKey("origin", "table_name", "op", "pk", "row_data", "commit_no", "seq"),
 		strings.Join(keySelects, ", "),
 		m.quoted,

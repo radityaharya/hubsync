@@ -18,7 +18,7 @@ ins AS (
          ch.row_data
     FROM chunk AS ch
    ORDER BY {{chunk_pk_order}}
-  RETURNING 1
+  RETURNING pg_column_size(row_data) AS sz
 ),
 cur AS (
   SELECT {{chunk_pk_select}}
@@ -30,4 +30,5 @@ UPDATE hs_backfill_cursor AS c
    SET has_cursor = true,
        {{cursor_set}}
   FROM cur
- RETURNING (SELECT count(*) FROM ins)::bigint AS inserted_rows
+ RETURNING (SELECT count(*) FROM ins)::bigint AS inserted_rows,
+           (SELECT coalesce(sum(sz), 0) FROM ins)::bigint AS inserted_bytes

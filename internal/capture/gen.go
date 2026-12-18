@@ -287,6 +287,7 @@ const (
 	cteIns   = hsPrefix + "ins"
 	varCnt   = hsPrefix + "cnt"
 	varMax   = hsPrefix + "max"
+	varBytes = hsPrefix + "bytes"
 )
 
 // rowLimitBytes is what hs_capture_row measures (pg_column_size of the row as
@@ -296,7 +297,7 @@ const rowLimitBytes = 1048576
 // GeneratorAliases lists every identifier the generated statement-mode SQL
 // introduces. Tests build a table whose columns are all of them.
 func GeneratorAliases() []string {
-	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax,
+	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax, varBytes,
 		hsPrefix + "pk", hsPrefix + "row", hsPrefix + "j0", hsPrefix + "m", hsPrefix + "sz",
 		"new_rows", "old_rows"}
 }
@@ -331,7 +332,7 @@ func statementInsertFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
@@ -343,13 +344,15 @@ BEGIN
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
+         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
+    INTO %[8]s, %[9]s, %[15]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "ins")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
 		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t))
+		channelLit, tableLit, oversizeCheck(t), varBytes)
 }
 
 func statementUpdateFunction(t Table) string {
@@ -367,7 +370,7 @@ func statementUpdateFunction(t Table) string {
 	filter = fmt.Sprintf("(%s OR %s.%sm IS DISTINCT FROM (CASE WHEN %s THEN hs_fx_marker(%s.*::%s, to_jsonb(%s.*)) END))",
 		filter, aliasJ, hsPrefix, fxExpr(t), aliasOld, qualifiedTable(t), aliasOld)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint; %[20]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
@@ -387,20 +390,22 @@ BEGIN
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
+         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
+    INTO %[8]s, %[9]s, %[20]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[20]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "upd")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
 		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t), aliasOld, newPK, oldPK, errMsg, filter)
+		channelLit, tableLit, oversizeCheck(t), aliasOld, newPK, oldPK, errMsg, filter, varBytes)
 }
 
 func statementDeleteFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
@@ -412,11 +417,13 @@ BEGIN
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
+         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
+    INTO %[8]s, %[9]s, %[15]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "del")), aliasOld, "", "",
 		pkObjectExpr(aliasOld, t.PKCols), "", hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t))
+		channelLit, tableLit, oversizeCheck(t), varBytes)
 }

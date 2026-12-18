@@ -1,5 +1,5 @@
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint;
+DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
@@ -11,16 +11,16 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src), (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src) INTO hs__cnt, hs__max, hs__bytes;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint;
+DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
@@ -40,11 +40,11 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src), (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src) INTO hs__cnt, hs__max, hs__bytes;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 

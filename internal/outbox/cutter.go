@@ -1,10 +1,10 @@
 // Package outbox implements the commit-ticket cursor, batch cutter and resend
 // stream described in spec section 5.
 //
-// M1 notes:
-//   - max_bytes is approximated by row counts: a batch is bounded by the
-//     channel's max_rows (default 20000 when the channel has no hs_channel
-//     row); per-row byte sizes are not measured yet.
+// Notes:
+//   - A batch is bounded by the channel's max_rows (default 20000 when the
+//     channel has no hs_channel row) and max_bytes (default 32 MiB), the sum of
+//     the captured row images' pg_column_size recorded in hs_txn.byte_count.
 //   - Next may return a batch whose routed content is empty (Stream returns 0);
 //     callers may Ack such a batch without sending it.
 //   - The Routing predicate SQL is appended after the fixed $1..$3 arguments
@@ -33,6 +33,7 @@ import (
 
 const (
 	defaultMaxRows        = int64(20000)
+	defaultMaxBytes       = int64(33554432)
 	defaultMaxAttempt int = 10
 	maxLastErrorRunes     = 1000
 
@@ -294,23 +295,27 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		var ackedNo, lastNo, lastRows int64
 		var g GapInfo
 		maxRows := defaultMaxRows
+		maxBytes := defaultMaxBytes
 		count := 0
 		for rows.Next() {
-			var chMaxRows, commitNo, rowsSoFar *int64
-			if err := rows.Scan(&ackedNo, &chMaxRows,
+			var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
+			if err := rows.Scan(&ackedNo, &chMaxRows, &chMaxBytes,
 				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
-				&commitNo, &rowsSoFar); err != nil {
+				&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
 			g.AckedNo = ackedNo
 			if chMaxRows != nil {
 				maxRows = *chMaxRows
 			}
+			if chMaxBytes != nil {
+				maxBytes = *chMaxBytes
+			}
 			if commitNo == nil { // no candidate after the cursor
 				break
 			}
 			// Always take at least the first transaction, however large.
-			if count > 0 && *rowsSoFar > maxRows {
+			if count > 0 && (*rowsSoFar > maxRows || *bytesSoFar > maxBytes) {
 				break
 			}
 			lastNo = *commitNo

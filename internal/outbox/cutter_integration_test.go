@@ -78,6 +78,12 @@ func mustQueryString(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sql 
 // row_count without creating hs_outbox rows, for batching-only tests.
 func seedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel string, commitNo, rowCount int64) {
 	t.Helper()
+	seedTxnBytes(t, ctx, pool, channel, commitNo, rowCount, 0)
+}
+
+// seedTxnBytes is seedTxn with an explicit captured byte total.
+func seedTxnBytes(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel string, commitNo, rowCount, byteCount int64) {
+	t.Helper()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin seed txn: %v", err)
@@ -88,6 +94,11 @@ func seedTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, channel stri
 	}
 	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.rows_' || $1, $2, true)`, channel, strconv.FormatInt(rowCount, 10)); err != nil {
 		t.Fatalf("set rows setting: %v", err)
+	}
+	if byteCount != 0 {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.bytes_' || $1, $2, true)`, channel, strconv.FormatInt(byteCount, 10)); err != nil {
+			t.Fatalf("set bytes setting: %v", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO hs_txn (channel) VALUES ($1)`, channel); err != nil {
 		t.Fatalf("insert hs_txn: %v", err)
@@ -1276,6 +1287,67 @@ func TestNext_MaxRowsBoundary(t *testing.T) {
 	}
 	if b, err := c.Next(ctx, "hub", testChannel); err != nil || b != nil {
 		t.Fatalf("Next drained = (%+v, %v), want (nil, nil)", b, err)
+	}
+}
+
+// TestNext_MaxBytesBoundary checks the channel's max_bytes limit cuts batches
+// on captured bytes even when max_rows has room: byte totals [100,200,300,60]
+// with max_bytes=350 cut as [100,200], [300], [60]. A single transaction over
+// the limit is still taken whole, and no hs_channel row uses the 32 MiB default.
+func TestNext_MaxBytesBoundary(t *testing.T) {
+	pool, ctx := setup(t)
+	for i, bytes := range []int64{100, 200, 300, 60} {
+		seedTxnBytes(t, ctx, pool, testChannel, int64(i+1), 1, bytes)
+	}
+	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows, max_bytes) VALUES ($1, 1000, 350)`, testChannel)
+	c := outbox.New(outbox.Options{Pool: pool})
+	want := []struct {
+		from, to int64
+		txns     int
+	}{
+		{0, 2, 2},
+		{2, 3, 1},
+		{3, 4, 1},
+	}
+	for i, w := range want {
+		b, err := c.Next(ctx, "hub", testChannel)
+		if err != nil || b == nil {
+			t.Fatalf("Next %d = (%+v, %v)", i, b, err)
+		}
+		if b.FromNo != w.from || b.ToNo != w.to || b.TxnCount != w.txns {
+			t.Fatalf("bytes batch %d = %+v, want from=%d to=%d txns=%d", i, b, w.from, w.to, w.txns)
+		}
+		if err := c.Ack(ctx, b.ID); err != nil {
+			t.Fatalf("Ack %d: %v", i, err)
+		}
+	}
+	if b, err := c.Next(ctx, "hub", testChannel); err != nil || b != nil {
+		t.Fatalf("Next drained = (%+v, %v), want (nil, nil)", b, err)
+	}
+
+	// A single transaction larger than max_bytes is still sent alone.
+	ch := "wide"
+	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows, max_bytes) VALUES ($1, 1000, 64)`, ch)
+	seedTxnBytes(t, ctx, pool, ch, 1, 1, 1000)
+	seedTxnBytes(t, ctx, pool, ch, 2, 1, 10)
+	b, err := c.Next(ctx, "hub", ch)
+	if err != nil || b == nil {
+		t.Fatalf("wide Next = (%+v, %v)", b, err)
+	}
+	if b.FromNo != 0 || b.ToNo != 1 || b.TxnCount != 1 {
+		t.Fatalf("wide batch = %+v, want only the oversized transaction", b)
+	}
+
+	// No hs_channel row: both defaults apply (row_count 20000, bytes 32 MiB).
+	ch = "defaults"
+	seedTxnBytes(t, ctx, pool, ch, 1, 1, 20000000)
+	seedTxnBytes(t, ctx, pool, ch, 2, 1, 20000000)
+	b, err = c.Next(ctx, "hub", ch)
+	if err != nil || b == nil {
+		t.Fatalf("defaults Next = (%+v, %v)", b, err)
+	}
+	if b.FromNo != 0 || b.ToNo != 1 || b.TxnCount != 1 {
+		t.Fatalf("defaults batch = %+v, want default 32 MiB max_bytes split", b)
 	}
 }
 

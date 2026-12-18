@@ -83,6 +83,7 @@ func assertSchema(t *testing.T, pool *pgxpool.Pool) {
 
 	functions := []string{
 		"hs_register(text,bigint)",
+		"hs_register(text,bigint,bigint)",
 		"hs_capture_row()",
 		"hs_applying()",
 		"hs_applying_refresh()",
@@ -203,7 +204,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
 	assertSchema(t, pool)
 	var currentRole, applyingRole string
 	if err := pool.QueryRow(ctx, `SELECT current_user`).Scan(&currentRole); err != nil {
@@ -230,7 +231,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
 	assertSchema(t, pool)
 }
 
@@ -245,17 +246,18 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
 	assertSchema(t, pool)
-	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 11`, 1)
+	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 12`, 1)
 }
 
 // TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
-// 00011 restores the table-reading hs_applying; 00010 restores the
-// non-monotonic hs_touch; 00009 restores ordinary trigger
-// firing; 00008 drops owner_id/owner_key; 00007 restores the pre-fidelity
-// hs_capture_row and drops the hs_fx_* functions; 00006 restores the old
-// hs_capture_row; 00005 drops hs_txn.started_at.
+// 00012 drops hs_txn.byte_count and the byte-counting functions; 00011
+// restores the table-reading hs_applying; 00010 restores the non-monotonic
+// hs_touch; 00009 restores ordinary trigger firing; 00008 drops
+// owner_id/owner_key; 00007 restores the pre-fidelity hs_capture_row and drops
+// the hs_fx_* functions; 00006 restores the old hs_capture_row; 00005 drops
+// hs_txn.started_at.
 func TestMigrate_DownOneStep(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewDB(t)
@@ -265,6 +267,20 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	}
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down: %v", err)
+	}
+	assertVersion(t, pool, 11)
+	if columnExists(t, pool, "hs_txn", "byte_count") {
+		t.Error("hs_txn.byte_count still exists after rolling back 00012")
+	}
+	var has3Arg bool
+	if err := pool.QueryRow(ctx, `SELECT to_regprocedure('public.hs_register(text,bigint,bigint)') IS NOT NULL`).Scan(&has3Arg); err != nil {
+		t.Fatalf("to_regprocedure 3-arg: %v", err)
+	}
+	if has3Arg {
+		t.Error("3-argument hs_register still exists after rolling back 00012")
+	}
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down (00011): %v", err)
 	}
 	assertVersion(t, pool, 10)
 	assertApplyingRoleChecked(t, pool)
@@ -330,7 +346,7 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
 	assertSchema(t, pool)
 }
 
@@ -516,7 +532,7 @@ func TestMigrate_F002_StartedAt(t *testing.T) {
 	if err := db.Migrate(ctx, base, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 7; i++ { // 00011, 00010, 00009, 00008, 00007, 00006, then 00005
+	for i := 0; i < 8; i++ { // 00012, 00011, 00010, 00009, 00008, 00007, 00006, then 00005
 		if err := db.Migrate(ctx, base, "down"); err != nil {
 			t.Fatalf("migrate down to 00004: %v", err)
 		}
@@ -589,7 +605,7 @@ END $$;`, sqlLiteral("store1"))); err != nil {
 		t.Fatalf("migrate up to 00005: %v", err)
 	}
 	after := time.Now().UTC()
-	assertVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
 
 	// Existing rows survive; their started_at is the migration time.
 	var postTxid string
@@ -702,19 +718,19 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 11)
-	assertMetaSchemaVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
+	assertMetaSchemaVersion(t, pool, 12)
 
 	// up again is a no-op and stays correct.
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 11)
+	assertMetaSchemaVersion(t, pool, 12)
 
 	mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store1')`)
 
 	// down lowers it, one step at a time.
-	for _, want := range []int64{10, 9, 8, 7, 6, 5} {
+	for _, want := range []int64{11, 10, 9, 8, 7, 6, 5} {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}
@@ -726,15 +742,15 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up after down: %v", err)
 	}
-	assertVersion(t, pool, 11)
-	assertMetaSchemaVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
+	assertMetaSchemaVersion(t, pool, 12)
 
 	// A stale value (init at v4, then a binary that never synced the meta).
 	mustExec(t, pool, `UPDATE hs_meta SET value = '4' WHERE key = 'schema_version'`)
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up with stale meta: %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 11)
+	assertMetaSchemaVersion(t, pool, 12)
 
 	var node string
 	if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'node_id'`).Scan(&node); err != nil || node != "store1" {
@@ -749,7 +765,7 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up after reset: %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 11)
+	assertMetaSchemaVersion(t, pool, 12)
 }
 
 // TestUPG4_InitAtV4ThenUp: a database initialised at goose version 4
@@ -761,7 +777,7 @@ func TestUPG4_InitAtV4ThenUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 8; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}
@@ -774,8 +790,8 @@ func TestUPG4_InitAtV4ThenUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 11)
-	assertMetaSchemaVersion(t, pool, 11)
+	assertVersion(t, pool, 12)
+	assertMetaSchemaVersion(t, pool, 12)
 }
 
 // assertApplyingRoleChecked checks that hs_applying() honours

@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 11 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 12 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -164,6 +164,7 @@ CREATE TABLE hs_txn (                -- one row per capturing transaction and ch
   channel    text NOT NULL,
   commit_no  bigint,                 -- set at commit (section 5); never NULL once visible to others
   row_count  int NOT NULL DEFAULT 0, -- rows this transaction captured in this channel
+  byte_count bigint NOT NULL DEFAULT 0, -- summed pg_column_size of those rows' captured images
   started_at timestamptz NOT NULL DEFAULT now(),  -- transaction start time: peer lag metric
   PRIMARY KEY (day, txid, channel)
 ) PARTITION BY RANGE (day);
@@ -265,16 +266,19 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 
 ## 4. Capture
 
-Capture runs inside the application's own transaction in one of two modes, chosen per table in `hs_table.capture_mode`. Row mode uses one generic per-row trigger and suits small or rarely bulk-written tables. Statement mode uses generated per-statement triggers with transition tables and suits bulk tables such as stocktake lines and stock adjustments: a 30,000-row statement becomes one set-based `INSERT ... SELECT` instead of 30,000 trigger calls. Both modes register the transaction with `hs_register()`, which feeds the commit ticket (section 5).
+Capture runs inside the application's own transaction in one of two modes, chosen per table in `hs_table.capture_mode`. Row mode uses one generic per-row trigger and suits small or rarely bulk-written tables. Statement mode uses generated per-statement triggers with transition tables and suits bulk tables such as stocktake lines and stock adjustments: a 30,000-row statement becomes one set-based `INSERT ... SELECT` instead of 30,000 trigger calls. Both modes register the transaction with `hs_register(channel, rows, bytes)`, which feeds the commit ticket (section 5) and records the batch limits' row and uncompressed byte totals.
 
 ```sql
 -- Called by every capture trigger. Registers the transaction once per channel,
--- enforces the row limit and the cross-channel policy.
-CREATE FUNCTION hs_register(p_channel text, p_rows bigint) RETURNS void LANGUAGE plpgsql AS $$
+-- enforces the row limit, accumulates row and captured-image byte counts, and
+-- enforces the cross-channel policy. Older generated statement-mode functions
+-- still call the 2-argument legacy signature, which records 0 bytes.
+CREATE FUNCTION hs_register(p_channel text, p_rows bigint, p_bytes bigint) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
-  chans  text   := coalesce(current_setting('hubsync.txn_channels', true), '');
-  rows_k text   := 'hubsync.rows_' || p_channel;
-  total  bigint := coalesce(nullif(current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
+  chans   text   := coalesce(current_setting('hubsync.txn_channels', true), '');
+  rows_k  text   := 'hubsync.rows_' || p_channel;
+  bytes_k text   := 'hubsync.bytes_' || p_channel;
+  total   bigint := coalesce(nullif(current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
 BEGIN
   IF total > current_setting('hubsync.max_txn_rows')::bigint THEN
     RAISE EXCEPTION 'hubsync: transaction captures more than % rows; commit in smaller chunks',
@@ -283,6 +287,8 @@ BEGIN
   PERFORM set_config('hubsync.txn_rows', total::text, true);
   PERFORM set_config(rows_k,
     (coalesce(nullif(current_setting(rows_k, true), ''), '0')::bigint + p_rows)::text, true);
+  PERFORM set_config(bytes_k,
+    (coalesce(nullif(current_setting(bytes_k, true), ''), '0')::bigint + p_bytes)::text, true);
   IF NOT (p_channel = ANY (string_to_array(chans, ','))) THEN
     IF chans <> '' AND current_setting('hubsync.cross_channel') = 'reject' THEN
       RAISE EXCEPTION 'hubsync: one transaction may not write channels % and %', chans, p_channel;
@@ -300,14 +306,15 @@ DECLARE
   ch  text := TG_ARGV[0];
   org text := current_setting('hubsync.node_id');
   tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
-  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; i int;
+  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; sz bigint; i int;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
   IF TG_OP <> 'INSERT' THEN jo := to_jsonb(OLD); END IF;
   IF TG_OP = 'UPDATE' AND jo = jn
      AND hs_fx_marker(OLD, jo) IS NOT DISTINCT FROM hs_fx_marker(NEW, jn) THEN RETURN NULL; END IF;  -- no-op update
-  IF pg_column_size(coalesce(jn, jo)) > 1048576 THEN
+  sz := pg_column_size(coalesce(jn, jo));
+  IF sz > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', tbl;
   END IF;
   FOR i IN 1 .. TG_NARGS - 1 LOOP
@@ -318,12 +325,12 @@ BEGIN
   IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
-    PERFORM hs_register(ch, 2);
+    PERFORM hs_register(ch, 2, pg_column_size(jn) + pg_column_size(jo));
   ELSE
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, left(TG_OP, 1),
             CASE WHEN TG_OP = 'DELETE' THEN old_pk ELSE new_pk END, coalesce(jn, jo));
-    PERFORM hs_register(ch, 1);
+    PERFORM hs_register(ch, 1, pg_column_size(coalesce(jn, jo)));
   END IF;
   RETURN NULL;
 END $$;
@@ -338,7 +345,7 @@ END $$;
 -- ROW(hs__o.*). hs_fx_has/hs_fx_marker/hs_fx_key/hs_fx_text and hs_fx_col come
 -- from migration 00007.
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint;
+DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
@@ -350,16 +357,18 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
+         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
+    INTO hs__cnt, hs__max, hs__bytes;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint;
+DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
@@ -379,11 +388,13 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
+         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
+    INTO hs__cnt, hs__max, hs__bytes;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 -- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'; it applies
@@ -464,7 +475,8 @@ BEGIN
   END IF;
   UPDATE hs_txn
      SET commit_no = no,
-         row_count = coalesce(nullif(current_setting('hubsync.rows_' || NEW.channel, true), ''), '0')::int
+         row_count = coalesce(nullif(current_setting('hubsync.rows_' || NEW.channel, true), ''), '0')::int,
+         byte_count = coalesce(nullif(current_setting('hubsync.bytes_' || NEW.channel, true), ''), '0')::bigint
    WHERE day = NEW.day AND txid = NEW.txid AND channel = NEW.channel;
   RETURN NULL;
 END $$;
@@ -487,13 +499,15 @@ Cost: the lock serializes the commit step, including the WAL flush, of transacti
 ### Cutting a batch: `Next(peer, channel)`
 
 1. If an unacked batch exists for the peer and channel (`ready`, `sent` or `failed`), return it unchanged for resend.
-2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
+2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count` and `byte_count` (the summed `pg_column_size` of the captured row images; statement-mode functions generated before migration 00012 record 0 bytes until `capture install` regenerates them), until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
 3. If none, return nothing. Otherwise insert an `hs_batch` row with `from_no = acked_no` and `to_no` = the last commit number taken.
 4. On the hub, if routing leaves the batch with zero rows for this peer, mark it acked without sending it.
 
 ```sql
 -- step 2: candidate transactions
-SELECT commit_no, sum(row_count) OVER (ORDER BY commit_no) AS rows_so_far
+SELECT commit_no,
+       sum(row_count) OVER (ORDER BY commit_no) AS rows_so_far,
+       sum(byte_count) OVER (ORDER BY commit_no) AS bytes_so_far
 FROM hs_txn
 WHERE channel = $1 AND commit_no > $2            -- channel, acked_no
 ORDER BY commit_no
@@ -822,7 +836,7 @@ T-APPLY-6 checks that both paths produce identical tables for random change sequ
 
 ### Relay
 
-On the hub, after the data steps, the applier copies the collapsed rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n)`. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order. On an LWW table, a row that took effect keeps its origin; when the incoming row loses at the hub (`local_won`) the hub relays its post-apply winning row with `origin = hub` so the sender receives it and converges. Ordinary relayed rows still never go back to their origin. The relayed LWW `row_data` has the same value fidelity as a captured row (`hs_fx_merge(row, to_jsonb(row))`, section 4): float `-0`, a JSON null in a `jsonb` column and an XML declaration reach the other stores. The test for "the incoming row took effect" compares plain `to_jsonb` on both sides, so for two rows with an equal version it cannot tell those values apart; it decides only the origin a row is relayed under, never its contents.
+On the hub, after the data steps, the applier copies the collapsed rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n, bytes)` with the inserted rows' summed `pg_column_size(row_data)`. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order. On an LWW table, a row that took effect keeps its origin; when the incoming row loses at the hub (`local_won`) the hub relays its post-apply winning row with `origin = hub` so the sender receives it and converges. Ordinary relayed rows still never go back to their origin. The relayed LWW `row_data` has the same value fidelity as a captured row (`hs_fx_merge(row, to_jsonb(row))`, section 4): float `-0`, a JSON null in a `jsonb` column and an XML declaration reach the other stores. The test for "the incoming row took effect" compares plain `to_jsonb` on both sides, so for two rows with an equal version it cannot tell those values apart; it decides only the origin a row is relayed under, never its contents.
 
 ### Conflict policy by table class
 
@@ -876,7 +890,7 @@ A node enters `needs_load` when it is registered, when it was offline past `max_
 
 ### Spoke to hub: backfill
 
-Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`. It refuses rows whose `updated_at` exceeds now plus `hub.lww_max_future_skew` unless `--allow-future-timestamps` is passed.
+Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register(channel, rows, bytes)` so it takes a commit number and byte total. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`. It refuses rows whose `updated_at` exceeds now plus `hub.lww_max_future_skew` unless `--allow-future-timestamps` is passed.
 
 ### Resync commands
 

@@ -12,6 +12,10 @@ First public version.
 - Row and statement capture triggers writing to a partitioned outbox inside the
   application transaction, with a per-node commit ticket that numbers
   transactions in commit order.
+- Channel `max_bytes` is enforced by the batch cutter: each `hs_txn` records
+  `byte_count` (summed `pg_column_size` of captured row images) from row and
+  statement triggers, backfill and relay, and batches stop before the next
+  transaction would pass `max_rows` or `max_bytes`.
 - Spoke-initiated HTTPS sync: push, pull, ack, snapshot load, streamed NDJSON
   with zstd or gzip.
 - Declarative `sync.yaml` (`admin plan` / `admin apply`): channels, tables,
