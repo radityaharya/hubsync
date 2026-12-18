@@ -194,11 +194,12 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 // sender receives the winning row and converges. row_data is always the
 // post-apply local row.
 func buildLWWRelaySQL(m *tableMeta) string {
-	keySelects := make([]string, len(m.pkQuoted))
-	pkLeft := make([]string, len(m.pkQuoted))
-	pkRight := make([]string, len(m.pkQuoted))
-	for i, q := range m.pkQuoted {
-		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
+	keySelects := make([]string, len(m.pkCols))
+	pkLeft := make([]string, len(m.pkCols))
+	pkRight := make([]string, len(m.pkCols))
+	for i, c := range m.pkCols {
+		q := m.pkQuoted[i]
+		keySelects[i] = fidelityColExpr("r", c, "l.row_data") + fmt.Sprintf(" AS k%d", i)
 		pkLeft[i] = "t." + q
 		pkRight[i] = fmt.Sprintf("i.k%d", i)
 	}

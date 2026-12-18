@@ -328,7 +328,7 @@ func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (stri
 	for _, col := range pkCols {
 		q := pgx.Identifier{col}.Sanitize()
 		left = append(left, "t."+q)
-		right = append(right, "r."+q)
+		right = append(right, apply.PKColExpr("r", col, "$1::jsonb"))
 	}
 	return fmt.Sprintf(`SELECT to_jsonb(t)::text
   FROM %s AS t, jsonb_populate_record(NULL::%s, $1::jsonb) AS r

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
 	sqlfs "hubsync/sql"
@@ -309,7 +310,7 @@ func buildTombstoneDeleteSQL(tbl lwwTableRef) (string, error) {
 	for _, col := range tbl.pkCols {
 		q := pgx.Identifier{col}.Sanitize()
 		left = append(left, "t."+q)
-		right = append(right, "r."+q)
+		right = append(right, apply.PKColExpr("r", col, "$1::jsonb"))
 	}
 	return fmt.Sprintf(`DELETE FROM %s AS t
  USING jsonb_populate_record(NULL::%s, $1::jsonb) AS r

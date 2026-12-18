@@ -73,7 +73,8 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 		`WHERE table_name = $1`,
 		`ORDER BY ` + lwwWinnerOrder, // greatest version per key, not the last row (D-028.2)
 		`LATERAL jsonb_populate_record(NULL::"app"."odd table", l.row_data) r`,
-		`r."odd id" AS k0, r."site" AS k1`,
+		`hs_fx_col(r."odd id", l.row_data, 'odd id') ELSE r."odd id" END AS k0`,
+		`hs_fx_col(r."site", l.row_data, 'site') ELSE r."site" END AS k1`,
 		`to_jsonb(r) AS inc_row`,
 		`SELECT i.commit_no, i.seq, i.origin, i.table_name, i.op, i.pk, hs_fx_merge(t, to_jsonb(t)) AS row_data, 0 AS branch`,
 		`'U', i.pk, hs_fx_merge(t, to_jsonb(t)), 1`,

@@ -54,6 +54,13 @@ First public version.
 - A last-write-wins row relayed by the hub keeps float `-0`, a JSON null in a
   `jsonb` column and an XML declaration, as a captured row does. Before, the
   relay wrote plain `to_jsonb` of the hub's row and the other stores lost them.
+- A `jsonb` primary key holding the JSON null literal is decoded as JSON null,
+  not SQL NULL: batch deletes and the LWW conflict-log/relay joins match it on
+  both apply paths, `admin conflicts accept` records the update op, and
+  `admin lww purge-tombstones --confirm` deletes the tombstone. Before, decoding
+  `pk` through `jsonb_populate_record` alone turned it into SQL NULL, so the
+  delete matched no row and the LWW conflict/relay/admin paths silently found
+  no row.
 - Apply treats a primary key whose JSON text differs between sessions
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its

@@ -832,9 +832,9 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 }
 
 func buildDeleteSQL(m *tableMeta) string {
-	right := make([]string, len(m.pkQuoted))
-	for i, q := range m.pkQuoted {
-		right[i] = "r." + q
+	right := make([]string, len(m.pkCols))
+	for i, c := range m.pkCols {
+		right[i] = PKColExpr("r", c, "$1::jsonb")
 	}
 	return fmt.Sprintf(
 		"DELETE FROM %s WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
