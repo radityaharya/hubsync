@@ -6,7 +6,7 @@ Run the release soak driver from spec sections 12 and 13: a long real-time run
 with 20 simulated spokes, steady seeded trading/catalog/shared-edit workload,
 nightly stocktake bursts on a rotating subset of spokes, and random injected
 faults. After every epoch the driver quiesces and checks invariants I1 through
-I7. The first violation stops the run and prints the seed, epoch and invariant
+I8. The first violation stops the run and prints the seed, epoch and invariant
 (counts only, never row data) so the run can be replayed.
 
 The driver lives in `internal/sim/soak.go`; it reuses the same workload and
@@ -110,10 +110,11 @@ After each epoch the driver:
    soak checks the I5 conditions on every spoke before the hub, so a hub apply
    that commits while the check runs cannot leave the system looking settled
    early;
-2. checks all seven invariants from `internal/sim/invariants.go`:
+2. checks all eight invariants from `internal/sim/invariants.go`:
    `I1_spoke_rows_on_hub`, `I2_hub_rows_on_spokes`, `I3_shared_tables_identical`,
    `I4_commit_order_whole_txn`, `I5_no_stuck_batch`,
-   `I6_conflict_log_explains_lww`, `I7_old_partitions_droppable`;
+   `I6_conflict_log_explains_lww`, `I7_old_partitions_droppable`,
+   `I8_lww_convergence`;
 3. records process RSS and goroutine count.
 
 It writes one progress line per epoch:
