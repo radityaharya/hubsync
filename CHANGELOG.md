@@ -42,6 +42,12 @@ First public version.
   whatever its key. Before, only keys that name a credential were dropped, so a
   token passed under a key such as `note` was logged. Values that are not
   strings are still logged as given.
+- `admin plan` rejects `statement_mode_pk_cascade` only for an outgoing
+  `ON UPDATE CASCADE` foreign key whose referencing columns include the
+  statement-mode table's own primary key (the cascade updates the child). An
+  incoming cascade on a statement-mode referenced parent updates the child
+  instead and is not rejected; the parent's own key update raises from its
+  statement capture trigger either way.
 
 ### Upgrade notes
 

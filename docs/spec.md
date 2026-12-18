@@ -249,7 +249,7 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 
 - Every synced table has a primary key and is registered in `hs_table` with one channel. Multi-writer keys are never serial: use `(site_id, local_id)`, UUIDv7, or another globally unique value.
 - Foreign keys between synced tables stay inside one channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer them per batch. `hubsync admin plan` rejects a sync config that breaks this.
-- Tables in statement capture mode have immutable primary keys; the capture trigger raises if a statement changes one.
+- Tables in statement capture mode have immutable primary keys; the capture trigger raises if a statement changes one. `hubsync admin plan` rejects an outgoing `ON UPDATE CASCADE` foreign key whose referencing columns include a statement-mode table's primary key, because PostgreSQL propagates the parent key change as an `UPDATE` on the referencing table.
 - One transaction captures at most `hubsync.max_txn_rows` rows (default 500,000). Bulk jobs commit in chunks; a stocktake posting of 30,000 rows fits easily.
 - Tables on a last-write-wins route carry `updated_at timestamptz NOT NULL` and `updated_by text NOT NULL`, maintained by `hs_touch()` (section 8), and use soft delete (`deleted_at`) instead of `DELETE`.
 - Columns used in a route `filter_expr` are immutable after insert.

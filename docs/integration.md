@@ -67,8 +67,11 @@ under `tables` with one channel and declared in `hs_table` by
   (`fk_not_deferrable`) (spec §3, §6).
 - **Statement-mode keys are immutable.** Tables in statement capture mode have
   immutable primary keys; the capture trigger raises if a statement changes
-  one. `admin plan` warns and rejects `ON UPDATE CASCADE` foreign keys that can
-  change a statement-mode key (spec §3, §4; §6).
+  one. `admin plan` warns on every statement-mode table
+  (`statement_mode_pk_mutable`) and rejects an outgoing `ON UPDATE CASCADE`
+  foreign key whose referencing columns include the table's primary key
+  (`statement_mode_pk_cascade`), since PostgreSQL propagates the parent key
+  change as an `UPDATE` on the referencing table (spec §3, §4; §6).
 - **LWW columns.** Tables on a last-write-wins route (`lww: true`) carry
   `updated_at timestamptz NOT NULL` and `updated_by text NOT NULL`, maintained
   by `hs_touch()`, and use soft delete (`deleted_at`) instead of `DELETE`

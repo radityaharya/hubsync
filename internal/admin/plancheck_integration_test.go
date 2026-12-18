@@ -240,7 +240,7 @@ routes:
 			want: nil,
 		},
 		{
-			name: "statement mode with incoming on update cascade",
+			name: "statement mode referenced parent with incoming on update cascade is warning only",
 			ddl: `CREATE TABLE public.st (id int PRIMARY KEY);
 CREATE TABLE public.ref (
   id int PRIMARY KEY,
@@ -260,8 +260,83 @@ routes:
     flows: [store->hub]
 `,
 			want: []wantProblem{
-				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.st", contains: []string{"public.ref"}},
 				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.st", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on update cascade on primary key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE CASCADE DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"child_parent_fk", "public.parent", "primary-key column"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on update cascade outside primary key is warning only",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int PRIMARY KEY,
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE CASCADE DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on update cascade on include-only column is warning only",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int,
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE CASCADE DEFERRABLE INITIALLY IMMEDIATE,
+  PRIMARY KEY (id) INCLUDE (parent_id)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
 			},
 		},
 		{

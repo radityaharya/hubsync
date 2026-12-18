@@ -305,16 +305,21 @@ func checkCascades(ctx context.Context, q pgxQuerier, statementKeys []string) ([
 	defer rows.Close()
 	var problems []Problem
 	for rows.Next() {
-		var parent, child, conname string
-		if err := rows.Scan(&parent, &child, &conname); err != nil {
+		var child, parent, conname string
+		if err := rows.Scan(&child, &parent, &conname); err != nil {
 			return nil, fmt.Errorf("scan cascade foreign key: %w", err)
 		}
+		// The cascade updates the referencing child when the parent's key
+		// changes, so only a key column of the statement-mode child can be
+		// changed by the foreign key. Incoming cascades on a statement-mode
+		// parent update the child instead and are not a hazard beyond the
+		// parent's own immutable key.
 		problems = append(problems, Problem{
 			Severity: SeverityError,
 			Code:     "statement_mode_pk_cascade",
-			Table:    parent,
-			Message: fmt.Sprintf("incoming foreign key %q from %s has ON UPDATE CASCADE and can change the statement-mode primary key",
-				conname, child),
+			Table:    child,
+			Message: fmt.Sprintf("outgoing foreign key %q to %s has ON UPDATE CASCADE on a primary-key column and can change the statement-mode primary key",
+				conname, parent),
 		})
 	}
 	if err := rows.Err(); err != nil {
