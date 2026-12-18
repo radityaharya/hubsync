@@ -62,7 +62,7 @@ jobs:
     name: Image and smoke
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -71,6 +71,9 @@ jobs:
           cache: true
       - name: Build image and run smoke suite
         run: make image smoke
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose -f deploy/docker-compose.yml -p hubsync-smoke logs --no-color --tail 200 || true
 
   sim-short:
     name: Short simulation

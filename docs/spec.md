@@ -1138,7 +1138,7 @@ Rules:
 | --- | --- | --- | --- |
 | Lint and unit | `make lint test` | Every push | 3 min |
 | Integration and property | `make itest` on Postgres 14, 16, 18 | Every pull request | 10 min |
-| Image and smoke | `make image smoke` | Every pull request | 5 min |
+| Image and smoke | `make image smoke` | Every pull request | 15 min |
 | Short simulation | `make sim SEEDS=20` | Every pull request | 5 min |
 | Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only) | Every pull request | 30 min |
 | Long simulation and benchmarks | `make sim SEEDS=200 bench` | Nightly | 60 min |

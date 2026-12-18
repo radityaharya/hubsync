@@ -113,7 +113,9 @@ func getStack(t *testing.T) *smokeStack {
 
 func bringUpStack() (*smokeStack, error) {
 	comp := newCompose()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// Stays under the CI job budget so a stuck bring-up fails with logs
+	// instead of the job being cancelled.
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
 	// 1. Start the databases only. They run the seed schemas on first start.
