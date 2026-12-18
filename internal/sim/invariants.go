@@ -741,8 +741,18 @@ func checkI5(ctx context.Context, w *World) ([]Violation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sim: I5 active nodes: %w", err)
 	}
+	// Check every spoke before the hub. Once the workload has stopped no spoke
+	// commits new transactions, so a spoke's max commit and its acked cursor
+	// are stable. If all spokes are acked, the hub has applied and acked their
+	// transactions; checking the hub last therefore also sees every relay the
+	// hub created. Checking the hub first can race a hub apply that commits
+	// between the hub check and the spokes' checks and return clean too early,
+	// before other stores have pulled the relayed row.
+	order := make([]nodeRef, 0, len(nodes))
+	order = append(order, nodes[1:]...)
+	order = append(order, nodes[0])
 	var vs []Violation
-	for _, node := range nodes {
+	for _, node := range order {
 		node := node
 		type batchRow struct {
 			id, peer, channel, status string

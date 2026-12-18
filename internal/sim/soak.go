@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"hubsync/internal/clock"
 )
 
@@ -125,7 +123,7 @@ func (e *dbEnv) soakQuiesce(ctx context.Context, timeout time.Duration) (*Violat
 	defer ticker.Stop()
 	var lastDetail string
 	for {
-		vs, err := checkI5Settled(deadlineCtx, e.world)
+		vs, err := checkI5(deadlineCtx, e.world)
 		if err == nil && len(vs) == 0 {
 			return nil, nil
 		}
@@ -154,114 +152,6 @@ func (e *dbEnv) soakQuiesce(ctx context.Context, timeout time.Duration) (*Violat
 		case <-ticker.C:
 		}
 	}
-}
-
-// checkI5Settled evaluates the same I5 conditions as checkI5 but checks every
-// spoke before the hub. Once the workload has stopped no spoke commits new
-// transactions, so a spoke's max commit and its acked cursor are stable. If all
-// spokes are acked, the hub has applied and acked their transactions; checking
-// the hub last therefore also sees every relay the hub created. Checking the
-// hub first (as checkI5 does for RunDB) can race a hub apply that commits
-// between the hub check and the spokes' checks and return clean too early.
-func checkI5Settled(ctx context.Context, w *World) ([]Violation, error) {
-	nodes := worldNodes(w)
-	if len(nodes) == 0 {
-		return nil, nil
-	}
-	var hub nodeRef
-	spokes := make([]nodeRef, 0, len(nodes)-1)
-	for _, n := range nodes {
-		if n.IsHub {
-			hub = n
-			continue
-		}
-		spokes = append(spokes, n)
-	}
-	ctl, err := loadControl(ctx, hub.Pool)
-	if err != nil {
-		return nil, err
-	}
-	hubPeers, err := activeNodes(ctx, hub.Pool)
-	if err != nil {
-		return nil, fmt.Errorf("sim: I5 active nodes: %w", err)
-	}
-	var vs []Violation
-	checkOpen := func(node nodeRef) error {
-		type batchRow struct {
-			id, peer, channel, status string
-			fromNo, toNo              int64
-		}
-		return withReadTx(ctx, node.Pool, func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, invOpenBatchesSQL)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var b batchRow
-				if err := rows.Scan(&b.id, &b.peer, &b.channel, &b.status, &b.fromNo, &b.toNo); err != nil {
-					return err
-				}
-				vs = append(vs, Violation{
-					Invariant: "I5_no_stuck_batch",
-					Detail: fmt.Sprintf("node=%s table=hs_batch key=%s peer=%s channel=%s status=%s",
-						node.ID, b.id, b.peer, b.channel, b.status),
-				})
-			}
-			return rows.Err()
-		})
-	}
-	checkCursors := func(node nodeRef, fromGroup string, peers []string, peerGroup string) error {
-		maxByChannel, err := maxCommitByChannel(ctx, node.Pool)
-		if err != nil {
-			return fmt.Errorf("sim: I5 max commit on %s: %w", node.ID, err)
-		}
-		if len(peers) == 0 {
-			return nil
-		}
-		routed := routedChannelsFor(ctl, fromGroup, peerGroup)
-		for _, peer := range peers {
-			for channel, maxNo := range maxByChannel {
-				if maxNo <= 0 || !routed[channel] {
-					continue
-				}
-				acked, err := cursorAcked(ctx, node.Pool, peer, channel)
-				if err != nil {
-					return fmt.Errorf("sim: I5 cursor %s/%s on %s: %w", peer, channel, node.ID, err)
-				}
-				if acked < maxNo {
-					vs = append(vs, Violation{
-						Invariant: "I5_no_stuck_batch",
-						Detail: fmt.Sprintf("node=%s table=hs_cursor key=%s/%s acked_no=%d max_commit_no=%d",
-							node.ID, peer, channel, acked, maxNo),
-					})
-				}
-			}
-		}
-		return nil
-	}
-
-	for _, node := range spokes {
-		if err := checkOpen(node); err != nil {
-			return nil, fmt.Errorf("sim: I5 open batches on %s: %w", node.ID, err)
-		}
-		group := node.Group
-		if group == "" {
-			group = "store"
-		}
-		if err := checkCursors(node, group, []string{"hub"}, "hub"); err != nil {
-			return nil, err
-		}
-	}
-	if hub.Pool != nil {
-		if err := checkOpen(hub); err != nil {
-			return nil, fmt.Errorf("sim: I5 open batches on %s: %w", hub.ID, err)
-		}
-		if err := checkCursors(hub, "hub", hubPeers, "store"); err != nil {
-			return nil, err
-		}
-	}
-	return vs, nil
 }
 
 func (e *dbEnv) soakCheckInvariants(ctx context.Context) ([]Violation, error) {
