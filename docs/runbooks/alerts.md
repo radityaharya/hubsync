@@ -252,7 +252,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 1. Confirm the ratio and class in `hubsync_db_pool_in_use` and `hubsync_db_pool_limit`, and compare with `hubsync_admission_total` and `hubsync_apply_workers_in_use`.
 2. Check for slow applies, blocked channels or a backlog burst in `hs_batch`/`hs_cursor` and PostgreSQL wait events.
 
-**Fix:** Let the burst drain or throttle bulk publishers; raise the class limit only after checking PostgreSQL `max_connections` headroom (`hubsync doctor` checks `hub.apply_workers+8`). Follow runbook `stocktake-night.md` for stocktake pressure.
+**Fix:** Let the burst drain or throttle bulk publishers; raise the class limit only after checking PostgreSQL `max_connections` headroom (`hubsync doctor` checks the hub pool total `apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4`). Follow runbook `stocktake-night.md` for stocktake pressure.
 
 ## Verification
 
