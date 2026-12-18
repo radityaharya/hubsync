@@ -113,9 +113,10 @@ Using a relay table (`store->store`) such as `public.customer`:
    `internal/hub/push.go`).
 3. The hub applier stages the batch with `COPY`, applies it in one transaction,
    and writes `hs_applied_batch`. For tables with a `store->store` route the
-   applier also copies the collapsed rows into the hub's `hs_outbox` with the
-   original `origin` and calls `hs_register`, so the hub transaction takes the
-   hub commit ticket (spec §2, §8; `internal/apply/relay.go`).
+   applier also copies the collapsed rows (or, for a table with a secondary
+   unique or exclusion constraint, every staged row in order) into the hub's
+   `hs_outbox` with the original `origin` and calls `hs_register`, so the hub
+   transaction takes the hub commit ticket (spec §2, §8; `internal/apply/relay.go`).
 4. The hub router builds the predicate per channel and target group, never
    sends a row back to its `origin`, and queues the hub outbox rows for each
    target spoke per channel (spec §2, §6; `internal/route/router.go`).

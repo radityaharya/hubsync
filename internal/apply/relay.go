@@ -13,13 +13,19 @@ import (
 )
 
 // Relay (spec section 8): on the hub, after the data steps, the applier copies
-// the collapsed rows of relay tables into hs_outbox with their original origin
+// the relay rows of each relay table into hs_outbox with their original origin
 // and calls hs_register once per channel touched, so the hub transaction takes
 // the hub commit ticket.
 //
-// Non-LWW tables relay each collapsed staged row (last change per primary key)
-// verbatim: op, pk, row_data and origin exactly as capture would have written
-// them, except the row is inserted by the applier rather than by a trigger.
+// Non-LWW tables normally relay each collapsed staged row (last change per
+// primary key) verbatim: op, pk, row_data and origin exactly as capture would
+// have written them, except the row is inserted by the applier rather than by a
+// trigger.
+// A non-LWW table with a secondary unique or exclusion constraint is applied
+// sequentially (intermediate states can matter, for example a unique-value
+// swap), so its whole staged stream is relayed in commit/seq order instead of
+// being collapsed; the receiving store's sequential path replays the same
+// states.
 //
 // LWW tables relay rows whose incoming version took effect with their original
 // origin; when an incoming row loses at the hub (local_won), the hub's winning
@@ -42,6 +48,7 @@ var (
 	relayTableChannelSQL = sqlfs.Must("apply_relay_table_channel.sql")
 	relayRoutesSQL       = sqlfs.Must("apply_relay_routes.sql")
 	relayInsertSQL       = sqlfs.Must("apply_relay_insert.sql")
+	relayStreamSQL       = sqlfs.Must("apply_relay_stream.sql")
 	relayRegisterSQL     = sqlfs.Must("apply_relay_register.sql")
 	relayMaxTxnRowsSQL   = sqlfs.Must("apply_relay_max_txn_rows.sql")
 )
@@ -132,6 +139,13 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		stmt := string(relayInsertSQL)
 		if meta.LWW {
 			stmt = buildLWWRelaySQL(meta)
+		} else if meta.secondaryConstraint {
+			// The hub applied this table sequentially because a secondary
+			// unique or exclusion constraint makes intermediate states matter
+			// (for example a swap of two unique values). Collapsing to the last
+			// change per key would drop the intermediate states the receiver
+			// needs to replay the same sequence; relay the whole staged stream.
+			stmt = string(relayStreamSQL)
 		} else if meta.pkTyped {
 			stmt = buildRelaySQL(meta)
 		}

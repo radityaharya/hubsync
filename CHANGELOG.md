@@ -60,6 +60,14 @@ First public version.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory
   skeleton.
+- A relayed non-LWW table with a secondary unique or exclusion constraint now
+  relays every staged row in commit-number and `seq` order instead of the
+  collapsed last change per key. The hub applies such a table sequentially
+  because intermediate states can matter (for example two rows swapping a
+  unique value through a temporary value); collapsing dropped the intermediate
+  row, so the receiving store got the final rows in an order that hit `23505`
+  on the first row and blocked the channel. Before, a unique-value swap applied
+  cleanly at the hub but failed on every other store that received the relay.
 - A last-write-wins row relayed by the hub keeps float `-0`, a JSON null in a
   `jsonb` column and an XML declaration, as a captured row does. Before, the
   relay wrote plain `to_jsonb` of the hub's row and the other stores lost them.
