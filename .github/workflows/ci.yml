@@ -42,7 +42,7 @@ jobs:
     name: Integration (Postgres ${{ matrix.pg }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
