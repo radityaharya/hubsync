@@ -76,7 +76,10 @@ var haSchemaDDL = []string{
 var haCaptureTables = []string{"public.product", "public.price", "public.sale"}
 
 const (
-	haDefaultPortBase = 55930
+	// Below the Linux ephemeral range (32768..60999): an outbound socket can
+	// hold a port in that range for minutes (TIME_WAIT), and the restarted hub
+	// must bind the same address again.
+	haDefaultPortBase = 29930
 	haDefaultPG       = "18"
 	haHubDBName       = "hubsync"
 	haStore1          = "store1"
@@ -250,11 +253,10 @@ func startHAPair(t *testing.T) *haPair {
 	return p
 }
 
-// runContainer starts a detached container. HS_HA_PORT_BASE defaults to
-// 55930, which on a busy host can briefly collide with an ephemeral outbound
-// socket in 32768..60999. In that case docker-proxy fails with "address
-// already in use" after creating the container; remove the half-created
-// container and retry until the timeout.
+// runContainer starts a detached container. If docker-proxy fails with
+// "address already in use" (another process holds a port, for example a
+// custom HS_HA_PORT_BASE inside the ephemeral range), remove the
+// half-created container and retry until the timeout.
 func (p *haPair) runContainer(name string, timeout time.Duration, args ...string) {
 	t := p.t
 	t.Helper()

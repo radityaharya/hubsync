@@ -21,7 +21,7 @@ Status: `hubsync hub` — implemented; `hubsync admin batch list` — implemente
 1. Confirm the primary is really down (or stop it if you are failing over deliberately). In the automated HA test the exact command is:
 
    ```sh
-   docker kill hubsync-ha-55930-primary
+   docker kill hubsync-ha-29930-primary
    ```
 
 2. Promote the standby. Either run on the standby server:

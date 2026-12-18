@@ -187,7 +187,7 @@ bench-full:
 	scripts/bench-full.sh
 
 # Hub HA failover integration test: starts its own primary/standby
-# streaming-replication pair with docker (HS_HA_PORT_BASE, default 55930).
+# streaming-replication pair with docker (HS_HA_PORT_BASE, default 29930).
 ha:
 	go test -count=1 -tags integration -timeout 20m ./test/ha/...
 
