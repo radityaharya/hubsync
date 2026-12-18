@@ -639,44 +639,210 @@ func (c *Config) Redacted() Config {
 	return r
 }
 
-// redactURLPassword masks the password in a pgx connection string. pgx accepts
-// two forms: a postgres:// URL (password in the userinfo or in a "password"
-// query parameter) and a libpq keyword/value string ("password=..."). A value
-// that cannot be parsed with confidence is replaced as a whole.
+// redactURLPassword masks passwords in a pgx connection string. pgx accepts
+// two forms: a postgres:// URL (password in the userinfo or in a "password" /
+// "sslpassword" query parameter) and a libpq keyword/value string
+// ("password=..."). A value that cannot be parsed with confidence is replaced
+// as a whole.
 func redactURLPassword(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	if strings.HasPrefix(raw, "postgres://") || strings.HasPrefix(raw, "postgresql://") {
-		return redactPostgresURL(raw)
+	leadEnd := 0
+	for leadEnd < len(raw) && isDSNSpace(raw[leadEnd]) {
+		leadEnd++
+	}
+	trimmed := raw[leadEnd:]
+	if prefix, rest, ok := splitPostgresScheme(trimmed); ok {
+		red := redactPostgresURL(prefix, rest)
+		if red == "REDACTED" {
+			return red
+		}
+		return raw[:leadEnd] + red
 	}
 	return redactKeywordDSN(raw)
 }
 
-func redactPostgresURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+// splitPostgresScheme detects a URL scheme without relying on the original
+// case or byte position, so a mistyped leading space or capitalised scheme is
+// still redacted as a URL.
+func splitPostgresScheme(raw string) (prefix, rest string, ok bool) {
+	for _, scheme := range []string{"postgres://", "postgresql://"} {
+		if len(raw) >= len(scheme) && strings.EqualFold(raw[:len(scheme)], scheme) {
+			return raw[:len(scheme)], raw[len(scheme):], true
+		}
+	}
+	return "", "", false
+}
+
+// redactPostgresURL mirrors pgx's libpq-compatible URI parser closely enough
+// to find every password pgx would use. It fails closed on ambiguity: a raw
+// '/' or extra '@' around mistyped userinfo, or a query pair pgx would reject,
+// replaces the whole value instead of risking a partial reveal.
+func redactPostgresURL(prefix, rest string) string {
+	var out strings.Builder
+	out.WriteString(prefix)
+	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		userinfo := rest[:i]
+		user, pass, hasPass := strings.Cut(userinfo, ":")
+		if _, ok := decodeURIComponent(user); !ok {
+			return "REDACTED"
+		}
+		if hasPass {
+			if _, ok := decodeURIComponent(pass); !ok {
+				return "REDACTED"
+			}
+		}
+		out.WriteString(user)
+		if hasPass {
+			out.WriteString(":REDACTED")
+		}
+		out.WriteByte('@')
+		rest = rest[i+1:]
+	}
+
+	beforeQuery, query, hasQuery, ok := splitPostgresURIQuery(rest)
+	if !ok {
 		return "REDACTED"
 	}
-	changed := false
-	if u.User != nil {
-		if _, ok := u.User.Password(); ok {
-			u.User = url.UserPassword(u.User.Username(), "REDACTED")
-			changed = true
+	// Any '@' left before the query is either a second userinfo terminator or
+	// a mistyped password containing a raw '/': we cannot tell which part was
+	// the secret, so drop the whole value.
+	if strings.Contains(beforeQuery, "@") {
+		return "REDACTED"
+	}
+	out.WriteString(beforeQuery)
+	if !hasQuery {
+		return out.String()
+	}
+	if query == "" {
+		out.WriteByte('?')
+		return out.String()
+	}
+	out.WriteByte('?')
+	for i, pair := range strings.Split(query, "&") {
+		if i > 0 {
+			out.WriteByte('&')
+		}
+		rawKey, rawValue, found := strings.Cut(pair, "=")
+		if !found || strings.Contains(rawValue, "=") {
+			return "REDACTED"
+		}
+		key, keyOK := decodeURIComponent(rawKey)
+		if !keyOK {
+			return "REDACTED"
+		}
+		if _, valueOK := decodeURIComponent(rawValue); !valueOK {
+			return "REDACTED"
+		}
+		if isPasswordKey(key) {
+			out.WriteString(rawKey)
+			out.WriteString("=REDACTED")
+			continue
+		}
+		out.WriteString(pair)
+	}
+	return out.String()
+}
+
+// splitPostgresURIQuery splits the part after scheme/userinfo into the host
+// and path prefix and the raw query string, following libpq's multi-host URI
+// grammar. ok is false when the structure cannot be parsed safely.
+func splitPostgresURIQuery(s string) (before, query string, hasQuery, ok bool) {
+	i := 0
+	for {
+		if i < len(s) && s[i] == '[' {
+			end := strings.IndexByte(s[i:], ']')
+			if end < 0 {
+				return "", "", false, false
+			}
+			i += end + 1
+			if i < len(s) && s[i] != ':' && s[i] != '/' && s[i] != '?' && s[i] != ',' {
+				return "", "", false, false
+			}
+		} else if j := strings.IndexAny(s[i:], ":/?,"); j < 0 {
+			i = len(s)
+		} else {
+			i += j
+		}
+		if i < len(s) && s[i] == ':' {
+			i++
+			if j := strings.IndexAny(s[i:], "/?,"); j < 0 {
+				i = len(s)
+			} else {
+				i += j
+			}
+		}
+		if i < len(s) && s[i] == ',' {
+			i++
+			continue
+		}
+		break
+	}
+	if i < len(s) && s[i] == '/' {
+		i++
+		if j := strings.IndexByte(s[i:], '?'); j < 0 {
+			i = len(s)
+		} else {
+			i += j
 		}
 	}
-	q := u.Query()
-	for k := range q {
-		if strings.EqualFold(k, "password") {
-			q.Set(k, "REDACTED")
-			changed = true
+	if i < len(s) && s[i] == '?' {
+		return s[:i], s[i+1:], true, true
+	}
+	return s, "", false, true
+}
+
+// decodeURIComponent follows libpq's uriDecode validation: raw leading and
+// trailing spaces are ignored, percent escapes must be complete non-NUL bytes,
+// and raw interior spaces are rejected.
+func decodeURIComponent(raw string) (string, bool) {
+	raw = strings.Trim(raw, " ")
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c == ' ' {
+			return "", false
 		}
+		if c == '%' {
+			if i+2 >= len(raw) {
+				return "", false
+			}
+			hi, ok1 := uriHex(raw[i+1])
+			lo, ok2 := uriHex(raw[i+2])
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			v := hi<<4 | lo
+			if v == 0 {
+				return "", false
+			}
+			b.WriteByte(v)
+			i += 3
+			continue
+		}
+		b.WriteByte(c)
+		i++
 	}
-	if !changed {
-		return raw
+	return b.String(), true
+}
+
+func uriHex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
 	}
-	u.RawQuery = q.Encode()
-	return u.String()
+	return 0, false
+}
+
+func isPasswordKey(key string) bool {
+	key = strings.Trim(key, " \t\r\n")
+	return strings.EqualFold(key, "password") || strings.EqualFold(key, "sslpassword")
 }
 
 // redactKeywordDSN replaces the value of every password keyword in a libpq
@@ -733,7 +899,7 @@ func redactKeywordDSN(raw string) string {
 				i++
 			}
 		}
-		if strings.EqualFold(key, "password") {
+		if isPasswordKey(key) {
 			out.WriteString(raw[keyStart:sep])
 			out.WriteString("=REDACTED")
 		} else {

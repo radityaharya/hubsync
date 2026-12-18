@@ -35,6 +35,25 @@ func fuzzDeadline(t *testing.T, fn func()) {
 	}
 }
 
+// clearPGEnv isolates pgconn.ParseConfig from the operator's libpq environment
+// so a test becomes independent of PGPASSWORD, PGPASSFILE, PGSERVICE, etc.
+// Setting a variable to empty is ignored by pgconn (except sslcertmode, which
+// must hold a valid mode).
+func clearPGEnv(t testing.TB) {
+	t.Helper()
+	for _, key := range []string{
+		"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGPASSFILE",
+		"PGAPPNAME", "PGCONNECT_TIMEOUT", "PGSSLMODE", "PGSSLKEY", "PGSSLCERT",
+		"PGSSLSNI", "PGSSLROOTCERT", "PGSSLPASSWORD", "PGSSLNEGOTIATION",
+		"PGTARGETSESSIONATTRS", "PGSERVICE", "PGSERVICEFILE", "PGTZ", "PGOPTIONS",
+		"PGMINPROTOCOLVERSION", "PGMAXPROTOCOLVERSION", "PGCHANNELBINDING", "PGREQUIREAUTH",
+	} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("PGSSLCERTMODE", "allow")
+	t.Setenv("PGPASSFILE", "/dev/null")
+}
+
 // unsafePath matches inputs that would make Parse read outside the temp dir
 // (device files such as /dev/zero would stall the fuzzer, not the product).
 var unsafePath = regexp.MustCompile(`(?i)(/dev|/proc|/sys|\.\.|_file["']?\s*[:=]\s*["']?(/|~))`)
@@ -76,6 +95,9 @@ func FuzzConfigParse(f *testing.F) {
 	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_AGENT__POLL_INTERVAL=-1h\nHUBSYNC_HUB__LOAD_TTL=1e9")
 	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_DATABASE_URL=host=h user=u password=hunter22 dbname=d")
 	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_DATABASE_URL=postgres://u@h/d?password=hunter22")
+	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_DATABASE_URL=postgres://u@h/d? password=hunter22")
+	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_DATABASE_URL=postgres://host?foo=bar:hunter22@qux/db")
+	f.Add([]byte(fuzzAgentYAML), "HUBSYNC_DATABASE_URL=host=h sslpassword=hunter22 dbname=d")
 	f.Add([]byte("node_id: hub\nrole: hub\ndatabase_url_file: dburl\nhub:\n  insecure_plaintext: true\n"), "")
 	f.Add([]byte("node_id: &a x\nrole: *a\n"), "")
 	f.Add([]byte("a: &a [*a]\n"), "")
@@ -121,6 +143,7 @@ func FuzzConfigParse(f *testing.F) {
 
 func checkRedaction(t *testing.T, c *Config) {
 	t.Helper()
+	clearPGEnv(t)
 	r := c.Redacted()
 	if r.Agent.Token != "" {
 		t.Fatalf("Redacted kept the agent token")

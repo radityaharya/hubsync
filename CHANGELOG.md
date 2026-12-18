@@ -144,6 +144,18 @@ First public version.
   time zone`) was cast from JSON text to `timestamptz`, so backfill either
   failed with a cast error or refused rows using the wrong semantics.
 
+- Configuration log redaction removes every password form pgx accepts. Before,
+  `Config.Redacted` (also used by `String` and `slog.LogValue`) used Go's
+  `net/url` and keyword parser rules that differ from libpq, so a DSN query key
+  padded with raw spaces (`? password=...`, `?password =...`), an `@` before the
+  first `/` that libpq reads as userinfo (`postgres://host?x=a:secret@h/db`),
+  or an `sslpassword` (URL query or keyword) survived in logs. Redaction now
+  follows pgx's libpq-compatible URI and keyword/value grammar, recognises a
+  URL after leading whitespace or with another scheme case, and replaces the
+  whole value when ambiguous raw `/` or extra `@` characters around userinfo,
+  malformed query pairs, or any other unparseable structure could hide part of
+  a password.
+
 ### Upgrade notes
 
 - **Canonical table names.** Tables are spelled as unquoted `<schema>.<relname>`
