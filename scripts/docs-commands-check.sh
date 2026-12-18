@@ -113,7 +113,7 @@ while IFS= read -r prefix; do
     fi
     # Not a listed subcommand: allowed only as a positional argument of a leaf
     # command (for example `admin batch retry BATCH_ID`).
-    if printf '%s\n' "$cur_out" | grep -q '^Available Commands:'; then
+    if grep -q '^Available Commands:' <<<"$cur_out"; then
       echo "FAIL hubsync $prefix: \"$tok\" is not a subcommand of hubsync ${path% $tok}" >&2
       ok=0
     fi
