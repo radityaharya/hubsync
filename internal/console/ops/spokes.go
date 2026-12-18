@@ -135,6 +135,7 @@ func dockerSnippet(id, token, publicURL string) string {
 	fmt.Fprintf(&b, "mkdir -p /etc/hubsync\n")
 	fmt.Fprintf(&b, "printf '%%s\\n' '%s' > /etc/hubsync/token\n", token)
 	fmt.Fprintf(&b, "chmod 0400 /etc/hubsync/token\n\n")
+	fmt.Fprintf(&b, "# optional private CA: add -e %s=/etc/hubsync/ca.pem -v /etc/hubsync/ca.pem:/etc/hubsync/ca.pem:ro before hubsync:latest\n", envAgentTLSCAFile)
 	fmt.Fprintf(&b, "docker run -d --name hubsync-%s --restart unless-stopped \\\n", id)
 	fmt.Fprintf(&b, "  -v /etc/hubsync/token:/etc/hubsync/token:ro \\\n")
 	fmt.Fprintf(&b, "  -e %s=%s \\\n", envNodeID, id)
@@ -145,7 +146,6 @@ func dockerSnippet(id, token, publicURL string) string {
 	fmt.Fprintf(&b, "  -e %s=%s \\\n", envAgentPollInterval, agentPollInterval)
 	fmt.Fprintf(&b, "  -e %s=%s \\\n", envAgentMaxParallel, agentMaxParallelValue)
 	fmt.Fprintf(&b, "  -e %s=%s \\\n", envAgentMaxAttempts, agentMaxAttemptsValue)
-	fmt.Fprintf(&b, "  # optional private CA: -e %s=/etc/hubsync/ca.pem -v /etc/hubsync/ca.pem:/etc/hubsync/ca.pem:ro\n", envAgentTLSCAFile)
 	fmt.Fprintf(&b, "  hubsync:latest agent\n")
 	return b.String()
 }

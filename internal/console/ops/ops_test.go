@@ -473,3 +473,33 @@ func TestRender_OwnerKeyRoundTrip(t *testing.T) {
 		t.Fatalf("round trip mismatch: want %+v got %+v\n%s", d, got, rendered)
 	}
 }
+
+func TestDockerSnippet_LineContinuationsValid(t *testing.T) {
+	s := dockerSnippet("store-1", "tok123", "https://hub.example.com")
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	inDocker := false
+	sawImage := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "docker run ") {
+			inDocker = true
+		}
+		if !inDocker {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			t.Fatalf("line %d: comment %q inside backslash-continued docker run breaks POSIX sh:\n%s", i+1, line, s)
+		}
+		if strings.HasSuffix(line, `\`) {
+			continue
+		}
+		if trimmed != "hubsync:latest agent" {
+			t.Fatalf("docker run ended on %q, want %q:\n%s", trimmed, "hubsync:latest agent", s)
+		}
+		sawImage = true
+		inDocker = false
+	}
+	if !sawImage {
+		t.Fatalf("docker run snippet did not reach image command:\n%s", s)
+	}
+}
