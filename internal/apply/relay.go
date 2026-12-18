@@ -25,7 +25,14 @@ import (
 // origin; when an incoming row loses at the hub (local_won), the hub's winning
 // row is relayed with origin = the hub node id so the sender converges. The
 // relayed row_data is always the post-apply local row (to_jsonb of the final
-// row in the table), which is what the hub actually holds after apply. Deletes
+// row in the table, passed through hs_fx_merge so it carries the same value
+// fidelity as a captured row), which is what the hub actually holds after
+// apply. The test for "the incoming row took effect" still compares plain
+// to_jsonb on both sides on purpose: the incoming row is rebuilt by
+// jsonb_populate_record, which turns a JSON null into SQL NULL, so comparing
+// merged rows would call every such row a local win. The plain compare is
+// blind to -0, a JSON null and an XML declaration on both sides alike, which
+// only matters for a tie in version, where the contents are taken to be equal. Deletes
 // on LWW tables are rejected by the apply step itself, so no LWW delete can be
 // relayed.
 
@@ -201,7 +208,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
          r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s
     FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r
 ), relayed AS (
-  SELECT i.commit_no, i.seq, i.origin, i.table_name, i.op, i.pk, to_jsonb(t) AS row_data, 0 AS branch
+  SELECT i.commit_no, i.seq, i.origin, i.table_name, i.op, i.pk, hs_fx_merge(t, to_jsonb(t)) AS row_data, 0 AS branch
     FROM inc i
     JOIN %s t ON (%s) = (%s)
    WHERE i.op <> 'D'
@@ -211,7 +218,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
   UNION ALL
   SELECT i.commit_no, i.seq,
          coalesce(nullif(current_setting('hubsync.node_id', true), ''), 'hub'),
-         i.table_name, 'U', i.pk, to_jsonb(t), 1
+         i.table_name, 'U', i.pk, hs_fx_merge(t, to_jsonb(t)), 1
     FROM inc i
     JOIN %s t ON (%s) = (%s)
    WHERE i.op <> 'D'
