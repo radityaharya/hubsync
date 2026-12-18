@@ -224,3 +224,71 @@ func TestUnrouted_PushSkippedRecordAndHourlyError(t *testing.T) {
 		t.Fatalf("log contains row data:\n%s", buf.String())
 	}
 }
+
+// A key change that moves a row to another owner arrives as a delete of the
+// old key and an insert of the new one (hs_capture_row). Neither direction is
+// accepted: store1 cannot hand its row to store2, nor take store2's row.
+func TestOwnership_KeyChangeCannotMoveRowToAnotherOwner(t *testing.T) {
+	pool := ownershipSetup(t)
+	mustExec(t, pool, `INSERT INTO app.sale VALUES ('store1', 1, 10), ('store2', 1, 100)`)
+	reg := prometheus.NewRegistry()
+	a := enforcingApplier(t, pool, false, reg)
+	for _, tc := range []struct {
+		name     string
+		del, ins batchRow
+	}{
+		{"give away own row",
+			batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: "D",
+				pk: `{"store_id":"store1","sale_id":1}`, row: `{"store_id":"store1","sale_id":1,"total":10}`},
+			batchRow{c: 1, seq: 2, origin: "store1", table: "app.sale", op: "I",
+				pk: `{"store_id":"store2","sale_id":1}`, row: `{"store_id":"store2","sale_id":1,"total":10}`}},
+		{"take another owner's row",
+			batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: "D",
+				pk: `{"store_id":"store2","sale_id":1}`, row: `{"store_id":"store2","sale_id":1,"total":100}`},
+			batchRow{c: 1, seq: 2, origin: "store1", table: "app.sale", op: "I",
+				pk: `{"store_id":"store1","sale_id":2}`, row: `{"store_id":"store1","sale_id":2,"total":100}`}},
+	} {
+		body := encodeBatch(t, header(uuid.New(), 0, 1, 1, 2), tc.del, tc.ins)
+		if _, err := applyBatch(t, a, body); !errors.Is(err, wire.ErrBadBatch) {
+			t.Fatalf("%s: err = %v, want bad_batch", tc.name, err)
+		}
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.sale`); got != 2 {
+		t.Fatalf("app.sale rows = %d, want 2 (unchanged)", got)
+	}
+	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store2' AND sale_id = 1`); got != 100 {
+		t.Fatalf("store2 row total = %d, want 100", got)
+	}
+	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store1' AND sale_id = 1`); got != 10 {
+		t.Fatalf("store1 row total = %d, want 10", got)
+	}
+	if got := rejectedCount(t, reg, "owner_violation"); got != 2 {
+		t.Fatalf("rows_rejected{owner_violation} = %v, want 2", got)
+	}
+}
+
+// A forged update whose pk names another owner's row but whose row_data
+// carries the pusher's own owner value must not rewrite that row. The owner
+// check reads row_data and the applier writes the key in row_data, so the
+// update can only reach the pusher's own row.
+func TestOwnership_UpdatePKAndRowOwnerMustAgree(t *testing.T) {
+	pool := ownershipSetup(t)
+	mustExec(t, pool, `INSERT INTO app.sale VALUES ('store2', 1, 100)`)
+	a := enforcingApplier(t, pool, false, prometheus.NewRegistry())
+	body := encodeBatch(t, header(uuid.New(), 0, 1, 1, 1),
+		batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: "U",
+			pk: `{"store_id":"store2","sale_id":1}`, row: `{"store_id":"store1","sale_id":1,"total":999}`})
+	if res, err := applyBatch(t, a, body); err != nil || res != apply.Applied {
+		t.Fatalf("apply = (%q, %v), want applied (to the row_data key)", res, err)
+	}
+	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store2' AND sale_id = 1`); got != 100 {
+		t.Fatalf("store2 row total = %d, want 100 (not taken over)", got)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.sale WHERE store_id = 'store2'`); got != 1 {
+		t.Fatalf("store2 rows = %d, want 1", got)
+	}
+	// The write lands on the key in row_data, the pusher's own row.
+	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store1' AND sale_id = 1`); got != 999 {
+		t.Fatalf("store1 row total = %d, want 999 (row_data key)", got)
+	}
+}
