@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -203,6 +205,278 @@ func TestM4Security_RotateOutput_TokenFile(t *testing.T) {
 	}
 	if err := writeRotatedToken(&bytes.Buffer{}, "", ""); err == nil {
 		t.Fatal("writeRotatedToken empty token = nil error, want error")
+	}
+}
+
+func assertNoTokenTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".hubsync-token-") {
+			t.Fatalf("leftover temp token file %s in %s", e.Name(), dir)
+		}
+	}
+}
+
+func TestM4Security_WriteTokenFile_SymlinkTarget(t *testing.T) {
+	const first = "CANARY-TOKEN-first-symlink-0123456789"
+	const second = "CANARY-TOKEN-second-symlink-0123456789"
+
+	t.Run("absolute symlink keeps link and updates target", func(t *testing.T) {
+		linkDir := t.TempDir()
+		targetDir := t.TempDir()
+		target := filepath.Join(targetDir, "token")
+		if err := os.WriteFile(target, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		if err := os.Chmod(target, 0o400); err != nil {
+			t.Fatalf("chmod target: %v", err)
+		}
+		link := filepath.Join(linkDir, "token")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		var out bytes.Buffer
+		if err := writeRotatedToken(&out, first, link); err != nil {
+			t.Fatalf("writeRotatedToken symlink: %v", err)
+		}
+		if out.String() != link+"\n" {
+			t.Fatalf("stdout = %q, want symlink path only", out.String())
+		}
+		lfi, err := os.Lstat(link)
+		if err != nil {
+			t.Fatalf("lstat link: %v", err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("path mode = %s, want symlink preserved", lfi.Mode())
+		}
+		if got, err := os.Readlink(link); err != nil || got != target {
+			t.Fatalf("readlink = %q, %v; want %q", got, err, target)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read target: %v", err)
+		}
+		if string(data) != first+"\n" {
+			t.Fatalf("target content = %q, want new token", data)
+		}
+		tfi, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("stat target: %v", err)
+		}
+		if perm := tfi.Mode().Perm(); perm != 0o400 {
+			t.Fatalf("target mode = %04o, want 0400", perm)
+		}
+		assertNoTokenTempFiles(t, targetDir)
+		assertNoTokenTempFiles(t, linkDir)
+
+		if err := writeRotatedToken(&bytes.Buffer{}, second, link); err != nil {
+			t.Fatalf("second writeRotatedToken symlink: %v", err)
+		}
+		data, err = os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read target after second rotation: %v", err)
+		}
+		if string(data) != second+"\n" {
+			t.Fatalf("target content after second rotation = %q, want second token", data)
+		}
+		if lfi, err = os.Lstat(link); err != nil || lfi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("link after second rotation = %v, %v; want symlink", lfi, err)
+		}
+	})
+
+	t.Run("relative symlink keeps link and updates target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real-token")
+		if err := os.WriteFile(target, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		link := filepath.Join(dir, "token")
+		if err := os.Symlink("real-token", link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if err := writeRotatedToken(&bytes.Buffer{}, first, link); err != nil {
+			t.Fatalf("writeRotatedToken relative symlink: %v", err)
+		}
+		lfi, err := os.Lstat(link)
+		if err != nil {
+			t.Fatalf("lstat link: %v", err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("path mode = %s, want symlink preserved", lfi.Mode())
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read target: %v", err)
+		}
+		if string(data) != first+"\n" {
+			t.Fatalf("target content = %q, want new token", data)
+		}
+	})
+
+	t.Run("dangling symlink creates target and keeps link", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "token")
+		if err := os.Symlink("new-token", link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if err := writeRotatedToken(&bytes.Buffer{}, first, link); err != nil {
+			t.Fatalf("writeRotatedToken dangling symlink: %v", err)
+		}
+		lfi, err := os.Lstat(link)
+		if err != nil {
+			t.Fatalf("lstat link: %v", err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("path mode = %s, want symlink preserved", lfi.Mode())
+		}
+		target := filepath.Join(dir, "new-token")
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read new target: %v", err)
+		}
+		if string(data) != first+"\n" {
+			t.Fatalf("new target content = %q, want new token", data)
+		}
+	})
+}
+
+func TestM4Security_WriteTokenFile_SymlinkLoopRejected(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	b := filepath.Join(dir, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Fatalf("symlink a: %v", err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Fatalf("symlink b: %v", err)
+	}
+	err := writeRotatedToken(&bytes.Buffer{}, "CANARY-TOKEN-loop-0123456789", a)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("writeRotatedToken symlink loop err = %v, want symlink error", err)
+	}
+	assertNoTokenTempFiles(t, dir)
+}
+
+func TestM4Security_WriteTokenFile_UnwritableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	const token = "CANARY-TOKEN-unwritable-dir-0123456789"
+
+	t.Run("missing file fails before writing", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "token")
+		if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // deliberately unwritable directory for the test
+			t.Fatalf("chmod dir: %v", err)
+		}
+		defer func() { _ = os.Chmod(dir, 0o700) }() //nolint:gosec // restore directory mode for cleanup
+		plan, err := prepareTokenFile(path)
+		if err == nil {
+			t.Fatalf("prepareTokenFile in unwritable dir = %+v, want error", plan)
+		}
+		if strings.Contains(err.Error(), token) {
+			t.Fatalf("error leaked token: %v", err)
+		}
+		err = writeRotatedToken(&bytes.Buffer{}, token, path)
+		if err == nil {
+			t.Fatal("writeRotatedToken in unwritable dir = nil error, want error")
+		}
+		if strings.Contains(err.Error(), token) {
+			t.Fatalf("error leaked token: %v", err)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("lstat token after failure = %v, want not exist", err)
+		}
+		assertNoTokenTempFiles(t, dir)
+	})
+
+	t.Run("existing owned file falls back to in-place rewrite", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "token")
+		if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("write old token: %v", err)
+		}
+		if err := os.Chmod(path, 0o400); err != nil {
+			t.Fatalf("chmod old token: %v", err)
+		}
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat before: %v", err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // deliberately unwritable directory for the test
+			t.Fatalf("chmod dir: %v", err)
+		}
+		defer func() { _ = os.Chmod(dir, 0o700) }() //nolint:gosec // restore directory mode for cleanup
+
+		plan, err := prepareTokenFile(path)
+		if err != nil {
+			t.Fatalf("prepareTokenFile existing file in unwritable dir: %v", err)
+		}
+		if plan.strategy != tokenFileInPlace {
+			t.Fatalf("strategy = %v, want in-place fallback", plan.strategy)
+		}
+		if err := writeRotatedToken(&bytes.Buffer{}, token, path); err != nil {
+			t.Fatalf("writeRotatedToken existing file in unwritable dir: %v", err)
+		}
+		after, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat after: %v", err)
+		}
+		if !os.SameFile(before, after) {
+			t.Fatal("in-place fallback replaced the inode, want existing file rewritten")
+		}
+		if perm := after.Mode().Perm(); perm != 0o400 {
+			t.Fatalf("mode = %04o, want 0400", perm)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read token: %v", err)
+		}
+		if string(data) != token+"\n" {
+			t.Fatalf("token content = %q, want new token", data)
+		}
+		assertNoTokenTempFiles(t, dir)
+	})
+}
+
+func TestM4Security_WriteTokenFile_PreservesOwnership(t *testing.T) {
+	const token = "CANARY-TOKEN-ownership-0123456789"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatalf("chmod token: %v", err)
+	}
+	wantUID, wantGID := os.Geteuid(), os.Getegid()
+	if os.Geteuid() == 0 {
+		// Root can replace a file owned by another user and must preserve it.
+		wantUID, wantGID = 65534, 65534
+		if err := os.Chown(path, wantUID, wantGID); err != nil {
+			t.Skipf("cannot chown test file: %v", err)
+		}
+	}
+	if err := writeRotatedToken(&bytes.Buffer{}, token, path); err != nil {
+		t.Fatalf("writeRotatedToken: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("stat has no syscall.Stat_t")
+	}
+	if int(st.Uid) != wantUID || int(st.Gid) != wantGID {
+		t.Fatalf("owner = %d:%d, want %d:%d", st.Uid, st.Gid, wantUID, wantGID)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o400 {
+		t.Fatalf("mode = %04o, want 0400", perm)
 	}
 }
 

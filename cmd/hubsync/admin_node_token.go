@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -39,7 +40,13 @@ func newAdminNodeTokenRotateCmd() *cobra.Command {
 token remains valid until the grace window ends (default hub.token_grace, or 24h
 when no config is available); --grace 0 revokes it immediately. With --token-file
 the new token is written to that path with mode 0400 and only the path is printed.
-The token is never logged.`,
+The target is replaced atomically through a temporary sibling file in its
+directory; a symlink at the path is kept and its target is updated. Atomic
+replacement needs write permission on the target's directory (otherwise an
+existing regular file you own is rewritten in place). An existing file owned by
+another user, a read-only mount or an unwritable target is rejected before the
+database is changed, and replacing an existing file preserves its owner and
+group. The file's mode is always 0400. The token is never logged.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if node == "" {
@@ -52,6 +59,15 @@ The token is never logged.`,
 			g, err := resolveTokenGrace(cfg, grace, cmd.Flags().Changed("grace"))
 			if err != nil {
 				return fmt.Errorf("admin node token rotate: %w", err)
+			}
+			// Validate and probe the destination before RotateToken commits the
+			// new hash, so obvious file problems cannot lose the plaintext token.
+			var tokenPlan *tokenFilePlan
+			if tokenFile != "" {
+				tokenPlan, err = prepareTokenFile(tokenFile)
+				if err != nil {
+					return fmt.Errorf("admin node token rotate: %w", err)
+				}
 			}
 			ctx := cmd.Context()
 			if ctx == nil {
@@ -72,8 +88,17 @@ The token is never logged.`,
 			if err != nil {
 				return fmt.Errorf("admin node token rotate: %w", err)
 			}
-			if err := writeRotatedToken(cmd.OutOrStdout(), res.Token, tokenFile); err != nil {
-				return fmt.Errorf("admin node token rotate: %w", err)
+			if tokenFile == "" {
+				if err := writeRotatedToken(cmd.OutOrStdout(), res.Token, ""); err != nil {
+					return fmt.Errorf("admin node token rotate: %w", err)
+				}
+			} else {
+				if err := tokenPlan.write(res.Token); err != nil {
+					return fmt.Errorf("admin node token rotate: the new token hash was committed in PostgreSQL, but writing the plaintext token file failed (rotate again to issue a new token): %w", err)
+				}
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), tokenFile); err != nil {
+					return fmt.Errorf("admin node token rotate: token file %s was updated, but printing its path failed: %w", tokenFile, err)
+				}
 			}
 			auditCLI(cmd, currentOperator(), "node.token.rotate", node)
 			return nil
@@ -114,7 +139,11 @@ func writeRotatedToken(out io.Writer, token, tokenFile string) error {
 		}
 		return nil
 	}
-	if err := writeTokenFile0400(tokenFile, token); err != nil {
+	plan, err := prepareTokenFile(tokenFile)
+	if err != nil {
+		return err
+	}
+	if err := plan.write(token); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintln(out, tokenFile); err != nil {
@@ -123,35 +152,244 @@ func writeRotatedToken(out io.Writer, token, tokenFile string) error {
 	return nil
 }
 
-func writeTokenFile0400(path, token string) error {
-	dir := filepath.Dir(path)
+type tokenFileStrategy int
+
+const (
+	tokenFileAtomic tokenFileStrategy = iota
+	tokenFileInPlace
+)
+
+type tokenFilePlan struct {
+	path     string // operator-supplied path, reported and printed
+	target   string // symlink-resolved path that is actually replaced
+	strategy tokenFileStrategy
+	exists   bool
+	uid      int
+	gid      int
+}
+
+// resolveTokenFileTarget follows a chain of symlinks at path without requiring
+// the final target to exist, so a dangling symlink still updates its target
+// instead of being replaced.
+func resolveTokenFileTarget(path string) (string, error) {
+	current := filepath.Clean(path)
+	for range 40 {
+		fi, err := os.Lstat(current)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return current, nil
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		link, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(current), link)
+		}
+		current = filepath.Clean(link)
+	}
+	return "", fmt.Errorf("too many symlink levels resolving %s", path)
+}
+
+func fileOwnerAndGroup(fi os.FileInfo) (int, int, error) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, errors.New("file ownership is unavailable on this platform")
+	}
+	return int(st.Uid), int(st.Gid), nil
+}
+
+// prepareTokenFile validates the destination and verifies that it can be
+// updated before any database transaction commits a new token hash. It leaves
+// no files behind.
+func prepareTokenFile(path string) (*tokenFilePlan, error) {
+	if path == "" {
+		return nil, errors.New("empty token file path")
+	}
+	target, err := resolveTokenFileTarget(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve token file %s: %w", path, err)
+	}
+	plan := &tokenFilePlan{path: path, target: target}
+	fi, err := os.Stat(target)
+	switch {
+	case err == nil:
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("token file %s is not a regular file (mode %s)", path, fi.Mode().Type())
+		}
+		plan.exists = true
+		plan.uid, plan.gid, err = fileOwnerAndGroup(fi)
+		if err != nil {
+			return nil, fmt.Errorf("read token file %s ownership: %w", path, err)
+		}
+		if euid := os.Geteuid(); euid != 0 && plan.uid != euid {
+			return nil, fmt.Errorf("token file %s is owned by uid %d, not current uid %d; replacing it would change its owner", path, plan.uid, euid)
+		}
+	case errors.Is(err, os.ErrNotExist):
+		// New file or dangling symlink target.
+	default:
+		return nil, fmt.Errorf("stat token file %s: %w", path, err)
+	}
+
+	dir := filepath.Dir(target)
+	probe, probeErr := os.CreateTemp(dir, ".hubsync-token-probe-*") //nolint:gosec // dir comes from operator CLI flag (--token-file)
+	if probeErr == nil {
+		probePath := probe.Name()
+		probeInfo, statErr := probe.Stat()
+		var presErr error
+		if statErr == nil {
+			presErr = preserveOwnership(probe, probeInfo, plan)
+		}
+		closeErr := probe.Close()
+		removeErr := os.Remove(probePath)
+		switch {
+		case statErr != nil:
+			return nil, fmt.Errorf("stat token file probe in %s: %w", dir, statErr)
+		case presErr != nil:
+			return nil, fmt.Errorf("prepare token file %s: %w", path, presErr)
+		case closeErr != nil:
+			return nil, fmt.Errorf("prepare token file %s: close probe: %w", path, closeErr)
+		case removeErr != nil:
+			return nil, fmt.Errorf("prepare token file %s: remove probe: %w", path, removeErr)
+		}
+		plan.strategy = tokenFileAtomic
+		return plan, nil
+	}
+
+	// No sibling temp file is possible, for example because the directory is
+	// not writable. An existing regular file can still be rewritten in place
+	// when its mode can be changed; verify that now without changing the mode.
+	if !plan.exists {
+		return nil, fmt.Errorf("create token file in %s: %w", dir, probeErr)
+	}
+	if err := os.Chmod(target, fi.Mode().Perm()); err != nil {
+		return nil, fmt.Errorf("token file %s is not writable and directory %s is not writable: %w", path, dir, err)
+	}
+	plan.strategy = tokenFileInPlace
+	return plan, nil
+}
+
+func preserveOwnership(f *os.File, fi os.FileInfo, plan *tokenFilePlan) error {
+	if !plan.exists {
+		return nil
+	}
+	uid, gid, err := fileOwnerAndGroup(fi)
+	if err != nil {
+		return err
+	}
+	newUID, newGID := -1, -1
+	if uid != plan.uid {
+		newUID = plan.uid
+	}
+	if gid != plan.gid {
+		newGID = plan.gid
+	}
+	if newUID == -1 && newGID == -1 {
+		return nil
+	}
+	if err := f.Chown(newUID, newGID); err != nil {
+		return fmt.Errorf("preserve ownership uid %d gid %d of %s: %w", plan.uid, plan.gid, plan.path, err)
+	}
+	return nil
+}
+
+func (p *tokenFilePlan) write(token string) error {
+	if p == nil {
+		return errors.New("nil token file plan")
+	}
+	switch p.strategy {
+	case tokenFileAtomic:
+		return p.writeAtomic(token)
+	case tokenFileInPlace:
+		return p.writeInPlace(token)
+	default:
+		return errors.New("unknown token file write strategy")
+	}
+}
+
+func (p *tokenFilePlan) writeAtomic(token string) error {
+	dir := filepath.Dir(p.target)
 	f, err := os.CreateTemp(dir, ".hubsync-token-*") //nolint:gosec // dir comes from operator CLI flag (--token-file)
 	if err != nil {
-		return fmt.Errorf("create temp token file for %s: %w", path, err)
+		return fmt.Errorf("create temp token file for %s: %w", p.path, err)
 	}
 	tmpPath := f.Name()
+	closed := false
 	cleanup := true
 	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if _, err := f.WriteString(token + "\n"); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write token file %s: %w", path, err)
+		return fmt.Errorf("write token file %s: %w", p.path, err)
+	}
+	if p.exists {
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stat temp token file for %s: %w", p.path, err)
+		}
+		if err := preserveOwnership(f, fi, p); err != nil {
+			return err
+		}
 	}
 	if err := f.Chmod(0o400); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("chmod token file %s: %w", path, err)
+		return fmt.Errorf("chmod token file %s: %w", p.path, err)
 	}
+	closed = true
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("close token file %s: %w", path, err)
+		return fmt.Errorf("close token file %s: %w", p.path, err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil { //nolint:gosec // path comes from operator CLI flag (--token-file)
-		return fmt.Errorf("replace token file %s: %w", path, err)
+	if err := os.Rename(tmpPath, p.target); err != nil { //nolint:gosec // path comes from operator CLI flag (--token-file)
+		return fmt.Errorf("replace token file %s: %w", p.path, err)
 	}
 	cleanup = false
 	return nil
+}
+
+// writeInPlace is the fallback when the target's directory cannot hold a temp
+// file. It rewrites the existing inode so owner, group and symlinks survive;
+// unlike writeAtomic, an interruption mid-write can leave a partial token.
+func (p *tokenFilePlan) writeInPlace(token string) error {
+	if err := os.Chmod(p.target, 0o600); err != nil {
+		return fmt.Errorf("make token file %s writable: %w", p.path, err)
+	}
+	f, err := os.OpenFile(p.target, os.O_WRONLY|os.O_TRUNC, 0o400) //nolint:gosec // path comes from operator CLI flag (--token-file)
+	if err != nil {
+		_ = os.Chmod(p.target, 0o400)
+		return fmt.Errorf("open token file %s: %w", p.path, err)
+	}
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		_ = f.Close()
+		_ = os.Chmod(p.target, 0o400)
+		return fmt.Errorf("write token file %s: %w", p.path, err)
+	}
+	if err := f.Chmod(0o400); err != nil {
+		_ = f.Close()
+		_ = os.Chmod(p.target, 0o400)
+		return fmt.Errorf("chmod token file %s: %w", p.path, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Chmod(p.target, 0o400)
+		return fmt.Errorf("close token file %s: %w", p.path, err)
+	}
+	return nil
+}
+
+func writeTokenFile0400(path, token string) error {
+	plan, err := prepareTokenFile(path)
+	if err != nil {
+		return err
+	}
+	return plan.write(token)
 }
 
 func newAdminNodeTokenListCmd() *cobra.Command {

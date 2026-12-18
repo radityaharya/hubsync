@@ -632,7 +632,13 @@ Issue a new API token for a store node and print it once. The previous
 token remains valid until the grace window ends (default hub.token_grace, or 24h
 when no config is available); --grace 0 revokes it immediately. With --token-file
 the new token is written to that path with mode 0400 and only the path is printed.
-The token is never logged.
+The target is replaced atomically through a temporary sibling file in its
+directory; a symlink at the path is kept and its target is updated. Atomic
+replacement needs write permission on the target's directory (otherwise an
+existing regular file you own is rewritten in place). An existing file owned by
+another user, a read-only mount or an unwritable target is rejected before the
+database is changed, and replacing an existing file preserves its owner and
+group. The file's mode is always 0400. The token is never logged.
 
 Usage:
   hubsync admin node token rotate [flags]

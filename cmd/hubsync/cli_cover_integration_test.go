@@ -277,6 +277,43 @@ func TestPollCover_CLINodeRegisterReloadAndTokens(t *testing.T) {
 	if tok := strings.TrimSpace(string(data)); len(tok) != tokenauth.TokenLen {
 		t.Errorf("rotated token file token length = %d, want %d", len(tok), tokenauth.TokenLen)
 	}
+
+	// A token-file destination that cannot be written is rejected before
+	// RotateToken commits, so the node keeps its current hash and rotation time.
+	if os.Geteuid() != 0 {
+		badDir := t.TempDir()
+		if err := os.Chmod(badDir, 0o500); err != nil { //nolint:gosec // deliberately unwritable directory for the test
+			t.Fatalf("chmod unwritable token dir: %v", err)
+		}
+		defer func() { _ = os.Chmod(badDir, 0o700) }() //nolint:gosec // restore directory mode for cleanup
+		var beforeHash []byte
+		if err := pool.QueryRow(ctx, `SELECT token_hash FROM hs_node WHERE node_id = 'store-b'`).Scan(&beforeHash); err != nil {
+			t.Fatalf("read store-b hash before failed rotate: %v", err)
+		}
+		var beforeRotated string
+		if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'token_rotated:store-b'`).Scan(&beforeRotated); err != nil {
+			t.Fatalf("read store-b rotated time before failed rotate: %v", err)
+		}
+		_, _, err = runCLI(t, cfg, newAdminNodeTokenRotateCmd(), "--node", "store-b", "--grace", "1h", "--token-file", filepath.Join(badDir, "token"))
+		if err == nil || !strings.Contains(err.Error(), "create token file") {
+			t.Fatalf("rotate store-b into unwritable dir err = %v, want token file error", err)
+		}
+		var afterHash []byte
+		if err := pool.QueryRow(ctx, `SELECT token_hash FROM hs_node WHERE node_id = 'store-b'`).Scan(&afterHash); err != nil {
+			t.Fatalf("read store-b hash after failed rotate: %v", err)
+		}
+		if !bytes.Equal(beforeHash, afterHash) {
+			t.Error("token_hash changed after a failed --token-file preflight, want unchanged")
+		}
+		var afterRotated string
+		if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'token_rotated:store-b'`).Scan(&afterRotated); err != nil {
+			t.Fatalf("read store-b rotated time after failed rotate: %v", err)
+		}
+		if afterRotated != beforeRotated {
+			t.Errorf("token_rotated changed from %q to %q after failed --token-file preflight", beforeRotated, afterRotated)
+		}
+	}
+
 	if _, _, err := runCLI(t, cfg, newAdminNodeTokenRotateCmd(), "--node", "missing", "--grace", "1h"); !errors.Is(err, admin.ErrNodeNotFound) {
 		t.Errorf("rotate missing err = %v, want ErrNodeNotFound", err)
 	}
