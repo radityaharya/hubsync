@@ -34,6 +34,9 @@ First public version.
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its
   row or an insert plus update of one key failed with SQLSTATE 21000.
+- An agent that sends plain HTTP to the hub's TLS port now reports "the hub
+  speaks TLS on this port; use an https:// hub_url" instead of the bare word
+  "unavailable".
 
 ### Upgrade notes
 

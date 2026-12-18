@@ -155,6 +155,10 @@ func WriteError(w http.ResponseWriter, err error) {
 
 const maxErrorBody = 64 << 10
 
+// plainToTLSMarker is the body net/http answers with (status 400, plain text)
+// when a client speaks plain HTTP to a TLS listener.
+const plainToTLSMarker = "Client sent an HTTP request to an HTTPS server"
+
 // DecodeError turns a non-2xx HTTP response into an *Error with the matching
 // sentinel Kind. Unknown codes map to ErrUnavailable for 5xx and ErrBadBatch
 // for 4xx.
@@ -167,18 +171,23 @@ func DecodeError(resp *http.Response) error {
 	}
 
 	var body Envelope
+	tlsPort := false
 	if resp.Body != nil {
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		if err == nil && len(raw) > 0 {
 			jd := json.NewDecoder(bytes.NewReader(raw))
 			if err := jd.Decode(&body); err != nil {
 				body = Envelope{}
+				tlsPort = resp.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte(plainToTLSMarker))
 			}
 		}
 	}
 
 	kind := errorKindFor(resp.StatusCode, body.Error.Code)
 	msg := body.Error.Message
+	if tlsPort {
+		msg = "unavailable: the hub speaks TLS on this port; use an https:// hub_url"
+	}
 	if msg == "" {
 		if body.Error.Code != "" {
 			msg = body.Error.Code
