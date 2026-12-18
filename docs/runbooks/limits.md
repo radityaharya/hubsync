@@ -41,6 +41,24 @@ All of the values above survive a round trip in both capture modes, including th
 | Zero-row batch | A hub batch whose routing predicate leaves no row for a peer is marked acked and the cursor advances, the peer receives nothing and no request is sent | none | n/a |
 | Spoke pushes a table without a route to the hub | The hub skips the rows (D-037.1): they are not applied, not relayed and not failed; the batch is acknowledged. The agent also stops pushing tables it knows have no route. | WARN `rows skipped: table has no enabled route from the pushing node's group to hub` once per node and table per 10 min; counter `hubsync_rows_skipped_total{channel,table,reason="no_route"}` | add a `store->hub` flow for the table in sync.yaml |
 
+## Hub request and resource limits
+
+These are safe defaults enforced by `hubsync hub`; all are configured under `hub:` in the hub config file (spec section 10). Stream watchdog aborts are counted in `hubsync_stream_aborted_total{direction,reason}`.
+
+| Limit | Default | When exceeded | Error / metric | Knob |
+| --- | --- | --- | --- | --- |
+| Compressed push body | 256 MiB, checked before decompression | The hub stops reading once the wire body passes the cap; the body is not decompressed or spooled and no apply slot is taken | `413 too_large`; `hubsync_db_pool_saturated_total` is not touched | `hub.max_compressed_body` |
+| Uncompressed push body | 1 GiB | The decoded body is capped while spooling, before header validation and admission | `413 too_large` | `hub.max_uncompressed_body` |
+| Decompression ratio | 100:1 (with a 64 KiB floor) | A tiny compressed body expanding past the ratio is rejected while spooling, before admission | `413 too_large` | `hub.max_decompression_ratio` |
+| Push stream watchdog | at least 4096 bytes/s sustained, at most 30 min per request | A stalled or slow upload hits its read deadline while being spooled; the connection is closed and the spool file removed. No apply worker, database connection or transaction was taken | `503 unavailable`; `hubsync_stream_aborted_total{direction="push",reason="slow"}` or `reason="max_duration"` | `hub.push_min_bytes_per_sec`, `hub.push_max_duration` |
+| Push spool | 1 MiB in memory, then a temp file of at most `max_uncompressed_body` | Slow links cost bounded memory/disk instead of apply capacity; spool files are removed after the request | n/a | `hub.spool_dir` (empty = system temp dir) |
+| Pull stream watchdog | at least 4096 bytes/s per write, at most 30 min per request | A client that stops reading hits its write deadline; the stream panics/aborts the connection and rolls back the repeatable-read transaction | `hubsync_stream_aborted_total{direction="pull",reason="slow"}` or `reason="max_duration"` | `hub.pull_min_bytes_per_sec`, `hub.pull_max_duration` |
+| Failed-auth rate limit | per remote IP: burst 60, 10/s refill; per node id: burst 30, 5/s refill | Pre-auth rejection before any `hs_node` lookup; unknown node ids are also cached negatively for 30 s. Only failures consume tokens, so a valid previous token inside `token_grace` is not rejected or cached | `429 channel_busy` with `Retry-After` | compiled defaults (restart clears buckets) |
+| Hub database request classes | apply = `apply_workers` (16); pull/ack/load = `pull_pool_size` (8); hello/config/auth = `hello_pool_size` (8); console/admin = `admin_pool_size` (2); plus 4 background connections | A full class is rejected without waiting for another class; apply saturation cannot take the auth/hello connections, and slow pull streams cannot take apply or auth slots | `429 channel_busy`; `hubsync_db_pool_in_use{class}`, `hubsync_db_pool_limit{class}`, `hubsync_db_pool_saturated_total{class}` | `hub.apply_workers`, `hub.pull_pool_size`, `hub.hello_pool_size`, `hub.admin_pool_size` |
+| Hello when control pool is full | `hub.hello_pool_size` concurrent hello/config/auth slots | `/v1/hello` and `/v1/config` answer `429 channel_busy` with `Retry-After: 1` instead of queueing; agents add jitter to their retry wait | `429 channel_busy`; `hubsync_db_pool_saturated_total{class="control"}` | `hub.hello_pool_size` |
+
+The hub database pool is sized to `apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4`; `hubsync doctor` checks PostgreSQL `max_connections` against that total.
+
 ## Schema drift and failed batches
 
 | Situation | What happens | Error text seen | Way out |

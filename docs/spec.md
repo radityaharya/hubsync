@@ -701,9 +701,9 @@ Errors are `{"error": {"code": "...", "message": "...", "retry_after_s": 30}}`.
 | 403 | `node_blocked` | Node disabled or blocked | Stop syncing, keep retrying `/hello` every 5 min |
 | 409 | `schema_mismatch` | Payload has a column the receiver lacks | Hold the batch, retry after `retry_after_s`; never drop columns |
 | 409 | `reload_required` | Node must run an initial load | Start the load flow |
-| 413 | `too_large` | Body over 1 GiB uncompressed | Cannot happen within `max_txn_rows`; alert |
+| 413 | `too_large` | Compressed body over `hub.max_compressed_body`, decompressed body over `hub.max_uncompressed_body` (default 1 GiB), or decompression ratio over `hub.max_decompression_ratio` | Cannot happen within `max_txn_rows`; alert |
 | 422 | `apply_failed` | Apply failed after the in-transaction fallback | Count an attempt; at `max_attempts` mark `failed` |
-| 429 | `channel_busy` | Hub admission control for this channel (backlog over threshold) | Wait `retry_after_s`, keep other channels running; data waits safely in the spoke outbox |
+| 429 | `channel_busy` | Hub admission control for this channel (backlog over threshold), a full request-class pool (including `/hello` and `/config`), or failed-auth rate limiting | Wait `retry_after_s` (the agent adds reconnect jitter), keep other channels running; data waits safely in the spoke outbox |
 | 503 | `unavailable` | Hub overloaded or draining | Back off with jitter |
 
 ### Agent cycle
@@ -882,6 +882,17 @@ hub:                             # used when role: hub
   tls_key_file: /etc/hubsync/tls.key
   token_grace: 24h
   apply_workers: 16
+  pull_pool_size: 8              # DB request slots for pull, ack and load
+  hello_pool_size: 8             # DB request slots for hello, config and auth
+  admin_pool_size: 2             # DB request slots for console and admin handlers
+  push_min_bytes_per_sec: 4096   # slow-upload watchdog for /v1/push
+  push_max_duration: 30m         # max time for one /v1/push, including apply
+  pull_min_bytes_per_sec: 4096   # slow-reader watchdog for /v1/pull
+  pull_max_duration: 30m         # max time for one /v1/pull
+  spool_dir: ""                  # bounded push spool dir; empty uses the system temp dir
+  max_compressed_body: 268435456 # 256 MiB wire cap before decompression
+  max_uncompressed_body: 1073741824 # 1 GiB decompressed batch cap
+  max_decompression_ratio: 100   # decompressed:compressed guard (64 KiB floor)
   channel_backlog_limit: 2000000 # rows waiting per channel before 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2
@@ -928,6 +939,10 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |
 | `hubsync_clock_skew_seconds{peer}` | gauge | Peer clock minus hub clock |
+| `hubsync_stream_aborted_total{direction,reason}` | counter | Push/pull streams aborted by the deadline watchdog (`direction=push|pull`; `reason=slow|max_duration|error`) |
+| `hubsync_db_pool_in_use{class}` | gauge | Hub DB request slots held, by class (`apply`, `pull`, `control`, `admin`) |
+| `hubsync_db_pool_limit{class}` | gauge | Hub DB request slot limit, by class |
+| `hubsync_db_pool_saturated_total{class}` | counter | Requests rejected because their DB request class was full |
 
 ### Alerts
 
