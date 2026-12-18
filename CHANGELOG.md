@@ -230,6 +230,13 @@ First public version.
   capture transaction holding `hs_outbox` and about to lock `hs_txn` formed a
   lock cycle with `CREATE TABLE ... PARTITION OF`, and one side failed with
   `40P01 deadlock detected`.
+- The agent no longer resends a store-to-hub batch that failed more than
+  `max_attempts`. Before, `PushChannel` and the per-channel worker picked the
+  blocked `failed` batch up again, flipped it back to `sent` with `MarkSent`,
+  and posted it to the hub again on every backoff retry (so attempts kept
+  growing and `admin batch retry` could no longer find it as `failed`). It now
+  returns `blocked` without touching the batch until an operator runs
+  `admin batch retry` or `admin batch skip`, matching the hub pull path.
 
 ### Upgrade notes
 
