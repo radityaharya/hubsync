@@ -322,18 +322,20 @@ BEGIN
     IF jo IS NOT NULL THEN old_pk := old_pk || jsonb_build_object(TG_ARGV[i], jo -> TG_ARGV[i]); END IF;
   END LOOP;
   IF TG_OP <> 'DELETE' THEN jn := hs_fx_merge(NEW, jn); END IF;
-  IF TG_OP <> 'INSERT' THEN
+  IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
     old_sz := pg_column_size(jo);
     jo := hs_fx_merge(OLD, jo);
-  END IF;
-  IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
     PERFORM hs_register(ch, 2, sz + old_sz);
+  ELSIF TG_OP = 'DELETE' THEN
+    jo := hs_fx_merge(OLD, jo);
+    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    VALUES (ch, org, tbl, 'D', old_pk, jo);
+    PERFORM hs_register(ch, 1, sz);
   ELSE
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-    VALUES (ch, org, tbl, left(TG_OP, 1),
-            CASE WHEN TG_OP = 'DELETE' THEN old_pk ELSE new_pk END, coalesce(jn, jo));
+    VALUES (ch, org, tbl, left(TG_OP, 1), new_pk, jn);
     PERFORM hs_register(ch, 1, sz);
   END IF;
   RETURN NULL;

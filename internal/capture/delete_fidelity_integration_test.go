@@ -151,3 +151,82 @@ func TestTCAP7_DeleteRowDataFidelityJSONBNullPK(t *testing.T) {
 		})
 	}
 }
+
+// TestTCAP13_NonKeyUpdateSkipsOldFidelityMerge: hs_capture_row only needs the
+// merged OLD row for a DELETE or the delete half of a key-changing UPDATE. An
+// ordinary non-key UPDATE must call hs_fx_merge once (for NEW), not twice, so
+// hot updates on float/xml/jsonb tables do not pay a second dynamic
+// jsonb_populate_record/EXECUTE. DELETE and key-changing UPDATE still merge OLD
+// exactly once each.
+func TestTCAP13_NonKeyUpdateSkipsOldFidelityMerge(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	if _, err := pool.Exec(ctx, `
+		ALTER FUNCTION public.hs_fx_merge(anyelement, jsonb) RENAME TO hs_fx_merge_orig;
+		CREATE TABLE public.merge_calls (j jsonb);
+		CREATE FUNCTION public.hs_fx_merge(r anyelement, j jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+		BEGIN
+			INSERT INTO public.merge_calls (j) VALUES (j);
+			RETURN public.hs_fx_merge_orig(r, j);
+		END $$;
+		CREATE TABLE public.merge_perf (id int PRIMARY KEY, v text);`); err != nil {
+		t.Fatalf("instrument hs_fx_merge: %v", err)
+	}
+	installCaptureForTest(t, pool, capture.Table{
+		Schema: "public", Name: "merge_perf", Channel: "trading",
+		PKCols: []string{"id"}, Mode: "row",
+	})
+	if _, err := pool.Exec(ctx, `INSERT INTO public.merge_perf VALUES (1, 'old')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.merge_calls`); err != nil {
+		t.Fatalf("clear calls: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.merge_perf SET v = 'new' WHERE id = 1`); err != nil {
+		t.Fatalf("non-key update: %v", err)
+	}
+	var calls int
+	var oldMerged bool
+	if err := pool.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(j->>'v' = 'old'), false) FROM public.merge_calls`).Scan(&calls, &oldMerged); err != nil {
+		t.Fatalf("read calls after non-key update: %v", err)
+	}
+	if calls != 1 || oldMerged {
+		t.Errorf("non-key update hs_fx_merge calls = %d, old-row merged = %v; want 1 call (NEW only)", calls, oldMerged)
+	}
+
+	if _, err := pool.Exec(ctx, `INSERT INTO public.merge_perf VALUES (2, 'gone')`); err != nil {
+		t.Fatalf("insert for delete: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.merge_calls`); err != nil {
+		t.Fatalf("clear calls before delete: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.merge_perf WHERE id = 2`); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(j->>'v' = 'gone'), false) FROM public.merge_calls`).Scan(&calls, &oldMerged); err != nil {
+		t.Fatalf("read calls after delete: %v", err)
+	}
+	if calls != 1 || !oldMerged {
+		t.Errorf("delete hs_fx_merge calls = %d, old-row merged = %v; want 1 call (OLD)", calls, oldMerged)
+	}
+
+	if _, err := pool.Exec(ctx, `INSERT INTO public.merge_perf VALUES (3, 'same')`); err != nil {
+		t.Fatalf("insert for key change: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.merge_calls`); err != nil {
+		t.Fatalf("clear calls before key change: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.merge_perf SET id = 4 WHERE id = 3`); err != nil {
+		t.Fatalf("key-changing update: %v", err)
+	}
+	var oldID, newID bool
+	if err := pool.QueryRow(ctx, `SELECT count(*),
+		coalesce(bool_or(j->>'id' = '3'), false),
+		coalesce(bool_or(j->>'id' = '4'), false)
+		FROM public.merge_calls`).Scan(&calls, &oldID, &newID); err != nil {
+		t.Fatalf("read calls after key change: %v", err)
+	}
+	if calls != 2 || !oldID || !newID {
+		t.Errorf("key-changing update hs_fx_merge calls = %d, old=%v new=%v; want 2 calls (OLD and NEW)", calls, oldID, newID)
+	}
+}

@@ -115,9 +115,10 @@ First public version.
   statement-mode delete functions now use the same `hs_fx_marker`/payload path.
   Before, DELETE `row_data` was plain `to_jsonb(OLD)`, so float `-0`, an XML
   declaration, a `jsonb[]` JSON-null element and a scalar `jsonb` JSON null
-  were lossy for route filters and other consumers of deleted rows. Re-run
-  `hubsync admin capture install --all` on nodes with statement-mode tables
-  after upgrading.
+  were lossy for route filters and other consumers of deleted rows. Ordinary
+  non-key UPDATEs still merge only the new row, so they do not pay a second
+  fidelity merge. Re-run `hubsync admin capture install --all` on nodes with
+  statement-mode tables after upgrading.
 - `admin plan` rejects `statement_mode_pk_cascade` only when an outgoing
   foreign key's referential action rewrites a column of the statement-mode
   child's own primary key; an incoming action on a statement-mode referenced
