@@ -41,9 +41,11 @@ Available Commands:
   backfill    Re-emit every current row of a table as I rows from this node
   batch       Inspect and resolve failed batches
   capture     Install, verify and remove capture triggers
+  conflicts   Inspect and resolve LWW conflicts
   console     Manage the web console credentials
   deadletter  Inspect dead-lettered transactions
   init        Create control objects, set database settings and register this node
+  lww         Last-write-wins maintenance
   migrate     Run the embedded database migrations
   node        Manage nodes
   ownership   Check write privileges against table ownership routes
@@ -88,10 +90,11 @@ Usage:
   hubsync admin backfill [flags]
 
 Flags:
-      --chunk-rows int   rows per transaction (default 5000)
-  -h, --help             help for backfill
-      --node string      informational target node id
-      --table string     schema-qualified table name (default schema public)
+      --allow-future-timestamps   emit rows whose updated_at is beyond hub.lww_max_future_skew
+      --chunk-rows int            rows per transaction (default 5000)
+  -h, --help                      help for backfill
+      --node string               informational target node id
+      --table string              schema-qualified table name (default schema public)
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
@@ -253,6 +256,78 @@ Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 ```
 
+## `hubsync admin conflicts --help`
+
+```text
+Inspect and resolve LWW conflicts
+
+Usage:
+  hubsync admin conflicts [command]
+
+Available Commands:
+  accept      Accept the losing incoming row by re-emitting it with a fresh version
+  list        List LWW conflicts, newest first
+  show        Show one LWW conflict (versions and decision; --rows prints row JSON)
+
+Flags:
+  -h, --help   help for conflicts
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin conflicts [command] --help" for more information about a command.
+```
+
+## `hubsync admin conflicts accept --help`
+
+```text
+Re-emit the losing incoming row of a local_won conflict with a fresh
+last-write-wins version stamped by this node, so it wins everywhere, and
+record the operator who accepted it.
+
+Usage:
+  hubsync admin conflicts accept CONFLICT_ID [flags]
+
+Flags:
+      --by string   operator identity (default $USER)
+  -h, --help        help for accept
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin conflicts list --help`
+
+```text
+List LWW conflicts, newest first
+
+Usage:
+  hubsync admin conflicts list [flags]
+
+Flags:
+  -h, --help        help for list
+      --limit int   maximum rows to print (default 50)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin conflicts show --help`
+
+```text
+Show one LWW conflict (versions and decision; --rows prints row JSON)
+
+Usage:
+  hubsync admin conflicts show CONFLICT_ID [flags]
+
+Flags:
+  -h, --help   help for show
+      --rows   also print local_row and incoming JSON (may contain business data)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
 ## `hubsync admin console --help`
 
 ```text
@@ -300,7 +375,9 @@ Usage:
   hubsync admin deadletter [command]
 
 Available Commands:
+  discard     Mark a dead-lettered transaction discarded and record who did it
   list        List dead-lettered transactions, newest first
+  replay      Re-apply a stored dead-lettered transaction through the normal apply path
   show        Show one dead-lettered transaction (keys and error only unless --rows)
 
 Flags:
@@ -310,6 +387,22 @@ Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 
 Use "hubsync admin deadletter [command] --help" for more information about a command.
+```
+
+## `hubsync admin deadletter discard --help`
+
+```text
+Mark a dead-lettered transaction discarded and record who did it
+
+Usage:
+  hubsync admin deadletter discard DEAD_LETTER_ID [flags]
+
+Flags:
+      --by string   operator identity (default $USER)
+  -h, --help        help for discard
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 ```
 
 ## `hubsync admin deadletter list --help`
@@ -323,6 +416,22 @@ Usage:
 Flags:
   -h, --help        help for list
       --limit int   maximum rows to print (default 50)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin deadletter replay --help`
+
+```text
+Re-apply a stored dead-lettered transaction through the normal apply path
+
+Usage:
+  hubsync admin deadletter replay DEAD_LETTER_ID [flags]
+
+Flags:
+      --by string   operator identity (default $USER)
+  -h, --help        help for replay
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
@@ -358,6 +467,48 @@ Flags:
   -h, --help                   help for init
       --max-txn-rows int       maximum captured rows per transaction (default 500000)
       --node string            node id (default: config node_id)
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+```
+
+## `hubsync admin lww --help`
+
+```text
+Last-write-wins maintenance
+
+Usage:
+  hubsync admin lww [command]
+
+Available Commands:
+  purge-tombstones Hard-delete old LWW tombstones once every peer has acked their deletion
+
+Flags:
+  -h, --help   help for lww
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
+
+Use "hubsync admin lww [command] --help" for more information about a command.
+```
+
+## `hubsync admin lww purge-tombstones --help`
+
+```text
+Hard-delete rows of LWW tables whose deleted_at is older than --older-than,
+only when every non-decommissioned store peer's hub cursor has passed the hub
+commit that carried the deletion. Rows whose deletion commit cannot be proven
+from retained outbox history, or whose commit is still ahead of a peer, are
+refused and reported. Dry run by default; pass --confirm to delete.
+
+Usage:
+  hubsync admin lww purge-tombstones [flags]
+
+Flags:
+      --by string             operator identity (default $USER)
+      --confirm               actually hard-delete the proven tombstones (default is dry run)
+  -h, --help                  help for purge-tombstones
+      --older-than duration   minimum tombstone age (for example 720h); required
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

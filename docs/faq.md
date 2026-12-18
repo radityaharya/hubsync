@@ -78,8 +78,13 @@ Ownership first, last-write-wins only where explicitly configured:
   to stamp writes and soft delete (`deleted_at`) instead of hard `DELETE`.
 
 Every differing LWW decision is written to `hs_conflict_log`; losing writes are
-never silent. Clock skew decides LWW winners, so run NTP and alert above 2 s
-(spec §8 "Conflict policy by table class"; `internal/apply/lww.go`).
+never silent. `hs_touch()` is monotonic on UPDATE, the hub relays its winning
+row back to a sender whose incoming row lost, and rows stamped more than
+`hub.lww_max_future_skew` ahead are rejected rather than clamped. Inspect
+conflicts with `hubsync admin conflicts list|show` and accept a losing incoming
+row with `hubsync admin conflicts accept ID`. Clock skew still decides LWW
+winners, so run NTP and alert above 2 s (spec §8 "Conflict policy by table
+class"; `internal/apply/lww.go`).
 
 ### Can a spoke send directly to another spoke?
 

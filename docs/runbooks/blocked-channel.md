@@ -13,7 +13,7 @@ Diagnose a channel that has stopped on a failed batch: find the batch in `hs_bat
 
 ## Status
 
-Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented; the hub-side `hub.on_row_error: dead_letter` path — implemented (D-029): at hub start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error`, and apply then bisects a failing spoke-to-hub batch by transaction (tested end to end over `/v1/push`, `cmd/hubsync/onrowerror_integration_test.go`); spokes stay on `block` unless their own config sets `agent.on_row_error`; a spoke reports a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023; implemented in `internal/agent/pull.go` and `internal/hub/pull.go`).
+Status: `hubsync admin deadletter replay` and `discard` — implemented (`--by`); `hubsync admin lww purge-tombstones` — implemented (`--older-than` required, dry run unless `--confirm`); `hubsync admin batch list` — implemented (`--status`, `--peer`, `--channel`, `--limit`); `hubsync admin batch retry` — implemented (`--by`); `hubsync admin batch skip` — implemented (`--confirm` required: without it the command prints a preview and exits 2 without changing anything; `--by` optional); `hubsync admin deadletter list` and `hubsync admin deadletter show` — implemented (`show --rows` prints stored row JSON and a warning); `hubsync admin verify` — implemented; the hub-side `hub.on_row_error: dead_letter` path — implemented (D-029): at hub start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error`, and apply then bisects a failing spoke-to-hub batch by transaction (tested end to end over `/v1/push`, `cmd/hubsync/onrowerror_integration_test.go`); spokes stay on `block` unless their own config sets `agent.on_row_error`; a spoke reports a poison hub-to-spoke batch with `POST /v1/ack` `result: "failed"` (D-023; implemented in `internal/agent/pull.go` and `internal/hub/pull.go`).
 
 ## Steps
 
@@ -75,6 +75,13 @@ Status: `hubsync admin batch list` — implemented (`--status`, `--peer`, `--cha
    hubsync admin deadletter show DEAD_LETTER_ID
    hubsync admin deadletter show DEAD_LETTER_ID --rows
    ```
+
+   After fixing the cause, re-apply a pending dead letter through the normal
+   path with `hubsync admin deadletter replay DEAD_LETTER_ID --by USER` (the
+   row must then appear on the receiver; if it still fails it stays pending),
+   or mark it deliberately dismissed with
+   `hubsync admin deadletter discard DEAD_LETTER_ID --by USER`. Both record the
+   operator in `hs_dead_letter` (`status`, `resolved_at`, `resolved_by`).
 
    The equivalent SQL is:
 
