@@ -1628,6 +1628,32 @@ func TestAgentWorkers_MaxParallelChannels(t *testing.T) {
 	}
 }
 
+func TestAgentPush_BlockedBatchNotSent(t *testing.T) {
+	b := testBatch("trading", 0, 1)
+	b.Status = "failed"
+	b.Attempts = 11
+	fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
+	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+		t.Errorf("unexpected push request for blocked batch")
+	})
+	a, err := New(pushTestOptions(hub.URL(), fc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := a.PushChannel(context.Background(), "trading"); !errors.Is(err, outbox.ErrBatchBlocked) {
+		t.Fatalf("PushChannel err = %v, want ErrBatchBlocked", err)
+	}
+	if len(hub.reqs()) != 0 {
+		t.Errorf("hub requests = %d, want 0", len(hub.reqs()))
+	}
+	if got := fc.markSent(); len(got) != 0 {
+		t.Errorf("MarkSent called for blocked batch: %v", got)
+	}
+	if got := fc.failed(); len(got) != 0 {
+		t.Errorf("Fail called for already blocked batch: %v", got)
+	}
+}
+
 func TestAgentPush_NextError(t *testing.T) {
 	fc := newFakeCutter()
 	fc.nextErr = errors.New("db gone")

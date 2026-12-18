@@ -88,6 +88,13 @@ First public version.
   `updated_at` column of another type (text, integer, date, `timestamp without
   time zone`) was cast from JSON text to `timestamptz`, so backfill either
   failed with a cast error or refused rows using the wrong semantics.
+- The agent no longer resends a store-to-hub batch that failed more than
+  `max_attempts`. Before, `PushChannel` and the per-channel worker picked the
+  blocked `failed` batch up again, flipped it back to `sent` with `MarkSent`,
+  and posted it to the hub again on every backoff retry (so attempts kept
+  growing and `admin batch retry` could no longer find it as `failed`). It now
+  returns `blocked` without touching the batch until an operator runs
+  `admin batch retry` or `admin batch skip`, matching the hub pull path.
 
 ### Upgrade notes
 

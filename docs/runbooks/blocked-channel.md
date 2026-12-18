@@ -49,7 +49,7 @@ Status: `hubsync admin deadletter replay` and `discard` — implemented (`--by`)
    - `too_large` (413): body over 1 GiB uncompressed; cannot happen within `max_txn_rows`; alert and investigate.
    - `channel_busy` (429) is admission control backpressure, not a failed batch; the agent waits `retry_after_s` and data waits safely in the sending outbox.
 
-   Note: the agent retries with backoff up to `max_attempts` before the batch becomes `failed`; other channels keep flowing (spec sections 7, 8).
+   Note: the agent retries with backoff up to `max_attempts` before the batch becomes `failed`; other channels keep flowing (spec sections 7, 8). Once the batch is past `max_attempts`, the sending side stops re-sending it and leaves it `failed` (the agent's push reports `blocked`, the hub's pull answers `204`) until you `retry` or `skip` it.
 
 3. Decide the action for the failed batch ID:
 

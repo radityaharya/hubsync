@@ -514,7 +514,7 @@ The content query is streamed straight to the HTTP response; a batch is never bu
 
 - `Ack(batch_id)`, in one transaction: mark the batch `acked` and set the cursor's `acked_no = to_no`. If the cursor is behind purged history for the channel, neither `Next` nor `Ack` cuts or acks an empty batch: the peer is marked `needs_load` and the hub answers `reload_required`.
 - Committed transactions never change, so resending re-runs the content query over the stored `(from_no, to_no]` and returns the same rows. A route change between attempts is safe because the receiver deduplicates by `batch_id`.
-- A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked`. Operators resolve it with `hubsync admin batch retry|skip` (section 8).
+- A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked` for that channel. The sender does not resend it or change its status back to `sent` (the hub's pull answers `204`, the agent's push returns `blocked`) until an operator resolves it with `hubsync admin batch retry|skip` (section 8); `retry` resets attempts and makes it ready again.
 - One unacked batch per peer and channel (stop-and-wait), enforced by the unique partial index on `hs_batch`. Different channels run in parallel.
 
 ### Go interface
