@@ -515,7 +515,8 @@ func TestObs_NodeBlockedAndPushErrorMetrics(t *testing.T) {
 		('store-ok', 'store', 'active')`)
 	exec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
 		('push_error:store-ok', '{"code":"apply_failed"}'),
-		('push_error:store-paused', '{"code":"bad_batch"}')`)
+		('push_error:store-paused', '{"code":"bad_batch"}'),
+		('push_error:store-gone', '{"code":"bad_batch"}')`)
 	c := newCollector(pool, &clock.Fake{T: time.Now().UTC()})
 	if got, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-blocked"}); !ok || got != 1 {
 		t.Errorf("hubsync_node_blocked{store-blocked} = %v, %v; want 1, true", got, ok)
@@ -533,5 +534,8 @@ func TestObs_NodeBlockedAndPushErrorMetrics(t *testing.T) {
 	}
 	if _, ok := gauge(t, c, "hubsync_push_error", map[string]string{"peer": "store-blocked"}); ok {
 		t.Error("node without push_error emitted hubsync_push_error series")
+	}
+	if _, ok := gauge(t, c, "hubsync_push_error", map[string]string{"peer": "store-gone"}); ok {
+		t.Error("push_error for a removed node emitted hubsync_push_error series")
 	}
 }

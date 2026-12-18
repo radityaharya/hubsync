@@ -66,10 +66,13 @@ conflict.
   `RewindResult.Truncated`, and list the channel in `TruncatedChannels`; the
   CLI prints a warning to run `hubsync admin backfill --table T`.
 - **Decommission** (console `RemoveSpoke` with confirmation): removes
-  `hs_node`, cursors, batches, applied-batch rows and node metadata in one
-  transaction. It is refused while the node is `loading`. A decommissioned
-  node no longer appears in the purge floor or offline marking; use this only
-  when permanently retiring the node.
+  `hs_node`, cursors, batches, applied-batch rows and every node-scoped
+  `hs_meta` key (`node_meta:`, `token_prev:`, `token_rotated:`,
+  `token_last_used:`, `telemetry:`, `agent_version:`, `push_error:`,
+  `push_skipped:`, `reload_skip_outbox_drain:`) in one transaction. It is
+  refused while the node is `loading`. A decommissioned node no longer appears
+  in the purge floor or offline marking; use this only when permanently
+  retiring the node.
 
 ## Snapshot load preconditions and failures
 

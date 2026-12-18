@@ -105,6 +105,13 @@ First public version.
   the `skip_outbox_drain` directive and the loader skips draining; load finish
   consumes the override and a normal reload clears it. Older agents ignore the
   unknown directive and older hubs never send it.
+- Removing a spoke from the console also deletes its `telemetry:`,
+  `agent_version:`, `push_error:`, `push_skipped:` and
+  `reload_skip_outbox_drain:` `hs_meta` keys with the node row and token
+  metadata. Before, those records survived and `hubsync_push_error` kept
+  alerting for a removed node; re-registering the same node id inherited stale
+  telemetry/error records. The metric query also joins `hs_node`, so an
+  already-orphaned `push_error:` key is ignored.
 
 ### Upgrade notes
 

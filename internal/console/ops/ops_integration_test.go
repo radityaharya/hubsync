@@ -1059,3 +1059,58 @@ func TestOpsCreateSpoke_ConcurrentSameID(t *testing.T) {
 		t.Errorf("node_meta after concurrent create = %d, want 1", n)
 	}
 }
+
+// TestOpsRemoveSpoke_DeletesAllNodeScopedMeta: RemoveSpoke must delete every
+// node-scoped hs_meta key, not only node_meta and the token keys. Leftover
+// telemetry, agent_version, push_error, push_skipped or skip-drain records
+// would leak into metrics (hubsync_push_error), console/status classification
+// and a re-registered node with the same id.
+func TestOpsRemoveSpoke_DeletesAllNodeScopedMeta(t *testing.T) {
+	f := newFixture(t, ops.Options{})
+	ctx := context.Background()
+	for _, id := range []string{"store-a", "store-b"} {
+		if _, err := f.ops.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: id}, ""); err != nil {
+			t.Fatalf("CreateSpoke %s: %v", id, err)
+		}
+		keys := []string{
+			"token_prev:" + id,
+			"token_rotated:" + id,
+			"token_last_used:" + id,
+			"telemetry:" + id,
+			"agent_version:" + id,
+			"push_error:" + id,
+			"push_skipped:" + id,
+			"reload_skip_outbox_drain:" + id,
+		}
+		for _, key := range keys {
+			if _, err := f.pool.Exec(ctx,
+				`INSERT INTO hs_meta (key, value) VALUES ($1, 'x') ON CONFLICT (key) DO UPDATE SET value = 'x'`,
+				key); err != nil {
+				t.Fatalf("seed %s: %v", key, err)
+			}
+		}
+	}
+	beforeB := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-b'`)
+	if beforeB == 0 {
+		t.Fatal("no node-scoped metadata seeded for store-b")
+	}
+	if err := f.ops.RemoveSpoke(ctx, "dave", "store-a", true); err != nil {
+		t.Fatalf("RemoveSpoke: %v", err)
+	}
+	if n := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-a'`); n != 0 {
+		var keys []string
+		rows, qerr := f.pool.Query(ctx, `SELECT key FROM hs_meta WHERE key LIKE '%:store-a' ORDER BY key`)
+		if qerr == nil {
+			for rows.Next() {
+				var k string
+				_ = rows.Scan(&k)
+				keys = append(keys, k)
+			}
+			rows.Close()
+		}
+		t.Errorf("node-scoped metadata left after RemoveSpoke (%d): %v", n, keys)
+	}
+	if afterB := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-b'`); afterB != beforeB {
+		t.Errorf("store-b metadata count = %d, want %d", afterB, beforeB)
+	}
+}
