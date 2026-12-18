@@ -90,6 +90,13 @@ First public version.
   conservative collateral. Before, only keys that name a credential were
   dropped, so a token passed under a key such as `note` was logged. Values that
   are not strings are still logged as given.
+- Changing a table's `capture_mode` and running `capture install` again (as
+  the agent config reconciler and `capture install --all` do) drops the other
+  mode's capture triggers before creating the new ones, and `capture remove`
+  drops both modes' triggers. Before, both trigger sets stayed installed: every
+  write was captured twice, `capture verify` reported `mode_mismatch`, and
+  residual statement triggers rejected primary-key updates after switching
+  back to row mode.
 - `admin plan` rejects `statement_mode_pk_cascade` only when an outgoing
   foreign key's referential action rewrites a column of the statement-mode
   child's own primary key; an incoming action on a statement-mode referenced

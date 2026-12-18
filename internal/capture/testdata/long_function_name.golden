@@ -77,6 +77,8 @@ BEGIN
 END $$;
 
 -- Triggers
+DROP TRIGGER IF EXISTS "hs_cap_row" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
+
 DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
 
 DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";

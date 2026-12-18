@@ -1,4 +1,5 @@
 -- Remove
+DROP TRIGGER IF EXISTS "hs_cap_row" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_cap_del" ON "public"."stocktake_line";

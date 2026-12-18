@@ -114,10 +114,16 @@ func Install(t Table) (Script, error) {
 			statementUpdateFunction(t),
 			statementDeleteFunction(t),
 		}
-		// All drops before all creates so reinstalling is safe and idempotent.
-		for _, name := range []string{"hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
-			s.Triggers = append(s.Triggers, dropTriggerSQL(name, t))
-		}
+	}
+	// Drop both modes' capture triggers before creating the current mode's
+	// triggers. A table can change capture_mode without being removed from
+	// hs_table; leaving the old mode's triggers installed would capture every
+	// write twice, make verify report mode_mismatch, and keep the
+	// statement-mode primary-key guard alive after a switch back to row mode.
+	for _, name := range []string{"hs_cap_row", "hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
+		s.Triggers = append(s.Triggers, dropTriggerSQL(name, t))
+	}
+	if t.Mode == "statement" {
 		s.Triggers = append(s.Triggers,
 			createStatementTrigger(t, "hs_cap_ins", "INSERT", "NEW TABLE AS new_rows", "ins"),
 			createStatementTrigger(t, "hs_cap_upd", "UPDATE", "OLD TABLE AS old_rows NEW TABLE AS new_rows", "upd"),
@@ -127,11 +133,10 @@ func Install(t Table) (Script, error) {
 			s.Triggers = append(s.Triggers, enableAlwaysSQL(name, t))
 		}
 	} else {
-		s.Triggers = []string{
-			dropTriggerSQL("hs_cap_row", t),
+		s.Triggers = append(s.Triggers,
 			createRowTrigger(t),
 			enableAlwaysSQL("hs_cap_row", t),
-		}
+		)
 	}
 	s.NoTruncate = noTruncateSQL(t)
 	return s, nil
@@ -142,12 +147,10 @@ func Install(t Table) (Script, error) {
 // functions because functions cannot be dropped while a trigger depends on them.
 func Remove(t Table) []string {
 	var out []string
-	if t.Mode == "statement" {
-		for _, name := range []string{"hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
-			out = append(out, dropTriggerSQL(name, t))
-		}
-	} else {
-		out = append(out, dropTriggerSQL("hs_cap_row", t))
+	// Drop every capture trigger name, not just the current mode's, so removal
+	// also cleans up a trigger left behind by an interrupted mode change.
+	for _, name := range []string{"hs_cap_row", "hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
+		out = append(out, dropTriggerSQL(name, t))
 	}
 	out = append(out, dropTriggerSQL("hs_no_truncate", t))
 	if t.Mode == "statement" {
