@@ -14,6 +14,7 @@ VERSION ?= dev
 
 lint:
 	golangci-lint run ./...
+	@files=$$(gofmt -l .); if [ -n "$$files" ]; then echo "unformatted Go files:"; echo "$$files"; exit 1; fi
 
 .PHONY: dev-secrets
 dev-secrets:
