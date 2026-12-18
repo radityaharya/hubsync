@@ -4,7 +4,6 @@ package inprocess_test
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -145,8 +144,8 @@ func TestLWW_BehindClockEditConverges(t *testing.T) {
 		})
 	}
 
-	relayExec(t, store1.Pool, fmt.Sprintf(`INSERT INTO public.customer (customer_id, name, updated_at, updated_by)
-		VALUES ('c1', 'from-store1', '2000-01-01T00:00:00Z', 'caller')`))
+	relayExec(t, store1.Pool, `INSERT INTO public.customer (customer_id, name, updated_at, updated_by)
+		VALUES ('c1', 'from-store1', '2000-01-01T00:00:00Z', 'caller')`)
 	lwwWaitConverged(t, 30*time.Second, h.Pool, agents, "from-store1")
 
 	relayExec(t, store1.Pool, `UPDATE public.customer SET name = 'winner' WHERE customer_id = 'c1'`)

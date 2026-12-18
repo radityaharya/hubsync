@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -323,7 +324,8 @@ func TestTTLS5_ClientCertReloader_SwapsAndRefusesBad(t *testing.T) {
 			http.Error(w, "no client cert", http.StatusForbidden)
 			return
 		}
-		_, _ = io.WriteString(w, r.TLS.PeerCertificates[0].SerialNumber.String())
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, r.TLS.PeerCertificates[0].SerialNumber.Int64()) //nolint:gosec // integer cert serial in a test-only TLS server
 	}))
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{serverCert},
