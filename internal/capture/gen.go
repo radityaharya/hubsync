@@ -145,6 +145,8 @@ func Install(t Table) (Script, error) {
 // Remove returns idempotent statements that drop the capture triggers and, in
 // statement mode, the generated functions for t. Triggers are dropped before
 // functions because functions cannot be dropped while a trigger depends on them.
+// For an unregistered table whose mode is unknown, callers pair Remove with
+// RemoveFunctions.
 func Remove(t Table) []string {
 	var out []string
 	// Drop every capture trigger name, not just the current mode's, so removal
@@ -154,9 +156,18 @@ func Remove(t Table) []string {
 	}
 	out = append(out, dropTriggerSQL("hs_no_truncate", t))
 	if t.Mode == "statement" {
-		for _, suffix := range []string{"ins", "upd", "del"} {
-			out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS %s();", quoteIdent(FunctionName(t, suffix))))
-		}
+		out = append(out, RemoveFunctions(t)...)
+	}
+	return out
+}
+
+// RemoveFunctions returns idempotent statements that drop the generated
+// statement-mode functions for t, independent of t.Mode. It lets orphan
+// cleanup remove functions without an hs_table row to tell the mode.
+func RemoveFunctions(t Table) []string {
+	var out []string
+	for _, suffix := range []string{"ins", "upd", "del"} {
+		out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS %s();", quoteIdent(FunctionName(t, suffix))))
 	}
 	return out
 }

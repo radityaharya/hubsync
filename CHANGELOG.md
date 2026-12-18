@@ -79,6 +79,13 @@ First public version.
   whatever its key. Before, only keys that name a credential were dropped, so a
   token passed under a key such as `note` was logged. Values that are not
   strings are still logged as given.
+- `hubsync admin capture remove --table T` removes orphan capture triggers,
+  generated statement-mode functions and touch triggers for a table that still
+  exists but was removed from `hs_table`, instead of failing with "table is not
+  registered in hs_table"; an existing table with nothing installed is a
+  successful no-op and a missing relation fails with "table does not exist".
+  Before, `capture verify` and `doctor` reported `orphan_trigger` drift on such
+  a table and there was no admin command to clear it.
 - Changing a table's `capture_mode` and running `capture install` again (as
   the agent config reconciler and `capture install --all` do) drops the other
   mode's capture triggers before creating the new ones, and `capture remove`

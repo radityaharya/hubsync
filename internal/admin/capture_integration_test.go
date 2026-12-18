@@ -56,13 +56,39 @@ func TestPGCaptureInstaller_InstallUnregisteredTable(t *testing.T) {
 
 func TestPGCaptureInstaller_RemoveUnregisteredTable(t *testing.T) {
 	pool := migratedPool(t)
-	err := admin.NewCaptureInstaller(pool).Remove(context.Background(), "public.missing")
-	if err == nil {
-		t.Fatal("Remove on unregistered table succeeded, want error")
-	}
-	if !strings.Contains(err.Error(), "hs_table") {
-		t.Errorf("Remove error = %q, want it to mention hs_table", err.Error())
-	}
+	ctx := context.Background()
+	inst := admin.NewCaptureInstaller(pool)
+
+	t.Run("missing relation is an error", func(t *testing.T) {
+		err := inst.Remove(ctx, "public.missing")
+		if err == nil {
+			t.Fatal("Remove on missing relation succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "does not exist") {
+			t.Errorf("Remove missing relation error = %q, want it to say the table does not exist", err.Error())
+		}
+	})
+
+	t.Run("existing unregistered table with nothing installed is a no-op", func(t *testing.T) {
+		captureExec(t, pool, `CREATE TABLE public.unregistered (id int PRIMARY KEY, name text)`)
+		if err := inst.Remove(ctx, "public.unregistered"); err != nil {
+			t.Fatalf("Remove on existing unregistered table: %v", err)
+		}
+		if n := captureTriggerCount(t, pool, "public", "unregistered"); n != 0 {
+			t.Errorf("capture triggers after no-op Remove = %d, want 0", n)
+		}
+	})
+
+	t.Run("registered table whose relation is missing", func(t *testing.T) {
+		captureExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
+		captureExec(t, pool,
+			`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+			 VALUES ('public.gone', 'trading', 'row', ARRAY['id'])`)
+		err := inst.Remove(ctx, "public.gone")
+		if err == nil || !strings.Contains(err.Error(), "does not exist") {
+			t.Fatalf("Remove registered table whose relation is missing = %v, want does not exist error", err)
+		}
+	})
 }
 
 func TestPGCaptureInstaller_UnqualifiedTableName(t *testing.T) {

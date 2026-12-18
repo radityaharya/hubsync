@@ -181,8 +181,11 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 	return nil
 }
 
-// Remove drops the capture triggers and generated functions for table in one
-// transaction. The table's hs_table row remains.
+// Remove drops the capture triggers, generated functions and touch triggers
+// for table in one transaction. The table's hs_table row is left in place.
+// If table is no longer registered in hs_table but the relation still exists,
+// its orphan capture objects are removed; an existing table with nothing
+// installed is a no-op. A missing relation is an error.
 func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 	schema, name, err := parseTableName(table)
 	if err != nil {
@@ -191,12 +194,23 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 	key := qualifiedKey(schema, name)
 	err = db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
 		channel, mode, pkCols, err := loadTableRegistration(ctx, tx, key)
+		registered := true
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("table is not registered in hs_table: %w", pgx.ErrNoRows)
-		}
-		if err != nil {
+			registered = false
+		} else if err != nil {
 			return fmt.Errorf("read hs_table: %w", err)
 		}
+
+		var relkind string
+		var isPartition bool
+		err = tx.QueryRow(ctx, adminCaptureRelationSQL, schema, name).Scan(&relkind, &isPartition)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("table does not exist: %w", pgx.ErrNoRows)
+		}
+		if err != nil {
+			return fmt.Errorf("read relation catalog: %w", err)
+		}
+
 		t := capture.Table{
 			Schema:  schema,
 			Name:    name,
@@ -204,7 +218,13 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 			PKCols:  pkCols,
 			Mode:    mode,
 		}
-		for idx, stmt := range capture.Remove(t) {
+		stmts := capture.Remove(t)
+		if !registered {
+			// Unknown mode: drop every mode's triggers and all generated
+			// functions left behind by an unregistered statement-mode table.
+			stmts = append(stmts, capture.RemoveFunctions(t)...)
+		}
+		for idx, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {
 				return fmt.Errorf("drop capture object %d: %w", idx+1, err)
 			}

@@ -97,6 +97,11 @@ func TestAdminCaptureCmd_Flags(t *testing.T) {
 	if removeTable == nil || removeTable.DefValue != "" {
 		t.Fatalf("remove --table flag = %+v, want defined with empty default", removeTable)
 	}
+	for _, want := range []string{"hs_table", "orphan", "does not exist", "no-op"} {
+		if !strings.Contains(remove.Long, want) {
+			t.Errorf("remove help = %q, want it to mention %q", remove.Long, want)
+		}
+	}
 }
 
 func TestAdminCapture_InstallValidation(t *testing.T) {

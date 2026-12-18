@@ -526,6 +526,31 @@ func TestPollCover_CLIBackfillAndCapture(t *testing.T) {
 	if triggers != 0 {
 		t.Errorf("triggers after capture remove = %d, want 0", triggers)
 	}
+
+	// An orphan table removed from hs_table can still be cleaned up by CLI.
+	if _, _, err := runCLI(t, cfg, newAdminCaptureInstallCmd(), "--table", "public.cli_bf"); err != nil {
+		t.Fatalf("capture reinstall: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM hs_table WHERE table_name = 'public.cli_bf'`); err != nil {
+		t.Fatalf("delete hs_table row: %v", err)
+	}
+	out, _, err = runCLI(t, cfg, newAdminCaptureVerifyCmd())
+	if err == nil || !strings.Contains(out, "orphan_trigger") {
+		t.Fatalf("capture verify orphan err=%v out=%q, want orphan_trigger drift", err, out)
+	}
+	if _, _, err := runCLI(t, cfg, newAdminCaptureRemoveCmd(), "--table", "public.cli_bf"); err != nil {
+		t.Fatalf("capture remove orphan: %v", err)
+	}
+	out, _, err = runCLI(t, cfg, newAdminCaptureVerifyCmd())
+	if err != nil || out != "capture ok\n" {
+		t.Fatalf("capture verify after orphan remove err=%v out=%q, want capture ok", err, out)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.cli_bf'::regclass AND NOT tgisinternal`).Scan(&triggers); err != nil {
+		t.Fatalf("count triggers after orphan remove: %v", err)
+	}
+	if triggers != 0 {
+		t.Errorf("triggers after orphan capture remove = %d, want 0", triggers)
+	}
 }
 
 func TestPollCover_CLIBatchAndDeadLetter(t *testing.T) {
