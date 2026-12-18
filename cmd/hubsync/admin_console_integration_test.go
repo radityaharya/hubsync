@@ -81,8 +81,15 @@ func TestConsoleWire_AdminConsoleResetPasswordWithDB(t *testing.T) {
 	if strings.Count(stdout, pass) != 1 {
 		t.Errorf("stdout prints the new password %d times, want 1", strings.Count(stdout, pass))
 	}
-	if errOut.Len() != 0 {
-		t.Errorf("stderr = %q, want empty (nothing logged)", errOut.String())
+	// stderr carries only the structured audit event for the reset (actor,
+	// action, target); never the password.
+	for _, line := range strings.Split(strings.TrimSpace(errOut.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.Contains(line, `"msg":"audit event"`) || !strings.Contains(line, `"action":"console.password.reset"`) {
+			t.Errorf("stderr line = %q, want only the console.password.reset audit event", line)
+		}
 	}
 	if strings.Contains(errOut.String(), pass) {
 		t.Errorf("stderr leaked the new password")
