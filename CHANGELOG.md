@@ -33,7 +33,12 @@ First public version.
   peer unless its cursor is below the channel's `purge_watermark:<channel>`
   (which forces a delivery-gap load before incremental rows resume); missing or
   non-numeric watermarks count as 0, so the tombstone is refused rather than
-  deleted ahead of that peer.
+  deleted ahead of that peer. Hard-deleting a tombstone discards the version
+  fence for that key, so operators must ensure spokes are caught up and
+  drained, or older unacked local outbox writes for the key resolved, before
+  `--confirm`: a stale, offline or reloading store can still push such a write
+  (including through the reload drain before its snapshot) and resurrect the
+  deleted row (spec §8, `docs/integration.md`).
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
   (no row contents are logged).
 - Operations: janitor (partition creation, default-partition repair, purge),

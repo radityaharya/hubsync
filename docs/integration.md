@@ -208,6 +208,16 @@ every node (spec §8 "Conflict policy by table class"):
   the deletion commit; a stale peer below the watermark is excluded because
   the delivery-gap check forces a load before incremental rows resume. Without
   `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
+- Hard-deleting a tombstone discards the version fence for that key. The
+  cursor check covers hub delivery, not a store's local `store->hub` outbox: a
+  stale or offline store, or one about to reload (the reload drains pending
+  local outbox batches for the tables it will replace before taking the
+  snapshot, spec §9), can still push an older unacked write for the key after
+  the purge. The hub has no row left to reject it, so it inserts and relays the
+  row, resurrecting it; the same applies whenever a store has old unsent outbox
+  writes for a purged key. Before `--confirm`, ensure spokes are caught up and
+  drained, or their old outbox rows resolved, especially for shared
+  store-writable LWW tables.
 - In the sync config, `lww: true` requires `capture: row` for every table in
   the route and flows exactly `store->hub`, `hub->store` and `store->store`
   (spec §6, §8; enforced by `internal/syncconf` and `admin plan`).
