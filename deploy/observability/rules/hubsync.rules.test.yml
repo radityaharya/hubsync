@@ -156,3 +156,81 @@ tests:
             exp_annotations:
               summary: "peer clock skew above 2 seconds"
               description: "The absolute peer-minus-hub clock skew reported in /v1/hello exceeded 2 s on a node that uses LWW tables."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_node_blocked{peer="store-017"}'
+        values: '1+0x2'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncNodeBlocked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: store-017
+            exp_annotations:
+              summary: "a store node is blocked"
+              description: "hs_node.status is blocked for at least one node; the node is refused /v1 access until operator action."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_push_error{peer="store-017"}'
+        values: '1+0x2'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncPushError
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+            exp_annotations:
+              summary: "a spoke's last push was rejected"
+              description: "hs_meta push_error:<node> exists: the node's last /v1/push failed with apply_failed, bad_batch or too_large and has not been cleared by a successful push."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_rows_rejected_total{channel="trading",reason="origin_mismatch"}'
+        values: '0 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HubsyncRowsRejected
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              channel: trading
+              reason: origin_mismatch
+            exp_annotations:
+              summary: "hub rejected pushed rows"
+              description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation (defined by domain B, ownership)."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_db_pool_saturated_total{class="control"}'
+        values: '0 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HubsyncDBPoolSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              class: control
+            exp_annotations:
+              summary: "hub database request class is saturated"
+              description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_db_pool_in_use{class="apply"}'
+        values: '10+0x8'
+      - series: 'hubsync_db_pool_limit{class="apply"}'
+        values: '10+0x8'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: HubsyncDBPoolPressure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              class: apply
+            exp_annotations:
+              summary: "hub database request class above 90% for 5 minutes"
+              description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_* metrics defined by domain E, hub resilience)."

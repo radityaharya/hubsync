@@ -427,3 +427,32 @@ func TestMetrics_ClockSkewFromHello(t *testing.T) {
 		t.Fatal("zero hello clock emitted a clock skew sample")
 	}
 }
+
+func TestObs_NodeBlockedAndPushErrorMetrics(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	exec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+		('store-blocked', 'store', 'blocked'),
+		('store-paused', 'store', 'disabled'),
+		('store-ok', 'store', 'active')`)
+	exec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
+		('push_error:store-ok', '{"code":"apply_failed"}'),
+		('push_error:store-paused', '{"code":"bad_batch"}')`)
+	c := newCollector(pool, &clock.Fake{T: time.Now().UTC()})
+	if got, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-blocked"}); !ok || got != 1 {
+		t.Errorf("hubsync_node_blocked{store-blocked} = %v, %v; want 1, true", got, ok)
+	}
+	if _, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-paused"}); ok {
+		t.Error("disabled node emitted hubsync_node_blocked series")
+	}
+	if got, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-ok"}); ok {
+		t.Error("active node emitted hubsync_node_blocked series")
+	}
+	for _, peer := range []string{"store-ok", "store-paused"} {
+		if got, ok := gauge(t, c, "hubsync_push_error", map[string]string{"peer": peer}); !ok || got != 1 {
+			t.Errorf("hubsync_push_error{%s} = %v, %v; want 1, true", peer, got, ok)
+		}
+	}
+	if _, ok := gauge(t, c, "hubsync_push_error", map[string]string{"peer": "store-blocked"}); ok {
+		t.Error("node without push_error emitted hubsync_push_error series")
+	}
+}

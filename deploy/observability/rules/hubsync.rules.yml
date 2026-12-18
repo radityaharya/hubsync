@@ -93,3 +93,44 @@ groups:
         annotations:
           summary: "peer clock skew above 2 seconds"
           description: "The absolute peer-minus-hub clock skew reported in /v1/hello exceeded 2 s on a node that uses LWW tables."
+
+      - alert: HubsyncNodeBlocked
+        expr: hubsync_node_blocked > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "a store node is blocked"
+          description: "hs_node.status is blocked for at least one node; the node is refused /v1 access until operator action."
+
+      - alert: HubsyncPushError
+        expr: hubsync_push_error > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "a spoke's last push was rejected"
+          description: "hs_meta push_error:<node> exists: the node's last /v1/push failed with apply_failed, bad_batch or too_large and has not been cleared by a successful push."
+
+      - alert: HubsyncRowsRejected
+        expr: sum by (channel, reason) (rate(hubsync_rows_rejected_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "hub rejected pushed rows"
+          description: "hubsync_rows_rejected_total increased: pushed rows failed hub-side ownership/origin validation (defined by domain B, ownership)."
+
+      - alert: HubsyncDBPoolSaturated
+        expr: increase(hubsync_db_pool_saturated_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "hub database request class is saturated"
+          description: "Requests were rejected because a hub database request class (apply, pull, control or admin) was full (hubsync_db_pool_* metrics defined by domain E, hub resilience)."
+
+      - alert: HubsyncDBPoolPressure
+        expr: hubsync_db_pool_in_use / hubsync_db_pool_limit > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hub database request class above 90% for 5 minutes"
+          description: "Hub database request class in_use/limit exceeded 0.9 for 5 minutes (hubsync_db_pool_* metrics defined by domain E, hub resilience)."

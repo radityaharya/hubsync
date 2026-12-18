@@ -50,6 +50,8 @@ var (
 	sqlPeerBacklog          = sqlfs.Must("metrics_peer_backlog.sql")
 	sqlPeerLastSeen         = sqlfs.Must("metrics_peer_last_seen.sql")
 	sqlCommitTicketWaiters  = sqlfs.Must("metrics_commit_ticket_waiters.sql")
+	sqlNodeBlocked          = sqlfs.Must("metrics_node_blocked.sql")
+	sqlPushErrors           = sqlfs.Must("metrics_push_errors.sql")
 )
 
 var (
@@ -81,6 +83,14 @@ var (
 		"hubsync_commit_ticket_waiters",
 		"Sessions waiting on the commit ticket advisory lock.",
 		nil, nil)
+	descNodeBlocked = prometheus.NewDesc(
+		"hubsync_node_blocked",
+		"Store nodes whose hs_node.status is blocked (1 for each blocked node).",
+		[]string{"peer"}, nil)
+	descPushError = prometheus.NewDesc(
+		"hubsync_push_error",
+		"Store nodes whose last push was rejected and has not yet been cleared by a successful push (1 per node).",
+		[]string{"peer"}, nil)
 )
 
 // Querier is the database interface the collector needs; *pgxpool.Pool
@@ -107,6 +117,10 @@ type snapshot struct {
 	peerLastSeen    []peerValue
 	commitWaitersOK bool
 	commitWaiters   int64
+	nodeBlockedOK   bool
+	nodeBlocked     []string
+	pushErrorOK     bool
+	pushErrors      []string
 }
 
 type channelRows struct {
@@ -175,6 +189,8 @@ func (c *HubCollector) Describe(ch chan<- *prometheus.Desc) {
 		descPeerBacklog,
 		descPeerLastSeen,
 		descCommitWaiters,
+		descNodeBlocked,
+		descPushError,
 	} {
 		ch <- d
 	}
@@ -212,6 +228,16 @@ func (c *HubCollector) Collect(ch chan<- prometheus.Metric) {
 	if s.commitWaitersOK {
 		ch <- prometheus.MustNewConstMetric(descCommitWaiters, prometheus.GaugeValue, float64(s.commitWaiters))
 	}
+	if s.nodeBlockedOK {
+		for _, peer := range s.nodeBlocked {
+			ch <- prometheus.MustNewConstMetric(descNodeBlocked, prometheus.GaugeValue, 1, peer)
+		}
+	}
+	if s.pushErrorOK {
+		for _, peer := range s.pushErrors {
+			ch <- prometheus.MustNewConstMetric(descPushError, prometheus.GaugeValue, 1, peer)
+		}
+	}
 }
 
 func (c *HubCollector) snapshot() snapshot {
@@ -232,6 +258,8 @@ func (c *HubCollector) snapshot() snapshot {
 	c.loadPeerBacklog(&s)
 	c.loadPeerLastSeen(&s)
 	c.loadCommitWaiters(&s)
+	c.loadNodeBlocked(&s)
+	c.loadPushErrors(&s)
 	c.cached = s
 	c.haveCache = true
 	return s
@@ -435,6 +463,64 @@ func (c *HubCollector) loadCommitWaiters(s *snapshot) {
 	}
 	s.commitWaiters = n
 	s.commitWaitersOK = true
+}
+
+func (c *HubCollector) loadNodeBlocked(s *snapshot) {
+	ctx, cancel := c.queryContext()
+	defer cancel()
+	var nodes []string
+	err := c.queryRows(ctx, sqlNodeBlocked, nil, func(rs pgx.Rows) error {
+		out := make([]string, 0)
+		for rs.Next() {
+			var node string
+			if err := rs.Scan(&node); err != nil {
+				return err
+			}
+			out = append(out, node)
+		}
+		nodes = out
+		return nil
+	})
+	if err != nil {
+		c.warn("hubsync_node_blocked", err)
+		return
+	}
+	sort.Strings(nodes)
+	if len(nodes) > maxPeerChannelSeries {
+		nodes = nodes[:maxPeerChannelSeries]
+		c.logTruncated()
+	}
+	s.nodeBlocked = nodes
+	s.nodeBlockedOK = true
+}
+
+func (c *HubCollector) loadPushErrors(s *snapshot) {
+	ctx, cancel := c.queryContext()
+	defer cancel()
+	var nodes []string
+	err := c.queryRows(ctx, sqlPushErrors, nil, func(rs pgx.Rows) error {
+		out := make([]string, 0)
+		for rs.Next() {
+			var node string
+			if err := rs.Scan(&node); err != nil {
+				return err
+			}
+			out = append(out, node)
+		}
+		nodes = out
+		return nil
+	})
+	if err != nil {
+		c.warn("hubsync_push_error", err)
+		return
+	}
+	sort.Strings(nodes)
+	if len(nodes) > maxPeerChannelSeries {
+		nodes = nodes[:maxPeerChannelSeries]
+		c.logTruncated()
+	}
+	s.pushErrors = nodes
+	s.pushErrorOK = true
 }
 
 func (c *HubCollector) trimPeerChannels(rows []peerChannelValue) []peerChannelValue {
