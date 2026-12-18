@@ -73,10 +73,9 @@ func TestHub_Hello_BlockedAndDisabledPreserveLastSeenAndSchemaVersion(t *testing
 
 			// Verify the SQL statement itself also guards against updating
 			// blocked/disabled nodes (e.g. if status changed after Auth read it).
-			var sqlStatus, cfgRaw string
-			var skipDrain bool
+			var sqlStatus string
 			err := env.pool.QueryRow(ctx, sqlfs.Must("hub_hello.sql"), env.clk.T, 100, "store1").
-				Scan(&sqlStatus, &cfgRaw, &skipDrain)
+				Scan(&sqlStatus)
 			if !errors.Is(err, pgx.ErrNoRows) {
 				t.Fatalf("hub_hello.sql on %s node: err = %v (status=%q), want pgx.ErrNoRows", status, err, sqlStatus)
 			}
