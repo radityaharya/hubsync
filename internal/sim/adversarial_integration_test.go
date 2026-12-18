@@ -510,6 +510,25 @@ func TestAdversarial_LWWBehindClock(t *testing.T) {
 		t.Fatalf("behind-clock local update: %v", err)
 	}
 	quiesceOK(t, ctx, env, 30*time.Second)
+	// quiesce can return while the hub's relay of its winner back to the
+	// behind node is still in flight; wait until every node holds one value
+	// before the digest-based invariant reads the tables.
+	waitUntil(t, 30*time.Second, "customer 1 identical on every node", func() (bool, error) {
+		var first string
+		for i, n := range append([]*Node{env.world.Hub}, env.world.Spokes...) {
+			var row string
+			if err := n.Pool.QueryRow(ctx, `SELECT to_jsonb(c)::text FROM public.customer c WHERE customer_id = 1`).Scan(&row); err != nil {
+				return false, err
+			}
+			if i == 0 {
+				first = row
+			} else if row != first {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	quiesceOK(t, ctx, env, 30*time.Second)
 	requireNoViolations(t, ctx, env.world, "I8_lww_convergence")
 }
 
