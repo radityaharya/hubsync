@@ -66,7 +66,7 @@ These are the sizing assumptions the system was built and tested against; sectio
 | Conflicts | Ownership first; timestamp last-write-wins on shared tables | Smallest mechanism that is safe for retail-style flows | accepted, hardened: `hs_touch` is monotonic, a losing LWW row makes the hub relay its winner back, `updated_at` beyond `hub.lww_max_future_skew` is rejected (migration 00010, `internal/apply/relay.go`, `internal/apply/lww.go`); wall-clock skew still decides winners, see [hub-assigned versions](design/hub-assigned-versions.md) |
 | Hub state | All durable state in Postgres; hub processes stateless | Horizontal scale and simple HA | accepted |
 | Origin trust | The hub requires every pushed row's `origin` to equal the authenticated node and, for tables with `owner_key`, the key value to equal the node's `owner_id` | The origin suppresses echo and attributes conflicts, so the hub must not trust the payload | accepted (`internal/apply/ownership.go`, migration 00008) |
-| Purge vs paused nodes | The purge floor covers `active`, `disabled` and `blocked` store peers; any non-decommissioned peer offline past `max_outbox_age` is moved to `needs_load`; the cutter refuses a cursor behind purged history (`409 reload_required`) | A paused node must not lose unsent history, and a gap must never be acknowledged silently | accepted (`sql/janitor_purge_peer_acked.sql`, `internal/outbox/cutter.go`, `docs/runbooks/node-lifecycle.md`) |
+| Purge vs paused nodes | The purge floor covers `active` store peers, plus `disabled` and `blocked` store peers while they are online within `max_outbox_age`; an `active` or `loading` peer offline past `max_outbox_age` is moved to `needs_load`, while `disabled`/`blocked` peers keep their status and leave the floor by the same age cutoff; the cutter refuses a cursor behind purged history (`409 reload_required`) and a later unblock or resume with a stale cursor forces a load | A paused node must not lose unsent history while it is within `max_outbox_age`, a long-offline paused or blocked node must not hold partitions forever or be silently unblocked, and a gap must never be acknowledged silently | accepted (`sql/janitor_purge_peer_acked.sql`, `sql/janitor_purge_mark_offline.sql`, `internal/outbox/cutter.go`, `docs/runbooks/node-lifecycle.md`) |
 | Hub push ingress | `/v1/push` spools and validates the body under stream deadlines before taking an admission slot and a database connection; request classes (apply, pull, control, admin) have separate slot limits | A slow link costs spool space, not an apply worker | accepted, partial: apply still runs inside the request, and a slow pull holds a pull-class slot and snapshot; see [ingest/apply split](design/ingest-apply-split.md) |
 
 ## 2. Architecture
@@ -535,10 +535,10 @@ The janitor drops whole daily partitions of `hs_outbox` and `hs_txn`, never dele
 
 - D is at least one full day in the past (UTC).
 - No open transaction started before the end of D (`min(xact_start)` in `pg_stat_activity`), because such a transaction still writes into D.
-- Every `hs_txn` row in D has `commit_no` at or below the minimum `acked_no` of the cursor-holding store peers for its channel (active, disabled and blocked; nodes in `needs_load` or `loading` are covered by a load).
+- Every `hs_txn` row in D has `commit_no` at or below the minimum `acked_no` of the cursor-holding store peers for its channel (`active` store nodes, plus `disabled` and `blocked` store nodes still online within `max_outbox_age`; nodes in `needs_load` or `loading` are covered by a load).
 - The janitor role can see other roles' transactions in `pg_stat_activity` (superuser or `pg_read_all_stats`) whenever other users' backends are present; otherwise it fails closed with reason `pg_stat_activity_incomplete`.
 
-It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURRENTLY`, which PostgreSQL forbids while a DEFAULT partition exists) under `SET LOCAL lock_timeout = '2s'`, retrying on the next run, then drops it. The safety checks are re-run inside the detach/drop transaction after taking the parent locks. A peer offline longer than `max_outbox_age` (default 7 days, including a disabled or blocked node) is set to `needs_load` and leaves the minimum, so one dead spoke cannot grow the outbox without bound; it must run an initial load when it returns (section 9).
+It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURRENTLY`, which PostgreSQL forbids while a DEFAULT partition exists) under `SET LOCAL lock_timeout = '2s'`, retrying on the next run, then drops it. The safety checks are re-run inside the detach/drop transaction after taking the parent locks. An `active` or `loading` peer offline longer than `max_outbox_age` (default 7 days) is set to `needs_load` and leaves the minimum. A `disabled` or `blocked` peer keeps its admin-set status and also leaves the minimum by the same age cutoff (`COALESCE(last_seen, created_at) < now - max_outbox_age`) without being silently unblocked or resumed, so one dead spoke cannot grow the outbox without bound; a later unblock or resume whose cursor is behind purged history is caught by the delivery-gap check and must run an initial load (sections 5 and 9).
 
 ### Operational caveats
 
@@ -844,7 +844,7 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 - Clock skew decides LWW winners. Run NTP on every node and alert when a node's clock differs from the hub's by more than 2 s (reported in `/v1/hello`).
 - Future timestamp guard: the hub rejects an LWW row whose `updated_at` is greater than hub now plus `hub.lww_max_future_skew` (default 5m; 0 disables). Rejection goes through the existing `on_row_error` path (`block` or `dead_letter`) with the distinct internal classification `future_updated_at`; timestamps are never clamped, because clamping would make nodes disagree. `hubsync admin backfill` applies the same guard and refuses to emit such rows unless `--allow-future-timestamps` is given.
 - Conflict operability: `hubsync admin conflicts list|show` inspect `hs_conflict_log`; `hubsync admin conflicts accept ID` re-emits the losing incoming row of a `local_won` conflict with a fresh version stamped by the node (and relays it) so it wins everywhere, recording the operator in the conflict row.
-- Tombstone GC: `hubsync admin lww purge-tombstones --older-than DUR` is a dry run by default. With `--confirm` it hard-deletes LWW rows whose `deleted_at` is older than the retention only when the hub cursor of every store peer that still expects incremental delivery (`active`, `disabled` or `blocked`, the same floor as the janitor purge) has passed the hub commit that carried the deletion; if that commit cannot be proven from retained outbox history the row is refused. Hard delete runs with `hubsync.applying = 'on'` and `hs_lww_nodelete` permits it, so it is not captured.
+- Tombstone GC: `hubsync admin lww purge-tombstones --older-than DUR` is a dry run by default. With `--confirm` it hard-deletes LWW rows whose `deleted_at` is older than the retention only when the hub cursor of every store peer that still expects incremental delivery (`active`, `disabled` or `blocked`; the janitor purge uses the same statuses but excludes `disabled`/`blocked` peers once offline past `max_outbox_age`) has passed the hub commit that carried the deletion; if that commit cannot be proven from retained outbox history the row is refused. Hard delete runs with `hubsync.applying = 'on'` and `hs_lww_nodelete` permits it, so it is not captured.
 - Other unique constraints (for example a unique email) can still conflict across nodes. They surface as `apply_failed`; v1 does not resolve them.
 
 ### Failed batches
@@ -861,7 +861,7 @@ The hub runs `apply_workers` (default 16) connections. A batch is applied by one
 
 ## 9. Initial load and resync
 
-A node enters `needs_load` when it is registered, when it was offline past `max_outbox_age`, after a hub restore from backup, or when an operator forces it. It leaves that state only through a completed load. Two paths cover the two data directions.
+A node enters `needs_load` when it is registered, when it was offline past `max_outbox_age` while `active` or `loading`, after a hub restore from backup, or when an operator forces it. Blocked and disabled nodes keep their status when offline past `max_outbox_age` and leave the purge floor by age instead; a later unblock or resume with a stale cursor is forced to `needs_load` by the delivery-gap check. A node leaves `needs_load` only through a completed load. Two paths cover the two data directions.
 
 ### Hub to spoke: snapshot load
 
@@ -1202,7 +1202,7 @@ Performance is tracked between runs. Each guardrail test logs its measurements a
 | T-ROUTE-2 | Per-store filter on `price` | Each store receives only its own rows |
 | T-LWW-1 | Two spokes edit the same shared row | All nodes converge to the same winner; loser is in `hs_conflict_log` |
 | T-LOAD-1 | New spoke loads while the hub keeps writing | After load the spoke equals the hub; no gap, no overlap |
-| T-OPS-1 | Spoke offline past `max_outbox_age` | Excluded from purge; marked `needs_load`; recovers by load |
+| T-OPS-1 | Spoke offline past `max_outbox_age` | Excluded from purge; `active`/`loading` marked `needs_load`; `blocked`/`disabled` keep status; recovers by load |
 | T-OPS-2 | Partition purge with an open old transaction and an unacked peer | Partition kept until both clear; then dropped |
 
 ### Benchmarks and thresholds
@@ -1256,7 +1256,7 @@ The M4 gate is a 72-hour soak with 20 simulated spokes, nightly stocktakes and r
 | LWW convergence: monotonic `hs_touch`, hub relays its winner back to a losing sender, future-timestamp guard | migration 00010, `internal/apply/relay.go` |
 | Applier role check without a per-row table read | migration 00011 |
 | Push ingress spools under deadlines before taking an apply slot; per-class request pools; failed-auth limiter | `internal/hub/push.go`, `pools.go`, `ratelimit.go` |
-| Paused and blocked peers hold the purge floor; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `internal/outbox/cutter.go` |
+| Paused and blocked peers hold the purge floor while online and are excluded once offline past `max_outbox_age`; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `sql/janitor_purge_mark_offline.sql`, `internal/outbox/cutter.go` |
 | CI split into 12 parallel integration jobs; performance tracked against `main` history | section 12, `.github/workflows/` |
 
 ## 14. High-throughput workloads: stocktake
@@ -1314,13 +1314,13 @@ Design estimates. The measured hub apply rate on the development host was 8,554 
 | Stocktake burst delays sales | Late sales data at head office | Channels, reserved workers, `429 channel_busy` (section 14); T-CHAN-1 | mitigated |
 | Cross-channel transactions rejected | Application errors after rollout | `admin plan` reports the layout; `split` for unrelated channels | depends on the application's channel layout |
 | Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; capture ratio gated in CI | mitigated |
-| Offline spoke blocks outbox purge | Disk growth | `max_outbox_age`, then forced reload (sections 5, 9) | mitigated |
+| Offline spoke blocks outbox purge | Disk growth | `max_outbox_age`; `active`/`loading` nodes forced to reload, `blocked`/`disabled` leave floor by age (sections 5, 9) | mitigated |
 | LWW clock skew picks a surprising winner | Lost edits on shared tables | NTP, skew alert, `hs_conflict_log`, `admin conflicts accept`; monotonic `hs_touch` and winner relay (migration 00010); future-timestamp guard | non-convergence fixed; skew within the bound still decides winners ([hub-assigned versions](design/hub-assigned-versions.md)) |
 | Schema drift between nodes | Held batches, stalled sync | Expand and contract migrations; `schema_mismatch` holds instead of dropping; regenerate statement triggers | mitigated |
 | Poison transactions | Channel blocked | `blocked` alert, `batch skip`, `dead_letter` by whole transaction, `deadletter replay\|discard` | mitigated |
 | Hub restored from an older backup | Spokes ahead of the hub | `admin rewind` (both directions) and `reload`; idempotent apply; restore rehearsal test | mitigated |
 | Origin spoofing | A spoke hides rows from another node or misattributes conflicts | The hub rejects any batch whose row `origin` is not the authenticated node and enforces `owner_key` where declared (migration 00008) | origin fixed; ownership is opt-in per table |
-| Paused node loses history to purge | Unsent rows dropped and skipped on resume | `active`, `disabled` and `blocked` peers hold the purge floor; the cutter and ack refuse cursors behind purged history | fixed |
+| Paused node loses history to purge | Unsent rows dropped and skipped on resume | `active` peers hold the purge floor, and so do `disabled`/`blocked` peers while online within `max_outbox_age`; after age exclusion the cutter and ack refuse cursors behind purged history and force a load | fixed |
 | Capture bypass | Writes or `TRUNCATE` go uncaptured | Triggers are `ENABLE ALWAYS`; `capture verify` and `doctor` check `tgenabled` and role defaults; `hubsync.applying` honoured only for the recorded role (migrations 00009, 00011) | replica-role bypass fixed; dropping or disabling triggers by a privileged role is detectable, not preventable ([logical-decoding backend](design/logical-decoding-backend.md)) |
 | Slow client pins hub resources | A slow link holds an apply slot, connection and transaction | Push spools under throughput and duration deadlines before admission; size and ratio caps; per-class request slots; failed-auth limiter | mitigated; apply still runs inside the push request and a slow pull holds a pull slot until its deadline ([ingest/apply split](design/ingest-apply-split.md)) |
 | Auth limiter order and negative cache | Token lookups happen before rate limiting; a new node can be refused for up to 30 s | Documented in `docs/runbooks/limits.md` | accepted |

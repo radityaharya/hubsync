@@ -121,9 +121,12 @@ finished. Existing spoke-owned rows reach the hub through `admin backfill`
 The design tolerates a 7-day outage without manual repair: the spoke keeps its
 own unacked outbox, and when it returns it catches up. On the hub, the janitor
 keeps the spoke's partitions while it is within `max_outbox_age` (default 168h,
-minimum 24h); a peer offline longer than that is marked `needs_load` and
-excluded from the purge minimum so the outbox cannot grow without bound, and
-must complete an initial load when it returns (spec §1, §5 "Purge", §9).
+minimum 24h); a peer offline longer than that leaves the purge minimum so the
+outbox cannot grow without bound. An `active` or `loading` node is marked
+`needs_load` and must complete an initial load when it returns; a `disabled`
+or `blocked` node keeps its status and leaves the floor by age, and a later
+unblock or resume with a cursor behind purged history is forced to `needs_load`
+by the delivery-gap check (spec §1, §5 "Purge", §9).
 
 ### How is a stocktake burst kept away from sales?
 

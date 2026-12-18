@@ -55,7 +55,7 @@ stateless and keep all durable state in the hub database (spec §2, §10).
 | Sender / receiver | hub and agent | Streams NDJSON (zstd or gzip) over HTTPS; batch header plus rows; `hs_batch` holds the range, never the rows. | `internal/wire/`, `internal/hub/push.go`, `internal/hub/pull.go`, `internal/agent/push.go`, `internal/agent/pull.go`; spec §5, §7 |
 | Applier | every node | Streams a batch into a staging table with `COPY`, collapses to the last change per key, applies set-based with a sequential fallback, writes `hs_applied_batch` in the same transaction, and on the hub relays `store->store` rows into the hub outbox with the original `origin`. | `internal/apply/apply.go`, `internal/apply/fastpath.go`, `internal/apply/lww.go`, `internal/apply/relay.go`; spec §8 |
 | Loader | hub and agent | Snapshot load for hub-to-store tables, `admin backfill` for spoke-origin rows, `node reload`. | `internal/hub/load.go`, `internal/agent/load.go`, `internal/admin/backfill.go`, `internal/admin/reload.go`; spec §9 |
-| Janitor | every node | Creates daily partitions ahead, repairs DEFAULT-partition rows, drops fully acked partitions under the purge rule, deletes old batch records, and marks peers offline past `max_outbox_age` as `needs_load`. | `internal/janitor/janitor.go`, `internal/janitor/purge.go`, `sql/janitor_*.sql`; spec §5, §10 |
+| Janitor | every node | Creates daily partitions ahead, repairs DEFAULT-partition rows, drops fully acked partitions under the purge rule, deletes old batch records, and marks `active`/`loading` peers offline past `max_outbox_age` as `needs_load` (blocked/disabled peers keep their status and leave the purge floor by age). | `internal/janitor/janitor.go`, `internal/janitor/purge.go`, `sql/janitor_*.sql`; spec §5, §10 |
 | Console | hub | Serves `/console/` on the admin listener (or `hub.console.listen`), backed by the hub database and admin code. | `internal/console/`, `cmd/hubsync/console.go`; `docs/security.md` |
 
 ### Channels, routes and batches
@@ -140,7 +140,7 @@ Using a relay table (`store->store`) such as `public.customer`:
 | A received batch fails repeatedly (for example a constraint error or bad row) | The batch is retried with backoff; after `max_attempts` (default 10) it becomes `failed` and the peer is blocked for that channel. | Other channels keep flowing; an operator resolves it with `admin batch retry` or `admin batch skip` (or `on_row_error: dead_letter` where enabled), never by hand-editing control tables. | spec §7, §8; `internal/outbox/cutter.go`, `internal/admin/batch.go`, `internal/apply/deadletter.go` |
 | Receiver lacks a column in the payload | `409 schema_mismatch`; the whole batch is held and retried, nothing is dropped. | Roll the schema out hub-first with expand/contract; the held batch then applies. | spec §7, §10; runbook `schema-migration.md` |
 | Long-running or idle transaction on a node | Other transactions keep syncing; the open transaction delays only itself. | It blocks partition drops while open; the spec suggests `idle_in_transaction_session_timeout` (60 s) on application roles. | spec §5 operational caveats, §10 |
-| A peer is offline past `max_outbox_age` (default 7 days) | The janitor sets the peer `needs_load` and excludes it from the purge minimum, so the outbox cannot grow forever. | When the peer returns it must complete an initial load. | spec §5 purge, §9; `internal/janitor/purge.go` |
+| A peer is offline past `max_outbox_age` (default 7 days) | The janitor excludes it from the purge minimum, so the outbox cannot grow forever; an `active`/`loading` peer is set to `needs_load`, while a `blocked`/`disabled` peer keeps its admin-set status and leaves the floor by age. | When the peer returns it must complete an initial load; a stale unblock or resume is forced to `needs_load` by the delivery-gap check. | spec §5 purge, §9; `internal/janitor/purge.go` |
 | Hub database is lost or restored from PITR | Hub state is only in Postgres; hub processes are stateless and can be restarted against the restored primary. | Run `admin rewind --local` on affected spokes and `admin rewind --node` on the hub and/or `admin node reload`; duplicate delivery is harmless. | spec §10; runbooks `hub-failover.md`, `hub-restore.md` |
 | Open snapshot load interrupted | Node stays `loading`; hub snapshot is released after `load_ttl` (default 30 min). | The next `/hello` restarts the load from the snapshot step. | spec §9; `internal/hub/load.go`, `internal/agent/load.go` |
 
@@ -151,12 +151,16 @@ daily partitions of `hs_outbox` and `hs_txn`. A day D is dropped only when D is
 at least one full day past (UTC), no transaction started before the end of D is
 still open, `pg_stat_activity` has complete visibility of other roles'
 transactions, every `hs_txn` row in D has `commit_no` at or below the minimum
-`acked_no` of the cursor-holding store peers for its channel (active, disabled
-and blocked; `needs_load`/`loading` nodes are covered by a load), and the
+`acked_no` of the cursor-holding store peers for its channel (active store
+nodes, plus disabled and blocked store nodes still online within
+`max_outbox_age`; `needs_load`/`loading` nodes are covered by a load), and the
 checks are re-run inside the detach/drop transaction after taking the locks.
-Peers offline past `max_outbox_age` are forced to `needs_load` — including
-paused and blocked nodes — and then leave the purge floor (spec §5 "Purge";
-`internal/janitor/purge.go`; runbook `node-lifecycle.md`).
+Offline nodes past `max_outbox_age` leave the purge floor: active and loading
+nodes are moved to `needs_load`, while paused (disabled) and blocked nodes
+keep their admin-set status and are excluded from the floor by the same age
+cutoff. A later unblock or resume with a stale cursor is caught by the
+delivery-gap check, which forces a load (spec §5 "Purge"; `internal/janitor/purge.go`;
+runbook `node-lifecycle.md`).
 
 ## Where each spec section lives
 

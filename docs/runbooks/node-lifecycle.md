@@ -13,11 +13,11 @@ writing arbitrary `hs_node.status` values.
 
 | State | Stored in `hs_node.status` | Meaning |
 | --- | --- | --- |
-| `needs_load` | yes | Registered, forced to reload, offline past `max_outbox_age`, or resumed without a usable cursor. The next `/hello` starts a snapshot load. |
+| `needs_load` | yes | Registered, forced to reload, offline past `max_outbox_age` while `active`/`loading`, or resumed without a usable cursor. The next `/hello` starts a snapshot load. |
 | `loading` | yes | A snapshot load is in progress. An interrupted load stays here and restarts on the next `/hello`. |
 | `active` | yes | Normal sync; the node pushes and pulls batches. |
-| `blocked` | yes | Operator or failed-batch block. Sync endpoints answer `403 node_blocked`. |
-| `disabled` | yes | Paused by an operator from the console. Sync endpoints answer `403 node_blocked`, but the node still holds the purge floor. |
+| `blocked` | yes | Operator or failed-batch block. Sync endpoints answer `403 node_blocked`. Holds the purge floor while online within `max_outbox_age`; once offline past it, keeps status and leaves the floor. |
+| `disabled` | yes | Paused by an operator from the console. Sync endpoints answer `403 node_blocked`. Holds the purge floor while online within `max_outbox_age`; once offline past it, keeps status and leaves the floor. |
 | `decommissioned` | no | Terminal state after the node's hub-side rows are removed. The row is gone from `hs_node`, so it no longer holds the purge floor. |
 
 ## Transitions
@@ -37,11 +37,12 @@ conflict.
 
 ## Operator actions
 
-- **Pause** (console `PauseSpoke`): moves the node to `disabled`. A paused
-  node still contributes its `hs_cursor` rows to the purge floor, so the
-  janitor keeps its unsent outbox partitions. A paused node offline past
-  `max_outbox_age` is still forced to `needs_load` and excluded from the
-  floor once it needs a fresh load.
+- **Pause** (console `PauseSpoke`): moves the node to `disabled`. While it is
+  online within `max_outbox_age`, a paused node contributes its `hs_cursor`
+  rows to the purge floor, so the janitor keeps its unsent outbox partitions.
+  Once offline past `max_outbox_age` it keeps `disabled` and is excluded from
+  the floor by age instead of being forced to `needs_load`; Resume with a
+  cursor behind purged history then selects `needs_load`.
 - **Resume** (console `ResumeSpoke`): moves `disabled` to `active` only when
   every cursor exists and still covers retained history. If the node never
   loaded (no cursors), or any cursor is behind the oldest retained
@@ -74,11 +75,17 @@ the `hs_outbox`/`hs_txn` parent locks:
 - No prepared transaction and no uncommitted `hs_txn` row (`commit_no` NULL)
   exists for the day.
 - Every `hs_txn` row in the day is at or below the minimum `acked_no` of the
-  cursor-holding store peers for its channel. The floor includes `active`,
-  `disabled` and `blocked` store nodes, not just `active`. `needs_load` and
-  `loading` nodes are excluded because their next sync is a full snapshot
-  load; this is what lets an offline node past `max_outbox_age` stop holding
-  old partitions once it is forced to `needs_load`.
+  cursor-holding store peers for its channel. The floor includes `active`
+  store nodes, plus `disabled` and `blocked` store nodes while they are online
+  within `max_outbox_age` (`COALESCE(last_seen, created_at) >= now -
+  max_outbox_age`). `needs_load` and `loading` nodes are excluded because
+  their next sync is a full snapshot load. An offline `active`/`loading` node
+  past `max_outbox_age` is forced to `needs_load` and leaves the floor; an
+  offline `disabled`/`blocked` node keeps its admin-set status and leaves the
+  floor by the same age cutoff, so it cannot hold old partitions forever or
+  be silently unblocked or resumed. A later unblock or resume with a cursor
+  behind purged history is caught by the delivery-gap check, which forces a
+  load.
 
 The re-check fails closed: a new peer, cursor movement, open transaction,
 prepared transaction or uncommitted row appearing between the pre-check and
@@ -115,6 +122,8 @@ watermark, so a node loaded after a purge does not immediately appear gapped.
 On a gap, `Next` and `Ack` do not cut or ack an empty batch and do not advance
 the cursor. They mark the peer `needs_load` and return `outbox.ErrDeliveryGap`;
 the hub maps that to `409 reload_required`. Resume also selects `needs_load`
-for the same condition. Recover the missing history with `hubsync admin
-backfill --table T` after the reload, or use `hubsync admin rewind` if the
-data is still retained elsewhere.
+for the same condition, which catches a `disabled` or `blocked` node that was
+offline past `max_outbox_age` and excluded from the purge floor before an
+operator resumed or unblocked it with a stale cursor. Recover the missing
+history with `hubsync admin backfill --table T` after the reload, or use
+`hubsync admin rewind` if the data is still retained elsewhere.
