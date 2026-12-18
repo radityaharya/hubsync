@@ -25,7 +25,7 @@ The spec names `admin node token rotate --node N` but does not define its flags;
    hubsync admin node reload --node store-017
    ```
 
-   The node enters `needs_load`, the agent's `/hello` gets `reload_required`, the hub sets it to `loading`, and before taking its snapshot the agent locks the loaded tables and drains their pending local outbox batches to the hub. The hub then streams each hub-to-store table from one `REPEATABLE READ` snapshot, and the agent truncates the locked hub-owned tables and loads them in one transaction with `hubsync.applying = on` (spec section 9). Existing spoke-owned rows remain local and reach the hub through the normal path or `admin backfill --table T` (spec section 9).
+   The node enters `needs_load`, the agent's `/hello` gets `reload_required`, the hub sets it to `loading`, and before taking its snapshot the agent drains the loaded tables' pending local outbox batches to bounded cutoffs before and under its `ACCESS EXCLUSIVE` table locks (with a 2 s lock timeout). The hub then streams each hub-to-store table from one `REPEATABLE READ` snapshot, and the agent truncates the locked hub-owned tables and loads them in one transaction with `hubsync.applying = on` (spec section 9). Existing spoke-owned rows remain local and reach the hub through the normal path or `admin backfill --table T` (spec section 9).
 
 2. **Start the replacement agent** on the spoke host:
 

@@ -13,9 +13,11 @@ First public version.
   application transaction, with a per-node commit ticket that numbers
   transactions in commit order.
 - Channel `max_bytes` is enforced by the batch cutter: each `hs_txn` records
-  `byte_count` (summed `pg_column_size` of captured row images) from row and
-  statement triggers, backfill and relay, and batches stop before the next
-  transaction would pass `max_rows` or `max_bytes`.
+  `byte_count`, an estimate from the in-memory `pg_column_size` of captured
+  row images before the fidelity merge (old plus new image for a key change;
+  not compressed or wire batch size), from row and statement triggers,
+  backfill and relay, and batches stop before the next transaction would pass
+  `max_rows` or `max_bytes`.
 - Spoke-initiated HTTPS sync: push, pull, ack, snapshot load, streamed NDJSON
   with zstd or gzip.
 - Declarative `sync.yaml` (`admin plan` / `admin apply`): channels, tables,
@@ -80,12 +82,24 @@ First public version.
   atomic replacement replaced symlinks and changed ownership.
 - An initial load no longer loses unpushed local writes to shared store-to-store
   tables. A node in `needs_load` or `loading` may now push its own pending local
-  outbox batches while it still cannot pull, and the agent takes `ACCESS
-  EXCLUSIVE` locks on the tables it will replace, drains their channels to the
-  hub, then asks for the snapshot before truncating and copying in the same
-  transaction. Before, the load truncated every returned table from a snapshot
-  taken without those local writes, and the hub never echoes a row back to its
-  origin, so the spoke lost them permanently.
+  outbox batches while it still cannot pull. The agent first drains the loaded
+  tables' channels to a fixed per-channel commit cutoff without locks, then
+  takes `ACCESS EXCLUSIVE` locks with a 2 s `lock_timeout`, drains again to a
+  new fixed cutoff on the pool, and only then asks for the snapshot before
+  truncating and copying in the same transaction. Bounded cutoffs stop a
+  channel shared with a `store->hub`-only table from looping forever while the
+  loaded table is locked; a conflicting lock fails retryably (`55P03`) instead
+  of hanging. The cutoff/cursor queries do not stay in the load transaction, so
+  janitor partition DETACH is not blocked through a long COPY. Before, the load
+  truncated every returned table from a snapshot taken without those local
+  writes, and the hub never echoes a row back to its origin, so the spoke lost
+  them permanently.
+- `hubsync admin node reload --node N --skip-outbox-drain` is an explicit
+  operator escape for a permanently failing local outbox batch that would
+  otherwise abort every load: while `needs_load`/`loading`, `/v1/hello` adds
+  the `skip_outbox_drain` directive and the loader skips draining; load finish
+  consumes the override and a normal reload clears it. Older agents ignore the
+  unknown directive and older hubs never send it.
 
 ### Upgrade notes
 
@@ -111,6 +125,11 @@ First public version.
   `hubsync_push_batches_total`, `hubsync_pull_batches_total`,
   `hubsync_apply_path_total` and `hubsync_push_duration_seconds` still work and
   are deprecated.
+- **Shared table routes.** An existing `sync.yaml` where a table has both a
+  `hub->store` route and a `store->store` route whose filters differ is now
+  rejected by `admin plan`, `admin apply` and the console config editor: a
+  store initial load has no row origin to choose between the two filters.
+  Make the normalized filters identical before applying.
 
 ### Behaviour worth knowing
 

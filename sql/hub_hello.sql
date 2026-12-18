@@ -8,5 +8,9 @@ WITH updated AS (
   RETURNING status
 )
 SELECT status,
-       COALESCE((SELECT value FROM hs_meta WHERE key = 'config_version'), '0')
+       COALESCE((SELECT value FROM hs_meta WHERE key = 'config_version'), '0'),
+       EXISTS (
+         SELECT 1 FROM hs_meta
+          WHERE key = 'reload_skip_outbox_drain:' || $3::text
+       )
   FROM updated

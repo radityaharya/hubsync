@@ -13,6 +13,7 @@ import (
 
 func newAdminNodeReloadCmd() *cobra.Command {
 	var node string
+	var skipOutboxDrain bool
 	cmd := &cobra.Command{
 		Use:   "reload",
 		Short: "Set a node to needs_load so the next hello starts an initial load",
@@ -31,7 +32,9 @@ func newAdminNodeReloadCmd() *cobra.Command {
 				return fmt.Errorf("admin node reload: open database: %w", err)
 			}
 			defer pool.Close()
-			if err := admin.ReloadNode(ctx, pool, node); err != nil {
+			if err := admin.ReloadNodeWithOptions(ctx, pool, node, admin.ReloadOptions{
+				SkipOutboxDrain: skipOutboxDrain,
+			}); err != nil {
 				return fmt.Errorf("admin node reload: %w", err)
 			}
 			if err := writeReloadNodeResult(cmd.OutOrStdout(), node); err != nil {
@@ -42,6 +45,7 @@ func newAdminNodeReloadCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&node, "node", "", "node id")
+	cmd.Flags().BoolVar(&skipOutboxDrain, "skip-outbox-drain", false, "load without draining the node's local outbox (for a stuck failed batch)")
 	return cmd
 }
 

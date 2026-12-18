@@ -36,6 +36,11 @@ const (
 	maxTelemetryFloat     = 1e12
 	telemetryKeyPrefix    = "telemetry:"
 	agentVersionKeyPrefix = "agent_version:"
+
+	// directiveSkipOutboxDrain tells a reloading agent to run the snapshot
+	// load without draining its local outbox first. It is advertised only
+	// while the node is needs_load/loading and is set by an operator reload.
+	directiveSkipOutboxDrain = "skip_outbox_drain"
 )
 
 func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
@@ -82,9 +87,10 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 
 	now := s.clock.Now().UTC()
 	var status, cfgRaw string
+	var skipOutboxDrain bool
 	err := db.InTx(r.Context(), s.pool, func(tx pgx.Tx) error {
 		for range 2 {
-			err := tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status, &cfgRaw)
+			err := tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status, &cfgRaw, &skipOutboxDrain)
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
@@ -156,6 +162,9 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == "needs_load" || status == "loading" {
 		directives = append(directives, "reload_required")
+		if skipOutboxDrain {
+			directives = append(directives, directiveSkipOutboxDrain)
+		}
 	}
 	resp := wire.HelloResponse{
 		ServerTime:    now,

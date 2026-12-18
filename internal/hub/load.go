@@ -33,6 +33,7 @@ var (
 	loadPKColsSQL            = sqlfs.Must("load_pk_cols.sql")
 	loadCursorUpsertSQL      = sqlfs.Must("load_cursor_upsert.sql")
 	loadDeleteOpenBatchesSQL = sqlfs.Must("load_delete_open_batches.sql")
+	loadConsumeSkipDrainSQL  = sqlfs.Must("hub_load_consume_skip_outbox_drain.sql")
 )
 
 const (
@@ -566,6 +567,11 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 			// pre-snapshot ranges or stays locked out by a failed batch.
 			if _, err := tx.Exec(ctx, loadDeleteOpenBatchesSQL, nodeID); err != nil {
 				return fmt.Errorf("delete open batches: %w", err)
+			}
+			// A successful load consumes an operator skip-drain override so
+			// later loads drain normally.
+			if _, err := tx.Exec(ctx, loadConsumeSkipDrainSQL, nodeID); err != nil {
+				return fmt.Errorf("clear skip outbox drain: %w", err)
 			}
 			now := s.clock.Now()
 			for channel, k := range sess.Channels {

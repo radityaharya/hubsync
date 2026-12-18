@@ -97,4 +97,5 @@ DROP TRIGGER IF EXISTS hs_commit_ticket ON hs_txn;
 DROP FUNCTION IF EXISTS hs_commit_ticket();
 DROP FUNCTION IF EXISTS hs_block_truncate();
 DROP FUNCTION IF EXISTS hs_capture_row();
+DROP FUNCTION IF EXISTS hs_register(text, bigint, bigint);
 DROP FUNCTION IF EXISTS hs_register(text, bigint);

@@ -49,8 +49,16 @@ conflict.
   `commit_no` for its channel, Resume selects `needs_load` instead so the
   next `/hello` runs a snapshot load.
 - **Reload** (`hubsync admin node reload --node N`): moves any stored state
-  to `needs_load`, deletes the node's cursors and unacked batches, and leaves
-  acked batches in place.
+  to `needs_load`, deletes the node's cursors and unacked batches, leaves
+  acked batches in place, and clears any stale skip-drain override.
+  `--skip-outbox-drain` sets `hs_meta` key
+  `reload_skip_outbox_drain:<node>` for a node whose local outbox has a
+  permanently failing batch that would otherwise abort every load: while the
+  node is `needs_load` or `loading`, `/v1/hello` adds the `skip_outbox_drain`
+  directive and the agent skips draining its local outbox for that load. A
+  successful `/v1/load/finish` deletes the key so later loads drain normally;
+  a normal reload clears it too. Old agents ignore the unknown directive and
+  old hubs never send it.
 - **Rewind** (`hubsync admin rewind --node N --to TS` and
   `hubsync admin rewind --local --to TS`): moves a cursor back to re-send
   retained history. When the target predates purged partitions, both modes
@@ -62,6 +70,35 @@ conflict.
   transaction. It is refused while the node is `loading`. A decommissioned
   node no longer appears in the purge floor or offline marking; use this only
   when permanently retiring the node.
+
+## Snapshot load preconditions and failures
+
+- **Preconditions:** the agent's local database has a local `hs_node` row for
+  its node id (from `admin init`/registration) and its pool allows at least
+  two connections. One connection holds the load transaction's
+  `ACCESS EXCLUSIVE` locks on the tables being replaced while channel/cutoff/
+  cursor queries and pushes run as short pool statements, so the transaction
+  does not hold access-share locks on `hs_txn`/`hs_outbox`/`hs_cursor`
+  through the long COPY.
+- **Bounded drain:** before locking, the loader drains the loaded tables'
+  channels to a fixed per-channel `max(commit_no)` cutoff; after taking the
+  locks it reads a new cutoff and drains again to it. A channel that also
+  carries a `store->hub`-only table keeps receiving application writes while
+  the loaded table is locked, but the fixed cutoff bounds the drain: one
+  batch may overshoot it by its whole transactions, and a cursor below the
+  cutoff with no ready batch is an explicit error.
+- **Lock timeout:** the load transaction sets `SET LOCAL lock_timeout = '2s'`
+  before `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`. A conflicting reader or
+  writer makes the load fail with SQLSTATE `55P03 lock_not_available`
+  (retryable; the agent logs and retries on the next poll/hello) without
+  truncating or changing any local row, instead of queueing all new queries
+  on the loaded tables behind the load.
+- **Skip drain override:** if a local outbox batch fails permanently (a batch
+  blocked after `max_attempts`, a held `schema_mismatch`, or a delivery gap)
+  the drain aborts every load and the node stays `needs_load`/`loading`. Use
+  `hubsync admin node reload --node N --skip-outbox-drain` deliberately: the
+  loader truncates and reloads the hub-owned tables without pushing the
+  stuck local outbox. The override is consumed by `/v1/load/finish`.
 
 ## Purge safety
 

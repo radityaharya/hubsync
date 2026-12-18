@@ -581,8 +581,9 @@ Usage:
   hubsync admin node reload [flags]
 
 Flags:
-  -h, --help          help for reload
-      --node string   node id
+  -h, --help                help for reload
+      --node string         node id
+      --skip-outbox-drain   load without draining the node's local outbox (for a stuck failed batch)
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

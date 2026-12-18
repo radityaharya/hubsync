@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -31,7 +32,10 @@ var (
 	loadAgentNodeStatusSQL  = sqlfs.Must("load_node_set_status.sql")
 	loadLocalGroupSQL       = sqlfs.Must("load_local_group.sql")
 	loadLockTablesSQL       = sqlfs.Must("load_lock_tables.sql")
+	loadLockTimeoutSQL      = sqlfs.Must("load_lock_timeout.sql")
 	loadDrainChannelsSQL    = sqlfs.Must("load_drain_channels.sql")
+	loadDrainCutoffSQL      = sqlfs.Must("load_drain_cutoff.sql")
+	loadDrainCursorSQL      = sqlfs.Must("load_drain_cursor.sql")
 )
 
 const (
@@ -39,7 +43,32 @@ const (
 	loadTrailerRows      = "X-Load-Rows"
 	loadTrailerBytes     = "X-Load-Bytes"
 	maxLoadDrainReads    = 64
+
+	// directiveSkipOutboxDrain is set in /v1/hello when an operator reload
+	// asked to load without draining the local outbox first.
+	directiveSkipOutboxDrain = "skip_outbox_drain"
 )
+
+type loadOptions struct {
+	skipOutboxDrain bool
+}
+
+func hasDirective(resp *wire.HelloResponse, name string) bool {
+	if resp == nil {
+		return false
+	}
+	for _, d := range resp.Directives {
+		if d == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoadLockTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
+}
 
 func needsLoad(resp *wire.HelloResponse) bool {
 	if resp == nil {
@@ -113,15 +142,24 @@ func newLoadMetrics(reg *prometheus.Registry) (*loadMetrics, error) {
 }
 
 // Load runs the spoke side of the snapshot load (spec section 9). It first
-// narrows the loaded tables down from the synced config, then in ONE local
-// transaction locks those tables ACCESS EXCLUSIVE, drains the local outbox
-// batches for their channels to the hub, asks the hub for a snapshot (which
+// narrows the loaded tables down from the synced config, then drains pending
+// local outbox channels to a fixed cutoff without holding table locks, takes
+// ACCESS EXCLUSIVE locks on the loaded tables in one local transaction with a
+// short lock timeout, drains each channel again to a new fixed cutoff while
+// writers on the loaded tables are blocked, asks the hub for a snapshot (which
 // now includes those pushes), truncates the locked tables and COPYs each table
-// streamed from the hub. Holding the locks from before the drain until commit
-// keeps application writers from committing a row between the drain and the
-// snapshot; writers blocked on the lock run after commit and capture normally.
-// Workers must be stopped.
+// streamed from the hub. Draining is bounded by per-channel commit-number
+// cutoffs, so concurrent writers on channels shared with store->hub-only
+// tables cannot keep a load looping forever while the locks are held. Holding
+// the locks from before the second drain until commit keeps application
+// writers from committing a row between the drain and the snapshot; writers
+// blocked on the lock run after commit and capture normally. Workers must be
+// stopped.
 func (a *Agent) Load(ctx context.Context) error {
+	return a.load(ctx, loadOptions{})
+}
+
+func (a *Agent) load(ctx context.Context, opts loadOptions) error {
 	a.stopWorkers()
 	pool, ok := a.meta.(*pgxpool.Pool)
 	if !ok || pool == nil {
@@ -151,26 +189,37 @@ func (a *Agent) Load(ctx context.Context) error {
 		return fmt.Errorf("agent: load: sync config: %w", err)
 	}
 
+	var group string
+	if err := pool.QueryRow(ctx, loadLocalGroupSQL, a.nodeID).Scan(&group); err != nil {
+		return fmt.Errorf("agent: load: read local node group: %w", err)
+	}
+	lockTables, err := queryLoadNames(ctx, pool, loadLockTablesSQL, group)
+	if err != nil {
+		return fmt.Errorf("agent: load: read local load tables: %w", err)
+	}
+
+	// First drain without table locks: clears a large backlog without blocking
+	// application writers, bounded by cutoffs read before it starts.
+	if !opts.skipOutboxDrain {
+		if err := a.drainLoadChannels(ctx, pool, lockTables); err != nil {
+			return err
+		}
+	}
+
 	var begin *wire.LoadBeginResponse
 	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		var group string
-		if err := tx.QueryRow(ctx, loadLocalGroupSQL, a.nodeID).Scan(&group); err != nil {
-			return fmt.Errorf("agent: load: read local node group: %w", err)
-		}
-		lockTables, err := queryLoadNames(ctx, tx, loadLockTablesSQL, group)
-		if err != nil {
-			return fmt.Errorf("agent: load: read local load tables: %w", err)
+		if _, err := tx.Exec(ctx, loadLockTimeoutSQL); err != nil {
+			return fmt.Errorf("agent: load: set lock timeout: %w", err)
 		}
 		if err := lockLoadTables(ctx, tx, lockTables); err != nil {
 			return err
 		}
-		channels, err := queryLoadChannels(ctx, tx, loadDrainChannelsSQL, lockTables, hubPeer)
-		if err != nil {
-			return fmt.Errorf("agent: load: read drain channels: %w", err)
-		}
-		for _, channel := range channels {
-			if _, err := a.PushChannel(ctx, channel); err != nil {
-				return fmt.Errorf("agent: load: drain channel %s: %w", channel, err)
+		// Writers to the loaded tables are blocked now. Drain again to a new
+		// fixed cutoff on the pool while this transaction holds only the table
+		// locks, so hs_txn/hs_outbox/hs_cursor are not locked for the COPY.
+		if !opts.skipOutboxDrain {
+			if err := a.drainLoadChannels(ctx, pool, lockTables); err != nil {
+				return err
 			}
 		}
 
@@ -230,8 +279,82 @@ func (a *Agent) Load(ctx context.Context) error {
 	return nil
 }
 
-func queryLoadNames(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]string, error) {
-	rows, err := tx.Query(ctx, query, args...)
+// drainLoadChannels drains every channel of the loaded tables to a fixed
+// per-channel commit-number cutoff. Queries run as short statements on the
+// pool so the load transaction does not keep access-share locks on hs_* rows
+// while a long COPY runs (the caller has either no locks or only the loaded
+// user-table locks, which block new writes to those tables).
+func (a *Agent) drainLoadChannels(ctx context.Context, pool *pgxpool.Pool, lockTables []string) error {
+	channels, err := queryLoadChannels(ctx, pool, loadDrainChannelsSQL, lockTables, hubPeer)
+	if err != nil {
+		return fmt.Errorf("agent: load: read drain channels: %w", err)
+	}
+	for _, channel := range channels {
+		var cutoff int64
+		if err := pool.QueryRow(ctx, loadDrainCutoffSQL, channel).Scan(&cutoff); err != nil {
+			return fmt.Errorf("agent: load: read drain cutoff for %s: %w", channel, err)
+		}
+		if cutoff <= 0 {
+			continue
+		}
+		if _, err := a.pushChannelTo(ctx, pool, channel, cutoff); err != nil {
+			return fmt.Errorf("agent: load: drain channel %s: %w", channel, err)
+		}
+	}
+	return nil
+}
+
+// pushChannelTo sends batches for channel until its local hub cursor reaches
+// cutoff. A batch may include transactions committed after cutoff, so the
+// cursor can overshoot by at most one batch; it always advances past the
+// previous cursor. If the outbox has no batch while the cursor is still below
+// cutoff, it returns a clear error instead of looping.
+func (a *Agent) pushChannelTo(ctx context.Context, pool *pgxpool.Pool, channel string, cutoff int64) (sent int, err error) {
+	if a.push.outbox == nil || cutoff <= 0 {
+		return 0, nil
+	}
+	readCursor := func() (int64, error) {
+		var acked int64
+		if err := pool.QueryRow(ctx, loadDrainCursorSQL, hubPeer, channel).Scan(&acked); err != nil {
+			return 0, err
+		}
+		return acked, nil
+	}
+	for {
+		acked, err := readCursor()
+		if err != nil {
+			return sent, fmt.Errorf("read cursor: %w", err)
+		}
+		if acked >= cutoff {
+			return sent, nil
+		}
+		sentOne, err := a.pushOne(ctx, channel)
+		if sentOne {
+			sent++
+		}
+		if err != nil {
+			return sent, err
+		}
+		if !sentOne {
+			acked, rerr := readCursor()
+			if rerr != nil {
+				return sent, fmt.Errorf("read cursor: %w", rerr)
+			}
+			if acked >= cutoff {
+				return sent, nil
+			}
+			return sent, fmt.Errorf("cursor acked_no %d is below drain cutoff %d but no outbox batch is ready", acked, cutoff)
+		}
+	}
+}
+
+type loadQueryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func queryLoadNames(ctx context.Context, q loadQueryer, query string, args ...any) ([]string, error) {
+	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -250,11 +373,11 @@ func queryLoadNames(ctx context.Context, tx pgx.Tx, query string, args ...any) (
 	return out, nil
 }
 
-func queryLoadChannels(ctx context.Context, tx pgx.Tx, query string, tables []string, peer string) ([]string, error) {
+func queryLoadChannels(ctx context.Context, q loadQueryer, query string, tables []string, peer string) ([]string, error) {
 	if len(tables) == 0 {
 		return nil, nil
 	}
-	return queryLoadNames(ctx, tx, query, tables, peer)
+	return queryLoadNames(ctx, q, query, tables, peer)
 }
 
 func lockLoadTables(ctx context.Context, tx pgx.Tx, tables []string) error {

@@ -156,3 +156,38 @@ func TestReloadNode_UnknownAndHubRejected(t *testing.T) {
 		t.Errorf("hub cursor rows after rejected reload = %d, want 1", n)
 	}
 }
+
+func TestReloadNode_SkipOutboxDrainOverrideAndNormalClear(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	if _, err := admin.RegisterNode(ctx, pool, "hub", "hub", nil); err != nil {
+		t.Fatalf("register hub: %v", err)
+	}
+	if err := admin.RegisterNodeWithToken(ctx, pool, "store-017", "store", "token"); err != nil {
+		t.Fatalf("register store: %v", err)
+	}
+	rlExec(t, pool, `UPDATE hs_node SET status = 'active' WHERE node_id = 'store-017'`)
+
+	if err := admin.ReloadNodeWithOptions(ctx, pool, "store-017", admin.ReloadOptions{SkipOutboxDrain: true}); err != nil {
+		t.Fatalf("ReloadNodeWithOptions skip: %v", err)
+	}
+	if got := rlStatus(t, pool, "store-017"); got != "needs_load" {
+		t.Errorf("status after skip reload = %q, want needs_load", got)
+	}
+	var value string
+	if err := pool.QueryRow(ctx,
+		`SELECT value FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store-017'`).Scan(&value); err != nil {
+		t.Fatalf("read skip override: %v", err)
+	}
+	if value != "1" {
+		t.Errorf("skip override value = %q, want 1", value)
+	}
+
+	if err := admin.ReloadNode(ctx, pool, "store-017"); err != nil {
+		t.Fatalf("normal ReloadNode: %v", err)
+	}
+	if n := rlCount(t, pool,
+		`SELECT count(*) FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store-017'`); n != 0 {
+		t.Errorf("skip override rows after normal reload = %d, want 0", n)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -1255,6 +1256,296 @@ func TestTLOAD_DrainFailureAbortsBeforeTruncate(t *testing.T) {
 		if len(got) != 2 || !strings.Contains(got["2"], `"local"`) {
 			t.Fatalf("%s shared rows after retry load = %v, want rows 1 and 2", name, got)
 		}
+	}
+}
+
+func registerLoadSharedPlusLocalOnlyConfig(t *testing.T, hubPool *pgxpool.Pool) {
+	t.Helper()
+	loadExec(t, hubPool, `INSERT INTO hs_channel (channel, priority, max_rows) VALUES ('catalog', 10, 20000)`)
+	loadExec(t, hubPool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+		('public.shared', 'catalog', 'row', ARRAY['id']),
+		('public.local_only', 'catalog', 'row', ARRAY['id'])`)
+	loadExec(t, hubPool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.shared', 'store', 'hub', NULL),
+		('public.shared', 'store', 'store', NULL),
+		('public.local_only', 'store', 'hub', NULL)`)
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+}
+
+// A channel can carry both a loaded shared table and a store->hub-only table
+// that application writers keep writing during the load. The loader must
+// drain the loaded table's local writes to a bounded cutoff instead of
+// chasing the continuously growing channel while holding ACCESS EXCLUSIVE
+// locks on the loaded table. After the load, new writes to the shared table
+// are captured and pushed normally.
+func TestTLOAD_LoadWithContinuousWriterOnSameChannelCompletes(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	const localOnlyDDL = `CREATE TABLE public.local_only (id int PRIMARY KEY, v text NOT NULL)`
+	loadExec(t, hubPool, localOnlyDDL)
+	loadExec(t, store1, localOnlyDDL)
+	registerLoadSharedPlusLocalOnlyConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	// Local write to the loaded shared table; pending until the load drains it.
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	var writerWG sync.WaitGroup
+	var writerIters atomic.Int64
+	var writerErr atomic.Value
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			if writerCtx.Err() != nil {
+				return
+			}
+			if _, err := store1.Exec(writerCtx,
+				`INSERT INTO public.local_only (id, v) VALUES ($1, 'live')`, 100000+i); err != nil {
+				if writerCtx.Err() == nil {
+					writerErr.Store(err)
+				}
+				return
+			}
+			writerIters.Add(1)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	waitForCondition(t, 5*time.Second, "same-channel writer to start", func() bool {
+		return writerIters.Load() >= 2
+	})
+
+	loadCtx, cancelLoad := context.WithTimeout(ctx, 15*time.Second)
+	started := time.Now()
+	err := a.Load(loadCtx)
+	elapsed := time.Since(started)
+	cancelLoad()
+	if err != nil {
+		cancelWriter()
+		writerWG.Wait()
+		t.Fatalf("Load with continuous same-channel writer: %v (after %s)", err, elapsed)
+	}
+	if elapsed > 10*time.Second {
+		cancelWriter()
+		writerWG.Wait()
+		t.Fatalf("Load took %s with a continuous same-channel writer, want under 10s", elapsed)
+	}
+	cancelWriter()
+	writerWG.Wait()
+	if err := writerErr.Load(); err != nil {
+		t.Fatalf("writer failed: %v", err)
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "active" {
+		t.Fatalf("hub store1 status = %q, want active", status)
+	}
+	if status := nodeStatus(t, store1, "store1"); status != "active" {
+		t.Fatalf("local store1 status = %q, want active", status)
+	}
+
+	want := map[string]string{"1": `"hub"`, "2": `"local"`}
+	for name, pool := range map[string]*pgxpool.Pool{"hub": hubPool, "store1": store1} {
+		got := readTableMap(t, pool, "public.shared", []string{"id"})
+		if len(got) != len(want) {
+			t.Fatalf("%s shared rows after load = %v, want hub and drained local write", name, got)
+		}
+		for key, expect := range want {
+			if !strings.Contains(got[key], expect) {
+				t.Fatalf("%s shared row %s = %s, want value %s", name, key, got[key], expect)
+			}
+		}
+	}
+
+	// A post-load application write to the shared table is captured and
+	// pushed normally once the writer on the other table has stopped.
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (3, 'post')`)
+	var captured int
+	if err := store1.QueryRow(ctx, `SELECT count(*) FROM hs_outbox
+		WHERE table_name = 'public.shared' AND pk->>'id' = '3'`).Scan(&captured); err != nil {
+		t.Fatalf("count captured post-load shared row: %v", err)
+	}
+	if captured != 1 {
+		t.Fatalf("captured post-load shared row count = %d, want 1", captured)
+	}
+	if _, err := a.PushChannel(ctx, "catalog"); err != nil {
+		t.Fatalf("post-load PushChannel: %v", err)
+	}
+	hubShared := readTableMap(t, hubPool, "public.shared", []string{"id"})
+	if !strings.Contains(hubShared["3"], `"post"`) {
+		t.Fatalf("hub shared row 3 = %s, want post-load write pushed", hubShared["3"])
+	}
+}
+
+// A conflicting lock on a loaded table must make LOCK TABLE time out (not
+// queue behind the reader indefinitely) and abort the load before any local
+// row is truncated; after the lock is released the load succeeds.
+func TestTLOAD_LockTimeoutAbortsBeforeTruncateAndRetries(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	registerLoadSharedConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	// Seed a local row before capture triggers exist, so the failed load has
+	// local data that must survive; pre-drain has nothing to push.
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, nil)
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+
+	conn, err := store1.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire blocker conn: %v", err)
+	}
+	blockerTx, err := conn.Begin(ctx)
+	if err != nil {
+		conn.Release()
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	release := func() {
+		_ = blockerTx.Rollback(ctx)
+		conn.Release()
+	}
+	if _, err := blockerTx.Exec(ctx, `LOCK TABLE public.shared IN ACCESS SHARE MODE`); err != nil {
+		release()
+		t.Fatalf("take conflicting lock: %v", err)
+	}
+
+	loadCtx, cancelLoad := context.WithTimeout(ctx, 15*time.Second)
+	started := time.Now()
+	loadErr := a.Load(loadCtx)
+	elapsed := time.Since(started)
+	cancelLoad()
+	if loadErr == nil {
+		release()
+		t.Fatal("Load succeeded while a conflicting lock was held")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(loadErr, &pgErr) || pgErr.Code != "55P03" {
+		release()
+		t.Fatalf("Load error = %v, want SQLSTATE 55P03 lock_not_available", loadErr)
+	}
+	if elapsed > 10*time.Second {
+		release()
+		t.Fatalf("Load lock timeout took %s, want prompt (about 2s)", elapsed)
+	}
+	localRows := readTableMap(t, store1, "public.shared", []string{"id"})
+	if len(localRows) != 1 || !strings.Contains(localRows["2"], `"local"`) {
+		release()
+		t.Fatalf("local shared rows after lock-timeout load = %v, want local row intact", localRows)
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "needs_load" {
+		release()
+		t.Fatalf("hub status after lock-timeout load = %q, want needs_load", status)
+	}
+
+	release()
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load after releasing conflicting lock: %v", err)
+	}
+	if status := nodeStatus(t, hubPool, "store1"); status != "active" {
+		t.Fatalf("hub status after retry load = %q, want active", status)
+	}
+	localAfter := readTableMap(t, store1, "public.shared", []string{"id"})
+	if len(localAfter) != 1 || !strings.Contains(localAfter["1"], `"hub"`) {
+		t.Fatalf("local shared rows after retry load = %v, want hub snapshot", localAfter)
+	}
+}
+
+// An operator reload with skip-outbox-drain advertises a hello directive that
+// makes the agent load without draining a stuck local outbox; load finish
+// consumes the override. A normal reload clears any stale override.
+func TestTLOAD_SkipOutboxDrainOverride(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	store1 := testutil.NewMigratedDB(t, "store1")
+	createLoadSharedTable(t, hubPool, store1)
+	registerLoadSharedConfig(t, hubPool)
+	loadExec(t, hubPool, `INSERT INTO public.shared (id, v) VALUES (1, 'hub')`)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	a := newLoadAgent(t, hubURL, store1, "store1", loadTestToken, func(o *agent.Options) {
+		o.HTTPClient = &http.Client{Transport: &failLoadPushTransport{base: o.HTTPClient.Transport}}
+	})
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	loadExec(t, store1, `INSERT INTO public.shared (id, v) VALUES (2, 'local')`)
+
+	if err := admin.ReloadNodeWithOptions(ctx, hubPool, "store1", admin.ReloadOptions{SkipOutboxDrain: true}); err != nil {
+		t.Fatalf("ReloadNodeWithOptions skip: %v", err)
+	}
+	hello, err := a.Hello(ctx)
+	if err != nil {
+		t.Fatalf("Hello with skip override: %v", err)
+	}
+	gotSkip := false
+	for _, d := range hello.Directives {
+		if d == "skip_outbox_drain" {
+			gotSkip = true
+		}
+	}
+	if !gotSkip {
+		t.Fatalf("hello directives = %v, want skip_outbox_drain", hello.Directives)
+	}
+
+	// Run would drain and fail on the injected push error if the directive
+	// were ignored; with it, the load completes without sending the pending
+	// outbox batch.
+	startLoadAgent(t, a)
+	waitNodeStatus(t, hubPool, "store1", "active", 10*time.Second)
+	waitNodeStatus(t, store1, "store1", "active", 10*time.Second)
+	var override int
+	if err := hubPool.QueryRow(ctx,
+		`SELECT count(*) FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store1'`).Scan(&override); err != nil {
+		t.Fatalf("count override key: %v", err)
+	}
+	if override != 0 {
+		t.Fatalf("skip-outbox-drain override rows after finish = %d, want 0", override)
+	}
+	hubShared := readTableMap(t, hubPool, "public.shared", []string{"id"})
+	if len(hubShared) != 1 || !strings.Contains(hubShared["1"], `"hub"`) {
+		t.Fatalf("hub shared rows after skip-drain load = %v, want only hub row", hubShared)
+	}
+	var pending int
+	if err := store1.QueryRow(ctx, `SELECT count(*) FROM hs_txn WHERE commit_no IS NOT NULL`).Scan(&pending); err != nil {
+		t.Fatalf("count local pending txns: %v", err)
+	}
+	if pending == 0 {
+		t.Fatal("local pending outbox txns = 0 after skip-drain load, want batch left undrained")
+	}
+	localShared := readTableMap(t, store1, "public.shared", []string{"id"})
+	if len(localShared) != 1 || !strings.Contains(localShared["1"], `"hub"`) {
+		t.Fatalf("local shared rows after skip-drain load = %v, want hub snapshot", localShared)
+	}
+
+	// A normal reload after the finish clears any stale override.
+	if err := admin.ReloadNodeWithOptions(ctx, hubPool, "store1", admin.ReloadOptions{SkipOutboxDrain: true}); err != nil {
+		t.Fatalf("ReloadNodeWithOptions skip (stale): %v", err)
+	}
+	if err := admin.ReloadNode(ctx, hubPool, "store1"); err != nil {
+		t.Fatalf("normal ReloadNode: %v", err)
+	}
+	if err := hubPool.QueryRow(ctx,
+		`SELECT count(*) FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store1'`).Scan(&override); err != nil {
+		t.Fatalf("count override key after normal reload: %v", err)
+	}
+	if override != 0 {
+		t.Fatalf("skip-outbox-drain override rows after normal reload = %d, want 0", override)
 	}
 }
 
