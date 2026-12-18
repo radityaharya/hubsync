@@ -50,17 +50,20 @@ Hubsync is a Go service that replicates row-level changes between one central Po
 
 ### Key decisions
 
-| Decision | Choice | Reason |
-| --- | --- | --- |
-| Capture | Triggers write to a day-partitioned outbox table: row-level triggers for small tables, statement-level triggers with transition tables for bulk tables | Works on managed Postgres; no replication slot retaining WAL during outages; bulk statements cost one set-based insert instead of one call per row |
-| Ordering | A commit ticket, taken at commit under a per-node lock, gives each capturing transaction a commit number in true commit order | Sequence and transaction-id cursors can skip rows or reorder writes to the same row (section 5); this avoids both without logical decoding |
-| Batch boundaries | A batch holds whole transactions only, never part of one | The receiver never applies half a transaction, for example half a stocktake posting |
-| Channels | Each synced table belongs to one channel with its own cursor, priority and workers | A stocktake burst cannot delay sales; channels sync in parallel |
-| Transport | Spoke-initiated HTTPS, newline-delimited JSON, zstd (gzip fallback), streamed | Passes NAT and firewalls; large batches never sit in memory |
-| Apply | Stream the batch into a staging table with `COPY`, collapse to the last change per key, apply set-based per table; fall back to row-by-row where order matters | Same final state as replaying every change, at a fraction of the cost |
-| Idempotency | `hs_applied_batch` row written in the same transaction as the data | Retries and duplicates are harmless |
-| Conflicts | Ownership first; timestamp last-write-wins on shared tables | Smallest mechanism that is safe for retail-style flows |
-| Hub state | All durable state in Postgres; hub processes stateless | Horizontal scale and simple HA |
+| Decision | Choice | Reason | Status |
+| --- | --- | --- | --- |
+| Capture | Triggers write to a day-partitioned outbox table: row-level triggers for small tables, statement-level triggers with transition tables for bulk tables | Works on managed Postgres; no replication slot retaining WAL during outages; bulk statements cost one set-based insert instead of one call per row | accepted; capture bypass risk open (section 15, [logical-decoding backend](design/logical-decoding-backend.md)) |
+| Ordering | A commit ticket, taken at commit under a per-node lock, gives each capturing transaction a commit number in true commit order | Sequence and transaction-id cursors can skip rows or reorder writes to the same row (section 5); this avoids both without logical decoding | accepted; throughput ceiling tracked in section 15 |
+| Batch boundaries | A batch holds whole transactions only, never part of one | The receiver never applies half a transaction, for example half a stocktake posting | accepted |
+| Channels | Each synced table belongs to one channel with its own cursor, priority and workers | A stocktake burst cannot delay sales; channels sync in parallel | accepted |
+| Transport | Spoke-initiated HTTPS, newline-delimited JSON, zstd (gzip fallback), streamed | Passes NAT and firewalls; large batches never sit in memory | accepted |
+| Apply | Stream the batch into a staging table with `COPY`, collapse to the last change per key, apply set-based per table; fall back to row-by-row where order matters | Same final state as replaying every change, at a fraction of the cost | accepted |
+| Idempotency | `hs_applied_batch` row written in the same transaction as the data | Retries and duplicates are harmless | accepted |
+| Conflicts | Ownership first; timestamp last-write-wins on shared tables | Smallest mechanism that is safe for retail-style flows | **open**: clock skew and backwards steps can diverge; see [hub-assigned versions](design/hub-assigned-versions.md) |
+| Hub state | All durable state in Postgres; hub processes stateless | Horizontal scale and simple HA | accepted |
+| Origin trust | Row `origin` comes from the sender's payload; the hub validates it is non-empty and trusts it for routing, relay and conflict decisions | The origin is needed to suppress echo back to the origin node; no sender-to-origin check exists | **open** (section 15) |
+| Purge vs paused nodes | The purge minimum covers only `status = 'active'` peers; non-active peers (disabled, blocked) are excluded immediately, while only active offline peers are marked `needs_load` | Bounds outbox growth and lets a dead spoke be forced to reload | **open**: a paused/blocked node can lose unacked rows (section 15) |
+| Hub push ingress | `/v1/push` streams the request body into the apply transaction while holding an apply worker slot and connection | Simple synchronous apply and retry semantics | **open**: a slow client pins an apply worker and connection (section 15; [ingest/apply split](design/ingest-apply-split.md)) |
 
 ## 2. Architecture
 
@@ -1272,6 +1275,19 @@ A stocktake is the peak load: each store scans about 100,000 count lines on hand
 | Hub restored from older backup | Spokes ahead of hub | `admin rewind` and `reload` runbook; idempotent apply makes replays safe |
 | Scope growth toward full SymmetricDS | Schedule slips | Non-goals in section 1; extra features need a written decision |
 | Managed Postgres restrictions | Install friction | Verify on each target service in M0 |
+
+### Newly identified risks (all status: open)
+
+None of these has a complete fix in the code today; mitigations listed are
+partial or proposed. Design notes are in `docs/design/`.
+
+| Risk | Impact | Current mitigation | Status |
+| --- | --- | --- | --- |
+| Origin trust | A compromised or buggy spoke can put another node id (or `hub`) in row lines; the hub only checks non-empty (`internal/wire/codec.go:303`), then trusts `origin` for relay (`internal/apply/relay.go:201-202`) and route exclusion (`internal/route/predicate.go:68`). It can spoof hub/spoke-origin rows, bypass or misdirect delivery, and pollute conflict logs | Authenticated node is checked for header and route-table eligibility (`internal/hub/push.go:87-94`, `internal/apply/unrouted.go`), but not for per-row `origin`; no fix in code | **open** |
+| Purge vs paused nodes | The purge peer minimum selects only `status = 'active'` (`sql/janitor_purge_peer_acked.sql:5`, `internal/janitor/purge.go:296-345`). A node paused via `disabled`/`blocked` (or left in `loading`/`needs_load`) is excluded from the minimum immediately, so partitions holding its unacked rows can be dropped; unlike an offline active node, only active peers are marked `needs_load` after `max_outbox_age` (`sql/janitor_purge_mark_offline.sql:3-9`, `internal/janitor/purge.go:395-443`). Re-enabling it can resume from a stale cursor with missing history | Operators must run reload/verify manually; no purge rule changes in code | **open** |
+| Capture bypass via `session_replication_role` | Capture and `hs_block_truncate` are triggers (`migrations/00003_capture_functions.sql:37`, `:63-70`); setting `session_replication_role = replica` (or disabling/dropping triggers) silences them. Writes—including `TRUNCATE`—commit but never enter the outbox, with no error | Spec warning only (`spec.md:417`); `capture verify` detects missing/disabled triggers after the fact, not replica-role writes; no DB guard or logical-decoding backend in code | **open** |
+| LWW skew non-convergence | `hs_touch()` stamps local writes with `clock_timestamp()` (`migrations/00004_lww.sql:6-14`) and apply accepts only strictly greater `(updated_at, updated_by)` (`internal/apply/lww.go:25-48`, `:246-286`). A clock that steps backwards (or late commits) can stamp a newer local edit lower than the existing row; the hub rejects it as `local_won` and does not relay it (`internal/apply/relay.go:24-30`, `:178-215`) while the origin keeps the new value, leaving hub and origin permanently different. Skew also lets a clock win over a newer edit | NTP, clock-skew alert, `hs_conflict_log`, keeping shared tables few; does not detect/fix divergence. Proposed hub-assigned versions: [hub-assigned versions](design/hub-assigned-versions.md) | **open** |
+| Slow-client pinning | `/v1/push` acquires an admission slot before reading the body (`internal/hub/push.go:56-103`) and `Apply` holds a transaction and connection while streaming the body into `hs_stage` (`internal/apply/apply.go:281-432`). There is no request-body read timeout (`internal/hub/server.go:371-383`), and the agent waits up to 10 minutes for the response (`internal/agent/client.go:10-17`). A slow/stalled client pins an apply worker, a reserved channel slot and a Postgres connection; pull streaming holds a read-only transaction while writing to a slow client (`internal/hub/pull.go:212-276`) | Separate ingest/apply pools with a durable spool proposed in [ingest/apply split](design/ingest-apply-split.md); no fix in code | **open** |
 
 ### Open questions (need an owner before M2)
 
