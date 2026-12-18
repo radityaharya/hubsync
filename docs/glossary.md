@@ -30,7 +30,7 @@ where the code adds a concrete field or file, it is linked.
 | **Cursor** | Sending-side per-peer, per-channel position in `hs_cursor`; `acked_no` says every transaction with `commit_no <= acked_no` is acknowledged and only moves forward after an ack. | spec §1, §3, §5 |
 | **Ack** | `Ack(batch_id)` marks a batch `acked` and advances the cursor's `acked_no = to_no` in one transaction. For pulls the agent reports the outcome via `POST /v1/ack`. | spec §5, §7; `internal/outbox/cutter.go`, `internal/hub/pull.go` |
 | **Resend** | Returning an unacknowledged batch unchanged: the stored commit-number range is re-queried so the same `batch_id` returns the same rows. | spec §5; T-BATCH-1 |
-| **Purge rule** | The conditions under which the janitor detaches and drops a daily outbox/txn partition: day at least one full day past (UTC), no open transaction started before its end, and every transaction in it acked by every active peer for its channel. | spec §5; `internal/janitor/purge.go` |
+| **Purge rule** | The conditions under which the janitor detaches and drops a daily outbox/txn partition: day at least one full day past (UTC), no open transaction started before its end, and every transaction in it acked by every store peer holding the purge floor for its channel (`active` store nodes, plus `disabled` and `blocked` store nodes still online within `max_outbox_age`). | spec §5; `internal/janitor/purge.go` |
 
 ## Channels, routes and configuration
 

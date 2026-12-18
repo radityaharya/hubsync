@@ -261,7 +261,7 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 - On one node, a lower commit number always means an earlier commit, and a reader that sees commit number K also sees every lower number that was not aborted (section 5).
 - A batch contains whole transactions. `hs_batch` stores the commit-number range, not the rows; resending it returns the same rows.
 - `hs_cursor.acked_no` only moves forward, and only after the peer has acked a batch.
-- An outbox partition is dropped only when every transaction in it is acked by every active peer and no transaction that started on that day is still open.
+- An outbox partition is dropped only when every transaction in it is acked by every store peer holding the purge floor for its channel (section 5) and no transaction that started on that day is still open.
 
 ## 4. Capture
 

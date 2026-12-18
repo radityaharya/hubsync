@@ -204,7 +204,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 1. Find the blocked nodes and the failed batch that blocked them: `SELECT node_id, status, last_seen FROM hs_node WHERE status = 'blocked' ORDER BY node_id;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status = 'failed' ORDER BY created_at;`.
 2. Read the node's `push_error` record and hub logs for the channel/failed ack; the hub rejects `/v1/hello`, `/v1/config`, `/v1/push`, `/v1/pull` and load endpoints for a blocked node with `403 node_blocked`.
 
-**Fix:** Follow runbook `blocked-channel.md`: fix the root cause from `last_error`, then `hubsync admin batch retry BATCH_ID` (or `hubsync admin batch skip BATCH_ID --confirm` if losing the poison transaction is accepted). The node's next `/hello` clears the blocked state. Do not edit `hs_node` by hand.
+**Fix:** Follow runbook `blocked-channel.md`: fix the root cause from `last_error`, then `hubsync admin batch retry BATCH_ID` (or `hubsync admin batch skip BATCH_ID --confirm` if losing the poison transaction is accepted). `/hello` does not clear a `blocked` or `disabled` `hs_node` status: it keeps returning `403 node_blocked` and its `last_seen` is not refreshed. Change the status with the console or `hubsync admin node reload --node N` as appropriate; never edit `hs_node` by hand.
 
 ### HubsyncPushError
 
