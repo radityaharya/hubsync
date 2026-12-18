@@ -423,7 +423,8 @@ operators watch are:
 
 | Metric | What to watch |
 | --- | --- |
-| `hubsync_peer_lag_seconds{peer,channel}` | Age of the oldest transaction not acked by the peer. Alert thresholds in spec §10: `trading` above 900 s for 10 minutes, `catalog` above 1 hour, `stocktake` above 6 hours. |
+| `hubsync_peer_lag_seconds{peer,channel}` | Age of the oldest hub-to-store transaction not acked by the peer; alert thresholds in spec §10: `trading` above 900 s for 10 minutes, `catalog` above 1 hour, `stocktake` above 6 hours. Default `deploy/sync.yaml` has no hub-to-store `trading`/`stocktake` flow, so those alerts use `hubsync_peer_reported_lag_seconds` for store-to-hub lag. |
+| `hubsync_peer_reported_lag_seconds{peer,channel}` | Age of the oldest store-to-hub transaction not acked, as last reported by the active peer in `/v1/hello` telemetry (`lag.oldest_age_s`). Trading and stocktake alerts use this for their store-to-hub flow; absent until an active spoke reports telemetry. |
 | `hubsync_peer_backlog_rows{peer,channel}` | Rows waiting for the peer; it should drain after a burst. A growing backlog with low lag means a large flow; a growing backlog with lag means the peer is not applying. |
 | `hubsync_batches_total{channel,direction,result}` | Batches sent, applied, duplicate and failed. Any sustained `failed` means a blocked channel (spec §10 "Alerts"); never sum across `direction` (`sent`, `received`, `applied`) (D-030; blocked counts as failed). |
 | `hubsync_conflicts_total{table,decision}` | Rows written to `hs_conflict_log` (`incoming_won` / `local_won`), for LWW tables you share; inspect `hs_conflict_log` when this moves unexpectedly. |

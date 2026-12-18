@@ -117,7 +117,7 @@ Status: `hubsync admin deadletter replay` and `discard` — implemented (`--by`)
   SELECT id, at, batch_id, commit_no, error FROM hs_dead_letter ORDER BY id DESC LIMIT 20;
   ```
 
-- Metrics (spec section 10): `hubsync_batches_total{channel,direction,result}` stops increasing with `result="failed"`; `hubsync_peer_lag_seconds{peer,channel}` and `hubsync_peer_backlog_rows{peer,channel}` drain; `hubsync_rows_applied_total{channel,table,path}` grows for the channel; `hubsync_apply_duration_seconds{channel}` stays normal.
+- Metrics (spec section 10): `hubsync_batches_total{channel,direction,result}` stops increasing with `result="failed"`; `hubsync_peer_lag_seconds{peer,channel}` (hub-to-store outbox), `hubsync_peer_reported_lag_seconds{peer,channel}` (store-to-hub, reported by the spoke) and `hubsync_peer_backlog_rows{peer,channel}` drain; `hubsync_rows_applied_total{channel,table,path}` grows for the channel; `hubsync_apply_duration_seconds{channel}` stays normal.
 
 - After a skip, compare nodes with `hubsync admin verify --table T --node store-017 --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`) to see the effect of intentional data loss. Exit codes: 0 equal, 3 differences found, 1 error. Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`.
 

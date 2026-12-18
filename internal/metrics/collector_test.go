@@ -176,6 +176,7 @@ func emptyFakeQuerier() *fakeQuerier {
 	f.setScalar(sqlDefaultPartitionRows, int64(0))
 	f.setRows(sqlPeerLag)
 	f.setRows(sqlPeerBacklog)
+	f.setRows(sqlPeerReportedLag)
 	f.setRows(sqlPeerLastSeen)
 	f.setScalar(sqlCommitTicketWaiters, int64(0))
 	return f
@@ -331,13 +332,28 @@ func TestMetrics_PeerChannelCardinalityCap(t *testing.T) {
 		}
 		return rows
 	}
+	makeReported := func() [][]any {
+		rows := make([][]any, 0, maxPeerChannelSeries+1)
+		for i := maxPeerChannelSeries; i >= 0; i-- {
+			rows = append(rows, []any{
+				fmt.Sprintf("telemetry:store-%04d", i),
+				fmt.Sprintf(`{"lag":{"trading":{"pending_txns":1,"oldest_age_s":%d}}}`, i),
+			})
+		}
+		return rows
+	}
 	f.setRows(sqlPeerLag, makeLag()...)
 	f.setRows(sqlPeerBacklog, makeBacklog()...)
+	f.setRows(sqlPeerReportedLag, makeReported()...)
 	log, buf := testLogger()
 	c := NewHubCollector(f, clk, log)
 
 	first := gatherFamilies(t, c)
-	for _, family := range []string{"hubsync_peer_lag_seconds", "hubsync_peer_backlog_rows"} {
+	for _, family := range []string{
+		"hubsync_peer_lag_seconds",
+		"hubsync_peer_backlog_rows",
+		"hubsync_peer_reported_lag_seconds",
+	} {
 		mf, ok := first[family]
 		if !ok {
 			t.Fatalf("family %s missing", family)
@@ -346,9 +362,11 @@ func TestMetrics_PeerChannelCardinalityCap(t *testing.T) {
 			t.Fatalf("%s series = %d, want cap %d", family, got, maxPeerChannelSeries)
 		}
 	}
-	for _, m := range first["hubsync_peer_lag_seconds"].GetMetric() {
-		if labelsOf(m)["peer"] == "store-2000" {
-			t.Fatal("sort/truncate kept store-2000; want deterministic first 2000")
+	for _, family := range []string{"hubsync_peer_lag_seconds", "hubsync_peer_reported_lag_seconds"} {
+		for _, m := range first[family].GetMetric() {
+			if labelsOf(m)["peer"] == "store-2000" {
+				t.Fatalf("%s sort/truncate kept store-2000; want deterministic first 2000", family)
+			}
 		}
 	}
 
@@ -374,8 +392,69 @@ var specHubMetrics = []expectedMetric{
 	{name: "hubsync_default_partition_rows"},
 	{name: "hubsync_peer_lag_seconds", labels: []string{"channel", "peer"}},
 	{name: "hubsync_peer_backlog_rows", labels: []string{"channel", "peer"}},
+	{name: "hubsync_peer_reported_lag_seconds", labels: []string{"channel", "peer"}},
 	{name: "hubsync_peer_last_seen_timestamp", labels: []string{"peer"}},
 	{name: "hubsync_commit_ticket_waiters"},
+}
+
+func TestMetrics_PeerReportedLagParsesTelemetry(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	f := emptyFakeQuerier()
+	f.setRows(sqlPeerReportedLag,
+		[]any{"telemetry:store2", `{"at":"2026-12-16T10:00:00Z","lag":{"trading":{"pending_txns":4,"oldest_age_s":950},"stocktake":{"pending_txns":0,"oldest_age_s":0}}}`},
+		[]any{"telemetry:bad", `{not json`},
+		[]any{"telemetry:partial", `{"lag":{"trading":{"pending_txns":2}}}`},
+		[]any{"telemetry:negative", `{"lag":{"trading":{"pending_txns":1,"oldest_age_s":-5}}}`},
+		[]any{"other:store4", `{"lag":{"trading":{"oldest_age_s":99}}}`},
+		[]any{"telemetry:", `{"lag":{"trading":{"oldest_age_s":77}}}`},
+		[]any{"telemetry:store1", `{"lag":{"trading":{"oldest_age_s":12,"pending_txns":1}}}`},
+	)
+	log, _ := testLogger()
+	c := NewHubCollector(f, clk, log)
+
+	mfs := gatherFamilies(t, c)
+	mf, ok := mfs["hubsync_peer_reported_lag_seconds"]
+	if !ok {
+		t.Fatal("hubsync_peer_reported_lag_seconds missing")
+	}
+	got := map[string]float64{}
+	for _, m := range mf.GetMetric() {
+		l := labelsOf(m)
+		got[l["peer"]+"/"+l["channel"]] = m.GetGauge().GetValue()
+	}
+	want := map[string]float64{
+		"store1/trading":   12,
+		"store2/trading":   950,
+		"store2/stocktake": 0,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("reported lag series = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("reported lag %s = %v, want %v", k, got[k], v)
+		}
+	}
+}
+
+func TestMetrics_PeerReportedLagQueryFailureOmitsFamily(t *testing.T) {
+	clk := &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	f := emptyFakeQuerier()
+	f.mu.Lock()
+	f.queryFns[sqlPeerReportedLag] = func(context.Context, ...any) (pgx.Rows, error) {
+		return nil, errors.New("db unavailable")
+	}
+	f.mu.Unlock()
+	log, buf := testLogger()
+	c := NewHubCollector(f, clk, log)
+
+	mfs := gatherFamilies(t, c)
+	if _, ok := mfs["hubsync_peer_reported_lag_seconds"]; ok {
+		t.Fatal("failed family hubsync_peer_reported_lag_seconds was emitted")
+	}
+	if !strings.Contains(buf.String(), "hubsync_peer_reported_lag_seconds") {
+		t.Fatalf("failure log does not name metric: %s", buf.String())
+	}
 }
 
 func TestMetrics_NamesAndLabelsMatchSpec(t *testing.T) {
@@ -387,6 +466,10 @@ func TestMetrics_NamesAndLabelsMatchSpec(t *testing.T) {
 	f.setScalar(sqlDefaultPartitionRows, int64(0))
 	f.setRows(sqlPeerLag, []any{"store1", "trading", float64(12.5)})
 	f.setRows(sqlPeerBacklog, []any{"store1", "trading", int64(3)})
+	f.setRows(sqlPeerReportedLag, []any{
+		"telemetry:store1",
+		`{"lag":{"trading":{"pending_txns":1,"oldest_age_s":12}}}`,
+	})
 	f.setRows(sqlPeerLastSeen, []any{"store1", float64(1765879200)})
 	f.setScalar(sqlCommitTicketWaiters, int64(2))
 	log, _ := testLogger()

@@ -80,7 +80,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
 
 - On every node, `hubsync admin capture verify` exits 0 (triggers, capture mode and key columns match `hs_table` and the catalog; non-zero on drift; spec section 4).
 
-- Watch backfill and configuration rollout through metrics (spec section 10): `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_lag_seconds{peer,channel}` may rise during backfill and then drain; `hubsync_outbox_rows{channel}` reflects the emitted rows; `hubsync_batches_total{channel,direction,result}` shows applied batches; `hubsync_rows_applied_total{channel,table,path}` advances on the receiver; `hubsync_default_partition_rows` stays 0.
+- Watch backfill and configuration rollout through metrics (spec section 10): `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_lag_seconds{peer,channel}` (hub-to-store outbox) may rise during backfill and then drain; `hubsync_peer_reported_lag_seconds{peer,channel}` (store-to-hub, reported by the spoke) rises while a spoke pushes backfilled rows and then drains; `hubsync_outbox_rows{channel}` reflects the emitted rows; `hubsync_batches_total{channel,direction,result}` shows applied batches; `hubsync_rows_applied_total{channel,table,path}` advances on the receiver; `hubsync_default_partition_rows` stays 0.
 
 - Compare hub and spoke rows with `hubsync admin verify --table T --node N --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`) after backfill completes. Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error.
 

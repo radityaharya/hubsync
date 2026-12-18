@@ -76,7 +76,7 @@ The spec names `admin node token rotate --node N` but does not define its flags;
 
   The restored node should progress `needs_load` → `loading` → `active` with `last_seen` advancing; no batch should stay `failed` without explanation.
 
-- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_lag_seconds{peer,channel}` and `hubsync_peer_backlog_rows{peer,channel}` drain after the load; `hubsync_batches_total{channel,direction,result}` shows applied/duplicate traffic (spec section 10; label meanings in `docs/runbooks/alerts.md`); `hubsync_clock_skew_seconds{peer="store-017"}` within 2 s on LWW traffic; `hubsync_default_partition_rows` stays 0.
+- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_lag_seconds{peer,channel}` (hub-to-store outbox), `hubsync_peer_reported_lag_seconds{peer,channel}` (store-to-hub, reported by the spoke) and `hubsync_peer_backlog_rows{peer,channel}` drain after the load; `hubsync_batches_total{channel,direction,result}` shows applied/duplicate traffic (spec section 10; label meanings in `docs/runbooks/alerts.md`); `hubsync_clock_skew_seconds{peer="store-017"}` within 2 s on LWW traffic; `hubsync_default_partition_rows` stays 0.
 
 - Token checks: `stat -c '%a' /etc/hubsync/token` is `400` on the spoke; hub `hs_node.token_hash` is non-null for the node (the hub stores only the SHA-256; spec sections 7, 10). Do not print the token into logs or tickets.
 

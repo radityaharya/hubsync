@@ -41,11 +41,11 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** critical
 
-**Meaning:** `hubsync_peer_lag_seconds{channel="trading"} > 900` for 10 minutes. `hubsync_peer_lag_seconds` is the age of the oldest transaction not acked by the peer (spec section 10: `trading` lag above 900 s for 10 minutes).
+**Meaning:** `(hubsync_peer_lag_seconds{channel="trading"} > 900) or (hubsync_peer_reported_lag_seconds{channel="trading"} > 900)` for 10 minutes. `hubsync_peer_lag_seconds` is the age of the oldest hub-to-store outbox transaction not acked by the peer (from the hub's `hs_txn` and `hs_cursor`); `hubsync_peer_reported_lag_seconds` is the age of the oldest store-to-hub transaction not acked, as last reported by the spoke in `/v1/hello` telemetry (`lag.oldest_age_s`). Default `deploy/sync.yaml` routes `trading` store-to-hub only, so the reported metric is the one that fires there (spec sections 7, 10).
 
 **First check:**
-1. Check the hub peer backlog and last seen: `hubsync_peer_backlog_rows{peer,channel}` and `hubsync_peer_last_seen_timestamp{peer}`.
-2. Check the sending side's cursor and open batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor ORDER BY peer, channel;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status <> 'acked' ORDER BY created_at;` (on the hub for hub-to-store, on the spoke for store-to-hub; spec section 3).
+1. Check both directions and freshness: `hubsync_peer_reported_lag_seconds{peer,channel="trading"}` (store-to-hub from the spoke's last hello, absent until reported), `hubsync_peer_lag_seconds{peer,channel="trading"}` (hub-to-store outbox), `hubsync_peer_backlog_rows{peer,channel}` (hub outbox), and `hubsync_peer_last_seen_timestamp{peer}` (a stale last seen means the reported lag is old and the spoke may be offline).
+2. Check the sending side's cursor and open batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor ORDER BY peer, channel;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE status <> 'acked' ORDER BY created_at;` (on the hub for hub-to-store, on the spoke for store-to-hub; spec section 3). For a spoke-held store-to-hub backlog, inspect the spoke's `hs_outbox` and `hs_cursor` for peer `hub`.
 3. Check node status and logs: `SELECT node_id, node_group, status, last_seen FROM hs_node ORDER BY node_id;` and hub/agent structured logs (`node_id`, `peer`, `batch_id`, `table`; never row contents).
 
 **Fix:** Clear the blocking cause on the trading channel: resume a blocked or failed batch with `hubsync admin batch retry` or, for poison data, `hubsync admin batch skip --confirm`; restore a stalled spoke via `/hello` and `hs_node.status`; keep `trading` reserved workers and priority intact and follow runbook `stocktake-night.md` during stocktake pressure.
@@ -54,10 +54,10 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** warning
 
-**Meaning:** `hubsync_peer_lag_seconds{channel="catalog"} > 3600`. Catalog lag above 1 hour (spec section 10).
+**Meaning:** `hubsync_peer_lag_seconds{channel="catalog"} > 3600`. Age of the oldest hub-to-store catalog outbox transaction not acked by the peer (from the hub's `hs_txn` and `hs_cursor`; spec section 10).
 
 **First check:**
-1. Compare per-peer lag and backlog: `hubsync_peer_lag_seconds{peer,channel="catalog"}` and `hubsync_peer_backlog_rows{peer,channel="catalog"}`.
+1. Compare per-peer lag and backlog: `hubsync_peer_lag_seconds{peer,channel="catalog"}` and `hubsync_peer_backlog_rows{peer,channel="catalog"}` (both hub-to-store outbox metrics).
 2. Inspect cursors and open catalog batches: `SELECT peer, channel, acked_no, updated_at FROM hs_cursor WHERE channel = 'catalog' ORDER BY peer;` and `SELECT batch_id, peer, channel, status, attempts, last_error FROM hs_batch WHERE channel = 'catalog' AND status <> 'acked' ORDER BY created_at;`.
 3. Check `hs_node` status and hub/agent logs for the affected peer.
 
@@ -67,11 +67,11 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 **Severity:** warning
 
-**Meaning:** `hubsync_peer_lag_seconds{channel="stocktake"} > 21600`. Stocktake lag above 6 hours (spec section 10).
+**Meaning:** `(hubsync_peer_lag_seconds{channel="stocktake"} > 21600) or (hubsync_peer_reported_lag_seconds{channel="stocktake"} > 21600)`. `hubsync_peer_lag_seconds` is the age of the oldest hub-to-store outbox transaction not acked; `hubsync_peer_reported_lag_seconds` is the age of the oldest store-to-hub stocktake transaction not acked, as last reported by the spoke in `/v1/hello` telemetry (`lag.oldest_age_s`). Default `deploy/sync.yaml` routes `stocktake` store-to-hub only, so the reported metric is the one that fires there (spec sections 7, 10).
 
 **First check:**
-1. Check `hubsync_peer_backlog_rows{peer,channel="stocktake"}` and `hubsync_peer_lag_seconds{peer,channel="stocktake"}`.
-2. Check open stocktake batches and cursor progress: `SELECT batch_id, peer, channel, status, attempts, last_error, created_at FROM hs_batch WHERE channel = 'stocktake' AND status <> 'acked' ORDER BY created_at;` and `SELECT peer, acked_no, updated_at FROM hs_cursor WHERE channel = 'stocktake';`.
+1. Check both directions and freshness: `hubsync_peer_reported_lag_seconds{peer,channel="stocktake"}` (store-to-hub from the spoke's last hello), `hubsync_peer_lag_seconds{peer,channel="stocktake"}`, and `hubsync_peer_backlog_rows{peer,channel="stocktake"}` (hub outbox); confirm `hubsync_peer_last_seen_timestamp{peer}` is recent so the reported value is fresh.
+2. Check open stocktake batches and cursor progress: `SELECT batch_id, peer, channel, status, attempts, last_error, created_at FROM hs_batch WHERE channel = 'stocktake' AND status <> 'acked' ORDER BY created_at;` and `SELECT peer, acked_no, updated_at FROM hs_cursor WHERE channel = 'stocktake';` (on the spoke for store-to-hub, on the hub for hub-to-store).
 3. Confirm expected stocktake burst and hub admission/apply capacity: `hubsync_admission_total`, `hubsync_apply_workers_in_use`, and `hubsync_commit_ticket_waiters`.
 
 **Fix:** Let stocktake drain through admission backpressure if `trading` is healthy; retry a failed stocktake batch or skip poison data with confirmation; follow runbook `stocktake-night.md` and do not change priorities mid-run.
@@ -258,7 +258,7 @@ Spec section 10 names the `direction` label but does not define its values; this
 
 - For every alert, confirm the query result matches the metric value that fired.
 - SQL state cross-checks (spec section 10 metric names): `hs_batch` (failed), `hs_node` (status/last_seen), `hs_cursor` (acked progress), `hs_txn_default`/`hs_outbox_default` (must be empty), `hs_dead_letter`, `hs_conflict_log`.
-- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`, `hubsync_node_blocked`, `hubsync_push_error`, `hubsync_rows_rejected_total{channel,reason}`, `hubsync_db_pool_in_use`, `hubsync_db_pool_limit` and `hubsync_db_pool_saturated_total`.
+- Metric names used (spec section 10): `hubsync_outbox_rows`, `hubsync_outbox_partitions`, `hubsync_default_partition_rows`, `hubsync_peer_lag_seconds`, `hubsync_peer_backlog_rows`, `hubsync_peer_reported_lag_seconds`, `hubsync_peer_last_seen_timestamp`, `hubsync_batches_total`, `hubsync_rows_applied_total`, `hubsync_apply_duration_seconds`, `hubsync_commit_ticket_waiters`, `hubsync_conflicts_total`, `hubsync_clock_skew_seconds`, `hubsync_node_blocked`, `hubsync_push_error`, `hubsync_rows_rejected_total{channel,reason}`, `hubsync_db_pool_in_use`, `hubsync_db_pool_limit` and `hubsync_db_pool_saturated_total`.
 
 ## Rollback and failure modes
 

@@ -183,6 +183,37 @@ func TestMetrics_PeerLagAndBacklogReflectUnackedRows(t *testing.T) {
 	}
 }
 
+func TestMetrics_PeerReportedLagFromTelemetry(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	exec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+		('store1', 'store', 'active'),
+		('store2', 'store', 'blocked'),
+		('store3', 'store', 'active')`)
+	exec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
+		('telemetry:store1', '{"at":"2026-12-16T10:00:00Z","lag":{"trading":{"pending_txns":4,"oldest_age_s":950},"stocktake":{"pending_txns":1,"oldest_age_s":20},"catalog":{"pending_txns":2}}}'),
+		('telemetry:store2', '{"lag":{"trading":{"pending_txns":1,"oldest_age_s":9999}}}'),
+		('telemetry:store3', '{not json')`)
+	c := newCollector(pool, &clock.Fake{T: time.Now().UTC()})
+
+	labels := map[string]string{"peer": "store1", "channel": "trading"}
+	if got, ok := gauge(t, c, "hubsync_peer_reported_lag_seconds", labels); !ok || got != 950 {
+		t.Fatalf("reported lag store1/trading = %v, %v; want 950, true", got, ok)
+	}
+	labels = map[string]string{"peer": "store1", "channel": "stocktake"}
+	if got, ok := gauge(t, c, "hubsync_peer_reported_lag_seconds", labels); !ok || got != 20 {
+		t.Fatalf("reported lag store1/stocktake = %v, %v; want 20, true", got, ok)
+	}
+	for _, labels := range []map[string]string{
+		{"peer": "store1", "channel": "catalog"},
+		{"peer": "store2", "channel": "trading"},
+		{"peer": "store3", "channel": "trading"},
+	} {
+		if got, ok := gauge(t, c, "hubsync_peer_reported_lag_seconds", labels); ok {
+			t.Errorf("unexpected reported lag series %v = %v", labels, got)
+		}
+	}
+}
+
 func TestMetrics_DefaultPartitionRowsZeroAndDetected(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "hub")
 	fc := &clock.Fake{T: time.Now().UTC()}
@@ -295,6 +326,8 @@ func TestMetrics_HubMetricsEndpointContainsNewFamilies(t *testing.T) {
 		VALUES ('store1', 'store', 'active', now())`)
 	exec(t, h.Pool, `INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
 		VALUES ('trading', 'hub', 'public.x', 'I', '{}'::jsonb, '{}'::jsonb)`)
+	exec(t, h.Pool, `INSERT INTO hs_meta (key, value) VALUES
+		('telemetry:store1', '{"lag":{"trading":{"pending_txns":1,"oldest_age_s":42}}}')`)
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(h.AdminURL + "/metrics")
@@ -316,6 +349,7 @@ func TestMetrics_HubMetricsEndpointContainsNewFamilies(t *testing.T) {
 		"hubsync_default_partition_rows",
 		"hubsync_peer_lag_seconds",
 		"hubsync_peer_backlog_rows",
+		"hubsync_peer_reported_lag_seconds",
 		"hubsync_peer_last_seen_timestamp",
 		"hubsync_commit_ticket_waiters",
 	} {
@@ -425,6 +459,51 @@ func TestMetrics_ClockSkewFromHello(t *testing.T) {
 	text = scrapeMetricsText(t, h.AdminURL)
 	if _, ok := metricFromText(t, text, `hubsync_clock_skew_seconds{peer="store2"}`); ok {
 		t.Fatal("zero hello clock emitted a clock skew sample")
+	}
+}
+
+func TestMetrics_PeerReportedLagFromHello(t *testing.T) {
+	ctx := context.Background()
+	h := testutil.StartHub(t)
+	token, err := admin.RegisterNode(ctx, h.Pool, "store1", "store", crand.Reader)
+	if err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	exec(t, h.Pool, `UPDATE hs_node SET status = 'active' WHERE node_id = 'store1'`)
+
+	body, err := json.Marshal(wire.HelloRequest{
+		NodeID:        "store1",
+		AgentVersion:  "test",
+		SchemaVersion: 1,
+		ConfigVersion: 0,
+		Lag: map[string]wire.LagInfo{
+			"trading": {PendingTxns: 3, OldestAgeS: 950},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal hello: %v", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL+"/v1/hello", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("new hello request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", "store1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/hello: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("/v1/hello status = %d, want 200: %s", resp.StatusCode, b)
+	}
+
+	text := scrapeMetricsText(t, h.AdminURL)
+	got, ok := metricFromText(t, text, `hubsync_peer_reported_lag_seconds{channel="trading",peer="store1"}`)
+	if !ok || got != 950 {
+		t.Fatalf("reported lag gauge = %v (found=%v), want 950", got, ok)
 	}
 }
 

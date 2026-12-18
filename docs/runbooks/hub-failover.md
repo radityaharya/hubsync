@@ -104,7 +104,7 @@ Status: `hubsync hub` — implemented; `hubsync admin batch list` — implemente
     --hub-dsn "$HUB_DSN" --node-dsn "$NODE_DSN"
   ```
 
-- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer}` is recent for every active spoke; `hubsync_peer_backlog_rows` and `hubsync_peer_lag_seconds` drain; `hubsync_batches_total{channel,direction,result="duplicate"}` may increase during recovery without sustained `failed`; `hubsync_default_partition_rows` is 0.
+- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer}` is recent for every active spoke; `hubsync_peer_backlog_rows`, `hubsync_peer_lag_seconds` (hub-to-store outbox) and `hubsync_peer_reported_lag_seconds` (store-to-hub, reported by spokes) drain; `hubsync_batches_total{channel,direction,result="duplicate"}` may increase during recovery without sustained `failed`; `hubsync_default_partition_rows` is 0.
 
 - After the failover, repair the old primary with `pg_basebackup` from the new primary before returning it to service; do not re-attach it with data ahead of the new primary.
 

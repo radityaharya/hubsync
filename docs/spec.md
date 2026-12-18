@@ -692,6 +692,8 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 `POST /v1/hello` accepts an optional top-level `telemetry` object of agent gauges. Old agents omit it. The hub decodes `/v1/hello` strictly, so an old hub rejects the unknown `telemetry` field: rollout order is hub first, then agents (also the schema-migration rule). The hub stores the latest report per node in `hs_meta` key `telemetry:<node_id>` as JSON with the hub's receive time added as `at` (RFC 3339 UTC), overwritten on every hello. There is no history, no new table and no migration. Telemetry over 4 KiB, malformed, negative, out of sane bounds, or with an unknown `compression` is ignored and logged at debug; it never fails the hello and does not overwrite the stored report. Top-level unknown fields are still rejected, but fields inside `telemetry` are decoded leniently so a newer agent's extra gauges do not break an older hub.
 
+The hub also exposes `hubsync_peer_reported_lag_seconds{peer,channel}` from the stored per-channel `lag` object (oldest age in seconds for active store peers; spec section 10), which covers store-to-hub channels such as `trading` and `stocktake` that have no hub outbox traffic.
+
 All numeric fields are optional and absent means unknown: `uptime_s` (agent process uptime), `disk_free_bytes` and `disk_total_bytes` (filesystem holding the Postgres data directory, only when the agent config sets `data_dir`), `db_bytes` (`pg_database_size(current_database())`), `outbox_rows` (estimated rows in the local `hs_outbox` partitions), `outbox_oldest_age_s` (age of the oldest retained `hs_txn`), `capture_mean_ms` (mean time per call of the capture functions since PostgreSQL last reset the function statistics, from `pg_stat_user_functions` when `track_functions` is `pl` or `all`; absent otherwise, no percentiles and no write-path instrumentation), `memory_bytes` (Go runtime `Sys`), `goroutines`, `oldest_open_txn_age_s` (oldest non-idle transaction in `pg_stat_activity` for this database), `compression` (`zstd` or `gzip`), `rtt_ms` (EWMA of the agent's previous hello round trip), `retries` and `timeouts` (failed and timed-out hub requests since process start), `sent_today_rows` and `received_today_rows` (rows pushed and applied since 00:00 UTC, kept in memory and reset at midnight UTC), `backlog_rows` and `backlog_txns` (local `hs_txn` rows above `hs_cursor.acked_no` for peer `hub`). The per-channel `lag` object (existing `pending_txns`, `oldest_age_s`) is now filled from the local `hs_txn` and `hs_cursor` rows.
 
 D-037 adds agent-side call measurements over a 5 minute rolling window: `push_mean_ms`, `pull_mean_ms` and `apply_mean_ms` (mean of successful `/v1/push` and `/v1/pull` round trips up to the response headers, and of applied pulled batches; absent when the window holds no sample), `attempts_total` and `retries_total` (hub requests since process start and those that ended in a transport error, timeout, 429 or 5xx, so their ratio is the retry rate), and `paced_seconds` (seconds the hub imposed with `429 channel_busy` `Retry-After` in the window). These optional fields are dropped individually when negative, non-finite or out of bounds, logged at debug; the rest of the report is kept. The hub also stores `clock_offset_ms` (the agent's `clock` minus the hub's receive time in whole milliseconds, only when within 366 days; never taken from the agent's report). D-037 item 4: when a `/v1/push` is rejected with `apply_failed`, `too_large` or `bad_batch`, the hub writes `hs_meta` key `push_error:<node_id>` as JSON `{"at","code","message","channel"}` (message sanitised, no row data, at most 500 characters) and deletes the key on the next successful push from that node; the console and `hubsync status` show the node as failing with the stored message until then.
@@ -972,8 +974,9 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 | `hubsync_outbox_rows{channel}` | gauge | Rows in live outbox partitions |
 | `hubsync_outbox_partitions` | gauge | Number of attached daily partitions |
 | `hubsync_default_partition_rows` | gauge | Rows in the DEFAULT partitions; must be 0 |
-| `hubsync_peer_lag_seconds{peer,channel}` | gauge | Age of the oldest transaction not acked by the peer |
-| `hubsync_peer_backlog_rows{peer,channel}` | gauge | Rows waiting for the peer |
+| `hubsync_peer_lag_seconds{peer,channel}` | gauge | Age of the oldest hub-to-peer transaction not acked by the peer (from the hub's `hs_txn` and `hs_cursor`; 0 when none is unacked) |
+| `hubsync_peer_backlog_rows{peer,channel}` | gauge | Rows in the hub outbox waiting for the peer |
+| `hubsync_peer_reported_lag_seconds{peer,channel}` | gauge | Age of the oldest store-to-hub transaction not acked, as last reported by the peer in `/v1/hello` telemetry (`lag.oldest_age_s`); absent until an active peer reports lag |
 | `hubsync_peer_last_seen_timestamp{peer}` | gauge | Last successful `/hello` |
 | `hubsync_batches_total{channel,direction,result}` | counter | Batches sent, applied, duplicate, failed |
 | `hubsync_rows_applied_total{channel,table,path}` | counter | Rows applied, by fast or sequential path |
@@ -992,7 +995,7 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 
 ### Alerts
 
-- `trading` lag above 900 s for 10 minutes; `catalog` above 1 hour; `stocktake` above 6 hours.
+- `trading` lag above 900 s for 10 minutes; `catalog` above 1 hour; `stocktake` above 6 hours. Trading and stocktake cover both hub-to-store outbox lag (`hubsync_peer_lag_seconds`) and store-to-hub peer-reported lag (`hubsync_peer_reported_lag_seconds`); catalog is hub-to-store outbox lag.
 - `hubsync_peer_last_seen_timestamp` older than 1 hour for an active spoke.
 - `hubsync_default_partition_rows` above 0, or fewer than 2 future partitions attached.
 - `hubsync_commit_ticket_waiters` above 20 for 5 minutes (commit ceiling reached).

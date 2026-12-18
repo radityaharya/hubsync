@@ -13,13 +13,13 @@ groups:
   - name: hubsync-alerts
     rules:
       - alert: HubsyncTradingLagHigh
-        expr: hubsync_peer_lag_seconds{channel="trading"} > 900
+        expr: (hubsync_peer_lag_seconds{channel="trading"} > 900) or (hubsync_peer_reported_lag_seconds{channel="trading"} > 900)
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: "trading channel lag above 900 s for 10 minutes"
-          description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes."
+          description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
 
       - alert: HubsyncCatalogLagHigh
         expr: hubsync_peer_lag_seconds{channel="catalog"} > 3600
@@ -30,12 +30,12 @@ groups:
           description: "Age of the oldest unacked catalog transaction exceeded the 3600 s threshold."
 
       - alert: HubsyncStocktakeLagHigh
-        expr: hubsync_peer_lag_seconds{channel="stocktake"} > 21600
+        expr: (hubsync_peer_lag_seconds{channel="stocktake"} > 21600) or (hubsync_peer_reported_lag_seconds{channel="stocktake"} > 21600)
         labels:
           severity: warning
         annotations:
           summary: "stocktake channel lag above 6 hours"
-          description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold."
+          description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
 
       - alert: HubsyncPeerLastSeenStale
         expr: time() - hubsync_peer_last_seen_timestamp > 3600

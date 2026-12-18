@@ -94,7 +94,7 @@ Verified by: `test/restore` `TestRestore1_RewindThenConverge`, `TestRestore1b_Tr
   GROUP BY table_name, decision ORDER BY table_name, decision;
   ```
 
-- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer}` advances for every active spoke; `hubsync_peer_lag_seconds{peer,channel}` drains; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows `duplicate` results without sustained `failed`; `hubsync_clock_skew_seconds{peer}` stays within 2 s on nodes using LWW tables; `hubsync_commit_ticket_waiters` stays low; `hubsync_default_partition_rows` is 0.
+- Metrics (spec section 10): `hubsync_peer_last_seen_timestamp{peer}` advances for every active spoke; `hubsync_peer_lag_seconds{peer,channel}` (hub-to-store outbox) and `hubsync_peer_reported_lag_seconds{peer,channel}` (store-to-hub, reported by spokes) drain; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows `duplicate` results without sustained `failed`; `hubsync_clock_skew_seconds{peer}` stays within 2 s on nodes using LWW tables; `hubsync_commit_ticket_waiters` stays low; `hubsync_default_partition_rows` is 0.
 
 - Compare hub and spoke rows/checksums with `hubsync admin verify --table T --node N --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` / `HUBSYNC_VERIFY_NODE_DSN`). Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error. A freshly restored hub may have gaps until rewound spokes re-push and loads complete; verify after the reconnects settle.
 

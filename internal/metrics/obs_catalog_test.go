@@ -36,6 +36,7 @@ var registeredMetricSpecs = []metricSpec{
 	{name: "hubsync_default_partition_rows", typ: "gauge"},
 	{name: "hubsync_peer_lag_seconds", typ: "gauge", labels: []string{"channel", "peer"}},
 	{name: "hubsync_peer_backlog_rows", typ: "gauge", labels: []string{"channel", "peer"}},
+	{name: "hubsync_peer_reported_lag_seconds", typ: "gauge", labels: []string{"channel", "peer"}},
 	{name: "hubsync_peer_last_seen_timestamp", typ: "gauge", labels: []string{"peer"}},
 	{name: "hubsync_commit_ticket_waiters", typ: "gauge"},
 	{name: "hubsync_node_blocked", typ: "gauge", labels: []string{"peer"}},

@@ -18,7 +18,23 @@ tests:
               channel: trading
             exp_annotations:
               summary: "trading channel lag above 900 s for 10 minutes"
-              description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes."
+              description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_peer_reported_lag_seconds{peer="store-017",channel="trading"}'
+        values: '1000+0x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HubsyncTradingLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: store-017
+              channel: trading
+            exp_annotations:
+              summary: "trading channel lag above 900 s for 10 minutes"
+              description: "Age of the oldest unacked trading transaction exceeded the 900 s threshold for 10 minutes (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
 
   - interval: 1m
     input_series:
@@ -50,7 +66,23 @@ tests:
               channel: stocktake
             exp_annotations:
               summary: "stocktake channel lag above 6 hours"
-              description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold."
+              description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
+
+  - interval: 1m
+    input_series:
+      - series: 'hubsync_peer_reported_lag_seconds{peer="store-017",channel="stocktake"}'
+        values: '22000+0x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HubsyncStocktakeLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: store-017
+              channel: stocktake
+            exp_annotations:
+              summary: "stocktake channel lag above 6 hours"
+              description: "Age of the oldest unacked stocktake transaction exceeded the 21600 s threshold (hub-to-store outbox lag or spoke-reported store-to-hub lag)."
 
   - interval: 1h
     input_series:

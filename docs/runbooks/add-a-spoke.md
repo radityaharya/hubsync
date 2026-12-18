@@ -78,7 +78,7 @@ The spec names `admin node register` at the CLI level but does not define its fl
 
 - Check the token file mode on the spoke: `stat -c '%a' /etc/hubsync/token` must print `400`.
 
-- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_backlog_rows{peer="store-017",channel}` drains to 0; `hubsync_peer_lag_seconds{peer="store-017",channel}` stays low; `hubsync_outbox_partitions` is populated; watch `hubsync_batches_total{channel,direction,result}` (spec section 10; see `docs/runbooks/alerts.md` for the `direction` values) for applied batches.
+- Metrics: `hubsync_peer_last_seen_timestamp{peer="store-017"}` is recent; `hubsync_peer_backlog_rows{peer="store-017",channel}` drains to 0; `hubsync_peer_lag_seconds{peer="store-017",channel}` (hub-to-store outbox) and `hubsync_peer_reported_lag_seconds{peer="store-017",channel}` (store-to-hub, reported by the spoke in `/v1/hello`) stay low; `hubsync_outbox_partitions` is populated; watch `hubsync_batches_total{channel,direction,result}` (spec section 10; see `docs/runbooks/alerts.md` for the `direction` values) for applied batches.
 
 - Compare nodes with `hubsync admin verify --table T --node store-017 --hub-dsn HUB_DSN --node-dsn NODE_DSN` (or set `HUBSYNC_VERIFY_HUB_DSN` and `HUBSYNC_VERIFY_NODE_DSN`). Repeat `--table` for more tables; optional flags are `--ranges`, `--where` and `--json`. Exit codes: 0 all equal, 3 differences found, 1 error.
 

@@ -35,16 +35,17 @@ Status: no `hubsync` admin commands are required for the stocktake itself; verif
 
 5. Watch hub bulk and per-peer metrics during the night (spec section 10):
 
-   - `hubsync_peer_backlog_rows{peer,channel="stocktake"}` — rows waiting for each peer.
-   - `hubsync_peer_lag_seconds{peer,channel="stocktake"}` — age of the oldest transaction not acked by the peer.
-   - `hubsync_outbox_rows{channel="stocktake"}` — rows in live outbox partitions.
+   - `hubsync_peer_backlog_rows{peer,channel="stocktake"}` — rows waiting for each peer in the hub outbox (zero for a store->hub-only stocktake).
+   - `hubsync_peer_reported_lag_seconds{peer,channel="stocktake"}` — age of the oldest store-to-hub stocktake transaction not acked, as last reported by the spoke in `/v1/hello` telemetry (`lag.oldest_age_s`); this is the inbound lag the 6-hour alert watches.
+   - `hubsync_peer_lag_seconds{peer,channel="stocktake"}` — age of the oldest hub-to-store outbox transaction not acked by the peer (zero for a store->hub-only stocktake).
+   - `hubsync_outbox_rows{channel="stocktake"}` — rows in live outbox partitions on this node (on a spoke, rows captured for store->hub).
    - `hubsync_outbox_partitions`, `hubsync_default_partition_rows` (must be 0).
    - `hubsync_batches_total{channel="stocktake",direction,result}` and `hubsync_rows_applied_total{channel="stocktake",table,path}`.
    - `hubsync_commit_ticket_waiters` — sessions waiting on the commit ticket lock.
    - `hubsync_apply_duration_seconds{channel="stocktake"}`.
-   - `hubsync_peer_lag_seconds{channel="trading"}` — sales must stay within its alert threshold.
+   - `hubsync_peer_reported_lag_seconds{channel="trading"}` — sales must stay within their 900 s alert threshold; check `hubsync_peer_lag_seconds{channel="trading"}` too if a hub-to-store trading flow exists.
 
-   What lag is normal: the alert thresholds are `trading` above 900 s for 10 minutes, `catalog` above 1 hour, `stocktake` above 6 hours (spec section 10). A growing `stocktake` backlog with a rising `429 channel_busy` rate and a stable `trading` lag is expected backpressure, not loss. The throughput budget estimates about 130,000 rows (about 65 MB uncompressed) in a store outbox per stocktake, about 35 seconds upload over a 2 Mbit/s store link with zstd, and about 22 minutes for 100 stores posting on one night at 10,000 rows/s (spec section 14; estimates verified in M4).
+   What lag is normal: the alert thresholds are `trading` above 900 s for 10 minutes, `catalog` above 1 hour, `stocktake` above 6 hours (spec section 10). Trading and stocktake alerts cover both hub-to-store outbox lag and peer-reported store-to-hub lag. A growing `stocktake` backlog with a rising `429 channel_busy` rate and a stable `trading` lag is expected backpressure, not loss. The throughput budget estimates about 130,000 rows (about 65 MB uncompressed) in a store outbox per stocktake, about 35 seconds upload over a 2 Mbit/s store link with zstd, and about 22 minutes for 100 stores posting on one night at 10,000 rows/s (spec section 14; estimates verified in M4).
 
 6. Watch that sales are protected: `trading` keeps its reserved workers and priority; if `trading` lag approaches its alert threshold, inspect the hub apply backlog and `hubsync_apply_duration_seconds{channel="trading"}` rather than changing channel priorities mid-run.
 
@@ -86,7 +87,7 @@ Status: no `hubsync` admin commands are required for the stocktake itself; verif
   SELECT count(*) AS outbox_default_rows FROM hs_outbox_default;
   ```
 
-- Metrics: `hubsync_peer_backlog_rows{channel="stocktake"}` and `hubsync_peer_lag_seconds{channel="stocktake"}` drain; `hubsync_peer_lag_seconds{channel="trading"}` stays under 900 s; `hubsync_commit_ticket_waiters` stays at or below 20; `hubsync_default_partition_rows` is 0; `hubsync_batches_total{channel,direction,result}` shows no failed stocktake batches.
+- Metrics: `hubsync_peer_reported_lag_seconds{channel="stocktake"}` and `hubsync_peer_lag_seconds{channel="stocktake"}` drain (store-to-hub reported lag and hub-to-store outbox lag); `hubsync_peer_reported_lag_seconds{channel="trading"}` and `hubsync_peer_lag_seconds{channel="trading"}` stay under 900 s; `hubsync_peer_backlog_rows{channel="stocktake"}` drains; `hubsync_commit_ticket_waiters` stays at or below 20; `hubsync_default_partition_rows` is 0; `hubsync_batches_total{channel,direction,result}` shows no failed stocktake batches.
 
 ## Rollback and failure modes
 

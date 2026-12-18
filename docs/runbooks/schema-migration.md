@@ -104,7 +104,7 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
   FROM hs_batch WHERE status IN ('sent', 'failed') ORDER BY created_at;
   ```
 
-- Metrics (spec section 10): `hubsync_peer_lag_seconds{peer,channel}` returns to expected levels; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows no sustained `failed`; `hubsync_apply_duration_seconds{channel}` stays normal; `hubsync_default_partition_rows` remains 0.
+- Metrics (spec section 10): `hubsync_peer_lag_seconds{peer,channel}` (hub-to-store outbox) and `hubsync_peer_reported_lag_seconds{peer,channel}` (store-to-hub, reported by the spoke) return to expected levels; `hubsync_peer_backlog_rows{peer,channel}` drains; `hubsync_batches_total{channel,direction,result}` shows no sustained `failed`; `hubsync_apply_duration_seconds{channel}` stays normal; `hubsync_default_partition_rows` remains 0.
 
 - Confirm statement-mode tables are still in `statement` mode with the expected channel:
 

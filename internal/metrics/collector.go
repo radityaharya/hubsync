@@ -12,10 +12,12 @@ package metrics
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,9 +32,14 @@ const (
 	defaultQueryTimeout = 2 * time.Second
 	defaultCacheTTL     = 5 * time.Second
 
-	// maxPeerChannelSeries caps hubsync_peer_lag_seconds and
-	// hubsync_peer_backlog_rows label combinations per family.
+	// maxPeerChannelSeries caps hubsync_peer_lag_seconds,
+	// hubsync_peer_backlog_rows and hubsync_peer_reported_lag_seconds label
+	// combinations per family.
 	maxPeerChannelSeries = 2000
+
+	// maxReportedLagSeconds matches the hub's telemetry bound for integer
+	// gauges; larger or negative stored values are ignored.
+	maxReportedLagSeconds = int64(1) << 60
 
 	// outboxExactCountThreshold is the estimated live-outbox size below which
 	// the scrape counts rows exactly. At or above it, reltuples and pg_stats
@@ -48,6 +55,7 @@ var (
 	sqlDefaultPartitionRows = sqlfs.Must("metrics_default_partition_rows.sql")
 	sqlPeerLag              = sqlfs.Must("metrics_peer_lag.sql")
 	sqlPeerBacklog          = sqlfs.Must("metrics_peer_backlog.sql")
+	sqlPeerReportedLag      = sqlfs.Must("metrics_peer_reported_lag.sql")
 	sqlPeerLastSeen         = sqlfs.Must("metrics_peer_last_seen.sql")
 	sqlCommitTicketWaiters  = sqlfs.Must("metrics_commit_ticket_waiters.sql")
 	sqlNodeBlocked          = sqlfs.Must("metrics_node_blocked.sql")
@@ -69,11 +77,15 @@ var (
 		nil, nil)
 	descPeerLag = prometheus.NewDesc(
 		"hubsync_peer_lag_seconds",
-		"Age in seconds of the next unacked transaction for the peer and channel; 0 when none is unacked.",
+		"Age in seconds of the next unacked hub-to-peer transaction for the peer and channel; 0 when none is unacked.",
 		[]string{"peer", "channel"}, nil)
 	descPeerBacklog = prometheus.NewDesc(
 		"hubsync_peer_backlog_rows",
-		"Rows waiting for the peer, by channel.",
+		"Rows waiting in the hub outbox for the peer, by channel.",
+		[]string{"peer", "channel"}, nil)
+	descPeerReportedLag = prometheus.NewDesc(
+		"hubsync_peer_reported_lag_seconds",
+		"Age in seconds of the oldest store-to-hub transaction not acked, as last reported by the peer in /v1/hello telemetry.",
 		[]string{"peer", "channel"}, nil)
 	descPeerLastSeen = prometheus.NewDesc(
 		"hubsync_peer_last_seen_timestamp",
@@ -113,6 +125,8 @@ type snapshot struct {
 	peerLag         []peerChannelValue
 	peerBacklogOK   bool
 	peerBacklog     []peerChannelValue
+	peerReportedOK  bool
+	peerReportedLag []peerChannelValue
 	peerLastSeenOK  bool
 	peerLastSeen    []peerValue
 	commitWaitersOK bool
@@ -187,6 +201,7 @@ func (c *HubCollector) Describe(ch chan<- *prometheus.Desc) {
 		descDefaultPartitionRows,
 		descPeerLag,
 		descPeerBacklog,
+		descPeerReportedLag,
 		descPeerLastSeen,
 		descCommitWaiters,
 		descNodeBlocked,
@@ -218,6 +233,11 @@ func (c *HubCollector) Collect(ch chan<- prometheus.Metric) {
 	if s.peerBacklogOK {
 		for _, v := range s.peerBacklog {
 			ch <- prometheus.MustNewConstMetric(descPeerBacklog, prometheus.GaugeValue, v.value, v.peer, v.channel)
+		}
+	}
+	if s.peerReportedOK {
+		for _, v := range s.peerReportedLag {
+			ch <- prometheus.MustNewConstMetric(descPeerReportedLag, prometheus.GaugeValue, v.value, v.peer, v.channel)
 		}
 	}
 	if s.peerLastSeenOK {
@@ -256,6 +276,7 @@ func (c *HubCollector) snapshot() snapshot {
 	c.loadDefaultPartitionRows(&s)
 	c.loadPeerLag(&s, now)
 	c.loadPeerBacklog(&s)
+	c.loadPeerReportedLag(&s)
 	c.loadPeerLastSeen(&s)
 	c.loadCommitWaiters(&s)
 	c.loadNodeBlocked(&s)
@@ -422,6 +443,51 @@ func (c *HubCollector) loadPeerBacklog(s *snapshot) {
 	}
 	s.peerBacklog = c.trimPeerChannels(rows)
 	s.peerBacklogOK = true
+}
+
+func (c *HubCollector) loadPeerReportedLag(s *snapshot) {
+	ctx, cancel := c.queryContext()
+	defer cancel()
+	var rows []peerChannelValue
+	err := c.queryRows(ctx, sqlPeerReportedLag, nil, func(rs pgx.Rows) error {
+		out := make([]peerChannelValue, 0)
+		for rs.Next() {
+			var key, raw string
+			if err := rs.Scan(&key, &raw); err != nil {
+				return err
+			}
+			peer, ok := strings.CutPrefix(key, "telemetry:")
+			if !ok || peer == "" {
+				continue
+			}
+			var report struct {
+				Lag map[string]struct {
+					OldestAgeS *int64 `json:"oldest_age_s"`
+				} `json:"lag"`
+			}
+			if err := json.Unmarshal([]byte(raw), &report); err != nil {
+				continue
+			}
+			for channel, info := range report.Lag {
+				if channel == "" || info.OldestAgeS == nil {
+					continue
+				}
+				age := *info.OldestAgeS
+				if age < 0 || age > maxReportedLagSeconds {
+					continue
+				}
+				out = append(out, peerChannelValue{peer: peer, channel: channel, value: float64(age)})
+			}
+		}
+		rows = out
+		return nil
+	})
+	if err != nil {
+		c.warn("hubsync_peer_reported_lag_seconds", err)
+		return
+	}
+	s.peerReportedLag = c.trimPeerChannels(rows)
+	s.peerReportedOK = true
 }
 
 func (c *HubCollector) loadPeerLastSeen(s *snapshot) {
