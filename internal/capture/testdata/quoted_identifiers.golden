@@ -58,8 +58,8 @@ DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('Select', hs__o."Select", 'weird "col"', hs__o."weird ""col""") AS hs__pk, to_jsonb(hs__o.*) AS hs__row, pg_column_size(to_jsonb(hs__o.*)) AS hs__sz
-    FROM old_rows hs__o
+    SELECT jsonb_build_object('Select', hs__o."Select", 'weird "col"', hs__o."weird ""col""") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    FROM old_rows hs__o, LATERAL (SELECT to_jsonb(hs__o.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."Odd Table"'::regclass)) THEN hs_fx_marker(hs__o.*::"public"."Odd Table", to_jsonb(hs__o.*)) END AS hs__m) hs__j
   ), hs__ins AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'trading', current_setting('hubsync.node_id'), 'public.Odd Table', 'D', hs__src.hs__pk, hs__src.hs__row

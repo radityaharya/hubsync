@@ -97,6 +97,15 @@ First public version.
   write was captured twice, `capture verify` reported `mode_mismatch`, and
   residual statement triggers rejected primary-key updates after switching
   back to row mode.
+- DELETE capture keeps the same value-fidelity row image as INSERT and UPDATE:
+  migration `00013` makes row-mode `hs_capture_row` merge the old row image
+  (including the delete half of a key-changing update), and generated
+  statement-mode delete functions now use the same `hs_fx_marker`/payload path.
+  Before, DELETE `row_data` was plain `to_jsonb(OLD)`, so float `-0`, an XML
+  declaration, a `jsonb[]` JSON-null element and a scalar `jsonb` JSON null
+  were lossy for route filters and other consumers of deleted rows. Re-run
+  `hubsync admin capture install --all` on nodes with statement-mode tables
+  after upgrading.
 - `admin plan` rejects `statement_mode_pk_cascade` only when an outgoing
   foreign key's referential action rewrites a column of the statement-mode
   child's own primary key; an incoming action on a statement-mode referenced
@@ -221,6 +230,12 @@ First public version.
   limit in statement mode. Re-run `capture install --all` on every node, and
   upgrade the hub before spokes: an old receiver rejects a marker row with
   `schema_mismatch`.
+- **Delete row_data fidelity.** Migration `00013` replaces `hs_capture_row` so
+  row-mode deletes and the delete half of a key-changing update carry the same
+  value-fidelity image as insert/update. Generated statement-mode delete
+  functions embed the same change, so run `hubsync admin capture install --all`
+  on every node with statement-mode tables after upgrading. Outbox rows already
+  captured with lossy delete images are not rewritten.
 - **LWW touch triggers.** `admin capture install` and agent config sync now
   install `hs_touch` and `hs_lww_nodelete` only while a table has an enabled
   LWW route, and remove them otherwise. After upgrading, existing stale touch

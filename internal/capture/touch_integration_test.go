@@ -621,12 +621,18 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 12 {
-		t.Errorf("migration version = %d, want 12", version)
+	if version != 13 {
+		t.Errorf("migration version = %d, want 13", version)
 	}
 	functionsExist(true)
 
-	// 00012 (byte counting) reverts first and keeps everything else.
+	// 00013 (delete fidelity) reverts first and keeps everything else.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00013: %v", err)
+	}
+	functionsExist(true)
+
+	// 00012 (byte counting) reverts next and keeps everything else.
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down 00012: %v", err)
 	}
@@ -675,8 +681,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 12 {
-		t.Errorf("migration version after re-up = %d, want 12", version)
+	if version != 13 {
+		t.Errorf("migration version after re-up = %d, want 13", version)
 	}
 	functionsExist(true)
 }

@@ -412,8 +412,8 @@ DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
-    SELECT %[5]s AS %[7]spk, to_jsonb(%[2]s.*) AS %[7]srow, pg_column_size(to_jsonb(%[2]s.*)) AS %[7]ssz
-    FROM old_rows %[2]s
+    SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
+    FROM old_rows %[2]s, %[3]s
   ), %[11]s AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'D', %[10]s.%[7]spk, %[10]s.%[7]srow
@@ -426,7 +426,7 @@ BEGIN
 %[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
   RETURN NULL;
 END $$;`,
-		quoteIdent(FunctionName(t, "del")), aliasOld, "", "",
-		pkObjectExpr(aliasOld, t.PKCols), "", hsPrefix, varCnt, varMax, cteSrc, cteIns,
+		quoteIdent(FunctionName(t, "del")), aliasOld, rowJSON(t, aliasOld, aliasJ), aliasJ,
+		pkObjectExpr(aliasOld, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
 		channelLit, tableLit, oversizeCheck(t), varBytes)
 }

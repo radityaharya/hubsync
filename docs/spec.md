@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 12 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 13 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -306,7 +306,7 @@ DECLARE
   ch  text := TG_ARGV[0];
   org text := current_setting('hubsync.node_id');
   tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
-  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; sz bigint; i int;
+  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; sz bigint; old_sz bigint; i int;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
@@ -322,15 +322,19 @@ BEGIN
     IF jo IS NOT NULL THEN old_pk := old_pk || jsonb_build_object(TG_ARGV[i], jo -> TG_ARGV[i]); END IF;
   END LOOP;
   IF TG_OP <> 'DELETE' THEN jn := hs_fx_merge(NEW, jn); END IF;
+  IF TG_OP <> 'INSERT' THEN
+    old_sz := pg_column_size(jo);
+    jo := hs_fx_merge(OLD, jo);
+  END IF;
   IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
-    PERFORM hs_register(ch, 2, pg_column_size(jn) + pg_column_size(jo));
+    PERFORM hs_register(ch, 2, sz + old_sz);
   ELSE
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, left(TG_OP, 1),
             CASE WHEN TG_OP = 'DELETE' THEN old_pk ELSE new_pk END, coalesce(jn, jo));
-    PERFORM hs_register(ch, 1, pg_column_size(coalesce(jn, jo)));
+    PERFORM hs_register(ch, 1, sz);
   END IF;
   RETURN NULL;
 END $$;
@@ -398,7 +402,7 @@ BEGIN
   RETURN NULL;
 END $$;
 -- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'; it applies
--- the same row-size check and payload without a fidelity merge.
+-- the same row-size check and the same fidelity merge (rowJSON/payload) to the old rows.
 
 -- PostgreSQL allows transition tables only on single-event triggers, so one trigger per event.
 CREATE TRIGGER hs_cap_ins AFTER INSERT ON public.stocktake_line
@@ -433,12 +437,12 @@ This is a reference implementation. It must pass the capture tests in section 12
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
-- Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it.
+- Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it. The same replacements and marker apply to `DELETE` row_data and to the delete half of a row-mode key-changing update, so a deleted row's image matches its insert/update image.
 - Statement mode needs three triggers per table and an immutable primary key. Transition tables are not allowed on individual partitions or with column lists, so partitioned application tables are out of scope (section 1).
 - `capture install` drops every capture trigger name (`hs_cap_row`, `hs_cap_ins`, `hs_cap_upd`, `hs_cap_del`) before creating the triggers for the table's current mode, and `capture remove` drops all of them, so changing `hs_table.capture_mode` never leaves both modes' triggers active on the same table.
 - `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. Capture fails closed: until `admin init` has set them, every capturing statement raises. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
 - `hs_outbox_seq` may cache values because `seq` orders rows only inside one transaction; order between transactions comes from commit numbers.
-- Deletes store the full old row in `row_data`, so route filters can evaluate them. Generated columns appear in `row_data`; the applier skips them.
+- Deletes store the full old row in `row_data` with the same value fidelity as inserted and updated rows, so route filters and other consumers evaluate them consistently. Generated columns appear in `row_data`; the applier skips them.
 - Capture, touch, TRUNCATE-guard and commit-ticket triggers are `ENABLE ALWAYS`, so `session_replication_role = replica` does not silence capture or bypass the guard; `admin capture verify` and `doctor` flag triggers whose `tgenabled` is not `A` and any `session_replication_role != origin` in `pg_db_role_setting` role/database defaults.
 
 ### Admin commands
@@ -720,14 +724,14 @@ D-037 adds agent-side call measurements over a 5 minute rolling window: `push_me
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":13,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
 
 - `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
-- When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
+- When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. This applies to `DELETE` rows as well as `I`/`U` rows. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
 - Batch ids are UUIDv7 generated by the sender.
 
 ### Error envelope and behaviour
@@ -822,7 +826,7 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
 
 `hs_stage.pk` is jsonb, so `DISTINCT ON (pk)` compares the key's text. That is one key per value for most types, but not for a primary-key column whose text differs between sessions or nodes: `timestamp`, `timestamptz`, `float4`, `float8`, `money` and `json`, also behind a domain (the same list as the `pk_type_not_canonical` warning, D-035). The same `timestamptz` instant can arrive as `...T00:00:00+00:00` and as `...T01:00:00+01:00`. For a table with such a key column the collapse groups by the decoded key columns instead: `DISTINCT ON (k.col, ...)` over `LATERAL jsonb_populate_record(NULL::<table>, s.pk) k`, in the fast upsert, the LWW upsert and conflict log, and both relay statements. Tables with any other key keep grouping by `pk`, which costs nothing extra. The delete step already compares decoded values. The sequential path always compared decoded values, so both paths agree on spelled-differently keys.
 
-For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. Batches without the marker key apply unchanged. Primary keys are decoded the same way from `pk`: primary-key columns are `NOT NULL`, so a JSON null in `pk` for a `jsonb` key column is the JSON null literal rather than SQL NULL (deletes, the LWW conflict-log and relay key joins, `admin conflicts accept` and `admin lww purge-tombstones` all match it as that value).
+For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. On a DELETE row, `row_data` is used by route filters, origin checks and relay, not by the upsert, so a marker key there is accepted and skipped; deletes match rows by `pk`. Batches without the marker key apply unchanged. Primary keys are decoded the same way from `pk`: primary-key columns are `NOT NULL`, so a JSON null in `pk` for a `jsonb` key column is the JSON null literal rather than SQL NULL (deletes, the LWW conflict-log and relay key joins, `admin conflicts accept` and `admin lww purge-tombstones` all match it as that value).
 
 The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. `GENERATED ALWAYS AS IDENTITY` columns are not excluded: the origin's value is data, so an `INSERT` that lists one uses `OVERRIDING SYSTEM VALUE` on both paths, and an existing row keeps its local identity value on conflict. `GENERATED ALWAYS AS (expr) STORED` columns stay excluded. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
 

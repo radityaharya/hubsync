@@ -63,6 +63,8 @@ Status: `hubsync admin migrate up|down|status` — implemented; `hubsync admin c
 
 4b. **After upgrading to the release with migration `00012` (`hs_txn.byte_count`), re-run `capture install --all` on every node with statement-mode tables.** The migration, backfill and relay update row-mode and hub-side paths immediately, but statement-mode trigger functions are generated per table: functions from an older binary still call the 2-argument `hs_register` and record 0 bytes until regenerated. Until then `max_rows` still bounds those batches and `max_bytes` does not see their bytes; the upgrade runbook's `capture install --all` step covers this.
 
+4c. **After upgrading to the release with migration `00013` (delete row_data fidelity), re-run `capture install --all` on every node with statement-mode tables.** Migration `00013` replaces `hs_capture_row`, so row-mode DELETE and the delete half of a key-changing UPDATE get the value-fidelity marker and inline replacements immediately. Statement-mode delete functions are generated per table and keep writing plain `to_jsonb` of the old row until regenerated; route filters and other consumers over deleted rows can see lossy float `-0`, XML declaration and scalar `jsonb` JSON-null values until then. The upgrade runbook's `capture install --all` step covers this.
+
 5. On **every node**, verify installed triggers, capture mode and key columns against `hs_table` and the catalog. `capture verify` exits non-zero on drift in triggers, mode, key columns or relation kind. It does not compare generated function bodies, so regenerate statement-mode triggers with `capture install` yourself (spec sections 4, 10, step 5):
 
    ```sh
