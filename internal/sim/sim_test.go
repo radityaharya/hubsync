@@ -140,6 +140,7 @@ func TestSim_InvariantNames(t *testing.T) {
 		"I5_no_stuck_batch",
 		"I6_conflict_log_explains_lww",
 		"I7_old_partitions_droppable",
+		"I8_lww_convergence",
 	}
 	invs := Invariants()
 	if len(invs) != len(want) {
@@ -256,5 +257,73 @@ func TestSim_NoWallClockOrGlobalRand(t *testing.T) {
 				t.Errorf("%s contains forbidden %q", path, f)
 			}
 		}
+	}
+}
+
+func TestSim_NodeClocksOffsetDriftAndJumps(t *testing.T) {
+	cfg := ClockSkew{
+		Offset: 500 * time.Millisecond,
+		Drift:  0.01, // 1s per 100 simulated seconds
+		Jumps: []ClockJump{
+			{At: 30 * time.Second, Delta: 5 * time.Second},
+			{At: 60 * time.Second, Delta: -20 * time.Second},
+		},
+	}
+	w := NewWorld(Config{Seed: 1, Spokes: 2, NodeClocks: map[string]ClockSkew{
+		"store-001": cfg,
+		"store-002": {Offset: -1 * time.Second},
+	}})
+	hub := w.Hub.Clock
+	s1 := w.Spokes[0].Clock
+	s2 := w.Spokes[1].Clock
+	_ = hub.Offset()
+
+	check := func(label string, wantHub, want1, want2 time.Duration) {
+		t.Helper()
+		now := w.Clock.Now()
+		if got := hub.Now().Sub(now); got != wantHub {
+			t.Fatalf("%s: hub skew = %s, want %s", label, got, wantHub)
+		}
+		if got := s1.Now().Sub(now); got != want1 {
+			t.Fatalf("%s: store-001 skew = %s, want %s", label, got, want1)
+		}
+		if got := s2.Now().Sub(now); got != want2 {
+			t.Fatalf("%s: store-002 skew = %s, want %s", label, got, want2)
+		}
+	}
+
+	check("start", 0, 500*time.Millisecond, -1*time.Second)
+	w.Clock.Advance(30 * time.Second)
+	// drift = 0.3s, first jump +5s
+	check("after 30s and first jump", 0, 500*time.Millisecond+300*time.Millisecond+5*time.Second, -1*time.Second)
+	w.Clock.Advance(30 * time.Second)
+	// drift = 0.6s, first +5s and second -20s
+	check("after 60s and backward jump", 0, 500*time.Millisecond+600*time.Millisecond+5*time.Second-20*time.Second, -1*time.Second)
+
+	// Runtime changes only affect the chosen node.
+	s2.SetOffset(2 * time.Second)
+	s2.SetDrift(0.02)
+	s2.Jump(-500 * time.Millisecond)
+	w.Clock.Advance(10 * time.Second)
+	// s2: offset 2s + drift 70s*0.02=1.4s + manual -0.5s = 2.9s
+	check("runtime reconfig", 0, 500*time.Millisecond+700*time.Millisecond+5*time.Second-20*time.Second, 2900*time.Millisecond)
+
+	if err := w.ConfigureClock("nope", cfg); err == nil {
+		t.Fatal("ConfigureClock unknown node succeeded")
+	}
+	if err := w.ConfigureClock("store-002", ClockSkew{}); err != nil {
+		t.Fatalf("ConfigureClock: %v", err)
+	}
+	if got := s2.Now().Sub(w.Clock.Now()); got != 0 {
+		t.Fatalf("reconfigured store-002 skew = %s, want 0", got)
+	}
+	if got := w.NodeNow("store-001").Sub(w.Clock.Now()); got != s1.Now().Sub(w.Clock.Now()) {
+		t.Fatalf("NodeNow mismatch: %s", got)
+	}
+	if w.Node("hub") == nil || w.Node("store-001") == nil || w.Node("missing") != nil {
+		t.Fatal("World.Node lookup failed")
+	}
+	if got := w.MaxAbsClockSkew(); got <= LWWClockSkewBound {
+		t.Fatalf("MaxAbsClockSkew = %s, want > %s", got, LWWClockSkewBound)
 	}
 }

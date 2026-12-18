@@ -1396,7 +1396,7 @@ func (e *dbEnv) executeOp(ctx context.Context, op WorkloadOp) error {
 		}
 		return nil
 
-	case OpCustomer:
+	case OpCustomer, OpSharedRace:
 		pool := e.world.Hub.Pool
 		if op.Spoke >= 0 {
 			if op.Spoke >= len(e.world.Spokes) {
