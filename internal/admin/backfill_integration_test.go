@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/admin"
+	"hubsync/internal/clock"
 	"hubsync/internal/testutil"
 )
 
@@ -515,5 +516,54 @@ func TestBackfill_D028_CanonicalTableNameForQuotedNames(t *testing.T) {
 			rows.Close()
 			t.Errorf("hs_outbox rows named %q = %d, want 2 (outbox names: %q)", name, got, names)
 		}
+	}
+}
+
+func TestBackfill_FutureTimestampGuard(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: fixed}
+
+	bfExec(t, pool, `CREATE TABLE public.bf_future (
+		id int PRIMARY KEY, name text NOT NULL,
+		updated_at timestamptz NOT NULL, updated_by text NOT NULL, deleted_at timestamptz)`)
+	bfRegisterTable(t, pool, "public.bf_future", "shared", "row", []string{"id"})
+	bfExec(t, pool, `INSERT INTO public.bf_future (id, name, updated_at, updated_by)
+		VALUES (1, 'far', '2026-06-01T13:00:00Z', 'store-017')`)
+
+	_, err := admin.Backfill(ctx, pool, admin.BackfillOptions{
+		Table: "public.bf_future", Clock: clk, MaxFutureSkew: 5 * time.Minute,
+	})
+	if !errors.Is(err, admin.ErrBackfillFutureTimestamp) {
+		t.Fatalf("Backfill future timestamp err = %v, want ErrBackfillFutureTimestamp", err)
+	}
+	if !strings.Contains(err.Error(), "--allow-future-timestamps") {
+		t.Fatalf("Backfill future error = %q, want mention of --allow-future-timestamps", err)
+	}
+	if rows := bfReadOutbox(t, pool, "public.bf_future"); len(rows) != 0 {
+		t.Fatalf("outbox rows after refused backfill = %d, want 0", len(rows))
+	}
+
+	// The flag allows emitting the same rows.
+	res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{
+		Table: "public.bf_future", Clock: clk, MaxFutureSkew: 5 * time.Minute,
+		AllowFutureTimestamps: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill with AllowFutureTimestamps: %v", err)
+	}
+	if res.Rows != 1 {
+		t.Fatalf("Backfill rows = %d, want 1", res.Rows)
+	}
+
+	// Rows within the skew pass without the flag.
+	bfExec(t, pool, `DELETE FROM hs_outbox WHERE table_name = 'public.bf_future'`)
+	bfExec(t, pool, `UPDATE public.bf_future SET updated_at = '2026-06-01T12:05:00Z' WHERE id = 1`)
+	res, err = admin.Backfill(ctx, pool, admin.BackfillOptions{
+		Table: "public.bf_future", Clock: clk, MaxFutureSkew: 5 * time.Minute,
+	})
+	if err != nil || res.Rows != 1 {
+		t.Fatalf("Backfill within skew = (%+v, %v), want 1 row", res, err)
 	}
 }

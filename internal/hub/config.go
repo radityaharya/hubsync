@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -171,4 +172,20 @@ func loadConfigRoutes(ctx context.Context, tx pgx.Tx) ([]wire.RouteConfig, error
 		return nil, fmt.Errorf("read hs_route: %w", err)
 	}
 	return out, nil
+}
+
+// defaultLWWMaxFutureSkew is the default hub.lww_max_future_skew when the
+// option is not configured.
+const defaultLWWMaxFutureSkew = 5 * time.Minute
+
+// resolveLWWMaxFutureSkew validates the configured future timestamp bound.
+// A nil option selects the 5m default; a non-nil zero disables the guard.
+func resolveLWWMaxFutureSkew(v *time.Duration) (time.Duration, error) {
+	if v == nil {
+		return defaultLWWMaxFutureSkew, nil
+	}
+	if *v < 0 {
+		return 0, fmt.Errorf("hub: lww_max_future_skew must not be negative (got %s; 0 disables)", *v)
+	}
+	return *v, nil
 }

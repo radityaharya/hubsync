@@ -71,7 +71,8 @@ type HubConfig struct {
 	MaxOutboxAge        time.Duration `yaml:"max_outbox_age"`
 	MaxConcurrentLoads  int           `yaml:"max_concurrent_loads"`
 	LoadTTL             time.Duration `yaml:"load_ttl"`
-	OnRowError          string        `yaml:"on_row_error"` // block | dead_letter
+	OnRowError          string        `yaml:"on_row_error"`        // block | dead_letter
+	LWWMaxFutureSkew    time.Duration `yaml:"lww_max_future_skew"` // reject LWW rows stamped further ahead; 0 disables
 	TokenGrace          time.Duration `yaml:"token_grace"`
 	Console             ConsoleConfig `yaml:"console"`
 }
@@ -110,6 +111,7 @@ func Default() *Config {
 			MaxConcurrentLoads:  2,
 			LoadTTL:             30 * time.Minute,
 			OnRowError:          "block",
+			LWWMaxFutureSkew:    5 * time.Minute,
 			TokenGrace:          24 * time.Hour,
 			Console: ConsoleConfig{
 				Enabled:     true,
@@ -423,6 +425,9 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	}
 	if !oneOf(h.OnRowError, "block", "dead_letter") {
 		add("hub.on_row_error", "must be block or dead_letter (got %q)", h.OnRowError)
+	}
+	if h.LWWMaxFutureSkew < 0 {
+		add("hub.lww_max_future_skew", "must not be negative (0 disables)")
 	}
 	if h.TokenGrace < 0 {
 		add("hub.token_grace", "must not be negative")

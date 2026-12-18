@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -63,6 +64,9 @@ type Options struct {
 	// apply transaction; a read error fails the batch rather than guessing.
 	OnRowError    func(ctx context.Context, tx pgx.Tx) (string, error)
 	DeadLetterCap int // max failing transactions dead-lettered per batch; <=0 means 64
+	// MaxFutureSkew rejects incoming LWW rows whose updated_at is further in
+	// the future than Clock().Now()+MaxFutureSkew. 0 disables the guard.
+	MaxFutureSkew time.Duration
 }
 
 // Result is the outcome of applying one batch.
@@ -86,10 +90,12 @@ type Applier struct {
 	skipWarn          skipWarnState
 	onRowError        func(ctx context.Context, tx pgx.Tx) (string, error)
 	deadLetterCap     int
+	maxFutureSkew     time.Duration
 	pathCounter       *prometheus.CounterVec
 	conflictCounter   *prometheus.CounterVec
 	relayCounter      *prometheus.CounterVec
 	deadLetterCounter *prometheus.CounterVec
+	lwwFutureCounter  *prometheus.CounterVec
 	spec              *specMetrics // spec section 10 batches, rows and duration metrics; nil without a Registry
 	dl                deadLetterState
 
@@ -195,6 +201,26 @@ func New(o Options) (*Applier, error) {
 		}
 		deadLetterCounter = cv
 	}
+	var lwwFutureCounter *prometheus.CounterVec
+	if o.Registry != nil {
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hubsync_lww_future_rejected_total",
+			Help: "Rows rejected because updated_at was further in the future than the configured maximum skew.",
+		}, []string{"table"})
+		if err := o.Registry.Register(cv); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+				if !ok {
+					return nil, fmt.Errorf("apply: register lww future metric: %w", err)
+				}
+				cv = existing
+			} else {
+				return nil, fmt.Errorf("apply: register lww future metric: %w", err)
+			}
+		}
+		lwwFutureCounter = cv
+	}
 	spec, err := newSpecMetrics(o.Registry)
 	if err != nil {
 		return nil, err
@@ -221,10 +247,12 @@ func New(o Options) (*Applier, error) {
 		enforceRoutes:     o.EnforceRoutes,
 		onRowError:        onRowError,
 		deadLetterCap:     deadLetterCap,
+		maxFutureSkew:     o.MaxFutureSkew,
 		pathCounter:       pathCounter,
 		conflictCounter:   conflictCounter,
 		relayCounter:      relayCounter,
 		deadLetterCounter: deadLetterCounter,
+		lwwFutureCounter:  lwwFutureCounter,
 		spec:              spec,
 		tables:            make(map[string]*tableMeta),
 	}, nil
@@ -286,6 +314,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 
 	a.resetDeadLettered()
 	start := a.clk.Now()
+	futureCutoff := a.futureCutoff()
 	var staged *decoderCopySource
 	path := ""
 	var tally *conflictTally
@@ -351,7 +380,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
 			return fmt.Errorf("apply: savepoint: %w", err)
 		}
-		p, t, err := a.applyStagedBatch(ctx, tx)
+		p, t, err := a.applyStagedBatch(ctx, tx, futureCutoff)
 		if isStaleCatalogError(err) {
 			// The cached column list or primary key no longer matches the
 			// local catalog. Drop the cache before anything else (including
@@ -409,7 +438,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			if _, rerr := tx.Exec(ctx, releaseSavepointSQL); rerr != nil {
 				return fmt.Errorf("apply: release savepoint: %w", rerr)
 			}
-			dp, dt, dr, items, derr := a.applyDeadLettered(ctx, tx, h, err)
+			dp, dt, dr, items, derr := a.applyDeadLettered(ctx, tx, h, err, futureCutoff)
 			if derr != nil {
 				return derr
 			}
@@ -439,6 +468,10 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		if errors.Is(err, wire.ErrSchemaMismatch) {
 			a.invalidateTables()
 		}
+		var fte *futureTimestampError
+		if errors.As(err, &fte) && a.lwwFutureCounter != nil {
+			a.lwwFutureCounter.WithLabelValues(fte.table).Add(float64(fte.count))
+		}
 		cerr := classifyError(err)
 		a.spec.finish(h.Channel, "", cerr, a.clk.Now().Sub(start))
 		return "", cerr
@@ -459,6 +492,13 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			a.relayCounter.WithLabelValues(rc.channel, rc.table).Add(float64(rc.rows))
 		}
 	}
+	if a.lwwFutureCounter != nil {
+		for _, item := range deadLettered {
+			if item.futureTable != "" && item.futureCount > 0 {
+				a.lwwFutureCounter.WithLabelValues(item.futureTable).Add(float64(item.futureCount))
+			}
+		}
+	}
 	if path != "dead_letter" && staged != nil {
 		counts := staged.counts()
 		for _, sk := range skipped {
@@ -476,12 +516,23 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 }
 
 func (a *Applier) applySequential(ctx context.Context, tx pgx.Tx, tables []string) error {
-	return a.applySequentialWithTally(ctx, tx, tables, newConflictTally())
+	return a.applySequentialWithTally(ctx, tx, tables, newConflictTally(), time.Time{})
 }
 
-func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, tables []string, tally *conflictTally) error {
+func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, tables []string, tally *conflictTally, futureCutoff time.Time) error {
 	if len(tables) == 0 {
 		return nil
+	}
+	for _, name := range tables {
+		meta, err := a.metaFor(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if meta.LWW {
+			if err := checkLWWFutureRows(ctx, tx, name, futureCutoff); err != nil {
+				return err
+			}
+		}
 	}
 	tableJSON, err := json.Marshal(tables)
 	if err != nil {

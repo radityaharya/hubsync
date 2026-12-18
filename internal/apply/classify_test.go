@@ -91,6 +91,14 @@ func TestClassifyError(t *testing.T) {
 		})
 	}
 
+	futureErr := classifyError(fmt.Errorf("apply: table app.t: %w", &futureTimestampError{table: "app.t", count: 2}))
+	if !errors.Is(futureErr, wire.ErrApplyFailed) || !errors.Is(futureErr, ErrFutureTimestamp) {
+		t.Fatalf("future timestamp classification = %v, want apply_failed and ErrFutureTimestamp", futureErr)
+	}
+	if status, code := wire.Status(futureErr); status != 422 || code != "apply_failed" {
+		t.Fatalf("future timestamp wire.Status = (%d, %q), want (422, apply_failed)", status, code)
+	}
+
 	wireCases := []struct {
 		name string
 		err  error

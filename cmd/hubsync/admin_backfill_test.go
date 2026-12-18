@@ -20,9 +20,10 @@ func TestAdminBackfillCmd_Flags(t *testing.T) {
 
 	cmd := newAdminBackfillCmd()
 	defaults := map[string]string{
-		"table":      "",
-		"node":       "",
-		"chunk-rows": "5000",
+		"table":                   "",
+		"node":                    "",
+		"chunk-rows":              "5000",
+		"allow-future-timestamps": "false",
 	}
 	for name, want := range defaults {
 		f := cmd.Flags().Lookup(name)

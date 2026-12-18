@@ -50,6 +50,7 @@ var registeredMetricSpecs = []metricSpec{
 	{name: "hubsync_rows_skipped_total", typ: "counter", labels: []string{"channel", "reason", "table"}},
 	{name: "hubsync_apply_duration_seconds", typ: "histogram", labels: []string{"channel"}},
 	{name: "hubsync_conflicts_total", typ: "counter", labels: []string{"decision", "table"}},
+	{name: "hubsync_lww_future_rejected_total", typ: "counter", labels: []string{"table"}},
 	{name: "hubsync_relay_rows_total", typ: "counter", labels: []string{"channel", "table"}},
 	{name: "hubsync_dead_letter_txns_total", typ: "counter", labels: []string{"channel"}},
 	{name: "hubsync_push_rows_total", typ: "counter", labels: []string{"channel"}},

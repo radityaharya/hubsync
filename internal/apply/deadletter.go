@@ -90,9 +90,11 @@ type deadLetterState struct {
 }
 
 type deadLetterItem struct {
-	commitNo int64
-	tables   []string
-	errText  string
+	commitNo    int64
+	tables      []string
+	errText     string
+	futureTable string
+	futureCount int64
 }
 
 // defaultOnRowError reads hs_meta key on_row_error. A missing key means block.
@@ -196,6 +198,9 @@ func deadLetterErrorText(err error) string {
 	if err == nil {
 		return "apply: apply_failed"
 	}
+	if errors.Is(err, ErrFutureTimestamp) {
+		return "apply: future_updated_at"
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		s := "apply: postgres " + pgErr.Code
@@ -282,7 +287,7 @@ func checkDeferredConstraints(ctx context.Context, tx pgx.Tx) error {
 // applyDeadLettered runs the bisection, records dead-letter rows and relays
 // applied rows for a batch that failed as a whole with rootErr. It must be
 // called after rolling back and releasing the whole-batch savepoint hs_fast.
-func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Header, rootErr error) (string, *conflictTally, []relayCount, []deadLetterItem, error) {
+func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Header, rootErr error, futureCutoff time.Time) (string, *conflictTally, []relayCount, []deadLetterItem, error) {
 	failTally := newConflictTally()
 	if _, err := tx.Exec(ctx, snapshotStageSQL); err != nil {
 		return "", failTally, nil, nil, fmt.Errorf("apply: snapshot staged rows: %w", err)
@@ -328,7 +333,7 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 			return abortFatal("apply: defer constraints", err)
 		}
 
-		_, tally, applyErr := a.applyStagedBatch(ctx, tx)
+		_, tally, applyErr := a.applyStagedBatch(ctx, tx, futureCutoff)
 		if applyErr == nil {
 			applyErr = checkDeferredConstraints(ctx, tx)
 		}
@@ -389,7 +394,13 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 		if tablesCSV != "" {
 			tables = strings.Split(tablesCSV, ",")
 		}
-		items = append(items, deadLetterItem{commitNo: commitNo, tables: tables, errText: errText})
+		item := deadLetterItem{commitNo: commitNo, tables: tables, errText: errText}
+		var fte *futureTimestampError
+		if errors.As(leafErr, &fte) {
+			item.futureTable = fte.table
+			item.futureCount = fte.count
+		}
+		items = append(items, item)
 	}
 
 	var relayed []relayCount

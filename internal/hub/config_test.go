@@ -1,11 +1,13 @@
 package hub
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestHubConfig_SinceParsing(t *testing.T) {
@@ -55,5 +57,23 @@ func TestHubConfig_RequiresNodeContext(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/config", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func TestResolveLWWMaxFutureSkew(t *testing.T) {
+	d := 5 * time.Minute
+	if got, err := resolveLWWMaxFutureSkew(nil); err != nil || got != 5*time.Minute {
+		t.Fatalf("nil = (%v, %v), want 5m", got, err)
+	}
+	if got, err := resolveLWWMaxFutureSkew(&d); err != nil || got != d {
+		t.Fatalf("explicit = (%v, %v), want %v", got, err, d)
+	}
+	zero := time.Duration(0)
+	if got, err := resolveLWWMaxFutureSkew(&zero); err != nil || got != 0 {
+		t.Fatalf("zero = (%v, %v), want 0 disabled", got, err)
+	}
+	neg := -time.Second
+	if _, err := resolveLWWMaxFutureSkew(&neg); err == nil || errors.Is(err, nil) {
+		t.Fatal("negative skew accepted, want validation error")
 	}
 }

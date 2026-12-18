@@ -46,6 +46,9 @@ type Options struct {
 	NewLoadID          func() (string, error)     // optional; default load.NewRandomID
 	MaxAttempts        int                        // max failed attempts before a batch blocks; default 10
 	AdminExtra         http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
+	// LWWMaxFutureSkew rejects LWW rows stamped further ahead than this;
+	// nil selects the 5m default, a pointer to 0 disables the guard.
+	LWWMaxFutureSkew *time.Duration
 }
 
 // Server is the hub HTTP server.
@@ -124,11 +127,20 @@ func New(o Options) (*Server, error) {
 	}
 	ap := o.Applier
 	if ap == nil {
-		built, err := apply.New(apply.Options{Pool: o.Pool, Logger: log, Clock: clk, Relay: true, EnforceRoutes: true, Registry: o.Registry})
+		maxFutureSkew, err := resolveLWWMaxFutureSkew(o.LWWMaxFutureSkew)
+		if err != nil {
+			return nil, err
+		}
+		built, err := apply.New(apply.Options{
+			Pool: o.Pool, Logger: log, Clock: clk, Relay: true, EnforceRoutes: true,
+			Registry: o.Registry, MaxFutureSkew: maxFutureSkew,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("hub: applier: %w", err)
 		}
 		ap = built
+	} else if _, err := resolveLWWMaxFutureSkew(o.LWWMaxFutureSkew); err != nil {
+		return nil, err
 	}
 	s.applier = ap
 	var loader ChannelSettingsLoader

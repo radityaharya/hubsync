@@ -185,6 +185,7 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 			adminExtra = consoleRT.handler
 		}
 	}
+	lwwMaxFutureSkew := cfg.Hub.LWWMaxFutureSkew
 	srv, err := hub.New(hub.Options{
 		NodeID:             cfg.NodeID,
 		Pool:               pool,
@@ -196,6 +197,7 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 		MaxConcurrentLoads: cfg.Hub.MaxConcurrentLoads,
 		LoadTTL:            cfg.Hub.LoadTTL,
 		AdminExtra:         adminExtra,
+		LWWMaxFutureSkew:   &lwwMaxFutureSkew,
 	})
 	if err != nil {
 		return err

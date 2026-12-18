@@ -55,7 +55,7 @@ func TestConfig_Defaults(t *testing.T) {
 	if h.Listen != ":8443" || h.AdminListen != "127.0.0.1:9090" || h.ApplyWorkers != 16 ||
 		h.ChannelBacklogLimit != 2000000 || h.MaxOutboxAge != 168*time.Hour ||
 		h.MaxConcurrentLoads != 2 || h.LoadTTL != 30*time.Minute ||
-		h.OnRowError != "block" || h.TokenGrace != 24*time.Hour ||
+		h.OnRowError != "block" || h.LWWMaxFutureSkew != 5*time.Minute || h.TokenGrace != 24*time.Hour ||
 		h.InsecurePlaintext || h.TLSCertFile != "" || h.TLSKeyFile != "" {
 		t.Errorf("hub defaults = %+v", h)
 	}
@@ -165,6 +165,7 @@ hub:
   max_concurrent_loads: 3
   load_ttl: 15m
   on_row_error: dead_letter
+  lww_max_future_skew: 90s
   token_grace: 0s
 `,
 			want: func(t *testing.T, c *Config) {
@@ -175,7 +176,8 @@ hub:
 				if h.Listen != ":9443" || h.AdminListen != ":9190" || h.ApplyWorkers != 4 ||
 					h.ChannelBacklogLimit != 500 || h.MaxOutboxAge != 24*time.Hour ||
 					h.MaxConcurrentLoads != 3 || h.LoadTTL != 15*time.Minute ||
-					h.OnRowError != "dead_letter" || h.TokenGrace != 0 {
+					h.OnRowError != "dead_letter" || h.TokenGrace != 0 ||
+					h.LWWMaxFutureSkew != 90*time.Second {
 					t.Errorf("hub = %+v", h)
 				}
 			},
@@ -235,6 +237,7 @@ agent:
 		"HUBSYNC_HUB__APPLY_WORKERS=7",
 		"HUBSYNC_HUB__MAX_OUTBOX_AGE=48h",
 		"HUBSYNC_HUB__LOAD_TTL=10m",
+		"HUBSYNC_HUB__LWW_MAX_FUTURE_SKEW=45s",
 	}
 	c, err := Load(cfgPath, env)
 	if err != nil {
@@ -249,7 +252,8 @@ agent:
 	if c.Agent.HubURL != "https://hub.example.com" {
 		t.Errorf("hub_url = %q", c.Agent.HubURL)
 	}
-	if c.Hub.ApplyWorkers != 7 || c.Hub.MaxOutboxAge != 48*time.Hour || c.Hub.LoadTTL != 10*time.Minute {
+	if c.Hub.ApplyWorkers != 7 || c.Hub.MaxOutboxAge != 48*time.Hour || c.Hub.LoadTTL != 10*time.Minute ||
+		c.Hub.LWWMaxFutureSkew != 45*time.Second {
 		t.Errorf("env did not override hub: %+v", c.Hub)
 	}
 }
@@ -552,6 +556,8 @@ func TestConfig_Validate_Rules(t *testing.T) {
 		{name: "hub load_ttl zero", base: validHubConfig, mutate: func(c *Config) { c.Hub.LoadTTL = 0 }, wantErr: true},
 		{name: "hub load_ttl negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.LoadTTL = -time.Second }, wantErr: true},
 		{name: "hub token_grace negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.TokenGrace = -time.Second }, wantErr: true},
+		{name: "hub lww_max_future_skew negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.LWWMaxFutureSkew = -time.Second }, wantErr: true},
+		{name: "hub lww_max_future_skew zero disables", base: validHubConfig, mutate: func(c *Config) { c.Hub.LWWMaxFutureSkew = 0 }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
