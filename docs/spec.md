@@ -1056,6 +1056,7 @@ Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbo
 - The `hubsync` database role owns `hs_*` objects and can write synced tables; application roles cannot touch `hs_*`.
 - Tokens are random, stored hashed on the hub, file-mounted on spokes with mode `0400`.
 - Logs never contain row contents, only table, op, key and ids. Config redaction (`String`, `slog.LogValue` and `Redacted`) removes the agent token and every password form pgx accepts: URL userinfo (using libpq's `@` before the first `/` rule, including URLs with leading whitespace or any scheme case), `password`/`sslpassword` query parameters (after libpq's raw-space trim and percent-decoding of the key), and keyword/value `password`/`sslpassword`. It fails closed by replacing the whole value with `REDACTED` when raw `/` or extra `@` leaves userinfo ambiguous (including any `@` after a first `/` with no userinfo), malformed query pairs, or any other unparseable structure could hide part of a password.
+- Audit log events drop attributes whose key names a credential (password, secret, token, authorization, cookie, hash) and redact any string value holding a run of 43 or more URL-safe base64 characters mixing upper and lower case, whatever its key. Single-case hex digests, UUIDs, timestamps and lower-case node ids stay.
 
 ## 11. Go project layout and conventions
 

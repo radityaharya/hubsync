@@ -15,26 +15,26 @@ const EventMessage = "audit event"
 const maxAuditFieldRunes = 200
 
 // tokenRun matches a run as long as a token from auth.NewToken (43 URL-safe
-// base64 characters). redactTokens only replaces runs that mix upper case,
-// lower case and a digit, so UUIDs, node ids, timestamps and hex digests stay.
+// base64 characters). A random 32-byte token has both upper and lower case
+// with probability 1 - 2*(38/64)^43, but misses a digit about once in 2,200
+// tokens; redactTokens therefore requires only mixed case. That keeps UUIDs,
+// lower-case node ids, timestamps and single-case hex digests.
 var tokenRun = regexp.MustCompile(`[A-Za-z0-9_-]{43,}`)
 
 const redacted = "[redacted]"
 
 func redactTokens(s string) string {
 	return tokenRun.ReplaceAllStringFunc(s, func(m string) string {
-		var upper, lower, digit bool
+		var upper, lower bool
 		for _, r := range m {
 			switch {
 			case r >= 'A' && r <= 'Z':
 				upper = true
 			case r >= 'a' && r <= 'z':
 				lower = true
-			case r >= '0' && r <= '9':
-				digit = true
 			}
 		}
-		if upper && lower && digit {
+		if upper && lower {
 			return redacted
 		}
 		return m

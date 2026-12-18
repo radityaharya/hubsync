@@ -80,10 +80,11 @@ First public version.
   speaks TLS on this port; use an https:// hub_url" instead of the bare word
   "unavailable".
 - Audit log events redact any string value that holds a token-shaped run (43 or
-  more URL-safe base64 characters mixing upper case, lower case and a digit),
-  whatever its key. Before, only keys that name a credential were dropped, so a
-  token passed under a key such as `note` was logged. Values that are not
-  strings are still logged as given.
+  more URL-safe base64 characters mixing upper and lower case), whatever its
+  key. A valid random token can lack a digit; about 1 in 2,200 tokens do. Before,
+  only keys that name a credential were dropped, so a token passed under a key
+  such as `note` was logged. Values that are not strings are still logged as
+  given.
 - `admin plan` rejects `statement_mode_pk_cascade` only when an outgoing
   foreign key's referential action rewrites a column of the statement-mode
   child's own primary key; an incoming action on a statement-mode referenced
