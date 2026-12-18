@@ -121,10 +121,19 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
 		('hub', 'hub', 'active'), ('store1', 'store', 'active'),
 		('store2', 'store', 'active'), ('store3', 'store', 'disabled'),
-		('store4', 'store', 'needs_load')`)
+		('store4', 'store', 'needs_load'), ('store5', 'store', 'blocked'),
+		('store6', 'store', 'disabled')`)
 	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
 		('store1', 'shared', 6), ('store2', 'shared', 5), ('store3', 'shared', 6),
 		('store4', 'shared', 0)`)
+	// store3 is paused but fresh (within max_outbox_age): it holds the floor.
+	// store5 (blocked) and store6 (disabled) have been offline past
+	// max_outbox_age with no cursor and must not hold it, matching the janitor
+	// purge floor (PR #14).
+	fresh := now.Add(-time.Hour)
+	stale := now.Add(-30 * 24 * time.Hour)
+	lwwPurgeExec(t, pool, `UPDATE hs_node SET last_seen = $1, created_at = $1 WHERE node_id = 'store3'`, fresh)
+	lwwPurgeExec(t, pool, `UPDATE hs_node SET last_seen = $1, created_at = $1 WHERE node_id IN ('store5', 'store6')`, stale)
 
 	lwwInsertTombstone(t, ctx, pool, "c1", oldDeleted, oldVersion, "store1")
 	lwwInsertTombstone(t, ctx, pool, "c2", oldDeleted, oldVersion, "store1")
@@ -150,6 +159,11 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 	}
 	if res.Refusals["peer_unacked:store2"] != 1 || res.Refusals["delete_commit_not_retained"] != 1 {
 		t.Fatalf("dry run refusals = %+v", res.Refusals)
+	}
+	for _, peer := range []string{"store5", "store6"} {
+		if n := res.Refusals["peer_unacked:"+peer]; n != 0 {
+			t.Fatalf("stale %s blocked tombstone purge: %+v", peer, res.Refusals)
+		}
 	}
 	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer`); got != 4 {
 		t.Fatalf("customer rows after dry run = %d, want 4", got)
@@ -180,9 +194,10 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 		t.Fatalf("hs_txn rows after hard delete = %d, want %d (must not be captured)", got, txnBefore)
 	}
 
-	// A paused (disabled) peer still holds the floor, like the janitor purge:
-	// it resumes incrementally and must receive the deletion. A needs_load
-	// peer (store4) does not block: its next sync is a fresh snapshot.
+	// A fresh paused (disabled) peer still holds the floor, like the janitor
+	// purge: it resumes incrementally and must receive the deletion. Stale
+	// blocked/disabled peers (store5/store6) and a needs_load peer (store4)
+	// do not block.
 	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 5 WHERE peer = 'store3'`)
 	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 6 WHERE peer = 'store2'`)
 	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{OlderThan: 7 * 24 * time.Hour, Clock: clk})

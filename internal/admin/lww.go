@@ -31,12 +31,20 @@ var (
 	adminLWWIdentitySQL     = sqlfs.Must("admin_rewind_local_identity.sql")
 )
 
+// defaultMaxOutboxAge mirrors the hub.max_outbox_age default when the caller
+// does not supply one (the CLI passes cfg.Hub.MaxOutboxAge).
+const defaultMaxOutboxAge = 168 * time.Hour
+
 // PurgeTombstonesOptions controls PurgeTombstones.
 type PurgeTombstonesOptions struct {
 	OlderThan time.Duration
 	Confirm   bool // false = dry run (default)
 	By        string
 	Clock     clock.Clock
+	// MaxOutboxAge excludes disabled/blocked store peers whose last_seen (or
+	// created_at) is older than now minus this duration, matching the janitor
+	// purge floor. Zero selects defaultMaxOutboxAge (168h).
+	MaxOutboxAge time.Duration
 }
 
 // PurgeTombstonesResult reports tombstone candidates and what was done.
@@ -65,10 +73,13 @@ type tombstoneCandidate struct {
 }
 
 // PurgeTombstones hard-deletes LWW tombstones older than OlderThan only when
-// every non-decommissioned store peer's cursor has passed the hub commit that
-// carried the deletion. It refuses (skips and counts) rows whose deletion
-// commit cannot be proven from retained hs_outbox/hs_txn history, or whose
-// deletion commit is still ahead of any peer's acked cursor. It is a dry run
+// every store peer that still expects incremental delivery has passed the hub
+// commit that carried the deletion: active peers always count, while disabled
+// and blocked peers count only while within MaxOutboxAge (needs_load and
+// loading peers take a fresh snapshot and never count). It refuses (skips and
+// counts) rows whose deletion commit cannot be proven from retained
+// hs_outbox/hs_txn history, or whose deletion commit is still ahead of a
+// counted peer's acked cursor. It is a dry run
 // unless Confirm is true. Deletes run in one transaction with
 // hubsync.applying='on', so capture triggers do not emit them and the
 // hs_lww_nodelete trigger allows them.
@@ -84,6 +95,11 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 	}
 	now := opts.Clock.Now().UTC()
 	cutoff := now.Add(-opts.OlderThan)
+	maxOutboxAge := opts.MaxOutboxAge
+	if maxOutboxAge <= 0 {
+		maxOutboxAge = defaultMaxOutboxAge
+	}
+	floorCutoff := now.Add(-maxOutboxAge)
 	res := PurgeTombstonesResult{Refusals: make(map[string]int)}
 
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
@@ -114,7 +130,7 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 				return b, nil
 			}
 			b := peerBound{minAcked: int64(^uint64(0) >> 1)}
-			rows, err := tx.Query(ctx, adminLWWPeerCursorsSQL, channel, localNode)
+			rows, err := tx.Query(ctx, adminLWWPeerCursorsSQL, channel, localNode, floorCutoff)
 			if err != nil {
 				return b, fmt.Errorf("read peer cursors for channel %s: %w", channel, err)
 			}

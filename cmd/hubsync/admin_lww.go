@@ -30,10 +30,13 @@ func newAdminLWWPurgeTombstonesCmd() *cobra.Command {
 		Use:   "purge-tombstones",
 		Short: "Hard-delete old LWW tombstones once every peer has acked their deletion",
 		Long: `Hard-delete rows of LWW tables whose deleted_at is older than --older-than,
-only when every non-decommissioned store peer's hub cursor has passed the hub
-commit that carried the deletion. Rows whose deletion commit cannot be proven
-from retained outbox history, or whose commit is still ahead of a peer, are
-refused and reported. Dry run by default; pass --confirm to delete.`,
+only when every store peer that still expects incremental delivery has passed
+the hub commit that carried the deletion. Active peers always count; disabled
+and blocked peers count only while within hub.max_outbox_age of their last_seen
+(or created_at); needs_load and loading peers take a fresh snapshot instead.
+Rows whose deletion commit cannot be proven from retained outbox history, or
+whose commit is still ahead of a counted peer, are refused and reported. Dry
+run by default; pass --confirm to delete.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if olderThan <= 0 {
@@ -50,9 +53,10 @@ refused and reported. Dry run by default; pass --confirm to delete.`,
 			}
 			defer pool.Close()
 			res, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
-				OlderThan: olderThan,
-				Confirm:   confirm,
-				By:        resolveBatchBy(byFlag, os.Getenv),
+				OlderThan:    olderThan,
+				Confirm:      confirm,
+				By:           resolveBatchBy(byFlag, os.Getenv),
+				MaxOutboxAge: cfg.Hub.MaxOutboxAge,
 			})
 			if err != nil {
 				return fmt.Errorf("admin lww purge-tombstones: %w", err)

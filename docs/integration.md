@@ -202,7 +202,9 @@ every node (spec §8 "Conflict policy by table class"):
   (re-emits the losing incoming row with a fresh version so it wins everywhere
   and records the operator). Old soft-deleted rows are hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
-  non-disabled peer's cursor has passed the deletion commit; without
+  active peer's cursor, and every disabled/blocked peer still within
+  `hub.max_outbox_age`, has passed the deletion commit; offline disabled and
+  blocked peers leave the floor by age like the janitor purge floor. Without
   `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
 - In the sync config, `lww: true` requires `capture: row` for every table in
   the route and flows exactly `store->hub`, `hub->store` and `store->store`
