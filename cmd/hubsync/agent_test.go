@@ -44,6 +44,23 @@ func TestAgentCmd_OptionsPassDataDir(t *testing.T) {
 	}
 }
 
+func TestAgentCmd_OptionsPassCompressionAndLimits(t *testing.T) {
+	cfg := config.Default()
+	cfg.NodeID = "store1"
+	cfg.Role = config.RoleAgent
+	cfg.DatabaseURL = "postgres://u:p@127.0.0.1:5432/db"
+	cfg.Agent.HubURL = "https://hub.example.com"
+	cfg.Agent.Token = "tok"
+	cfg.Compression = "gzip"
+	cfg.Agent.MaxParallelChannels = 7
+	cfg.Agent.MaxAttempts = 3
+	opts := agentOptions(cfg, http.DefaultClient, nil, discardLogger(), prometheus.NewRegistry())
+	if opts.Compression != "gzip" || opts.MaxParallelChannels != 7 || opts.MaxAttempts != 3 {
+		t.Fatalf("agent.Options = compression %q parallel %d attempts %d, want gzip 7 3",
+			opts.Compression, opts.MaxParallelChannels, opts.MaxAttempts)
+	}
+}
+
 func TestAgentRowErrorHook(t *testing.T) {
 	tests := []struct {
 		name string

@@ -96,7 +96,12 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 	case o.Outbox != nil:
 		oc = o.Outbox
 	case o.Pool != nil:
-		oc = outbox.New(outbox.Options{Pool: o.Pool, Clock: clk, Routing: pushRouting(o.NodeID)})
+		oc = outbox.New(outbox.Options{
+			Pool:        o.Pool,
+			Clock:       clk,
+			MaxAttempts: o.MaxAttempts,
+			Routing:     pushRouting(o.NodeID),
+		})
 	}
 
 	comp := o.Compression

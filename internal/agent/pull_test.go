@@ -420,8 +420,8 @@ func TestAgentPull_ApplyThenAckOrder(t *testing.T) {
 	if pullReq.Channel != "trading" {
 		t.Errorf("pull channel = %q, want trading", pullReq.Channel)
 	}
-	if got := pullReq.Header.Get("Accept-Encoding"); got != "zstd, gzip" {
-		t.Errorf("Accept-Encoding = %q, want 'zstd, gzip'", got)
+	if got := pullReq.Header.Get("Accept-Encoding"); got != "zstd" {
+		t.Errorf("Accept-Encoding = %q, want 'zstd'", got)
 	}
 	if got := pullReq.Header.Get("Authorization"); got != "Bearer "+testToken {
 		t.Errorf("Authorization = %q", got)
@@ -702,8 +702,8 @@ func TestAgentPull_ResponseEncodingDecoded(t *testing.T) {
 			reqs := hub.srv.reqs()
 			for _, r := range reqs {
 				if r.Path == "/v1/pull" {
-					if got := r.Header.Get("Accept-Encoding"); got != "zstd, gzip" {
-						t.Errorf("Accept-Encoding = %q, want 'zstd, gzip'", got)
+					if got := r.Header.Get("Accept-Encoding"); got != "zstd" {
+						t.Errorf("Accept-Encoding = %q, want 'zstd'", got)
 					}
 					break
 				}
@@ -1057,4 +1057,29 @@ func TestTAPPLY5_PullFailedAckUndeliverableIsTransportError(t *testing.T) {
 	if attempts := hub.attempts(); attempts[0].Error == "" || attempts[1].Error == "" {
 		t.Fatalf("failed ack attempts missing error text: %+v", attempts)
 	}
+}
+
+func TestAgentPull_ConfiguredCompressionAcceptEncoding(t *testing.T) {
+	hub := newPullTestHub(t, wire.EncGzip)
+	hub.addBatch(t, pullHeader("catalog", 0, 1), pullRowsFor(0, 1))
+	ap := newFakePullApplier(nil)
+	opts := testOptions(hub.URL())
+	opts.Compression = "gzip"
+	opts.Applier = ap
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := a.PullChannel(context.Background(), "catalog"); err != nil {
+		t.Fatalf("PullChannel: %v", err)
+	}
+	for _, r := range hub.srv.reqs() {
+		if r.Path == "/v1/pull" {
+			if got := r.Header.Get("Accept-Encoding"); got != "gzip" {
+				t.Fatalf("Accept-Encoding = %q, want gzip", got)
+			}
+			return
+		}
+	}
+	t.Fatal("no /v1/pull request recorded")
 }

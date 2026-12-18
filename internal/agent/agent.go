@@ -63,6 +63,7 @@ type Options struct {
 	// (default 2). Each worker holds one slot for one batch. With 1, channels
 	// share a single slot, so a slow batch on one channel delays the others.
 	MaxParallelChannels int    // default 2
+	MaxAttempts         int    // failed push attempts before a batch blocks; default 10
 	Compression         string // default "zstd"
 	DataDir             string // optional Postgres data dir for disk telemetry
 }

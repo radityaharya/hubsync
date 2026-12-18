@@ -67,18 +67,21 @@ func agentOptions(
 	reg *prometheus.Registry,
 ) agent.Options {
 	return agent.Options{
-		NodeID:       cfg.NodeID,
-		HubURL:       cfg.Agent.HubURL,
-		Token:        cfg.Agent.Token,
-		HTTPClient:   client,
-		Pool:         pool,
-		Clock:        clock.Real{},
-		Sleeper:      clock.RealSleeper{},
-		Logger:       logger,
-		Version:      version,
-		PollInterval: cfg.Agent.PollInterval,
-		Registry:     reg,
-		DataDir:      cfg.Agent.DataDir,
+		NodeID:              cfg.NodeID,
+		HubURL:              cfg.Agent.HubURL,
+		Token:               cfg.Agent.Token,
+		HTTPClient:          client,
+		Pool:                pool,
+		Clock:               clock.Real{},
+		Sleeper:             clock.RealSleeper{},
+		Logger:              logger,
+		Version:             version,
+		PollInterval:        cfg.Agent.PollInterval,
+		MaxParallelChannels: cfg.Agent.MaxParallelChannels,
+		MaxAttempts:         cfg.Agent.MaxAttempts,
+		Compression:         cfg.Compression,
+		Registry:            reg,
+		DataDir:             cfg.Agent.DataDir,
 	}
 }
 

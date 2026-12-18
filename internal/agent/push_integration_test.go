@@ -159,7 +159,7 @@ func insertRowsInTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tabl
 	}
 }
 
-func newIntegrationAgent(t *testing.T, hubURL string, pool *pgxpool.Pool, custom outbox.Cutter, maxParallel int) *agent.Agent {
+func newIntegrationAgent(t *testing.T, hubURL string, pool *pgxpool.Pool, custom outbox.Cutter, maxParallel int, mutate ...func(*agent.Options)) *agent.Agent {
 	t.Helper()
 	opts := agent.Options{
 		NodeID:              "store1",
@@ -171,6 +171,9 @@ func newIntegrationAgent(t *testing.T, hubURL string, pool *pgxpool.Pool, custom
 		Version:             "test",
 		Outbox:              custom,
 		MaxParallelChannels: maxParallel,
+	}
+	for _, m := range mutate {
+		m(&opts)
 	}
 	a, err := agent.New(opts)
 	if err != nil {
@@ -535,5 +538,29 @@ func TestAgentPushCycle_ChannelOrderAndDisabled(t *testing.T) {
 	}
 	if n := iQueryInt(t, ctx, pool, `SELECT count(*) FROM hs_batch WHERE status = 'acked'`); n != 3 {
 		t.Errorf("acked batches = %d, want 3", n)
+	}
+}
+
+func TestAgentPush_MaxAttemptsOptionWired(t *testing.T) {
+	pool, ctx := setupCapturedTable(t, "store1", "trading", "t_ord")
+	insertRowsInTxn(t, ctx, pool, "t_ord", 1)
+
+	hub := newIHub(t, func(n int, rec iHubRecord, w http.ResponseWriter) {
+		wire.WriteError(w, wire.Errorf(wire.ErrApplyFailed, 0, "poison row"))
+	})
+	a := newIntegrationAgent(t, hub.URL(), pool, nil, 0, func(o *agent.Options) {
+		o.MaxAttempts = 2
+	})
+	for i := 0; i < 2; i++ {
+		if _, err := a.PushChannel(ctx, "trading"); err == nil || !errors.Is(err, wire.ErrApplyFailed) {
+			t.Fatalf("PushChannel attempt %d err = %v, want apply_failed", i+1, err)
+		}
+	}
+	_, err := a.PushChannel(ctx, "trading")
+	if !errors.Is(err, outbox.ErrBatchBlocked) {
+		t.Fatalf("third PushChannel err = %v, want ErrBatchBlocked after max_attempts 2", err)
+	}
+	if got := iQueryInt(t, ctx, pool, `SELECT attempts FROM hs_batch WHERE peer='hub' AND channel='trading'`); got != 3 {
+		t.Fatalf("hs_batch.attempts = %d, want 3", got)
 	}
 }
