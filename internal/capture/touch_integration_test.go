@@ -621,12 +621,25 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 13 {
-		t.Errorf("migration version = %d, want 13", version)
+	if version != 14 {
+		t.Errorf("migration version = %d, want 14", version)
 	}
 	functionsExist(true)
 
-	// 00013 (delete fidelity) reverts first and keeps everything else.
+	// 00014 (partition lock order) reverts first and keeps everything else.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00014: %v", err)
+	}
+	version, err = db.MigrationVersion(ctx, pool)
+	if err != nil {
+		t.Fatalf("MigrationVersion after down 00014: %v", err)
+	}
+	if version != 13 {
+		t.Errorf("migration version after down 00014 = %d, want 13", version)
+	}
+	functionsExist(true)
+
+	// 00013 (delete fidelity) reverts next and keeps everything else.
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down 00013: %v", err)
 	}
@@ -681,8 +694,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 13 {
-		t.Errorf("migration version after re-up = %d, want 13", version)
+	if version != 14 {
+		t.Errorf("migration version after re-up = %d, want 14", version)
 	}
 	functionsExist(true)
 }

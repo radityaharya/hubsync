@@ -311,6 +311,9 @@ func (j *Janitor) PartitionCount(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// ensureDay creates the day's partition pair. hs_ensure_partitions creates
+// hs_outbox before hs_txn (migration 00014) to match capture's lock order, so
+// this DDL does not deadlock with a capturing transaction.
 func (j *Janitor) ensureDay(ctx context.Context, day time.Time) (int, error) {
 	var n int
 	err := db.InTx(ctx, j.pool, func(tx pgx.Tx) error {

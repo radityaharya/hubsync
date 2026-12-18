@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 13 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 14 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -724,7 +724,7 @@ D-037 adds agent-side call measurements over a 5 minute rolling window: `push_me
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":13,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":14,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
@@ -1038,7 +1038,7 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 
 ### Janitor
 
-Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000. If a DEFAULT partition holds rows, the janitor alerts and, for each such day, detaches the DEFAULT partition, creates the day partition, moves the rows with `INSERT ... SELECT` and `DELETE` in one transaction, and reattaches the DEFAULT partition. The janitor creates partitions one day at a time so one blocked day does not stop the others.
+Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000. If a DEFAULT partition holds rows, the janitor alerts and, for each such day, detaches the DEFAULT partition, creates the day partition, moves the rows with `INSERT ... SELECT` and `DELETE` in one transaction, and reattaches the DEFAULT partition. The janitor creates partitions one day at a time so one blocked day does not stop the others. `hs_ensure_partitions` creates a day's `hs_outbox` partition before its `hs_txn` partition (and repair/purge lock `hs_outbox` before `hs_txn`) so partition DDL takes the parent tables in the same order as capture and does not deadlock with a writing transaction (migration 00014).
 
 ### High availability and backup
 

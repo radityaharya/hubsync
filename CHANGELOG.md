@@ -217,6 +217,15 @@ First public version.
   transactions that were lost; a cursor at zero or absent still uses the
   global oldest, and channels with `purge_watermark:<channel>` are unchanged.
 
+- Partition creation no longer deadlocks with capture. `hs_ensure_partitions`
+  (migration `00014`) now creates a day's `hs_outbox` partition before its
+  `hs_txn` partition, the order in which capture locks `hs_outbox` and then
+  `hs_txn` (and the order repair/purge already lock the parent tables). Before,
+  when the janitor created a future day's partitions while writers ran, a
+  capture transaction holding `hs_outbox` and about to lock `hs_txn` formed a
+  lock cycle with `CREATE TABLE ... PARTITION OF`, and one side failed with
+  `40P01 deadlock detected`.
+
 ### Upgrade notes
 
 - **Canonical table names.** Tables are spelled as unquoted `<schema>.<relname>`
