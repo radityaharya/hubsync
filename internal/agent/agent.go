@@ -86,6 +86,7 @@ type Agent struct {
 	pollInterval time.Duration
 	registry     *prometheus.Registry
 	backoff      *Backoff
+	rand         clock.Rand
 	ready        atomic.Bool
 	push         *pushState
 	pull         *pullState
@@ -178,6 +179,7 @@ func New(o Options) (*Agent, error) {
 		pollInterval: poll,
 		registry:     reg,
 		backoff:      NewBackoff(backoffMin, backoffMax, r),
+		rand:         r,
 		push:         push,
 		pull:         pullState,
 		config:       cfgState,
@@ -368,12 +370,13 @@ func (a *Agent) errorWait(err error) time.Duration {
 	}
 	var we *wire.Error
 	if errors.As(err, &we) && we.RetryAfter > 0 {
+		wait := a.jitterRetryAfter(we.RetryAfter)
 		a.logger.Warn("hello failed, waiting retry_after",
 			logging.KeyNodeID, a.nodeID,
-			"wait", we.RetryAfter,
+			"wait", wait,
 			"error", err,
 		)
-		return we.RetryAfter
+		return wait
 	}
 	wait := a.backoff.Next()
 	if errors.Is(err, ErrHubRejectedHello) && !a.allowCauseLog("hello_body_rejected") {
@@ -390,6 +393,23 @@ func (a *Agent) errorWait(err error) time.Duration {
 		"error", err,
 	)
 	return wait
+}
+
+// jitterRetryAfter honours the hub's Retry-After lower bound and adds up to
+// 25% (capped at 30s) positive jitter so a fleet receiving the same 429 does
+// not reconnect in lockstep.
+func (a *Agent) jitterRetryAfter(base time.Duration) time.Duration {
+	if base <= 0 || a.rand == nil {
+		return base
+	}
+	extra := base / 4
+	if extra > 30*time.Second {
+		extra = 30 * time.Second
+	}
+	if extra <= 0 {
+		return base
+	}
+	return base + time.Duration(a.rand.Int64N(int64(extra)+1))
 }
 
 // LastHello returns the last successful hello response, its time, and whether
