@@ -90,7 +90,7 @@ func TestRender(t *testing.T) {
 		"fast": {Value: 13, Unit: "x", Better: "lower", Gate: true},
 		"info": {Value: 2000, Unit: "rows/s", Better: "higher"},
 	}, append(hist("fast", "lower", true, 10, 10, 10), hist("info", "higher", false, 2000, 2000, 2000)...), 10, 3, 25)
-	md := Render(rows, Options{SHA: "abcdef1234", BaseRef: "m0", ThresholdPct: 25, Window: 10, MinPoints: 3, HistoryRuns: 6})
+	md := Render(rows, Options{SHA: "abcdef1234", BaseRef: "main", ThresholdPct: 25, Window: 10, MinPoints: 3, HistoryRuns: 6})
 	for _, want := range []string{"🔴 Performance: 1 gated regression", "`abcdef1`", "**13.0×**", "**▲ +30.0%**", "2000 rows/s", "🔒"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("report missing %q:\n%s", want, md)

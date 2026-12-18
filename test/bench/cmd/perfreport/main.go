@@ -2,7 +2,7 @@
 //
 // It reads the "PERF name=... value=... unit=... better=lower|higher
 // gate=true|false" lines that the bench-tagged tests log (go test -v output),
-// compares each metric with the median of its recent history on m0, writes a
+// compares each metric with the median of its recent history on main, writes a
 // Markdown report, and can emit the run as one JSON line to append to the
 // history. A gated metric that is worse than its baseline by more than
 // -threshold percent is a regression, and perfreport exits 1.
@@ -383,7 +383,7 @@ func main() {
 	sha := flag.String("sha", "", "commit being measured")
 	ref := flag.String("ref", "", "ref being measured")
 	runURL := flag.String("run-url", "", "link to the CI run")
-	baseRef := flag.String("base-ref", "m0", "branch whose runs form the baseline")
+	baseRef := flag.String("base-ref", "main", "branch whose runs form the baseline")
 	threshold := flag.Float64("threshold", 25, "percent worse than baseline that counts as a regression")
 	window := flag.Int("window", 10, "number of recent history runs in the baseline")
 	minPoints := flag.Int("min-points", 3, "history runs needed before a metric is judged")

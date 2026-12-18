@@ -1105,7 +1105,7 @@ Rules:
 - Every bug and every failing simulator seed becomes a regression test before it is fixed.
 - A flaky test is fixed or quarantined with a tracked issue the same day; tests are never retried to make CI pass.
 - Line coverage of at least 85% on `outbox`, `apply`, `wire`, `route` and `capture` (`go test -cover`), checked in CI.
-- `m0` only moves when the `CI result` check is green.
+- `main` only moves when the `CI result` check is green.
 
 ### Layers
 
@@ -1116,7 +1116,7 @@ Rules:
 | Property | Fast path equals sequential path; row mode equals statement mode; applying a batch k times equals once | `rapid` | Every pull request |
 | Smoke | The real binaries and images in Docker Compose: two stores, two hub replicas, fault proxy | `make smoke`, build tag `smoke` | Before commits to core packages, every pull request |
 | Simulation | Seeded random workload, including stocktake bursts, with injected faults; invariants checked at quiescence | `internal/sim` | 20 seeds per pull request, 200 nightly |
-| Benchmark | Capture overhead, commit ticket ceiling, `hs_applying()` cost, apply fast path; full cut, stream and apply throughput | `make bench-check` (build tags `integration bench`), `go test -bench`, `pgbench` scripts | Guardrails on every pull request and push to `m0`, tracked against `m0` history; full benchmarks nightly |
+| Benchmark | Capture overhead, commit ticket ceiling, `hs_applying()` cost, apply fast path; full cut, stream and apply throughput | `make bench-check` (build tags `integration bench`), `go test -bench`, `pgbench` scripts | Guardrails on every pull request and push to `main`, tracked against `main` history; full benchmarks nightly |
 | Soak | 20 simulated spokes, nightly stocktakes, random faults, 72 hours | Compose stack plus `internal/sim` driver | Before each release |
 
 ### Docker environment
@@ -1148,13 +1148,13 @@ Rules:
 | Integration and property | `make itest ITEST_GROUP=…` on Postgres 14, 16, 18 x core / apply-sim / e2e / cluster (12 parallel jobs); `-race` on 18 only | Every pull request that changes code | 30 min per job |
 | Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
 | Short simulation | `make sim SEEDS=20` | Every pull request that changes code | 5 min |
-| Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only); `perfreport` compares every metric with the median of the last 10 `m0` runs (history on the `perf-data` branch) and fails when a gated metric is more than 25% worse; the table goes to the job summary and a PR comment | Every pull request and push to `m0` | 30 min |
+| Performance guardrails | `make bench-check` (build tag `bench`, GitHub runner only); `perfreport` compares every metric with the median of the last 10 `main` runs (history on the `perf-data` branch) and fails when a gated metric is more than 25% worse; the table goes to the job summary and a PR comment | Every pull request and push to `main` | 30 min |
 | Long simulation and benchmarks | `make sim SEEDS=200 bench` | Nightly | 60 min |
 | Soak | `make soak HOURS=72` | Before release | 72 h |
 
 A final `CI result` job passes only when every stage above it passed or was skipped because the pull request changes only documentation; it is the one check branch protection requires.
 
-Performance is tracked between runs. Each guardrail test logs its measurements as `PERF name=… value=… unit=… better=lower|higher gate=true|false` lines; `test/bench/cmd/perfreport` compares every metric with the median of the last 10 runs recorded from `m0` and needs 3 of them before it judges a metric. A gated metric more than 25% worse than that baseline fails the check; ungated metrics are shown for context. Pushes to `m0` (and manual runs of the Benchmarks workflow on `m0`) append their run as one JSON line to `history.jsonl` on the `perf-data` branch, keeping the last 500. The report, with status, baseline, change and a trend sparkline per metric, goes to the job summary and to one pull-request comment that each run updates. The fixed guardrails in the test code still apply on top of the history check.
+Performance is tracked between runs. Each guardrail test logs its measurements as `PERF name=… value=… unit=… better=lower|higher gate=true|false` lines; `test/bench/cmd/perfreport` compares every metric with the median of the last 10 runs recorded from `main` and needs 3 of them before it judges a metric. A gated metric more than 25% worse than that baseline fails the check; ungated metrics are shown for context. Pushes to `main` (and manual runs of the Benchmarks workflow on `main`) append their run as one JSON line to `history.jsonl` on the `perf-data` branch, keeping the last 500. The report, with status, baseline, change and a trend sparkline per metric, goes to the job summary and to one pull-request comment that each run updates. The fixed guardrails in the test code still apply on top of the history check.
 
 `make ci` runs every pull-request stage locally in the same order, so the agent gets the same feedback before it pushes, except the performance guardrails: their rates and ratios depend on the machine, so they run only on the GitHub runner.
 
@@ -1215,7 +1215,7 @@ Full-scale results from `scripts/bench-full.sh` on a shared, loaded 12-CPU devel
 | Batch cut plus stream: 20,000 rows in under 1 s from a 10-million-row outbox | p95 186 ms | pass |
 | Hub apply: 10,000 rows/s across 16 workers, 100 spokes posting stocktakes | 8,554 rows/s (13 million rows in 25 min) | miss on this host; re-measure on hub hardware before sizing a 100-store night |
 
-CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail on a more than 25% regression against `m0` history):
+CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail on a more than 25% regression against `main` history):
 
 | Metric | Guardrail | Notes |
 | --- | --- | --- |
@@ -1255,7 +1255,7 @@ The M4 gate is a 72-hour soak with 20 simulated spokes, nightly stocktakes and r
 | Applier role check without a per-row table read | migration 00011 |
 | Push ingress spools under deadlines before taking an apply slot; per-class request pools; failed-auth limiter | `internal/hub/push.go`, `pools.go`, `ratelimit.go` |
 | Paused and blocked peers hold the purge floor; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `internal/outbox/cutter.go` |
-| CI split into 12 parallel integration jobs; performance tracked against `m0` history | section 12, `.github/workflows/` |
+| CI split into 12 parallel integration jobs; performance tracked against `main` history | section 12, `.github/workflows/` |
 
 ## 14. High-throughput workloads: stocktake
 

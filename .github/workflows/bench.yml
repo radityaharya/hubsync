@@ -5,17 +5,17 @@ name: Benchmarks
 #   measure ── make bench-check (fixed guardrails: capture ratio, commit
 #              ceiling, hs_applying cost, apply fast path)
 #   report ─── test/bench/cmd/perfreport compares every PERF metric with the
-#              median of the last 10 m0 runs, stored as JSON lines on the
+#              median of the last 10 main runs, stored as JSON lines on the
 #              perf-data branch. A gated metric more than 25% worse fails.
 #              The table goes to the job summary and, on pull requests, to a
 #              single PR comment that is updated on every push.
-#   record ─── pushes to m0 (and manual runs on m0) append their run to
+#   record ─── pushes to main (and manual runs on main) append their run to
 #              perf-data, so the baseline follows the default branch.
 
 on:
   pull_request:
   push:
-    branches: [m0]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   HISTORY_BRANCH: perf-data
-  BASE_REF: m0
+  BASE_REF: main
 
 jobs:
   bench-check:
@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write        # record runs on the perf-data branch (m0 pushes only)
+      contents: write        # record runs on the perf-data branch (main pushes only)
       pull-requests: write   # the PR comment
     steps:
       - uses: actions/checkout@v4
@@ -59,8 +59,9 @@ jobs:
           else
             : > perf/history.jsonl
           fi
-          # Only m0 runs form the baseline.
-          jq -c --arg ref "refs/heads/$BASE_REF" 'select(.ref == $ref)' perf/history.jsonl > perf/baseline.jsonl || : > perf/baseline.jsonl
+          # Only default-branch runs form the baseline (runs recorded before
+          # the m0 -> main rename carry refs/heads/m0).
+          jq -c --arg ref "refs/heads/$BASE_REF" 'select(.ref == $ref or .ref == "refs/heads/m0")' perf/history.jsonl > perf/baseline.jsonl || : > perf/baseline.jsonl
           echo "history: $(wc -l < perf/history.jsonl) runs, baseline: $(wc -l < perf/baseline.jsonl) $BASE_REF runs"
 
       - name: Compare with history
