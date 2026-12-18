@@ -14,8 +14,9 @@ cur AS (
     FROM b
 ),
 ret AS (
-  SELECT min(t.commit_no)::bigint AS oldest_commit_no  -- over all channels: numbers are global
-    FROM hs_txn t
+  SELECT min(t.commit_no) FILTER (WHERE t.channel = b.channel)::bigint AS oldest_commit_no,
+         min(t.commit_no)::bigint AS oldest_commit_no_any
+    FROM hs_txn t, b
    WHERE t.commit_no IS NOT NULL
 ),
 meta AS (
@@ -30,5 +31,6 @@ meta AS (
 )
 SELECT b.peer, b.channel, b.to_no, b.status,
        cur.acked_no, cur.has_cursor,
-       ret.oldest_commit_no, meta.purge_seen, meta.purged_through
+       ret.oldest_commit_no, ret.oldest_commit_no_any,
+       meta.purge_seen, meta.purged_through
 FROM b CROSS JOIN cur CROSS JOIN ret CROSS JOIN meta

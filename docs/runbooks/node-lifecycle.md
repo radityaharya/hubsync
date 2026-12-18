@@ -177,9 +177,11 @@ behind purged history:
 - After a purge, the janitor records the highest purged `commit_no` per
   channel in `hs_meta` (`purge_watermark:<channel>` plus the
   `purge_watermark` sentinel). A cursor below that watermark is a gap.
-- Before any watermark exists, the cutter compares `acked_no + 1` with the
-  oldest retained `commit_no` for the channel (a fresh channel with no cursor
-  row is not treated as a gap).
+- Before any watermark exists, an advanced cursor (`acked_no > 0`) compares
+  `acked_no + 1` with the channel's oldest retained `commit_no`, so a lower
+  retained commit on another channel does not mask a gap on this one. A cursor
+  still at zero or absent compares against the global oldest retained
+  `commit_no` (a fresh channel with no cursor row is not treated as a gap).
 
 An initial load sets the channel cursor to at least the channel's purge
 watermark, so a node loaded after a purge does not immediately appear gapped.

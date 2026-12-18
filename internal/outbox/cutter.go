@@ -80,33 +80,40 @@ type QueryRower interface {
 // GapInfo is the cursor and retained-history state used to detect a delivery
 // gap (cursor behind purged history) for one peer and channel.
 type GapInfo struct {
-	AckedNo        int64
-	HasCursor      bool
-	OldestRetained *int64
-	PurgeSeen      bool
-	PurgedThrough  int64
+	AckedNo           int64
+	HasCursor         bool
+	OldestRetained    *int64 // oldest retained commit_no for this channel
+	OldestRetainedAny *int64 // oldest retained commit_no over all channels
+	PurgeSeen         bool
+	PurgedThrough     int64
 }
 
 // Gapped reports whether the cursor sits behind purged history. When the
 // janitor has recorded purge watermarks, the per-channel watermark is exact:
 // any purged transaction for the channel above acked_no is a gap. Before any
-// purge watermark exists (an upgraded or manually damaged database), it falls
-// back to comparing acked_no+1 with the oldest retained commit_no over all
-// channels. Commit numbers come from one sequence shared by every channel, so a
-// channel's own oldest commit_no can be above acked_no+1 without any purge
-// (the lower numbers went to other channels); the global minimum cannot. A
-// fresh channel with no cursor row is not treated as a gap.
+// purge watermark exists (an upgraded or manually damaged database), an
+// advanced cursor (acked_no > 0) compares acked_no+1 with the channel's oldest
+// retained commit_no: commit numbers are shared across channels, so a lower
+// retained commit_no on another channel must not mask purged history on this
+// channel, while this channel's own acked history stays retained until purged.
+// For a cursor still at zero or absent there is no established channel history
+// to distinguish a fresh sparse channel from a behind one, so the fallback
+// uses the global oldest retained commit_no; a fresh channel with no cursor
+// row is not treated as a gap.
 func (g GapInfo) Gapped() bool {
 	if g.PurgeSeen {
 		return g.PurgedThrough > g.AckedNo
 	}
-	if g.OldestRetained == nil {
+	if g.AckedNo > 0 && g.OldestRetained != nil {
+		return g.AckedNo+1 < *g.OldestRetained
+	}
+	if g.OldestRetainedAny == nil {
 		return false
 	}
 	if !g.HasCursor && g.AckedNo == 0 {
 		return false
 	}
-	return g.AckedNo+1 < *g.OldestRetained
+	return g.AckedNo+1 < *g.OldestRetainedAny
 }
 
 // ReadGap reads the gap check inputs for peer and channel.
@@ -116,7 +123,8 @@ func ReadGap(ctx context.Context, q QueryRower, peer, channel string) (GapInfo, 
 	}
 	var g GapInfo
 	if err := q.QueryRow(ctx, sqlDeliveryGap, peer, channel).Scan(
-		&g.AckedNo, &g.HasCursor, &g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
+		&g.AckedNo, &g.HasCursor, &g.OldestRetained, &g.OldestRetainedAny,
+		&g.PurgeSeen, &g.PurgedThrough,
 	); err != nil {
 		return GapInfo{}, fmt.Errorf("outbox: gap check: %w", err)
 	}
@@ -300,7 +308,8 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		for rows.Next() {
 			var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
 			if err := rows.Scan(&ackedNo, &chMaxRows, &chMaxBytes,
-				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
+				&g.OldestRetained, &g.OldestRetainedAny,
+				&g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
 				&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
@@ -500,7 +509,8 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 		err := tx.QueryRow(ctx, sqlBatchForAck, id).Scan(
 			&peer, &channel, &toNo, &status,
 			&g.AckedNo, &g.HasCursor,
-			&g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
+			&g.OldestRetained, &g.OldestRetainedAny,
+			&g.PurgeSeen, &g.PurgedThrough,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrBatchNotFound, id)

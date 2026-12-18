@@ -190,6 +190,12 @@ First public version.
   existing config. A failure creating the token or replacing the config no
   longer truncates or replaces the old config; a wider-mode old config no
   longer exposes the new contents between the write and `chmod 0600`.
+- The legacy no-`purge_watermark` delivery-gap fallback uses an advanced
+  cursor's channel oldest retained `commit_no` instead of the global oldest
+  across all channels. Before, another channel retaining a lower commit number
+  masked purged history on this channel, so `Next` cut and `Ack` advanced past
+  transactions that were lost; a cursor at zero or absent still uses the
+  global oldest, and channels with `purge_watermark:<channel>` are unchanged.
 
 ### Upgrade notes
 

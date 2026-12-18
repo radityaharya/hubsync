@@ -1,6 +1,7 @@
 -- Batch cut in one round trip: the peer's acked cursor, the channel's
 -- max_rows and max_bytes (NULL when the channel has no hs_channel row), the
--- gap-check inputs (oldest retained commit_no and purge watermark), and the
+-- gap-check inputs (channel and global oldest retained commit_no, purge
+-- watermark), and the
 -- candidate transactions after the cursor with their running row and byte
 -- totals.
 -- $1 peer, $2 channel. Every output row repeats the cursor, limits and gap
@@ -15,7 +16,8 @@ ch AS (
          (SELECT max_bytes FROM hs_channel WHERE channel = $2)::bigint AS max_bytes
 ),
 ret AS (
-  SELECT min(commit_no)::bigint AS oldest_commit_no  -- over all channels: numbers are global
+  SELECT min(commit_no) FILTER (WHERE channel = $2)::bigint AS oldest_commit_no,
+         min(commit_no)::bigint AS oldest_commit_no_any
     FROM hs_txn
    WHERE commit_no IS NOT NULL
 ),
@@ -38,7 +40,8 @@ cand AS (
   LIMIT 10000
 )
 SELECT cur.acked_no, ch.max_rows, ch.max_bytes,
-       ret.oldest_commit_no, cur.has_cursor, meta.purge_seen, meta.purged_through,
+       ret.oldest_commit_no, ret.oldest_commit_no_any,
+       cur.has_cursor, meta.purge_seen, meta.purged_through,
        cand.commit_no, cand.rows_so_far, cand.bytes_so_far
 FROM cur CROSS JOIN ch CROSS JOIN ret CROSS JOIN meta LEFT JOIN cand ON true
 ORDER BY cand.commit_no
