@@ -214,7 +214,11 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-const maxRatioSlack = int64(64 << 10)
+// maxRatioSlack is the decompressed size allowed before the ratio guard
+// applies. Captured rows of repetitive text compress past 1000:1, so a few
+// legitimate 1 MiB rows in one batch exceed any useful ratio; 64 MiB of spool
+// costs less than the 1 GiB a 500:1 body may already expand to.
+const maxRatioSlack = int64(64 << 20)
 
 // copyPushBody streams the decompressed body into spool while enforcing the
 // uncompressed size cap and the decompression-ratio guard.

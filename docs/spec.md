@@ -926,7 +926,7 @@ hub:                             # used when role: hub
   spool_dir: ""                  # bounded push spool dir; empty uses the system temp dir
   max_compressed_body: 268435456 # 256 MiB wire cap before decompression
   max_uncompressed_body: 1073741824 # 1 GiB decompressed batch cap
-  max_decompression_ratio: 500   # decompressed:compressed guard (64 KiB floor)
+  max_decompression_ratio: 500   # decompressed:compressed guard (applies past 64 MiB)
   channel_backlog_limit: 2000000 # rows waiting per channel before 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2

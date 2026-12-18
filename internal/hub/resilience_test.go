@@ -164,13 +164,46 @@ func TestPush_DecompressionRatioGuard(t *testing.T) {
 	s := newPushServer(t, ap, 0, "active")
 	s.maxDecompressionRatio = 1
 
-	bigName := strings.Repeat("a", 200<<10)
-	body := encodePushBatch(t, pushHeader(pushTestNode, pushTestChan, 1), pushRow(pushTestNode, bigName))
+	// Past the 64 MiB floor the body must stay within the ratio: seventy
+	// 1 MiB rows of one byte value cannot.
+	bigName := strings.Repeat("a", 1<<20)
+	rows := make([]wire.Row, 70)
+	for i := range rows {
+		rows[i] = pushRow(pushTestNode, bigName)
+		rows[i].Seq = int64(i + 1)
+	}
+	body := encodePushBatch(t, pushHeader(pushTestNode, pushTestChan, len(rows)), rows...)
 	compressed := compressPushBody(t, body, wire.EncGzip)
 	rec := doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "gzip", compressed)
 	assertPushError(t, rec, http.StatusRequestEntityTooLarge, "too_large")
 	if got := ap.callCount(); got != 0 {
 		t.Fatalf("applier calls = %d, want 0", got)
+	}
+}
+
+// TestPush_DecompressionRatioAllowsMaxRows pushes twenty captured rows just
+// under 1 MiB of repetitive text with zstd (over 1000:1) at the default ratio:
+// it is a legitimate batch and must reach the applier.
+func TestPush_DecompressionRatioAllowsMaxRows(t *testing.T) {
+	ap := &fakeBatchApplier{result: apply.Applied}
+	s := newPushServer(t, ap, 0, "active")
+	long := strings.Repeat("0123456789abcdef", 64*1024-256)
+	rows := make([]wire.Row, 20)
+	for i := range rows {
+		rows[i] = pushRow(pushTestNode, long)
+		rows[i].Seq = int64(i + 1)
+	}
+	body := encodePushBatch(t, pushHeader(pushTestNode, pushTestChan, len(rows)), rows...)
+	compressed := compressPushBody(t, body, wire.EncZstd)
+	if ratio := len(body) / len(compressed); ratio <= defaultMaxDecompressionRatio {
+		t.Fatalf("test body ratio %d:1 does not exceed the default %d:1", ratio, defaultMaxDecompressionRatio)
+	}
+	rec := doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "zstd", compressed)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want 200", rec.Code, rec.Body.String())
+	}
+	if got := ap.callCount(); got != 1 {
+		t.Fatalf("applier calls = %d, want 1", got)
 	}
 }
 

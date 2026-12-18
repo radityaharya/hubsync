@@ -113,7 +113,7 @@ Push bodies are spooled to memory (up to 1 MiB per request) or a bounded temp
 file under `hub.spool_dir` (system temp dir when empty), under read/write
 deadlines, before taking an apply slot. `hub.max_compressed_body` (256 MiB)
 caps the wire body before decompression; `hub.max_uncompressed_body` (1 GiB)
-caps the decoded body; `hub.max_decompression_ratio` (500:1, 64 KiB floor;
+caps the decoded body; `hub.max_decompression_ratio` (500:1 after the first 64 MiB;
 raised from 100:1 after a legitimate 10k-row repeated-value gzip batch
 measured 92.6:1 in `TestCompressionRatio_WorstCaseLegitimateBatch`) rejects
 compression bombs. The push and pull stream watchdogs default to
