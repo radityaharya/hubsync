@@ -55,6 +55,19 @@ func (l *PoolNodeLookup) TokenHash(ctx context.Context, nodeID string) ([]byte, 
 // recordInterval bounds how often last_used is written per node per process.
 const recordInterval = time.Minute
 
+// dueForRecord reports whether RecordTokenUse would attempt a DB write for
+// nodeID at at, without claiming the throttle window.
+func (l *PoolNodeLookup) dueForRecord(nodeID string, at time.Time) bool {
+	if l == nil || l.pool == nil || nodeID == "" {
+		return false
+	}
+	at = at.UTC()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	prev, ok := l.lastTouch[nodeID]
+	return !ok || at.Sub(prev) >= recordInterval
+}
+
 // RecordTokenUse records that nodeID authenticated successfully at at, writing
 // hs_meta token_last_used:<node_id>. It writes at most once per minute per node
 // per PoolNodeLookup (and therefore per hub process); failures are ignored so

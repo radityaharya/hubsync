@@ -136,6 +136,16 @@ func newDBPools(apply, pull, control, admin int, reg *prometheus.Registry) (*dbP
 // tryAcquire takes one slot of class c without waiting. On success the
 // returned release function is safe to call more than once.
 func (p *dbPools) tryAcquire(c dbClass) (release func(), ok bool) {
+	return p.tryAcquireClass(c, true)
+}
+
+// tryAcquireBestEffort takes one slot of class c without waiting and without
+// counting a miss as request saturation (for best-effort telemetry writes).
+func (p *dbPools) tryAcquireBestEffort(c dbClass) (release func(), ok bool) {
+	return p.tryAcquireClass(c, false)
+}
+
+func (p *dbPools) tryAcquireClass(c dbClass, countSaturation bool) (release func(), ok bool) {
 	if p == nil {
 		return func() {}, true
 	}
@@ -145,22 +155,22 @@ func (p *dbPools) tryAcquire(c dbClass) (release func(), ok bool) {
 	}
 	select {
 	case l.sem <- struct{}{}:
-		n := l.inUse.Add(1)
+		l.inUse.Add(1)
 		if l.gauge != nil {
-			l.gauge.WithLabelValues(l.name).Set(float64(n))
+			l.gauge.WithLabelValues(l.name).Inc()
 		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
 				<-l.sem
-				n := l.inUse.Add(-1)
+				l.inUse.Add(-1)
 				if l.gauge != nil {
-					l.gauge.WithLabelValues(l.name).Set(float64(n))
+					l.gauge.WithLabelValues(l.name).Dec()
 				}
 			})
 		}, true
 	default:
-		if p.saturated != nil {
+		if countSaturation && p.saturated != nil {
 			p.saturated.WithLabelValues(l.name).Inc()
 		}
 		return nil, false
@@ -226,14 +236,18 @@ func (l *limitedLookup) PreviousTokenHash(ctx context.Context, nodeID string) ([
 }
 
 // RecordTokenUse forwards to the wrapped lookup when it records token use, so
-// the control-class wrapper does not hide last-used tracking. It is throttled
-// by the inner lookup and takes a control slot only when it may write.
+// the control-class wrapper does not hide last-used tracking. It checks any
+// in-memory throttle before acquiring a control slot and uses best-effort
+// acquisition so skipped telemetry never inflates hubsync_db_pool_saturated_total.
 func (l *limitedLookup) RecordTokenUse(ctx context.Context, nodeID string, at time.Time) {
 	rec, ok := l.inner.(TokenUsageRecorder)
 	if !ok {
 		return
 	}
-	rel, acquired := l.pools.tryAcquire(classControl)
+	if p, ok := l.inner.(*PoolNodeLookup); ok && !p.dueForRecord(nodeID, at) {
+		return
+	}
+	rel, acquired := l.pools.tryAcquireBestEffort(classControl)
 	if !acquired {
 		return
 	}

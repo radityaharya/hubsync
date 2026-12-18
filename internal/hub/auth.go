@@ -100,6 +100,10 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 }
 
 func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authLimiter) func(http.Handler) http.Handler {
+	return authMiddleware(l, log, clk, lim, true)
+}
+
+func authMiddleware(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authLimiter, recordUse bool) func(http.Handler) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -200,8 +204,10 @@ func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authL
 				}
 			}
 
-			if rec, ok := l.(TokenUsageRecorder); ok {
-				rec.RecordTokenUse(r.Context(), nodeID, clk.Now().UTC())
+			if recordUse {
+				if rec, ok := l.(TokenUsageRecorder); ok {
+					rec.RecordTokenUse(r.Context(), nodeID, clk.Now().UTC())
+				}
 			}
 
 			ctx := context.WithValue(r.Context(), nodeContextKey{}, nodeID)
@@ -291,6 +297,24 @@ func RequireNodeClientCert(log *slog.Logger) func(http.Handler) http.Handler {
 			if !certMatchesNode(r.TLS.PeerCertificates[0], nodeID) {
 				fail("client certificate does not match node")
 				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// recordTokenUseMiddleware records token_last_used after all auth middlewares
+// (including RequireNodeClientCert when mTLS is enabled) have succeeded.
+func recordTokenUseMiddleware(l NodeLookup, clk clock.Clock) func(http.Handler) http.Handler {
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if nodeID, ok := NodeFromContext(r.Context()); ok {
+				if rec, ok := l.(TokenUsageRecorder); ok {
+					rec.RecordTokenUse(r.Context(), nodeID, clk.Now().UTC())
+				}
 			}
 			next.ServeHTTP(w, r)
 		})

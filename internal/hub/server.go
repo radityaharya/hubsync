@@ -419,9 +419,11 @@ func (s *Server) buildHandler() http.Handler {
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Route("/v1", func(r chi.Router) {
-		r.Use(authWithLimiter(s.controlLookup(), s.log, s.clock, s.authLimiter))
+		lookup := s.controlLookup()
+		r.Use(authMiddleware(lookup, s.log, s.clock, s.authLimiter, !s.requireClientCert))
 		if s.requireClientCert {
 			r.Use(RequireNodeClientCert(s.log))
+			r.Use(recordTokenUseMiddleware(lookup, s.clock))
 		}
 		r.Post("/hello", s.handleHello)
 		r.Get("/config", s.handleConfig)
