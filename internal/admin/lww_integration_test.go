@@ -128,8 +128,11 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 		('store4', 'shared', 0)`)
 	// store3 is paused but fresh (within max_outbox_age): it holds the floor.
 	// store5 (blocked) and store6 (disabled) have been offline past
-	// max_outbox_age with no cursor and must not hold it, matching the janitor
-	// purge floor (PR #14).
+	// max_outbox_age with no cursor (= 0). The channel purge watermark is 6, so
+	// both cursors are below it: the delivery-gap check forces them to load
+	// before consuming incremental rows, so they do not hold the floor.
+	lwwPurgeExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
+		('purge_watermark', '1'), ('purge_watermark:shared', '6')`)
 	fresh := now.Add(-time.Hour)
 	stale := now.Add(-30 * 24 * time.Hour)
 	lwwPurgeExec(t, pool, `UPDATE hs_node SET last_seen = $1, created_at = $1 WHERE node_id = 'store3'`, fresh)
@@ -196,8 +199,8 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 
 	// A fresh paused (disabled) peer still holds the floor, like the janitor
 	// purge: it resumes incrementally and must receive the deletion. Stale
-	// blocked/disabled peers (store5/store6) and a needs_load peer (store4)
-	// do not block.
+	// blocked/disabled peers whose cursor is below the channel purge watermark
+	// (store5/store6) and a needs_load peer (store4) do not block.
 	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 5 WHERE peer = 'store3'`)
 	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 6 WHERE peer = 'store2'`)
 	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{OlderThan: 7 * 24 * time.Hour, Clock: clk})
@@ -222,6 +225,120 @@ func TestPurgeTombstones_DryRunDefaultAndPeerAckProof(t *testing.T) {
 	}
 	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c4'`); got != 1 {
 		t.Fatalf("unprovable c4 was deleted")
+	}
+}
+
+func TestPurgeTombstones_StalePeerFloorRules(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+	stale := now.Add(-30 * 24 * time.Hour)
+	fresh := now.Add(-time.Hour)
+	ptr := func(v int64) *int64 { return &v }
+	ptrS := func(v string) *string { return &v }
+
+	cases := []struct {
+		name        string
+		status      string
+		recent      bool
+		cursor      *int64
+		watermark   *string
+		wantRefusal string
+	}{
+		{
+			name:   "stale blocked cursor at watermark holds floor",
+			status: "blocked", cursor: ptr(3), watermark: ptrS("3"),
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "stale disabled cursor above watermark holds floor",
+			status: "disabled", cursor: ptr(4), watermark: ptrS("3"),
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "stale blocked no watermark holds floor",
+			status: "blocked", cursor: ptr(2), watermark: nil,
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "stale disabled no cursor no watermark holds floor",
+			status: "disabled", cursor: nil, watermark: nil,
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "stale disabled malformed watermark holds floor",
+			status: "disabled", cursor: ptr(0), watermark: ptrS("not-a-number"),
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "stale blocked cursor below watermark allows delete",
+			status: "blocked", cursor: ptr(2), watermark: ptrS("6"),
+			wantRefusal: "",
+		},
+		{
+			name:   "stale disabled no cursor below watermark allows delete",
+			status: "disabled", cursor: nil, watermark: ptrS("6"),
+			wantRefusal: "",
+		},
+		{
+			name:   "active below watermark holds floor",
+			status: "active", cursor: ptr(4), watermark: ptrS("10"),
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "recent disabled below watermark holds floor",
+			status: "disabled", recent: true, cursor: ptr(4), watermark: ptrS("10"),
+			wantRefusal: "peer_unacked:store1",
+		},
+		{
+			name:   "recent blocked below watermark holds floor",
+			status: "blocked", recent: true, cursor: ptr(4), watermark: ptrS("10"),
+			wantRefusal: "peer_unacked:store1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pool := setupLWWPurgeDB(t, "hub")
+			lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+				('hub', 'hub', 'active'), ('store1', 'store', $1)`, tc.status)
+			seen := stale
+			if tc.recent {
+				seen = fresh
+			}
+			lwwPurgeExec(t, pool, `UPDATE hs_node SET last_seen = $1, created_at = $1 WHERE node_id = 'store1'`, seen)
+			if tc.cursor != nil {
+				lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', 'shared', $1)`, *tc.cursor)
+			}
+			if tc.watermark != nil {
+				lwwPurgeExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
+					('purge_watermark', '1'), ('purge_watermark:shared', $1)`, *tc.watermark)
+			}
+			lwwInsertTombstone(t, ctx, pool, "c1", oldDeleted, oldDeleted, "store1")
+			lwwSeedDeleteTxn(t, ctx, pool, 5, "c1", oldDeleted, oldDeleted, "store1")
+
+			res, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+				OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+			})
+			if err != nil {
+				t.Fatalf("PurgeTombstones: %v", err)
+			}
+			if tc.wantRefusal == "" {
+				if res.Deleted != 1 || res.Refused != 0 {
+					t.Fatalf("result = %+v, want deleted=1 refused=0", res)
+				}
+				if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c1'`); got != 0 {
+					t.Fatalf("c1 still present after allowed delete")
+				}
+				return
+			}
+			if res.Deleted != 0 || res.Refused != 1 || res.Refusals[tc.wantRefusal] != 1 {
+				t.Fatalf("result = %+v, want deleted=0 refused=1 refusal %q", res, tc.wantRefusal)
+			}
+			if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c1'`); got != 1 {
+				t.Fatalf("c1 deleted despite refusal")
+			}
+		})
 	}
 }
 

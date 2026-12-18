@@ -41,9 +41,11 @@ type PurgeTombstonesOptions struct {
 	Confirm   bool // false = dry run (default)
 	By        string
 	Clock     clock.Clock
-	// MaxOutboxAge excludes disabled/blocked store peers whose last_seen (or
-	// created_at) is older than now minus this duration, matching the janitor
-	// purge floor. Zero selects defaultMaxOutboxAge (168h).
+	// MaxOutboxAge marks disabled/blocked store peers whose last_seen (or
+	// created_at) is older than now minus this duration as stale. A stale peer
+	// still holds the floor unless its acked cursor is below
+	// purge_watermark:<channel>, which forces a delivery-gap load before
+	// incremental delivery resumes. Zero selects defaultMaxOutboxAge (168h).
 	MaxOutboxAge time.Duration
 }
 
@@ -74,8 +76,10 @@ type tombstoneCandidate struct {
 
 // PurgeTombstones hard-deletes LWW tombstones older than OlderThan only when
 // every store peer that still expects incremental delivery has passed the hub
-// commit that carried the deletion: active peers always count, while disabled
-// and blocked peers count only while within MaxOutboxAge (needs_load and
+// commit that carried the deletion: active peers always count; disabled and
+// blocked peers count while within MaxOutboxAge, and a stale one still counts
+// unless its cursor is below purge_watermark:<channel> so the cutter will
+// force a needs_load before it can consume incremental rows (needs_load and
 // loading peers take a fresh snapshot and never count). It refuses (skips and
 // counts) rows whose deletion commit cannot be proven from retained
 // hs_outbox/hs_txn history, or whose deletion commit is still ahead of a

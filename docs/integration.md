@@ -203,8 +203,10 @@ every node (spec §8 "Conflict policy by table class"):
   and records the operator). Old soft-deleted rows are hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
   active peer's cursor, and every disabled/blocked peer still within
-  `hub.max_outbox_age`, has passed the deletion commit; offline disabled and
-  blocked peers leave the floor by age like the janitor purge floor. Without
+  `hub.max_outbox_age` or whose cursor is at or above the channel
+  `purge_watermark:<channel>` (missing or non-numeric counts as 0), has passed
+  the deletion commit; a stale peer below the watermark is excluded because
+  the delivery-gap check forces a load before incremental rows resume. Without
   `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
 - In the sync config, `lww: true` requires `capture: row` for every table in
   the route and flows exactly `store->hub`, `hub->store` and `store->store`
@@ -242,7 +244,9 @@ never partly applied (spec §8 "Failed batches"). The failure behaviour is:
   `schema_mismatch`, `bad_batch` and transient database errors still block in
   `dead_letter` mode, and a batch with more than 64 failing transactions still
   blocks; dead-lettered data is not applied and must be repaired or re-entered
-  by hand.
+  by hand. Only SQLSTATE class 23 failures from the forced deferred-constraint
+  check are dead-letterable; any other error there aborts bisection and rolls
+  the whole batch back to retry.
 - Resolve a failed or poison batch with
   `hubsync admin batch list --status failed`,
   `hubsync admin batch retry BATCH_ID` after fixing the cause, or

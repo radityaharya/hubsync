@@ -175,6 +175,64 @@ func TestDeadLetter_ErrorHandling(t *testing.T) {
 	}
 }
 
+// TestDeadLetter_DeferredConstraintErrorClassifier proves that only SQLSTATE
+// class 23 failures from forcing deferred constraints are dead-letterable;
+// other errors (undefined constraint race, permission denied, cancellation)
+// become fatal bisection errors so the whole batch rolls back.
+func TestDeadLetter_DeferredConstraintErrorClassifier(t *testing.T) {
+	if got := classifyDeferredConstraintError(nil); got != nil {
+		t.Fatalf("classifyDeferredConstraintError(nil) = %v, want nil", got)
+	}
+	normal := []struct {
+		name string
+		err  error
+	}{
+		{"fk 23503", fmt.Errorf("apply: check deferred: %w", &pgconn.PgError{Code: "23503", ConstraintName: "fk_child"})},
+		{"check 23514", &pgconn.PgError{Code: "23514", ConstraintName: "chk_v"}},
+		{"unique 23505", &pgconn.PgError{Code: "23505"}},
+		{"exclusion 23P01", &pgconn.PgError{Code: "23P01"}},
+	}
+	for _, tc := range normal {
+		t.Run("normal/"+tc.name, func(t *testing.T) {
+			got := classifyDeferredConstraintError(tc.err)
+			if got != tc.err {
+				t.Fatalf("got %v, want original error %v", got, tc.err)
+			}
+			var fatal *bisectFatalError
+			if errors.As(got, &fatal) {
+				t.Fatalf("error %v classified as fatal, want normal integrity failure", got)
+			}
+			if !isDeadLetterable(got) {
+				t.Fatalf("isDeadLetterable(%v) = false, want true", got)
+			}
+		})
+	}
+	fatalCases := []struct {
+		name string
+		err  error
+	}{
+		{"undefined constraint 42704", &pgconn.PgError{Code: "42704", Message: "constraint does not exist"}},
+		{"insufficient privilege 42501", &pgconn.PgError{Code: "42501", Message: "permission denied"}},
+		{"canceled", context.Canceled},
+		{"plain error", errors.New("boom")},
+	}
+	for _, tc := range fatalCases {
+		t.Run("fatal/"+tc.name, func(t *testing.T) {
+			got := classifyDeferredConstraintError(tc.err)
+			var fatal *bisectFatalError
+			if !errors.As(got, &fatal) {
+				t.Fatalf("got %v, want *bisectFatalError", got)
+			}
+			if isDeadLetterable(got) {
+				t.Fatalf("isDeadLetterable(%v) = true, want false for fatal error", got)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("fatal error %v does not wrap original %v", got, tc.err)
+			}
+		})
+	}
+}
+
 // TestDeadLetter_SavepointNames keeps the bisection and fast-path savepoints
 // distinct: the old bisection reused hs_fast, so its nested fallback rollback
 // targeted the wrong scope and reverted the staged range.

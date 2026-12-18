@@ -19,7 +19,15 @@ First public version.
   `admin plan` blocks a channel remove while the hub has an open `hs_batch` or
   an unacked `hs_txn` for it, in addition to blocking while a table uses it.
 - Set-based fast-path apply with sequential fallback, last-write-wins on shared
-  tables with a conflict log, and dead-letter handling for poison rows.
+  tables with a conflict log, and dead-letter handling for poison rows. During
+  dead-letter bisection only SQLSTATE class 23 failures from forcing deferred
+  constraints are dead-letterable; other errors from that check abort
+  bisection and roll the whole batch back to retry as in block mode.
+- `admin lww purge-tombstones` keeps counting a stale disabled or blocked store
+  peer unless its cursor is below the channel's `purge_watermark:<channel>`
+  (which forces a delivery-gap load before incremental rows resume); missing or
+  non-numeric watermarks count as 0, so the tombstone is refused rather than
+  deleted ahead of that peer.
 - Hub failed-auth rate limiting is atomic: the per-IP and per-(IP, node id)
   failure budgets are checked and one token is consumed from each in one
   critical section. Before, a concurrent burst of wrong-token requests could all
