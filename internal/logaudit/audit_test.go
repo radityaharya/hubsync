@@ -55,3 +55,33 @@ func TestAuditSanitizeFieldTruncates(t *testing.T) {
 		t.Errorf("SanitizeField = %q, want a b c", got)
 	}
 }
+
+func TestAuditRedactsTokenShapedValues(t *testing.T) {
+	// A token passed under an innocent key must not reach the log.
+	const tok = "q3Zr8KfV1mXw0pLbN7sYtHcDgJ2uEoAiR5vWxBk9MnS"
+	if len(tok) != 43 {
+		t.Fatalf("test token has %d chars, want 43", len(tok))
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	Log(context.Background(), logger, "alice", "node.create", "store1",
+		"note", "created with "+tok,
+		"detail", tok)
+	if strings.Contains(buf.String(), tok) {
+		t.Errorf("audit event leaked a token-shaped value: %s", buf.String())
+	}
+}
+
+func TestAuditKeepsOrdinaryValues(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	const batch = "0b9f6a52-6f0e-4d27-9a53-1c2d3e4f5a6b"
+	const node = "store-with-a-rather-long-lowercase-node-identifier-01"
+	Log(context.Background(), logger, "alice", "batch.retry", batch,
+		"peer", node, "to", "2026-12-18T16:20:32Z", "path", "/v1/push/Channel/ABCdef0123456789")
+	for _, keep := range []string{batch, node, "2026-12-18T16:20:32Z", "/v1/push/Channel/ABCdef0123456789"} {
+		if !strings.Contains(buf.String(), keep) {
+			t.Errorf("audit event lost %q: %s", keep, buf.String())
+		}
+	}
+}
