@@ -186,6 +186,28 @@ func TestConsoleAuth_SecureCookieDefault(t *testing.T) {
 			t.Errorf("trusted secureCookie(%s, %q) = %v, want %v", tc.remote, tc.proto, got, tc.want)
 		}
 	}
+	// Separate X-Forwarded-Proto header lines: the rightmost value appended by
+	// the trusted proxy must win over a client-supplied earlier header line.
+	for _, tc := range []struct {
+		name   string
+		protos []string
+		want   bool
+	}{
+		{"spoofed http then proxy https", []string{"http", "https"}, true},
+		{"spoofed https then proxy http", []string{"https", "http"}, false},
+		{"trailing empty header line", []string{"https", ""}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/console/", nil)
+			r.RemoteAddr = "10.1.2.3:1234"
+			for _, p := range tc.protos {
+				r.Header.Add("X-Forwarded-Proto", p)
+			}
+			if got := at.secureCookie(r); got != tc.want {
+				t.Fatalf("secureCookie(%v) = %v, want %v", tc.protos, got, tc.want)
+			}
+		})
+	}
 
 	a.secure = func(*http.Request) bool { return false }
 	r := httptest.NewRequest(http.MethodGet, "/console/", nil)
@@ -251,6 +273,29 @@ func TestConsoleAuth_ClientIPTrustedProxies(t *testing.T) {
 			}
 			if got := a.clientIP(r); got != tc.want {
 				t.Fatalf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// Separate X-Forwarded-For header lines: a reverse proxy that appends a new
+	// header line rather than comma-merging must not let a client-spoofed first
+	// header bypass the login throttle.
+	for _, tc := range []struct {
+		name string
+		xffs []string
+		want string
+	}{
+		{"spoofed first header then proxy client ip", []string{"198.51.100.1", "203.0.113.9"}, "203.0.113.9"},
+		{"spoofed first header then client plus trusted hop", []string{"198.51.100.1", "203.0.113.9, 10.9.9.9"}, "203.0.113.9"},
+		{"malformed spoofed first header does not break proxy-appended ip", []string{"garbage", "203.0.113.9"}, "203.0.113.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/console/", nil)
+			r.RemoteAddr = "10.1.2.3:4444"
+			for _, h := range tc.xffs {
+				r.Header.Add("X-Forwarded-For", h)
+			}
+			if got := a.clientIP(r); got != tc.want {
+				t.Fatalf("clientIP(%v) = %q, want %q", tc.xffs, got, tc.want)
 			}
 		})
 	}

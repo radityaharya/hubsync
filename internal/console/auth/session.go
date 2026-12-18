@@ -133,11 +133,14 @@ func (a *Auth) secureCookie(r *http.Request) bool {
 	if !a.trustedPeer(r) {
 		return false
 	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if i := strings.LastIndexByte(proto, ','); i >= 0 {
-		proto = proto[i+1:]
+	rawProto := strings.Join(r.Header.Values("X-Forwarded-Proto"), ",")
+	parts := strings.Split(rawProto, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if proto := strings.TrimSpace(parts[i]); proto != "" {
+			return strings.EqualFold(proto, "https")
+		}
 	}
-	return strings.EqualFold(strings.TrimSpace(proto), "https")
+	return false
 }
 
 func (a *Auth) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, now time.Time) {
@@ -191,7 +194,7 @@ func (a *Auth) clientIP(r *http.Request) string {
 	if a == nil || !a.trustedPeer(r) {
 		return remote
 	}
-	raw := r.Header.Get("X-Forwarded-For")
+	raw := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
 	if strings.TrimSpace(raw) == "" {
 		return remote
 	}
