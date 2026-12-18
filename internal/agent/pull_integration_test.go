@@ -273,14 +273,24 @@ func TestTROUTE2_HubToStoreEndToEnd(t *testing.T) {
 		t.Fatalf("store2 missing its price row")
 	}
 
-	// Hub cursors acked and batches closed.
+	// Hub cursors acked and batches closed. The spoke commits the rows before
+	// it sends POST /ack, so the data can be visible before the hub cursor moves.
 	maxCommit := iQueryInt(t, ctx, h.Pool, `SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
 	for _, node := range []string{store1.NodeID, store2.NodeID} {
-		acked := iQueryInt(t, ctx, h.Pool,
-			`SELECT coalesce(max(acked_no), 0) FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'`, node)
-		if acked < maxCommit {
-			t.Fatalf("hub cursor %s acked_no = %d, want >= %d", node, acked, maxCommit)
+		var acked int64
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			acked = iQueryInt(t, ctx, h.Pool,
+				`SELECT coalesce(max(acked_no), 0) FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'`, node)
+			if acked >= maxCommit || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
+		if acked < maxCommit {
+			t.Fatalf("hub cursor %s acked_no = %d after 30s, want >= %d", node, acked, maxCommit)
+		}
+		// Ack moves the cursor and closes the batch in one transaction.
 		if open := pullCount(t, h.Pool,
 			`SELECT count(*) FROM hs_batch WHERE peer = $1 AND channel = 'catalog' AND status <> 'acked'`, node); open != 0 {
 			t.Fatalf("hub has %d unacked batches for %s", open, node)
