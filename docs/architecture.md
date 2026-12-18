@@ -149,10 +149,14 @@ Using a relay table (`store->store`) such as `public.customer`:
 The janitor never deletes outbox rows one by one: it detaches and drops whole
 daily partitions of `hs_outbox` and `hs_txn`. A day D is dropped only when D is
 at least one full day past (UTC), no transaction started before the end of D is
-still open, and every `hs_txn` row in D has `commit_no` at or below the minimum
-`acked_no` of active peers for its channel. Peers offline past `max_outbox_age`
-are excluded from that minimum and marked `needs_load` (spec §5 "Purge";
-`internal/janitor/purge.go`).
+still open, `pg_stat_activity` has complete visibility of other roles'
+transactions, every `hs_txn` row in D has `commit_no` at or below the minimum
+`acked_no` of the cursor-holding store peers for its channel (active, disabled
+and blocked; `needs_load`/`loading` nodes are covered by a load), and the
+checks are re-run inside the detach/drop transaction after taking the locks.
+Peers offline past `max_outbox_age` are forced to `needs_load` — including
+paused and blocked nodes — and then leave the purge floor (spec §5 "Purge";
+`internal/janitor/purge.go`; runbook `node-lifecycle.md`).
 
 ## Where each spec section lives
 

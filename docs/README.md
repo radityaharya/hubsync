@@ -32,6 +32,7 @@
 | [hub-restore](runbooks/hub-restore.md) | PITR restore, `admin rewind`, `admin node reload`, `admin verify`. |
 | [hub-failover](runbooks/hub-failover.md) | Promote the standby and re-point the hubs. |
 | [spoke-replacement](runbooks/spoke-replacement.md) | Reload a restored spoke, rotate its token, retire the old node. |
+| [node-lifecycle](runbooks/node-lifecycle.md) | Node states and transitions, pause/resume/reload/decommission, purge safety and delivery-gap recovery. |
 | [alerts](runbooks/alerts.md) | Every alert with its expression, threshold and first checks. |
 | [console](runbooks/console.md) | Listener, first-run login, password reset, TLS proxy placement. |
 | [tls](runbooks/tls.md) | Certificates, rotation, `doctor` TLS checks, error strings. |

@@ -499,7 +499,7 @@ The content query is streamed straight to the HTTP response; a batch is never bu
 
 ### Ack and resend
 
-- `Ack(batch_id)`, in one transaction: mark the batch `acked` and set the cursor's `acked_no = to_no`.
+- `Ack(batch_id)`, in one transaction: mark the batch `acked` and set the cursor's `acked_no = to_no`. If the cursor is behind purged history for the channel, neither `Next` nor `Ack` cuts or acks an empty batch: the peer is marked `needs_load` and the hub answers `reload_required`.
 - Committed transactions never change, so resending re-runs the content query over the stored `(from_no, to_no]` and returns the same rows. A route change between attempts is safe because the receiver deduplicates by `batch_id`.
 - A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked`. Operators resolve it with `hubsync admin batch retry|skip` (section 8).
 - One unacked batch per peer and channel (stop-and-wait), enforced by the unique partial index on `hs_batch`. Different channels run in parallel.
@@ -522,9 +522,10 @@ The janitor drops whole daily partitions of `hs_outbox` and `hs_txn`, never dele
 
 - D is at least one full day in the past (UTC).
 - No open transaction started before the end of D (`min(xact_start)` in `pg_stat_activity`), because such a transaction still writes into D.
-- Every `hs_txn` row in D has `commit_no` at or below the minimum `acked_no` of active peers for its channel.
+- Every `hs_txn` row in D has `commit_no` at or below the minimum `acked_no` of the cursor-holding store peers for its channel (active, disabled and blocked; nodes in `needs_load` or `loading` are covered by a load).
+- The janitor role can see other roles' transactions in `pg_stat_activity` (superuser or `pg_read_all_stats`) whenever other users' backends are present; otherwise it fails closed with reason `pg_stat_activity_incomplete`.
 
-It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURRENTLY`, which PostgreSQL forbids while a DEFAULT partition exists) under `SET LOCAL lock_timeout = '2s'`, retrying on the next run, then drops it. A peer offline longer than `max_outbox_age` (default 7 days) is set to `needs_load` and excluded from the minimum, so one dead spoke cannot grow the outbox without bound; it must run an initial load when it returns (section 9).
+It detaches each partition with `ALTER TABLE ... DETACH PARTITION` (not `CONCURRENTLY`, which PostgreSQL forbids while a DEFAULT partition exists) under `SET LOCAL lock_timeout = '2s'`, retrying on the next run, then drops it. The safety checks are re-run inside the detach/drop transaction after taking the parent locks. A peer offline longer than `max_outbox_age` (default 7 days, including a disabled or blocked node) is set to `needs_load` and leaves the minimum, so one dead spoke cannot grow the outbox without bound; it must run an initial load when it returns (section 9).
 
 ### Operational caveats
 
@@ -928,6 +929,7 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |
 | `hubsync_clock_skew_seconds{peer}` | gauge | Peer clock minus hub clock |
+| `hubsync_purge_blocked_reason{reason}` | gauge | 1 for each reason currently retaining janitor partitions (for example `unacked`, `open_transaction`, `pg_stat_activity_incomplete`) |
 
 ### Alerts
 
