@@ -21,13 +21,13 @@ import (
 // verbatim: op, pk, row_data and origin exactly as capture would have written
 // them, except the row is inserted by the applier rather than by a trigger.
 //
-// LWW tables relay only rows whose incoming version actually took effect (the
-// incoming version is the post-apply local version: incoming_won or no
-// conflict). A losing incoming row is not relayed. Because the set-based LWW
-// upsert does not return winning keys, the relayed row_data is the post-apply
-// local row (to_jsonb of the final row in the table), which is what the hub
-// actually holds after apply. Deletes on LWW tables are rejected by the apply
-// step itself, so no LWW delete can be relayed.
+// LWW tables relay rows whose incoming version took effect with their original
+// origin; when an incoming row loses at the hub (local_won), the hub's winning
+// row is relayed with origin = the hub node id so the sender converges. The
+// relayed row_data is always the post-apply local row (to_jsonb of the final
+// row in the table), which is what the hub actually holds after apply. Deletes
+// on LWW tables are rejected by the apply step itself, so no LWW delete can be
+// relayed.
 
 const storeNodeGroup = "store"
 
@@ -176,9 +176,13 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 }
 
 // buildLWWRelaySQL builds the per-table relay insert for a last-write-wins
-// table. It relays only keys whose post-apply local (updated_at, updated_by)
-// equals the incoming version, i.e. the incoming write took effect or there
-// was no conflict; row_data is the post-apply local row.
+// table. A key whose incoming row took effect (post-apply local version equals
+// the incoming version and content) is relayed with its original origin, so
+// ordinary rows never go back to their origin. A key whose incoming row lost
+// at the hub (local_won: local version is greater, or equal with different
+// content) relays the hub's winning row with origin = the hub node id, so the
+// sender receives the winning row and converges. row_data is always the
+// post-apply local row.
 func buildLWWRelaySQL(m *tableMeta) string {
 	keySelects := make([]string, len(m.pkQuoted))
 	pkLeft := make([]string, len(m.pkQuoted))
@@ -195,20 +199,37 @@ func buildLWWRelaySQL(m *tableMeta) string {
    ORDER BY %s
 ), inc AS (
   SELECT l.origin, l.table_name, l.op, l.pk, l.commit_no, l.seq,
-         r.updated_at, r.updated_by, %s
+         r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s
     FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r
+), relayed AS (
+  SELECT i.commit_no, i.seq, i.origin, i.table_name, i.op, i.pk, to_jsonb(t) AS row_data, 0 AS branch
+    FROM inc i
+    JOIN %s t ON (%s) = (%s)
+   WHERE i.op <> 'D'
+     AND t.updated_at = i.updated_at
+     AND t.updated_by COLLATE "C" = i.updated_by COLLATE "C"
+     AND to_jsonb(t) IS NOT DISTINCT FROM i.inc_row
+  UNION ALL
+  SELECT i.commit_no, i.seq,
+         coalesce(nullif(current_setting('hubsync.node_id', true), ''), 'hub'),
+         i.table_name, 'U', i.pk, to_jsonb(t), 1
+    FROM inc i
+    JOIN %s t ON (%s) = (%s)
+   WHERE i.op <> 'D'
+     AND ((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")
+          OR ((t.updated_at, t.updated_by COLLATE "C") = (i.updated_at, i.updated_by COLLATE "C")
+              AND to_jsonb(t) IS DISTINCT FROM i.inc_row))
 )
 INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-SELECT $2, i.origin, i.table_name, i.op, i.pk, to_jsonb(t)
-  FROM inc i
-  JOIN %s t ON (%s) = (%s)
- WHERE i.op <> 'D'
-   AND t.updated_at = i.updated_at
-   AND t.updated_by COLLATE "C" = i.updated_by COLLATE "C"
- ORDER BY i.commit_no, i.seq`,
+SELECT $2, origin, table_name, op, pk, row_data
+  FROM relayed
+ ORDER BY commit_no, seq, branch`,
 		lwwWinnerOrder,
 		strings.Join(keySelects, ", "),
 		m.quoted,
+		m.quoted,
+		strings.Join(pkLeft, ", "),
+		strings.Join(pkRight, ", "),
 		m.quoted,
 		strings.Join(pkLeft, ", "),
 		strings.Join(pkRight, ", "))

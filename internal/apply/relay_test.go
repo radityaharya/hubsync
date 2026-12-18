@@ -74,11 +74,17 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 		`ORDER BY ` + lwwWinnerOrder, // greatest version per key, not the last row (D-028.2)
 		`LATERAL jsonb_populate_record(NULL::"app"."odd table", l.row_data) r`,
 		`r."odd id" AS k0, r."site" AS k1`,
-		`SELECT $2, i.origin, i.table_name, i.op, i.pk, to_jsonb(t)`,
+		`to_jsonb(r) AS inc_row`,
+		`SELECT i.commit_no, i.seq, i.origin, i.table_name, i.op, i.pk, to_jsonb(t) AS row_data, 0 AS branch`,
 		`JOIN "app"."odd table" t ON (t."odd id", t."site") = (i.k0, i.k1)`,
 		`t.updated_at = i.updated_at`,
 		`t.updated_by COLLATE "C" = i.updated_by COLLATE "C"`,
-		`ORDER BY i.commit_no, i.seq`,
+		`to_jsonb(t) IS NOT DISTINCT FROM i.inc_row`,
+		`coalesce(nullif(current_setting('hubsync.node_id', true), ''), 'hub')`,
+		`((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")`,
+		`to_jsonb(t) IS DISTINCT FROM i.inc_row`,
+		`SELECT $2, origin, table_name, op, pk, row_data`,
+		`ORDER BY commit_no, seq, branch`,
 	}
 	for _, want := range wants {
 		if !strings.Contains(got, want) {
