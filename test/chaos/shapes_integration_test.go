@@ -529,17 +529,32 @@ func TestChaosSchemaDrift(t *testing.T) {
 			r.converge(30*time.Second, verifyOpts{})
 			// a value that does not fit the hub's int column
 			mustExec(t, sp, `INSERT INTO public.hv VALUES (3, 5000000000)`)
-			waitFor(t, 90*time.Second, "spoke batch fails on the hub", func() (bool, string) {
-				n := queryInt(t, sp, `SELECT coalesce(max(attempts),0) FROM hs_batch WHERE status <> 'acked'`)
-				return n >= 2, fmt.Sprintf("attempts %d", n)
+			// The agent's max_attempts defaults to 10. Wait for the batch to be
+			// definitively blocked (failed past max_attempts) so the test never
+			// depends on racing the agent's early retries before the schema fix.
+			const agentMaxAttempts = 10
+			waitFor(t, 90*time.Second, "spoke batch blocked on the hub", func() (bool, string) {
+				var status string
+				var attempts int64
+				err := sp.QueryRow(ctxBG(), `SELECT status, attempts FROM hs_batch WHERE status <> 'acked' ORDER BY created_at DESC LIMIT 1`).Scan(&status, &attempts)
+				if err != nil {
+					return false, err.Error()
+				}
+				return status == "failed" && attempts > agentMaxAttempts, fmt.Sprintf("status %s attempts %d", status, attempts)
 			})
 			le := queryStr(t, sp, `SELECT status || '/attempts=' || attempts || '/' || coalesce(left(last_error, 300),'') FROM hs_batch WHERE status <> 'acked'`)
 			obs(t, "column type changed on the spoke (int->bigint) and a value that does not fit the hub (%s mode): spoke batch %s", mode, le)
 			if n := queryInt(t, r.hub.Pool, `SELECT count(*) FROM public.hv WHERE id = 3`); n != 0 {
 				t.Fatalf("hub applied part of a failed batch")
 			}
-			// fix the hub column; the agent's own retry of the same batch succeeds
+			batchID := queryStr(t, sp, `SELECT batch_id::text FROM hs_batch WHERE status <> 'acked' ORDER BY created_at DESC LIMIT 1`)
+			// Fix the hub column and explicitly unblock the failed batch (spec
+			// section 5: a batch past max_attempts stays failed until operator
+			// retry or skip).
 			mustExec(t, r.hub.Pool, `ALTER TABLE public.hv ALTER COLUMN v TYPE bigint`)
+			if err := admin.RetryBatch(ctxBG(), sp, uuid.MustParse(batchID), "chaos"); err != nil {
+				t.Fatalf("admin batch retry: %v", err)
+			}
 			fake.Advance(5*time.Minute + time.Second)
 			r.converge(90*time.Second, verifyOpts{})
 			r.waitStrict(10*time.Second, "public.hv", "id")
