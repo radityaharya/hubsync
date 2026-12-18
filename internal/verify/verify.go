@@ -3,8 +3,11 @@
 // primary key ranges, plus the first differing keys per table.
 //
 // Both sides are read inside REPEATABLE READ READ ONLY transactions, so a
-// compare never writes to either database. Primary keys are kept as JSON text
-// end to end and row contents are never returned, only row md5s and pk values.
+// compare never writes to either database. Each transaction pins the session
+// GUCs that affect to_jsonb/text rendering, so equal values hash the same even
+// when the two databases default to different TimeZone or formatting settings.
+// Primary keys are kept as JSON text end to end and row contents are never
+// returned, only row md5s and pk values.
 package verify
 
 import (
@@ -128,7 +131,13 @@ func Compare(ctx context.Context, a, b *pgxpool.Pool, o Options) (Report, error)
 	var rep Report
 	txOpts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	err := db.InTxOpts(ctx, a, txOpts, func(txA pgx.Tx) error {
+		if err := pinSessionRendering(ctx, txA); err != nil {
+			return fmt.Errorf("verify: hub session: %w", err)
+		}
 		return db.InTxOpts(ctx, b, txOpts, func(txB pgx.Tx) error {
+			if err := pinSessionRendering(ctx, txB); err != nil {
+				return fmt.Errorf("verify: node session: %w", err)
+			}
 			tables := opts.Tables
 			if len(tables) == 0 {
 				rows, err := txA.Query(ctx, sqlTables)
@@ -167,6 +176,28 @@ func Compare(ctx context.Context, a, b *pgxpool.Pool, o Options) (Report, error)
 		return Report{}, err
 	}
 	return rep, nil
+}
+
+// pinSessionRendering makes to_jsonb(t), jsonb_build_object(...) and ::text in
+// the verify SQL independent of the two databases' default session GUCs.
+// TimeZone, DateStyle, IntervalStyle, extra_float_digits, bytea_output and
+// lc_monetary all change how PostgreSQL renders values as JSON or text, which
+// would otherwise produce false checksum and primary-key diffs between a hub
+// and a node configured with different defaults.
+func pinSessionRendering(ctx context.Context, tx pgx.Tx) error {
+	for _, stmt := range []string{
+		"SET LOCAL TimeZone = 'UTC'",
+		"SET LOCAL DateStyle = 'ISO, MDY'",
+		"SET LOCAL IntervalStyle = 'postgres'",
+		"SET LOCAL extra_float_digits = '1'",
+		"SET LOCAL bytea_output = 'hex'",
+		"SET LOCAL lc_monetary = 'C'",
+	} {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 type tableMeta struct {
