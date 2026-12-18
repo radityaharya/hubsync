@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -98,14 +97,28 @@ func hubsyncBin(t testing.TB) string {
 	return binPath
 }
 
+const (
+	// Below the Linux ephemeral range (32768..60999). Disjoint from test/ha
+	// (29930..29933) and the other process-based suites so they can run in
+	// parallel on one host; HS_CHAOS_PORT_BASE moves this block.
+	chaosPortBaseEnv     = "HS_CHAOS_PORT_BASE"
+	chaosDefaultPortBase = 30260
+	chaosPortCount       = 256
+)
+
+func newChaosPortAllocator() *testutil.PortAllocator {
+	return testutil.NewPortAllocator(chaosPortBaseEnv, chaosDefaultPortBase, chaosPortCount)
+}
+
+var chaosPorts = newChaosPortAllocator()
+
 func freePort(t testing.TB) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := chaosPorts.Allocate()
 	if err != nil {
-		t.Fatalf("free port: %v", err)
+		t.Fatalf("allocate test port: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port
+	return port
 }
 
 type proc struct {

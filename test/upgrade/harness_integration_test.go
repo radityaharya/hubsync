@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -162,14 +161,28 @@ func binaries(t testing.TB) (string, string) {
 	return oldBin, newBin
 }
 
+const (
+	// Below the Linux ephemeral range (32768..60999). Disjoint from test/ha
+	// (29930..29933) and the other process-based suites so they can run in
+	// parallel on one host; HS_UPGRADE_PORT_BASE moves this block.
+	upgradePortBaseEnv     = "HS_UPGRADE_PORT_BASE"
+	upgradeDefaultPortBase = 30000
+	upgradePortCount       = 256
+)
+
+func newUpgradePortAllocator() *testutil.PortAllocator {
+	return testutil.NewPortAllocator(upgradePortBaseEnv, upgradeDefaultPortBase, upgradePortCount)
+}
+
+var upgradePorts = newUpgradePortAllocator()
+
 func freePort(t testing.TB) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := upgradePorts.Allocate()
 	if err != nil {
-		t.Fatalf("free port: %v", err)
+		t.Fatalf("allocate test port: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port
+	return port
 }
 
 // proc is one long-running hubsync process with its log file.
