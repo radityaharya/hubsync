@@ -30,11 +30,11 @@ import (
 	"hubsync/internal/testutil"
 )
 
-// oldSHA is the "previous release": the merge of M2-e2e (0f04caa), the last
+// oldSHA is the "previous release": the merge of M2-e2e (29f52d1; 0f04caa before the history rewrite), the last
 // commit before migration 00005 (hs_txn.started_at) and before hello
 // telemetry (D-027) where hub and agent already pass the M2 done-when tests.
-// Its goose schema version is 4; the working tree is at 5.
-const oldSHA = "0f04caa04a4aa9a48d3c49b6656b325636f0a629"
+// Its goose schema version is 4; the working tree is at 10.
+const oldSHA = "29f52d198e0bd78adcbc7c0d58c1b1ed66f3803e"
 
 const (
 	storeSyncYAML = `version: 1

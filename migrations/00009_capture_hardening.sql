@@ -127,6 +127,10 @@ SELECT 'applying_role', current_user
    AND NOT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'applying_role')
 ON CONFLICT (key) DO NOTHING;
 
+-- ALTER TABLE ... ENABLE TRIGGER takes SHARE ROW EXCLUSIVE. Capturing writers
+-- lock their table and then hs_txn (hs_register), so hs_txn and its partitions
+-- go last to take the locks in the writers' order; otherwise a live write
+-- deadlocks the upgrade (seen in TestUPG1 with traffic running).
 -- +goose StatementBegin
 DO $$
 DECLARE
@@ -140,7 +144,7 @@ BEGIN
      WHERE NOT t.tgisinternal
        AND (t.tgname LIKE 'hs_cap_%'
             OR t.tgname IN ('hs_no_truncate', 'hs_touch', 'hs_lww_nodelete', 'hs_commit_ticket'))
-     ORDER BY n.nspname, c.relname, t.tgname
+     ORDER BY (c.relname = 'hs_txn' OR c.relname LIKE 'hs\_txn\_%'), n.nspname, c.relname, t.tgname
   LOOP
     EXECUTE format('ALTER TABLE %I.%I ENABLE ALWAYS TRIGGER %I',
                    r.nspname, r.relname, r.tgname);
@@ -230,7 +234,7 @@ BEGIN
      WHERE NOT t.tgisinternal
        AND (t.tgname LIKE 'hs_cap_%'
             OR t.tgname IN ('hs_no_truncate', 'hs_touch', 'hs_lww_nodelete', 'hs_commit_ticket'))
-     ORDER BY n.nspname, c.relname, t.tgname
+     ORDER BY (c.relname = 'hs_txn' OR c.relname LIKE 'hs\_txn\_%'), n.nspname, c.relname, t.tgname
   LOOP
     EXECUTE format('ALTER TABLE %I.%I ENABLE TRIGGER %I',
                    r.nspname, r.relname, r.tgname);

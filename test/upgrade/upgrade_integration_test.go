@@ -17,7 +17,7 @@ const backlogSQL = `SELECT count(*) FROM hs_txn t
 
 const (
 	convergeTimeout = 3 * time.Minute
-	oldVersionLabel = "old-0f04caa"
+	oldVersionLabel = "old-29f52d1"
 )
 
 // metaValue reads one hs_meta value ("" when absent).
