@@ -503,3 +503,13 @@ func TestDockerSnippet_LineContinuationsValid(t *testing.T) {
 		t.Fatalf("docker run snippet did not reach image command:\n%s", s)
 	}
 }
+
+func TestParseRouteChangeKey_ColonInTableName(t *testing.T) {
+	table, from, to, ok := parseRouteChangeKey("public.my:table:v2:hub->store")
+	if !ok {
+		t.Fatal("parseRouteChangeKey returned ok=false")
+	}
+	if table != "public.my:table:v2" || from != "hub" || to != "store" {
+		t.Fatalf("parseRouteChangeKey = (%q, %q, %q), want (public.my:table:v2, hub, store)", table, from, to)
+	}
+}

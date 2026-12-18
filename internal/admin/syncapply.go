@@ -359,7 +359,7 @@ func backfillCommands(changes []syncconf.Change) []string {
 }
 
 func parseRouteKey(key string) (table, from, to string, err error) {
-	colon := strings.Index(key, ":")
+	colon := strings.LastIndex(key, ":")
 	if colon <= 0 {
 		return "", "", "", fmt.Errorf("invalid route key %q", key)
 	}

@@ -87,3 +87,13 @@ func TestAdminSync_BackfillCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminSync_ParseRouteKeyColonInTableName(t *testing.T) {
+	table, from, to, err := parseRouteKey("public.my:table:v2:hub->store")
+	if err != nil {
+		t.Fatalf("parseRouteKey: %v", err)
+	}
+	if table != "public.my:table:v2" || from != "hub" || to != "store" {
+		t.Fatalf("parseRouteKey = (%q, %q, %q), want (public.my:table:v2, hub, store)", table, from, to)
+	}
+}

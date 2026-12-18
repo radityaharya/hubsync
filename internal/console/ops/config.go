@@ -461,11 +461,13 @@ func routeChangeText(c syncconf.Change) string {
 }
 
 func parseRouteChangeKey(key string) (table, from, to string, ok bool) {
-	table, rest, found := strings.Cut(key, ":")
-	if !found || table == "" {
+	colon := strings.LastIndex(key, ":")
+	if colon <= 0 {
 		return "", "", "", false
 	}
-	from, to, found = strings.Cut(rest, "->")
+	table = key[:colon]
+	rest := key[colon+1:]
+	from, to, found := strings.Cut(rest, "->")
 	if !found || from == "" || to == "" {
 		return "", "", "", false
 	}
