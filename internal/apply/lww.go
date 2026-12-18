@@ -337,16 +337,30 @@ func lwwConflictInsertTail(m *tableMeta) string {
 	// updated_by compares as text in COLLATE "C" (unsigned byte order) so every
 	// node agrees on ties regardless of database locale; a tie keeps the local
 	// row and is still logged because the row contents differ.
-	return fmt.Sprintf(`
+	//
+	// The local rows are read FOR UPDATE and the upsert follows in the same
+	// transaction, so the decision is made against the row the upsert will
+	// compare with. Without the lock, two batches for the same key (two stores
+	// pushing at once) both read the committed pre-update row under READ
+	// COMMITTED: both logged incoming_won against it, and the loser's write,
+	// later rejected by the upsert's WHERE, was never recorded as losing. With
+	// the lock the second batch waits, then reads the first batch's committed
+	// row.
+	return fmt.Sprintf(`,
+loc AS MATERIALIZED (
+  SELECT i.pk, i.origin, i.row_data, i.inc_row, i.updated_at AS i_at, i.updated_by AS i_by,
+         to_jsonb(t) AS local_row, t.updated_at AS l_at, t.updated_by AS l_by
+    FROM inc i
+    JOIN %s AS t ON (%s) = (%s)
+     FOR UPDATE OF t
+)
 INSERT INTO hs_conflict_log (table_name, pk, origin, decision, local_row, incoming)
-SELECT $1, i.pk, i.origin,
-       CASE WHEN (i.updated_at, i.updated_by COLLATE "C") >
-                   (t.updated_at, t.updated_by COLLATE "C")
+SELECT $1, pk, origin,
+       CASE WHEN (i_at, i_by COLLATE "C") > (l_at, l_by COLLATE "C")
             THEN 'incoming_won' ELSE 'local_won' END,
-       to_jsonb(t), i.row_data
-  FROM inc i
-  JOIN %s AS t ON (%s) = (%s)
- WHERE i.inc_row IS DISTINCT FROM to_jsonb(t)
+       local_row, row_data
+  FROM loc
+ WHERE inc_row IS DISTINCT FROM local_row
 RETURNING decision`,
 		m.quoted, strings.Join(left, ", "), strings.Join(right, ", "))
 }
