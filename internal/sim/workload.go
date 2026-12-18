@@ -21,6 +21,11 @@ const (
 	// OpCustomer edits the shared customer table on the hub or a spoke
 	// (last-write-wins, relayed store to store).
 	OpCustomer OpKind = "customer"
+	// OpSharedRace is one writer in a concurrent same-row LWW cluster: several
+	// nodes write the same customer key at the same simulated instant,
+	// including a behind-clock writer and a soft delete followed by a
+	// resurrection.
+	OpSharedRace OpKind = "shared_race"
 	// OpStocktake writes a stocktake burst on a random spoke: count lines in
 	// statement-mode chunks on the stocktake channel, then one posting
 	// transaction with the header update and the adjustments.
@@ -62,6 +67,12 @@ type WorkloadOp struct {
 	Deleted bool
 	Lines   int
 	Chunks  []int
+	// RaceGroup groups concurrent writers that target the same shared key.
+	// Writers in one group share KeyID and At.
+	RaceGroup int
+	// BehindBy is non-zero for a writer whose node clock is behind the shared
+	// world clock by this amount.
+	BehindBy time.Duration
 }
 
 // GenerateWorkload builds a deterministic workload of count operations for w.
@@ -102,6 +113,9 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 		t = t.Add(delta)
 		var op WorkloadOp
 		kind := chooseKind(w, i)
+		if i >= 7 && i <= 10 {
+			kind = OpSharedRace
+		}
 		switch kind {
 		case OpProduct:
 			if len(productIDs) > 0 && w.Rand.IntN(4) == 0 {
@@ -180,6 +194,53 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 				Update:  update,
 				Deleted: deleted,
 			}
+		case OpSharedRace:
+			// Concurrent same-row LWW cluster on customer 1: hub edit, a
+			// behind-clock soft delete, a resurrection from another spoke and
+			// a final concurrent edit. All four target the same key at the
+			// same simulated instant so arrival order is decided by routing,
+			// not by the generator.
+			id := int64(1)
+			if len(customerIDs) == 0 {
+				customerIDs = append(customerIDs, id)
+			}
+			customerVersion[id]++
+			spoke := -1
+			deleted := false
+			var behind time.Duration
+			switch i {
+			case 8:
+				if spokes > 0 {
+					spoke = 0
+				}
+				deleted = true
+				behind = 30 * time.Second
+			case 9:
+				if spokes > 1 {
+					spoke = 1
+				} else if spokes > 0 {
+					spoke = 0
+				}
+				deleted = false
+				behind = 10 * time.Second
+			case 10:
+				if spokes > 2 {
+					spoke = 2
+				} else if spokes > 0 {
+					spoke = spokes - 1
+				}
+				deleted = false
+			}
+			op = WorkloadOp{
+				Kind:      OpSharedRace,
+				Spoke:     spoke,
+				KeyID:     id,
+				Value:     customerVersion[id],
+				Update:    true,
+				Deleted:   deleted,
+				RaceGroup: 1,
+				BehindBy:  behind,
+			}
 		case OpStocktake:
 			if spokes == 0 {
 				id := nextProduct
@@ -224,6 +285,13 @@ func GenerateWorkload(w *World, count int) []WorkloadOp {
 			}
 		}
 		op.At = t
+		if op.Kind == OpSharedRace {
+			// All writers in this cluster observe the same instant; the
+			// per-node clocks add their own skew.
+			if len(ops) > 0 && ops[len(ops)-1].RaceGroup == op.RaceGroup {
+				op.At = ops[len(ops)-1].At
+			}
+		}
 		ops = append(ops, op)
 	}
 	w.Clock.Advance(t.Sub(start))

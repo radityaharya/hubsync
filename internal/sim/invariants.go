@@ -28,7 +28,15 @@ type Invariant interface {
 	Check(ctx context.Context, w *World) ([]Violation, error)
 }
 
-// Invariants returns the 7 invariants of spec §12 in fixed order.
+// LWWClockSkewBound is the documented clock skew bound (spec §10): NTP keeps
+// nodes within 2 s and an alert fires above it. The LWW convergence invariant
+// enforces exact shared-table convergence while node clocks stay inside this
+// bound; skew beyond it is itself reported as a violation rather than silently
+// tolerated.
+const LWWClockSkewBound = 2 * time.Second
+
+// Invariants returns the 7 invariants of spec §12 in fixed order plus the
+// LWW convergence check added for clock-skew simulations.
 func Invariants() []Invariant {
 	return []Invariant{
 		namedInvariant{name: "I1_spoke_rows_on_hub", check: checkI1},
@@ -38,6 +46,7 @@ func Invariants() []Invariant {
 		namedInvariant{name: "I5_no_stuck_batch", check: checkI5},
 		namedInvariant{name: "I6_conflict_log_explains_lww", check: checkI6},
 		namedInvariant{name: "I7_old_partitions_droppable", check: checkI7},
+		namedInvariant{name: "I8_lww_convergence", check: checkI8},
 	}
 }
 
@@ -1620,4 +1629,96 @@ func checkI6(ctx context.Context, w *World) ([]Violation, error) {
 		}
 	}
 	return vs, nil
+}
+
+// checkI8 verifies last-write-wins convergence across all nodes and enforces
+// the documented clock-skew bound. Shared rows must be byte-identical once the
+// system is quiescent; clock skew within LWWClockSkewBound is allowed (the
+// LWW rule decides the winner deterministically), while skew larger than the
+// bound is reported as a violation instead of being tolerated.
+func checkI8(ctx context.Context, w *World) ([]Violation, error) {
+	nodes := worldNodes(w)
+	if len(nodes) == 0 || len(nodes) == 1 {
+		return nil, nil
+	}
+	hub := nodes[0]
+	ctl, err := loadControl(ctx, hub.Pool)
+	if err != nil {
+		return nil, err
+	}
+	lwwTables := tablesWithRoute(ctl, func(r routeInfo) bool { return r.LWW })
+	if len(lwwTables) == 0 {
+		return nil, nil
+	}
+	var vs []Violation
+	if w != nil {
+		if skew := w.MaxAbsClockSkew(); skew > LWWClockSkewBound {
+			vs = append(vs, Violation{
+				Invariant: "I8_lww_convergence",
+				Detail: fmt.Sprintf("clock_skew=%s bound=%s exceeds documented LWW bound",
+					skew, LWWClockSkewBound),
+			})
+		}
+	}
+	for _, table := range lwwTables {
+		pk, err := ctl.pkFor(table)
+		if err != nil {
+			return nil, fmt.Errorf("sim: I8: %w", err)
+		}
+		hubDigestSQL, err := buildDigestSQL(table, pk, "", "")
+		if err != nil {
+			return nil, fmt.Errorf("sim: I8: %w", err)
+		}
+		ref, err := runDigest(ctx, hub.Pool, hubDigestSQL)
+		if err != nil {
+			return nil, fmt.Errorf("sim: I8 %s on hub: %w", table, err)
+		}
+		hubKeySQL, err := buildKeySQL(table, pk, "", "")
+		if err != nil {
+			return nil, fmt.Errorf("sim: I8: %w", err)
+		}
+		for _, node := range nodes[1:] {
+			nodeDigestSQL, err := buildDigestSQL(table, pk, "", "")
+			if err != nil {
+				return nil, fmt.Errorf("sim: I8: %w", err)
+			}
+			got, err := runDigest(ctx, node.Pool, nodeDigestSQL)
+			if err != nil {
+				return nil, fmt.Errorf("sim: I8 %s on %s: %w", table, node.ID, err)
+			}
+			if ref == got {
+				continue
+			}
+			nodeKeySQL, err := buildKeySQL(table, pk, "", "")
+			if err != nil {
+				return nil, fmt.Errorf("sim: I8: %w", err)
+			}
+			nodeID := node.ID
+			v, err := compareTableStreams(ctx, hub.Pool, hubKeySQL, node.Pool, nodeKeySQL,
+				func(want, got keyIter) (*Violation, error) {
+					return firstEqualViolation("I8_lww_convergence", table, nodeID, want, got)
+				})
+			if err != nil {
+				return nil, fmt.Errorf("sim: I8 table %s node %s: %w", table, node.ID, err)
+			}
+			if v == nil {
+				return nil, fmt.Errorf("sim: I8 table %s node %s: digests differ but no key difference found", table, node.ID)
+			}
+			vs = append(vs, *v)
+		}
+	}
+	return vs, nil
+}
+
+// CaptureCompleteness checks that hub and spoke tables agree after quiescence
+// (spec §12 invariants I1, I2, I3 and the LWW convergence bound). It is the
+// checker used by the adversarial capture-completeness scenarios.
+func CaptureCompleteness(ctx context.Context, w *World) ([]Violation, error) {
+	invs := []Invariant{
+		namedInvariant{name: "I1_spoke_rows_on_hub", check: checkI1},
+		namedInvariant{name: "I2_hub_rows_on_spokes", check: checkI2},
+		namedInvariant{name: "I3_shared_tables_identical", check: checkI3},
+		namedInvariant{name: "I8_lww_convergence", check: checkI8},
+	}
+	return checkInvariants(ctx, w, invs)
 }

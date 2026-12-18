@@ -176,3 +176,60 @@ func TestSim_FaultPlanIncludesNewFaults(t *testing.T) {
 		}
 	}
 }
+
+func TestSim_WorkloadConcurrentSharedRace(t *testing.T) {
+	for _, seed := range []Seed{1, 7, 42} {
+		w := NewWorld(Config{Seed: seed, Spokes: 3})
+		ops := GenerateWorkload(w, 24)
+		var cluster []WorkloadOp
+		for _, op := range ops {
+			if op.Kind == OpSharedRace && op.RaceGroup == 1 {
+				cluster = append(cluster, op)
+			}
+		}
+		if len(cluster) != 4 {
+			t.Fatalf("seed %d: shared race cluster ops = %d, want 4", seed, len(cluster))
+		}
+		key := cluster[0].KeyID
+		at := cluster[0].At
+		spokes := map[int]bool{}
+		behind := false
+		deleted := false
+		resurrected := false
+		for _, op := range cluster {
+			if op.KeyID != key {
+				t.Fatalf("seed %d: race op key = %d, want %d", seed, op.KeyID, key)
+			}
+			if !op.At.Equal(at) {
+				t.Fatalf("seed %d: race op At = %v, want %v", seed, op.At, at)
+			}
+			if !op.Update {
+				t.Fatalf("seed %d: race op not an update: %+v", seed, op)
+			}
+			spokes[op.Spoke] = true
+			if op.BehindBy > 0 {
+				behind = true
+			}
+			if op.Deleted {
+				deleted = true
+			} else if deleted {
+				resurrected = true
+			}
+		}
+		if len(spokes) < 3 {
+			t.Fatalf("seed %d: race writers span %d nodes, want >= 3", seed, len(spokes))
+		}
+		if !behind {
+			t.Errorf("seed %d: race cluster has no behind-clock writer", seed)
+		}
+		if !deleted || !resurrected {
+			t.Errorf("seed %d: race cluster deleted=%v resurrected=%v, want soft delete then resurrection", seed, deleted, resurrected)
+		}
+	}
+
+	a := NewWorld(Config{Seed: 9, Spokes: 3})
+	b := NewWorld(Config{Seed: 9, Spokes: 3})
+	if got, want := GenerateWorkload(a, 24), GenerateWorkload(b, 24); !reflect.DeepEqual(got, want) {
+		t.Fatal("concurrent shared race workload is not deterministic")
+	}
+}
