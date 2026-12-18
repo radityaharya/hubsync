@@ -88,7 +88,9 @@ type haHub struct {
 
 func haListen(addr string) (net.Listener, error) {
 	var lastErr error
-	for i := 0; i < 100; i++ {
+	// The previous hub on this address may still be draining streams after
+	// stop (hub push/pull watchdogs), so keep retrying for up to a minute.
+	for i := 0; i < 1200; i++ {
 		ln, err := net.Listen("tcp", addr)
 		if err == nil {
 			return ln, nil

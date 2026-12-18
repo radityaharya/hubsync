@@ -93,11 +93,11 @@ func getStack(t *testing.T) *smokeStack {
 		sharedStack, stackErr = bringUpStack()
 	})
 	if stackErr != nil {
-		if sharedStack != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-			dumpLogs(t, ctx, sharedStack.comp)
-			cancel()
-		}
+		// bringUpStack returns no stack on failure; dump logs through a fresh
+		// compose handle so the failing service's output is kept.
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		dumpLogs(t, ctx, newCompose())
+		cancel()
 		t.Fatalf("bring up smoke stack: %v", stackErr)
 	}
 	t.Cleanup(func() {
