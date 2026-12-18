@@ -31,9 +31,11 @@ func checkOriginalOrigin(ctx context.Context, tx pgx.Tx, peer string) (int64, er
 }
 
 // checkOwnerKey counts staged rows whose table has owner_key configured and
-// whose row_data owner_key value differs from the pushing node's owner_id.
-// A mismatch rejects the whole batch, before unrouted rows are skipped, so an
-// ownership violation is never silently acknowledged.
+// whose row_data or pk owner_key value differs from the pushing node's
+// owner_id. Checking both prevents a forged delete (which targets s.pk) or
+// forged pk in a relayed/conflict-logged row from touching another owner's key
+// space. A mismatch rejects the whole batch, before unrouted rows are skipped,
+// so an ownership violation is never silently acknowledged.
 func checkOwnerKey(ctx context.Context, tx pgx.Tx, peer string) (int64, error) {
 	var n int64
 	if err := tx.QueryRow(ctx, checkOwnerSQL, peer).Scan(&n); err != nil {

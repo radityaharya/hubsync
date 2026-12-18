@@ -658,7 +658,7 @@ Ownership is enforced by database privileges, not by convention. On spokes the a
 The hub also enforces ownership on every `/v1/push`, never trusting the agent:
 
 - Every pushed row's `origin` must equal the authenticated pushing node id. A row claiming another node (even one that exists) or an unknown node rejects the whole batch with a `bad_batch` wire error, no partial apply, counted in `hubsync_rows_rejected_total{channel,reason="origin_mismatch"}` and recorded in `push_error:<node_id>`.
-- A table may declare `owner_key: <column>` in `sync.yaml`, stored as `hs_table.owner_key`. The column must exist, be NOT NULL and be part of the primary key (`admin plan` rejects otherwise; the sync config carries `owner_key` through `hs_table`, plan, diff and `/v1/config`). A pushed row's `owner_key` value must equal the pushing node's `hs_node.owner_id` (default `node_id`); a mismatch rejects the whole batch the same way, with `reason="owner_violation"`, and is recorded in `push_error:<node_id>`.
+- A table may declare `owner_key: <column>` in `sync.yaml`, stored as `hs_table.owner_key`. The column must exist, be NOT NULL and be part of the primary key (`admin plan` rejects otherwise; the sync config carries `owner_key` through `hs_table`, plan, diff and `/v1/config`). A pushed row's `owner_key` value in both `row_data` and `pk` must equal the pushing node's `hs_node.owner_id` (default `node_id`); a mismatch rejects the whole batch the same way, with `reason="owner_violation"`, and is recorded in `push_error:<node_id>`.
 
 Relayed rows pulled by a spoke legitimately carry other origins; these push checks apply only to `/v1/push`.
 

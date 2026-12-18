@@ -9,4 +9,7 @@ SELECT count(*)::bigint
  ) me
  WHERE t.owner_key IS NOT NULL
    AND t.owner_key <> ''
-   AND (s.row_data ->> t.owner_key) IS DISTINCT FROM me.owner_id
+   AND (
+     (s.row_data ->> t.owner_key) IS DISTINCT FROM me.owner_id
+     OR (s.pk ->> t.owner_key) IS DISTINCT FROM me.owner_id
+   )

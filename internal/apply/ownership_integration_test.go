@@ -267,28 +267,74 @@ func TestOwnership_KeyChangeCannotMoveRowToAnotherOwner(t *testing.T) {
 	}
 }
 
-// A forged update whose pk names another owner's row but whose row_data
-// carries the pusher's own owner value must not rewrite that row. The owner
-// check reads row_data and the applier writes the key in row_data, so the
-// update can only reach the pusher's own row.
+// A forged delete whose row_data carries the pusher's own owner_key value but
+// whose pk names another store's row must be rejected on both fast and
+// sequential paths: DELETE targets s.pk, so checking only row_data would let
+// store1 delete store2's row (and relay the delete to peers).
+func TestOwnership_ForgedDeletePKRejected(t *testing.T) {
+	for _, p := range advPaths {
+		t.Run(p.name, func(t *testing.T) {
+			pool := ownershipSetup(t)
+			mustExec(t, pool, `INSERT INTO app.sale VALUES ('store2', 1, 100)`)
+			mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES ('app.sale', 'store', 'store')`)
+			reg := prometheus.NewRegistry()
+			a := enforcingApplier(t, pool, p.force, reg)
+			body := encodeBatch(t, header(uuid.New(), 0, 1, 1, 1),
+				batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: "D",
+					pk: `{"store_id":"store2","sale_id":1}`, row: `{"store_id":"store1","sale_id":1,"total":100}`})
+			if _, err := applyBatch(t, a, body); !errors.Is(err, wire.ErrBadBatch) {
+				t.Fatalf("forged delete pk error = %v, want bad_batch", err)
+			}
+			if got := mustCount(t, pool, `SELECT count(*) FROM app.sale WHERE store_id = 'store2' AND sale_id = 1`); got != 1 {
+				t.Fatalf("store2 rows = %d, want 1 (forged delete must not remove another store's row)", got)
+			}
+			if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 0 {
+				t.Fatalf("hs_outbox rows = %d, want 0 (forged delete must not relay)", got)
+			}
+			if got := rejectedCount(t, reg, "owner_violation"); got != 1 {
+				t.Fatalf("rows_rejected{owner_violation} = %v, want 1", got)
+			}
+		})
+	}
+}
+
+// A forged update or insert whose pk names another owner's row (or omits the
+// owner_key) while row_data carries the pusher's own owner value must be
+// rejected: relay, conflict logging and fast-path grouping all read s.pk.
 func TestOwnership_UpdatePKAndRowOwnerMustAgree(t *testing.T) {
-	pool := ownershipSetup(t)
-	mustExec(t, pool, `INSERT INTO app.sale VALUES ('store2', 1, 100)`)
-	a := enforcingApplier(t, pool, false, prometheus.NewRegistry())
-	body := encodeBatch(t, header(uuid.New(), 0, 1, 1, 1),
-		batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: "U",
-			pk: `{"store_id":"store2","sale_id":1}`, row: `{"store_id":"store1","sale_id":1,"total":999}`})
-	if res, err := applyBatch(t, a, body); err != nil || res != apply.Applied {
-		t.Fatalf("apply = (%q, %v), want applied (to the row_data key)", res, err)
-	}
-	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store2' AND sale_id = 1`); got != 100 {
-		t.Fatalf("store2 row total = %d, want 100 (not taken over)", got)
-	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM app.sale WHERE store_id = 'store2'`); got != 1 {
-		t.Fatalf("store2 rows = %d, want 1", got)
-	}
-	// The write lands on the key in row_data, the pusher's own row.
-	if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store1' AND sale_id = 1`); got != 999 {
-		t.Fatalf("store1 row total = %d, want 999 (row_data key)", got)
+	for _, tc := range []struct {
+		name string
+		op   string
+		pk   string
+	}{
+		{"update other store pk", "U", `{"store_id":"store2","sale_id":1}`},
+		{"insert other store pk", "I", `{"store_id":"store2","sale_id":1}`},
+		{"missing owner_key in pk", "U", `{"sale_id":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := ownershipSetup(t)
+			mustExec(t, pool, `INSERT INTO app.sale VALUES ('store2', 1, 100)`)
+			mustExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES ('app.sale', 'store', 'store')`)
+			reg := prometheus.NewRegistry()
+			a := enforcingApplier(t, pool, false, reg)
+			body := encodeBatch(t, header(uuid.New(), 0, 1, 1, 1),
+				batchRow{c: 1, seq: 1, origin: "store1", table: "app.sale", op: tc.op,
+					pk: tc.pk, row: `{"store_id":"store1","sale_id":1,"total":999}`})
+			if res, err := applyBatch(t, a, body); !errors.Is(err, wire.ErrBadBatch) {
+				t.Fatalf("apply = (%q, %v), want bad_batch", res, err)
+			}
+			if got := mustCount(t, pool, `SELECT total FROM app.sale WHERE store_id = 'store2' AND sale_id = 1`); got != 100 {
+				t.Fatalf("store2 row total = %d, want 100 (not taken over)", got)
+			}
+			if got := mustCount(t, pool, `SELECT count(*) FROM app.sale WHERE store_id = 'store1'`); got != 0 {
+				t.Fatalf("store1 rows = %d, want 0 (whole batch rejected)", got)
+			}
+			if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != 0 {
+				t.Fatalf("hs_outbox rows = %d, want 0 (forged pk must not relay)", got)
+			}
+			if got := rejectedCount(t, reg, "owner_violation"); got != 1 {
+				t.Fatalf("rows_rejected{owner_violation} = %v, want 1", got)
+			}
+		})
 	}
 }
