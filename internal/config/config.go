@@ -103,7 +103,9 @@ const (
 	// DefaultMaxUncompressedBody is the decompressed batch-body cap.
 	DefaultMaxUncompressedBody = 1 << 30
 	// DefaultMaxDecompressionRatio is the decompressed/compressed ratio guard.
-	DefaultMaxDecompressionRatio = 100
+	// It leaves headroom above the measured 92.6:1 gzip ratio of a legitimate
+	// 10k-row repeated-value batch while still rejecting typical zip bombs.
+	DefaultMaxDecompressionRatio = 500
 	// DefaultPullPoolSize, DefaultHelloPoolSize and DefaultAdminPoolSize are
 	// per-class request concurrency limits over the hub database pool.
 	DefaultPullPoolSize  = 8

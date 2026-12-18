@@ -13,8 +13,8 @@ import (
 const (
 	defaultAuthIPCapacity    = 60
 	defaultAuthIPRefillPerS  = 10
-	defaultAuthNodeCapacity  = 30
-	defaultAuthNodeRefillS   = 5
+	defaultAuthPairCapacity  = 30
+	defaultAuthPairRefillS   = 5
 	defaultNegativeCacheTTL  = 30 * time.Second
 	defaultLimiterMaxEntries = 4096
 )
@@ -25,25 +25,27 @@ type tokenBucket struct {
 	last   time.Time
 }
 
-// authLimiter implements cheap pre-auth rate limiting for failed auth
-// attempts (per remote IP and per node id) plus a short negative cache for
-// unknown node ids. Only failures consume tokens, and only unknown-node
-// lookups are cached, so a valid token rotation grace entry is never treated
-// as a failure or cached out.
+// authLimiter implements cheap rate limiting for failed auth attempts plus a
+// short negative cache for unknown node ids. Failure budgets are keyed by
+// remote IP and by (remote IP, node id) pair; a node-id bucket is never global,
+// so unauthenticated traffic from one IP cannot lock out a node behind another
+// IP. Only failures consume tokens, and callers check a failure budget only
+// after the token failed verification, so a request presenting a valid current
+// or grace token always authenticates even when its IP bucket is empty.
 type authLimiter struct {
 	clk clock.Clock
 
-	ipCap      float64
-	ipRefill   float64 // tokens per second
-	nodeCap    float64
-	nodeRefill float64
-	negTTL     time.Duration
-	maxKeys    int
+	ipCap    float64
+	ipRefill float64 // tokens per second
+	pairCap  float64
+	pairRate float64
+	negTTL   time.Duration
+	maxKeys  int
 
-	mu   sync.Mutex
-	ips  map[string]*tokenBucket
-	node map[string]*tokenBucket
-	neg  map[string]time.Time
+	mu    sync.Mutex
+	ips   map[string]*tokenBucket
+	pairs map[string]*tokenBucket
+	neg   map[string]time.Time
 }
 
 func newAuthLimiter(clk clock.Clock) *authLimiter {
@@ -51,22 +53,27 @@ func newAuthLimiter(clk clock.Clock) *authLimiter {
 		clk = clock.Real{}
 	}
 	return &authLimiter{
-		clk:        clk,
-		ipCap:      defaultAuthIPCapacity,
-		ipRefill:   defaultAuthIPRefillPerS,
-		nodeCap:    defaultAuthNodeCapacity,
-		nodeRefill: defaultAuthNodeRefillS,
-		negTTL:     defaultNegativeCacheTTL,
-		maxKeys:    defaultLimiterMaxEntries,
-		ips:        make(map[string]*tokenBucket),
-		node:       make(map[string]*tokenBucket),
-		neg:        make(map[string]time.Time),
+		clk:      clk,
+		ipCap:    defaultAuthIPCapacity,
+		ipRefill: defaultAuthIPRefillPerS,
+		pairCap:  defaultAuthPairCapacity,
+		pairRate: defaultAuthPairRefillS,
+		negTTL:   defaultNegativeCacheTTL,
+		maxKeys:  defaultLimiterMaxEntries,
+		ips:      make(map[string]*tokenBucket),
+		pairs:    make(map[string]*tokenBucket),
+		neg:      make(map[string]time.Time),
 	}
 }
 
-// allow reports whether a request from ip for nodeID may proceed to the auth
-// lookup. It never consumes tokens; failures do via recordFailure. When a
-// bucket is exhausted, retry is the time until one token refills.
+func authPairKey(ip, nodeID string) string {
+	return ip + "\x00" + nodeID
+}
+
+// allow reports whether a known-failed request from ip for nodeID may be
+// answered with its failure response, or whether the failure budget is
+// exhausted and the caller should answer 429. It never consumes tokens;
+// recordFailure does. Valid tokens must never call this.
 func (l *authLimiter) allow(now time.Time, ip, nodeID string) (bool, time.Duration) {
 	if l == nil {
 		return true, 0
@@ -79,9 +86,10 @@ func (l *authLimiter) allow(now time.Time, ip, nodeID string) (bool, time.Durati
 			wait = maxDuration(wait, l.retryAfterLocked(b, l.ipRefill))
 		}
 	}
-	if nodeID != "" {
-		if b := l.refillLocked(l.node, nodeID, l.nodeCap, l.nodeRefill, now); b.tokens < 1 {
-			wait = maxDuration(wait, l.retryAfterLocked(b, l.nodeRefill))
+	if ip != "" && nodeID != "" {
+		key := authPairKey(ip, nodeID)
+		if b := l.refillLocked(l.pairs, key, l.pairCap, l.pairRate, now); b.tokens < 1 {
+			wait = maxDuration(wait, l.retryAfterLocked(b, l.pairRate))
 		}
 	}
 	if wait > 0 {
@@ -102,8 +110,9 @@ func (l *authLimiter) recordFailure(now time.Time, ip, nodeID string) {
 			b.tokens--
 		}
 	}
-	if nodeID != "" {
-		b := l.refillLocked(l.node, nodeID, l.nodeCap, l.nodeRefill, now)
+	if ip != "" && nodeID != "" {
+		key := authPairKey(ip, nodeID)
+		b := l.refillLocked(l.pairs, key, l.pairCap, l.pairRate, now)
 		if b.tokens > 0 {
 			b.tokens--
 		}

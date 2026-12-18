@@ -301,8 +301,104 @@ func TestAuth_RateLimitPerIP(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("per-IP limited status = %d, want 429", rec.Code)
 	}
-	if lookup.calls != defaultAuthIPCapacity {
-		t.Fatalf("lookup calls = %d, want %d", lookup.calls, defaultAuthIPCapacity)
+	if lookup.calls != defaultAuthIPCapacity+1 {
+		t.Fatalf("lookup calls = %d, want %d", lookup.calls, defaultAuthIPCapacity+1)
+	}
+}
+
+func TestAuth_AttackerCannotLockOutNode(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: t0}
+	const (
+		current  = "current-token-aaaa"
+		previous = "previous-token-bbbb"
+	)
+	lookup := fakeLookup{
+		nodes: map[string]fakeNode{"store1": {hash: HashToken(current), status: "active"}},
+		prev:  map[string]previousEntry{"store1": {hash: HashToken(previous), expires: t0.Add(24 * time.Hour)}},
+	}
+	h := AuthWithClock(lookup, slog.New(slog.NewTextHandler(io.Discard, nil)), clk)(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+	)
+	send := func(addr, tok string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+		req.RemoteAddr = addr
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Node-Id", "store1")
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	const attackerIP = "203.0.113.5:4444"
+	rateLimited := false
+	for i := 0; i < 40; i++ {
+		code := send(attackerIP, "wrong-token")
+		if code == http.StatusTooManyRequests {
+			rateLimited = true
+			break
+		}
+		if code != http.StatusUnauthorized {
+			t.Fatalf("attacker request %d status = %d, want 401", i, code)
+		}
+	}
+	if !rateLimited {
+		t.Fatal("attacker was not rate limited")
+	}
+
+	// A legitimate node from another IP still authenticates with its current
+	// or grace token, and the valid token also bypasses the drained attacker
+	// bucket on the same IP.
+	for _, tc := range []struct {
+		name, addr, token string
+	}{
+		{"other IP current", "198.51.100.7:5555", current},
+		{"other IP grace", "198.51.100.8:5556", previous},
+		{"same IP current", attackerIP, current},
+	} {
+		if code := send(tc.addr, tc.token); code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.name, code)
+		}
+	}
+}
+
+func TestAuth_PerIPLimitNeverRejectsValidToken(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: t0}
+	const (
+		current  = "current-token-aaaa"
+		previous = "previous-token-bbbb"
+		addr     = "198.51.100.20:3333"
+	)
+	lookup := fakeLookup{
+		nodes: map[string]fakeNode{"store1": {hash: HashToken(current), status: "active"}},
+		prev:  map[string]previousEntry{"store1": {hash: HashToken(previous), expires: t0.Add(24 * time.Hour)}},
+	}
+	h := AuthWithClock(lookup, slog.New(slog.NewTextHandler(io.Discard, nil)), clk)(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+	)
+	send := func(node, tok string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/hello", nil)
+		req.RemoteAddr = addr
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Node-Id", node)
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i := 0; i < defaultAuthIPCapacity; i++ {
+		if code := send(fmt.Sprintf("ghost%d", i), "wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("failure %d status = %d, want 401", i, code)
+		}
+	}
+	if code := send("ghost-final", "wrong"); code != http.StatusTooManyRequests {
+		t.Fatalf("drained IP status = %d, want 429", code)
+	}
+	if code := send("store1", current); code != http.StatusOK {
+		t.Fatalf("valid current token with drained IP status = %d, want 200", code)
+	}
+	if code := send("store1", previous); code != http.StatusOK {
+		t.Fatalf("valid grace token with drained IP status = %d, want 200", code)
 	}
 }
 
@@ -397,6 +493,77 @@ func TestPool_AuthNotStarvedWhileApplyWorkersBusy(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("push did not finish")
+	}
+}
+
+func TestPush_BusyChannelRejectedBeforeBodyRead(t *testing.T) {
+	block := newBlockingApplier()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(block.release) }) }
+	defer release()
+
+	ap := &fakeBatchApplier{hook: block.hook}
+	s := newPushServer(t, ap, 2, "active")
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "", validPushBody(t, pushTestNode, pushTestChan))
+	}()
+	block.waitEntered(t)
+
+	body := validPushBody(t, pushTestNode, pushTestChan)
+	cr := &countReadCloser{r: bytes.NewReader(body)}
+	rec := pushRequest(s.Handler(), pushTestNode, pushTestToken,
+		"/v1/push?channel="+url.QueryEscape(pushTestChan), "", cr)
+	assertPushError(t, rec, http.StatusTooManyRequests, "channel_busy")
+	if cr.n != 0 {
+		t.Fatalf("busy channel read %d body bytes before 429, want 0", cr.n)
+	}
+	release()
+	select {
+	case first := <-firstDone:
+		if first.Code != http.StatusOK {
+			t.Fatalf("first push status = %d, want 200: %s", first.Code, first.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first push did not finish")
+	}
+}
+
+func TestCompressionRatio_WorstCaseLegitimateBatch(t *testing.T) {
+	const rows = 10000
+	var plain bytes.Buffer
+	enc := wire.NewEncoder(&plain)
+	if err := enc.WriteHeader(&wire.Header{
+		BatchID: pushTestBatchID, Node: pushTestNode, Channel: pushTestChan,
+		SchemaVersion: 1, FromNo: 0, ToNo: 1, TxnCount: 1, RowCount: rows,
+	}); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	val := strings.Repeat("x", 200)
+	for i := 1; i <= rows; i++ {
+		row := fmt.Sprintf(`{"id":%d,"c0":"%s","c1":"%s","c2":"%s","c3":"%s","c4":"%s","c5":"%s","c6":"%s","c7":"%s","c8":"%s","c9":"%s"}`,
+			i, val, val, val, val, val, val, val, val, val, val)
+		if err := enc.WriteRow(&wire.Row{
+			C: 1, Seq: int64(i), Origin: pushTestNode, T: "public.items", Op: "I",
+			PK: json.RawMessage(fmt.Sprintf(`{"id":%d}`, i)), Row: json.RawMessage(row),
+		}); err != nil {
+			t.Fatalf("write row %d: %v", i, err)
+		}
+	}
+	if err := enc.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	compressed := compressPushBody(t, plain.Bytes(), wire.EncGzip)
+	ratio := float64(plain.Len()) / float64(len(compressed))
+	t.Logf("10k-row repeated-value legitimate batch: plain=%d gzip=%d ratio=%.2f", plain.Len(), len(compressed), ratio)
+	if ratio < 50 {
+		t.Fatalf("measured ratio %.2f is below the intended worst-case example", ratio)
+	}
+	if ratio >= float64(defaultMaxDecompressionRatio) {
+		t.Fatalf("default max_decompression_ratio %d rejects a legitimate batch with measured ratio %.2f", defaultMaxDecompressionRatio, ratio)
+	}
+	if ratio > float64(defaultMaxDecompressionRatio)/2 {
+		t.Fatalf("default max_decompression_ratio %d is too close to measured legitimate ratio %.2f", defaultMaxDecompressionRatio, ratio)
 	}
 }
 

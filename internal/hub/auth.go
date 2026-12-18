@@ -110,8 +110,15 @@ func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authL
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := clientIP(r.RemoteAddr)
 			fail := func(nodeID, reason string) {
-				lim.recordFailure(clk.Now().UTC(), clientIP(r.RemoteAddr), nodeID)
+				now := clk.Now().UTC()
+				if ok, retry := lim.allow(now, ip, nodeID); !ok {
+					log.Debug("auth rate limited", logging.KeyNodeID, nodeID)
+					wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retry, "too many failed auth attempts"))
+					return
+				}
+				lim.recordFailure(now, ip, nodeID)
 				log.Warn("auth failed", logging.KeyNodeID, nodeID, "reason", reason)
 				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
 			}
@@ -120,20 +127,6 @@ func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authL
 			logNodeID := ""
 			if validNodeID(nodeID) {
 				logNodeID = nodeID
-			}
-			ip := clientIP(r.RemoteAddr)
-
-			// Cheap pre-auth checks: rate limiting and the unknown-node
-			// negative cache run before any DB lookup.
-			now := clk.Now().UTC()
-			if ok, retry := lim.allow(now, ip, logNodeID); !ok {
-				log.Debug("auth rate limited", logging.KeyNodeID, logNodeID)
-				wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retry, "too many failed auth attempts"))
-				return
-			}
-			if logNodeID != "" && lim.isUnknown(now, logNodeID) {
-				fail(logNodeID, "unknown node")
-				return
 			}
 
 			scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -147,6 +140,13 @@ func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authL
 			}
 			if !validNodeID(nodeID) {
 				fail("", "invalid X-Node-Id")
+				return
+			}
+
+			// Unknown-node negative cache is the only pre-lookup rejection:
+			// it cannot hide a valid token for an existing node.
+			if lim.isUnknown(clk.Now().UTC(), nodeID) {
+				fail(nodeID, "unknown node")
 				return
 			}
 

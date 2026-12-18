@@ -31,7 +31,7 @@ const (
 	maxHeaderBytes = 64 << 10
 
 	defaultMaxCompressedBody     = 256 << 20
-	defaultMaxDecompressionRatio = 100
+	defaultMaxDecompressionRatio = 500
 	defaultPushMinBytesPerSec    = 4096
 	defaultPushMaxDuration       = 30 * time.Minute
 	defaultPullMinBytesPerSec    = 4096
@@ -61,7 +61,7 @@ type Options struct {
 	AdminExtra            http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
 	MaxUncompressedBody   int64                      // decompressed push body cap; default 1 GiB
 	MaxCompressedBody     int64                      // compressed push body cap; default 256 MiB
-	MaxDecompressionRatio int                        // decompressed:compressed ratio guard; default 100
+	MaxDecompressionRatio int                        // decompressed:compressed ratio guard; default 500
 	PushMinBytesPerSec    int64                      // minimum push upload rate; default 4096
 	PushMaxDuration       time.Duration              // maximum push request duration; default 30m
 	PullMinBytesPerSec    int64                      // minimum pull download rate; default 4096

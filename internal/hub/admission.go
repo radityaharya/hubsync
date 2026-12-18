@@ -236,6 +236,46 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 	}, true, 0
 }
 
+// Busy is a cheap non-consuming pre-check for a push: it reports whether the
+// (node, channel) pair is already active or whether the pool would reject this
+// channel now. It does not take a slot, so the caller can reject a busy
+// channel before reading the request body; TryAcquire still performs the real
+// acquisition after spooling. Waiting markers and busy metrics are updated
+// exactly as TryAcquire would so channel priority and admission metrics keep
+// working for rejected pushes.
+func (a *Admission) Busy(node, channel string) (bool, time.Duration) {
+	a.ensureSettings(channel)
+
+	a.mu.Lock()
+	now := a.clk.Now()
+	key := admissionPair{node: node, channel: channel}
+	if _, busy := a.active[key]; busy {
+		a.mu.Unlock()
+		a.noteResult(channel, "busy_pair")
+		return true, pairBusyRetry
+	}
+	used := a.used[channel]
+	limit := a.reserved[channel]
+	admit := false
+	if used < limit && a.inUse < a.total {
+		admit = true
+	} else {
+		sharedUsed := a.sharedUsedLocked()
+		if used >= limit && a.inUse < a.total && sharedUsed < a.sharedCap &&
+			!a.higherPriorityWaitingLocked(channel, a.priorityLocked(channel), now) {
+			admit = true
+		} else if sharedUsed >= a.sharedCap {
+			a.waiting[channel] = now.Add(poolBusyRetry)
+		}
+	}
+	a.mu.Unlock()
+	if admit {
+		return false, 0
+	}
+	a.noteResult(channel, "busy_pool")
+	return true, poolBusyRetry
+}
+
 func (a *Admission) ensureSettings(channel string) {
 	a.mu.Lock()
 	now := a.clk.Now()
