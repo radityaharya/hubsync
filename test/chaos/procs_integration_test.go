@@ -199,7 +199,8 @@ next:
 // a newly registered node token, while audit and error lines go to stderr.
 func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	const timeout = 3 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // test binary
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
@@ -207,11 +208,17 @@ func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, co
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
 	if err != nil {
+		if ctx.Err() != nil {
+			// Do not print stdout here: it may carry a node token.
+			t.Fatalf("hubsync %s: timed out after %s (%v)\nstderr:\n%s",
+				strings.Join(args, " "), timeout, ctx.Err(), strings.TrimSpace(errOut.String()))
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			code = ee.ExitCode()
 		} else {
-			t.Fatalf("run %v: %v", args, err)
+			t.Fatalf("run %s %v: %v\nstderr:\n%s",
+				bin, args, err, strings.TrimSpace(errOut.String()))
 		}
 	}
 	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), code
