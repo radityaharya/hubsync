@@ -8,7 +8,7 @@ Tell an operator what is wrong with a hub or agent deployment before they start 
 
 - A configuration file for the process being checked (see spec section 10).
 - The database role in `database_url` can connect and read `pg_settings`, `pg_catalog` and the `hs_*` control tables.
-- For agents: the hub URL is reachable from the spoke host, the token file exists, and `agent.hub_url` matches the hub's public listener (TLS is verified by the agent HTTP client; use `agent.tls_ca_file` for a private CA).
+- For agents: the hub URL is reachable from the spoke host, the token file exists, and `agent.hub_url` matches the hub's public listener (TLS is verified by the agent HTTP client; use `agent.tls_ca_file` for a private CA and `agent.tls_client_cert_file`/`agent.tls_client_key_file` when the hub requires mTLS).
 - Nothing is changed by the command: no migrations, no capture install, no temporary tables.
 
 ## Status
@@ -48,12 +48,12 @@ Exit codes:
 | `track_functions` | Reports `track_functions`; `capture_mean_ms` telemetry requires `pl` or `all`. | `ok` (informational, fix hint when off) |
 | `timeouts` | Warns when `statement_timeout` is non-zero (can cancel long applies) or `idle_in_transaction_session_timeout` is set below the spec's 60 s starting point (can drop long apply transactions). | `ok` / `warn` |
 | `pg_stat_statements` | Reports whether the extension is installed or available. | `ok` (informational) |
-| `applying_role` | Reads `hs_meta.applying_role`, the hubsync role allowed to use `hubsync.applying = 'on'`. Warns when the key is missing (an old install before `admin init` is re-run; applying falls back to allowing any role). | `ok` / `warn` / `fail` |
+| `applying_role` | Reads `hs_meta.applying_role`, the hubsync role allowed to use `hubsync.applying = 'on'`. Warns when the key is missing in an existing `hs_meta` (an old install before `admin init` is re-run; applying falls back to allowing any role); fails clearly when `hs_meta` itself is missing (database not migrated). | `ok` / `warn` / `fail` |
 | `prepared_transactions` | Warns when `max_prepared_transactions > 0` or `pg_prepared_xacts` is non-empty; `PREPARE TRANSACTION` holds the commit-ticket lock until `COMMIT/ROLLBACK PREPARED` and stalls capturing commits. | `ok` / `warn` / `fail` |
-| `hub_reachability` | For agents: `GET <agent.hub_url>/readyz` with the agent TLS settings. | `ok` / `fail`; `ok` not applicable for hubs |
+| `hub_reachability` | For agents: `GET <agent.hub_url>/readyz` with the agent TLS settings, including `agent.tls_client_cert_file`/`agent.tls_client_key_file` when configured for hub mTLS. | `ok` / `fail`; `ok` not applicable for hubs |
 | `clock_skew` | Local time minus the hub response `Date` header: `warn` above 5 s, `fail` above 60 s, `warn` if the header is missing. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
 | `token_file` | The token file is a non-empty regular file, owner-readable and not world-readable; group/other permission bits produce a `warn`, world-readable produces a `fail`. | `ok` / `warn` / `fail`; `ok` not applicable for hubs |
-| `token_auth` | For agents: the token is accepted using `GET /v1/config?since=0` (read-only in the hub handler) with `Authorization: Bearer` and `X-Node-Id`; `401` and `403` fail with a hint. | `ok` / `fail`; `ok` not applicable for hubs |
+| `token_auth` | For agents: the token is accepted using `GET /v1/config?since=0` (read-only in the hub handler) with `Authorization: Bearer`, `X-Node-Id` and the same TLS client as the agent (client certificate when configured). `401` and `403` fail with a hint. | `ok` / `fail`; `ok` not applicable for hubs |
 | `tls_keypair` | Hubs: `hub.tls_cert_file` and `hub.tls_key_file` load and match (the same load `hubsync hub` does at start). With no TLS files (`insecure_plaintext`) it is `ok` with a fix hint. See [TLS](tls.md). | `ok` / `fail`; not reported for agents |
 | `tls_expiry` | Hubs: leaf certificate validity with the exact UTC date: `fail` when expired or not yet valid, `warn` under 14 days left. | `ok` / `warn` / `fail` |
 | `tls_san` | Hubs: SANs of the leaf; when `agent.hub_url` is set in the hub's config its hostname must be covered (`fail` otherwise). | `ok` / `warn` / `fail` |
@@ -82,5 +82,5 @@ Exit codes:
 
 ## Notes
 
-- The checks and their fix hints live in `internal/doctor`; SQL for the read-only settings and catalog queries lives in `sql/doctor_settings.sql`, `sql/doctor_privileges.sql`, `sql/doctor_hs_tables.sql`, `sql/doctor_pg_stat_statements.sql`, `sql/doctor_applying_role.sql` and `sql/doctor_prepared_xacts.sql`.
+- The checks and their fix hints live in `internal/doctor`; SQL for the read-only settings and catalog queries lives in `sql/doctor_settings.sql`, `sql/doctor_privileges.sql`, `sql/doctor_hs_tables.sql`, `sql/doctor_migration_version.sql`, `sql/doctor_pg_stat_statements.sql`, `sql/doctor_applying_role.sql` and `sql/doctor_prepared_xacts.sql`. `sql/doctor_migration_version.sql` reads `goose_db_version` directly so doctor never creates that table on an unmigrated database; missing `hs_table`/`hs_meta` tables are reported as clear schema failures rather than raw SQL errors.
 - `hubsync doctor` does not replace `hubsync admin verify` (data comparison between hub and node) or the add-a-spoke verification steps in [add a spoke](add-a-spoke.md).

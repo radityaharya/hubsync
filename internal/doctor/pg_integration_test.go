@@ -107,6 +107,64 @@ func TestDoctorIntegration_SchemaFailsOnUnmigratedDB(t *testing.T) {
 	}
 }
 
+func TestDoctorIntegration_UnmigratedDBReadOnlyAndClear(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewDB(t)
+	dsn := testutil.DSN(t, pool)
+	var gooseBefore bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.goose_db_version') IS NOT NULL`).Scan(&gooseBefore); err != nil {
+		t.Fatalf("check goose_db_version before doctor: %v", err)
+	}
+	if gooseBefore {
+		t.Fatal("fresh database already has goose_db_version")
+	}
+	pg, err := doctor.OpenPG(ctx, dsn)
+	if err != nil {
+		t.Fatalf("OpenPG: %v", err)
+	}
+	defer pg.Close()
+
+	rep := doctor.Run(ctx, hubCfg(dsn), doctor.Env{
+		Clock:           clock.Real{},
+		DB:              pg,
+		BinaryMigration: doctor.BinaryMigrationVersion(),
+		StatFS:          doctor.RealStatFS,
+	})
+	if rep.ExitCode() != 2 {
+		t.Fatalf("ExitCode = %d, want 2: %+v", rep.ExitCode(), rep.Checks)
+	}
+	var gooseTable bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.goose_db_version') IS NOT NULL`).Scan(&gooseTable); err != nil {
+		t.Fatalf("check goose_db_version after doctor: %v", err)
+	}
+	if gooseTable {
+		t.Error("doctor created goose_db_version on an unmigrated database")
+	}
+	schema := findCheck(t, rep, "schema")
+	if schema.Status != doctor.StatusFail ||
+		!strings.Contains(schema.Detail, "missing hs_ tables") ||
+		!strings.Contains(schema.Detail, "database migration 0") {
+		t.Errorf("schema = %+v, want fail for missing hs_ tables at migration 0", schema)
+	}
+	capture := findCheck(t, rep, "capture")
+	if capture.Status != doctor.StatusFail ||
+		!strings.Contains(capture.Detail, "hs_table table is missing") ||
+		!strings.Contains(capture.Fix, "admin migrate up") {
+		t.Errorf("capture = %+v, want clear fail naming the missing hs_table and migrate up", capture)
+	}
+	applying := findCheck(t, rep, "applying_role")
+	if applying.Status != doctor.StatusFail ||
+		!strings.Contains(applying.Detail, "hs_meta table is missing") ||
+		!strings.Contains(applying.Fix, "admin migrate up") {
+		t.Errorf("applying_role = %+v, want clear fail naming the missing hs_meta and migrate up", applying)
+	}
+	for _, c := range rep.Checks {
+		if strings.Contains(c.Detail, "SQLSTATE") || strings.Contains(c.Detail, "ERROR:") {
+			t.Errorf("check %s leaks a raw SQL error: %+v", c.Name, c)
+		}
+	}
+}
+
 func TestDoctorIntegration_SchemaFailsWhenMigrationBehind(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "hub")

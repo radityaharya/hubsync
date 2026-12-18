@@ -6,6 +6,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -366,9 +367,25 @@ func CheckSchema(h HSTables, dbVersion, binVersion int64, hsErr, versionErr erro
 	}
 }
 
+// Sentinels returned by the PG adapter when the database has not been
+// migrated yet, so the checks report a clear action instead of a raw SQL
+// error or the "old install" warning.
+var (
+	errHSTableMissing = errors.New("hs_table table is missing")
+	errHSMetaMissing  = errors.New("hs_meta table is missing")
+)
+
 // CheckCapture reports capture verify drift, reusing the admin capture
 // installer's verification logic.
 func CheckCapture(drifts []admin.Drift, err error) Check {
+	if errors.Is(err, errHSTableMissing) {
+		return Check{
+			Name:   "capture",
+			Status: StatusFail,
+			Detail: "hs_table table is missing; capture is not installed",
+			Fix:    "run hubsync admin migrate up, then hubsync admin capture install --all",
+		}
+	}
 	if err != nil {
 		return Check{
 			Name:   "capture",
@@ -420,6 +437,14 @@ func CheckCaptureFunctions() Check {
 // use hubsync.applying='on'. A missing key is an old install: capture still
 // uses the previous fallback (any role) and admin init should be re-run.
 func CheckApplyingRole(role string, err error) Check {
+	if errors.Is(err, errHSMetaMissing) {
+		return Check{
+			Name:   "applying_role",
+			Status: StatusFail,
+			Detail: "hs_meta table is missing; applying_role is not recorded",
+			Fix:    "run hubsync admin migrate up, then hubsync admin init",
+		}
+	}
 	if err != nil {
 		return Check{
 			Name:   "applying_role",

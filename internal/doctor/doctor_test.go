@@ -384,6 +384,13 @@ func TestDoctor_CheckCapture(t *testing.T) {
 			wantFix:    "capture install",
 		},
 		{
+			name:       "hs_table missing on unmigrated database",
+			err:        errHSTableMissing,
+			wantStatus: StatusFail,
+			wantDetail: "hs_table table is missing",
+			wantFix:    "admin migrate up",
+		},
+		{
 			name:       "verify error fails",
 			err:        errors.New("hs_table missing"),
 			wantStatus: StatusFail,
@@ -1167,6 +1174,10 @@ func TestDoctor_CheckApplyingRole(t *testing.T) {
 	t.Run("old install warns", func(t *testing.T) {
 		c := CheckApplyingRole("", nil)
 		assertCheck(t, c, StatusWarn, "applying_role", "admin init")
+	})
+	t.Run("unmigrated database fails clearly", func(t *testing.T) {
+		c := CheckApplyingRole("", errHSMetaMissing)
+		assertCheck(t, c, StatusFail, "hs_meta table is missing", "admin migrate up")
 	})
 	t.Run("read error fails", func(t *testing.T) {
 		c := CheckApplyingRole("", errors.New("boom"))

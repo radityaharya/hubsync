@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/admin"
-	"hubsync/internal/db"
 	sqlfs "hubsync/sql"
 )
 
@@ -17,10 +17,19 @@ var (
 	doctorSettingsSQL         = sqlfs.Must("doctor_settings.sql")
 	doctorPrivilegesSQL       = sqlfs.Must("doctor_privileges.sql")
 	doctorHSTablesSQL         = sqlfs.Must("doctor_hs_tables.sql")
+	doctorMigrationVersionSQL = sqlfs.Must("doctor_migration_version.sql")
 	doctorPGStatStatementsSQL = sqlfs.Must("doctor_pg_stat_statements.sql")
 	doctorApplyingRoleSQL     = sqlfs.Must("doctor_applying_role.sql")
 	doctorPreparedXactsSQL    = sqlfs.Must("doctor_prepared_xacts.sql")
 )
+
+// isUndefinedTable reports whether err is PostgreSQL's undefined_table error.
+// Checked on an unmigrated database where the table doctor probes (hs_meta,
+// goose_db_version) does not exist yet.
+func isUndefinedTable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42P01"
+}
 
 // PG implements DB over a pgx pool. Unlike db.NewPool it does not ping or run
 // AfterConnect DDL on open, so doctor never writes to the database and the
@@ -191,10 +200,15 @@ func (p *PG) HSTables(ctx context.Context) (HSTables, error) {
 }
 
 // MigrationVersion returns the highest migration version recorded in the
-// database.
+// database. It reads goose_db_version directly instead of using the goose
+// provider, which creates and seeds the table when it is missing; doctor must
+// not write to the database. A missing goose_db_version means version 0.
 func (p *PG) MigrationVersion(ctx context.Context) (int64, error) {
-	v, err := db.MigrationVersion(ctx, p.pool)
-	if err != nil {
+	var v int64
+	if err := p.pool.QueryRow(ctx, doctorMigrationVersionSQL).Scan(&v); err != nil {
+		if isUndefinedTable(err) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("read migration version: %w", err)
 	}
 	return v, nil
@@ -202,13 +216,24 @@ func (p *PG) MigrationVersion(ctx context.Context) (int64, error) {
 
 // Capture runs the same capture verification as admin capture verify.
 func (p *PG) Capture(ctx context.Context) ([]admin.Drift, error) {
-	return admin.NewCaptureInstaller(p.pool).Verify(ctx)
+	drifts, err := admin.NewCaptureInstaller(p.pool).Verify(ctx)
+	if err != nil {
+		if isUndefinedTable(err) {
+			return nil, errHSTableMissing
+		}
+		return nil, err
+	}
+	return drifts, nil
 }
 
 // ApplyingRole returns hs_meta.applying_role, or "" when the key is absent.
+// A missing hs_meta table is reported as errHSMetaMissing.
 func (p *PG) ApplyingRole(ctx context.Context) (string, error) {
 	var role string
 	if err := p.pool.QueryRow(ctx, doctorApplyingRoleSQL).Scan(&role); err != nil {
+		if isUndefinedTable(err) {
+			return "", errHSMetaMissing
+		}
 		return "", fmt.Errorf("read hs_meta applying_role: %w", err)
 	}
 	return role, nil
