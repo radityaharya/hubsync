@@ -1558,7 +1558,7 @@ func (e *dbEnv) quiesce(ctx context.Context, timeout time.Duration) (*Violation,
 			if deadlineCtx.Err() != nil {
 				return &Violation{
 					Invariant: "I5_no_stuck_batch",
-					Detail:    "quiesce timeout: " + err.Error(),
+					Detail:    quiesceTimeoutDetail(err, lastDetail),
 				}, nil
 			}
 			return nil, fmt.Errorf("quiesce: %w", err)

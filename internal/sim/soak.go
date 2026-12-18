@@ -134,7 +134,7 @@ func (e *dbEnv) soakQuiesce(ctx context.Context, timeout time.Duration) (*Violat
 			if deadlineCtx.Err() != nil {
 				return &Violation{
 					Invariant: "I5_no_stuck_batch",
-					Detail:    "quiesce timeout: " + err.Error(),
+					Detail:    quiesceTimeoutDetail(err, lastDetail),
 				}, nil
 			}
 			return nil, fmt.Errorf("quiesce: %w", err)
@@ -152,6 +152,20 @@ func (e *dbEnv) soakQuiesce(ctx context.Context, timeout time.Duration) (*Violat
 		case <-ticker.C:
 		}
 	}
+}
+
+// quiesceTimeoutDetail formats a quiesce deadline that interrupted a check,
+// keeping the last observed violation so the report shows what was stuck
+// instead of only the interrupted query.
+func quiesceTimeoutDetail(err error, lastDetail string) string {
+	detail := "quiesce timeout"
+	if err != nil {
+		detail += ": " + err.Error()
+	}
+	if lastDetail != "" {
+		detail += " (last violation: " + lastDetail + ")"
+	}
+	return detail
 }
 
 func (e *dbEnv) soakCheckInvariants(ctx context.Context) ([]Violation, error) {

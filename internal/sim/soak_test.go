@@ -523,3 +523,13 @@ func TestSoak_GoroutineGrowthGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestSoak_QuiesceTimeoutDetailKeepsLastViolation(t *testing.T) {
+	if got, want := quiesceTimeoutDetail(errors.New("db: begin: deadline"), ""), "quiesce timeout: db: begin: deadline"; got != want {
+		t.Fatalf("quiesceTimeoutDetail(no previous) = %q, want %q", got, want)
+	}
+	got := quiesceTimeoutDetail(errors.New("db: begin: deadline"), "node=store1 table=hs_batch status=sent")
+	if !strings.Contains(got, "db: begin: deadline") || !strings.Contains(got, "last violation: node=store1 table=hs_batch status=sent") {
+		t.Fatalf("quiesceTimeoutDetail = %q, want error and last violation", got)
+	}
+}
