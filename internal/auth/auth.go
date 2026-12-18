@@ -20,6 +20,11 @@ const (
 	TokenBytes = 32
 	// PrevKeyPrefix prefixes the hs_meta key holding a node's previous token.
 	PrevKeyPrefix = "token_prev:"
+	// RotatedKeyPrefix prefixes the hs_meta key recording the last rotation time.
+	RotatedKeyPrefix = "token_rotated:"
+	// LastUsedKeyPrefix prefixes the hs_meta key recording the last successful
+	// token authentication time.
+	LastUsedKeyPrefix = "token_last_used:"
 )
 
 // HashToken returns the sha256 of the token text. This is the value stored in
@@ -46,6 +51,16 @@ func NewToken(r io.Reader) (plain string, hash []byte, err error) {
 // PrevKey returns the hs_meta key for nodeID's previous token grace entry.
 func PrevKey(nodeID string) string {
 	return PrevKeyPrefix + nodeID
+}
+
+// RotatedKey returns the hs_meta key holding nodeID's last token rotation time.
+func RotatedKey(nodeID string) string {
+	return RotatedKeyPrefix + nodeID
+}
+
+// LastUsedKey returns the hs_meta key holding nodeID's last token use time.
+func LastUsedKey(nodeID string) string {
+	return LastUsedKeyPrefix + nodeID
 }
 
 // PreviousToken is a parsed previous-token grace entry.

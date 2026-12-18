@@ -357,6 +357,11 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		if _, err := tx.Exec(ctx, metaDeleteSQL, tokenauth.PrevKey(id)); err != nil {
 			return fmt.Errorf("delete previous token entry: %w", err)
 		}
+		for _, key := range []string{tokenauth.RotatedKey(id), tokenauth.LastUsedKey(id)} {
+			if _, err := tx.Exec(ctx, metaDeleteSQL, key); err != nil {
+				return fmt.Errorf("delete %s: %w", key, err)
+			}
+		}
 		if _, err := tx.Exec(ctx, nodeDeleteSQL, id); err != nil {
 			return fmt.Errorf("delete hs_node: %w", err)
 		}

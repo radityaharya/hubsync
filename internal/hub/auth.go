@@ -163,6 +163,10 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 				}
 			}
 
+			if rec, ok := l.(TokenUsageRecorder); ok {
+				rec.RecordTokenUse(r.Context(), nodeID, clk.Now().UTC())
+			}
+
 			ctx := context.WithValue(r.Context(), nodeContextKey{}, nodeID)
 			ctx = context.WithValue(ctx, nodeStatusContextKey{}, status)
 			next.ServeHTTP(w, r.WithContext(ctx))
