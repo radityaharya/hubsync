@@ -177,16 +177,26 @@ func TestSec_NodeTokenAttackTable(t *testing.T) {
 
 	// No spelling of the 43-char token other than the canonical one works.
 	// The hub hashes the token text and never decodes it, so the unused
-	// trailing bits of base64 cannot give a second valid token.
+	// trailing bits of base64 cannot give a second valid token. Repeated
+	// wrong tokens from one address for one node are throttled (429) by the
+	// failed-auth limiter, and the canonical token still authenticates.
+	throttled := 0
 	for i := 0; i < len(lastChars); i++ {
 		variant := good1[:len(good1)-1] + string(lastChars[i])
-		want := 401
-		if variant == good1 {
-			want = 200
+		rec := do("store1", variant, nil, http.MethodPost, "/v1/hello", helloFor("store1"))
+		switch {
+		case variant == good1:
+			if rec.Code != 200 {
+				t.Errorf("canonical token: status = %d, want 200 even after failed attempts", rec.Code)
+			}
+		case rec.Code == 429:
+			throttled++
+		case rec.Code != 401:
+			t.Errorf("last character %q: status = %d, want 401 or 429", lastChars[i], rec.Code)
 		}
-		if rec := do("store1", variant, nil, http.MethodPost, "/v1/hello", helloFor("store1")); rec.Code != want {
-			t.Errorf("last character %q: status = %d, want %d", lastChars[i], rec.Code, want)
-		}
+	}
+	if throttled == 0 {
+		t.Errorf("no wrong-token attempt was throttled after %d failures from one address", len(lastChars))
 	}
 }
 
