@@ -170,6 +170,80 @@ func TestAgentConfig_SyncConfigRealDB(t *testing.T) {
 	}
 }
 
+func TestAgentConfig_SyncConfigReconcilesLWWRouteChanges(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	if _, err := pool.Exec(ctx, `CREATE TABLE public.lww_items (
+		id int PRIMARY KEY, name text NOT NULL,
+		updated_at timestamptz NOT NULL, updated_by text NOT NULL, deleted_at timestamptz)`); err != nil {
+		t.Fatalf("create public.lww_items: %v", err)
+	}
+
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 1,
+		Channels: []wire.ChannelConfig{{
+			Channel: "shared", Priority: 30, MaxRows: 20000, MaxBytes: 33554432, Enabled: true,
+		}},
+		Tables: []wire.TableConfig{{
+			Table: "public.lww_items", Channel: "shared", CaptureMode: "row", PKCols: []string{"id"},
+		}},
+		Routes: []wire.RouteConfig{{
+			Table: "public.lww_items", FromGroup: "store", ToGroup: "hub", LWW: true, Enabled: true,
+		}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := wire.EncodeConfig(w, cfg); err != nil {
+			t.Errorf("EncodeConfig: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a, err := agent.New(agent.Options{
+		NodeID:       "store1",
+		HubURL:       srv.URL,
+		Token:        "tok",
+		HTTPClient:   &http.Client{},
+		Pool:         pool,
+		Logger:       cfLogger(),
+		Version:      "test",
+		PollInterval: time.Second,
+		Registry:     prometheus.NewRegistry(),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	touchTriggers := func() int {
+		var n int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*)
+			  FROM pg_trigger tg
+			  JOIN pg_class c ON c.oid = tg.tgrelid
+			  JOIN pg_namespace ns ON ns.oid = c.relnamespace
+			 WHERE ns.nspname = 'public' AND c.relname = 'lww_items'
+			   AND NOT tg.tgisinternal
+			   AND tg.tgname IN ('hs_touch', 'hs_lww_nodelete')`).Scan(&n); err != nil {
+			t.Fatalf("count touch triggers: %v", err)
+		}
+		return n
+	}
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+	if n := touchTriggers(); n != 2 {
+		t.Fatalf("touch triggers with lww route = %d, want 2", n)
+	}
+
+	cfg.ConfigVersion = 2
+	cfg.Routes[0].LWW = false
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("second SyncConfig: %v", err)
+	}
+	if n := touchTriggers(); n != 0 {
+		t.Fatalf("touch triggers after lww route turned off = %d, want 0", n)
+	}
+}
+
 func TestAgentConfig_SyncConfigTransactionRollback(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "store1")

@@ -170,6 +170,8 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 			if err := capture.InstallTouch(ctx, tx, key); err != nil {
 				return fmt.Errorf("install touch triggers: %w", err)
 			}
+		} else if err := capture.RemoveTouch(ctx, tx, key); err != nil {
+			return fmt.Errorf("remove stale touch triggers: %w", err)
 		}
 		return nil
 	})
@@ -405,7 +407,12 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 				}
 			}
 
+			handledMode := make(map[string]bool)
 			if lwwTables[key] {
+				// VerifyTouch owns these two triggers for LWW tables, so the
+				// generic orphan check below must not report them again.
+				handledMode["hs_touch"] = true
+				handledMode["hs_lww_nodelete"] = true
 				touch, err := capture.VerifyTouch(ctx, tx, key)
 				if err != nil {
 					return err
@@ -413,7 +420,6 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 				drifts = append(drifts, touchDrifts(key, touch)...)
 			}
 
-			handledMode := make(map[string]bool)
 			switch row.mode {
 			case "row":
 				var stmtTriggers []string

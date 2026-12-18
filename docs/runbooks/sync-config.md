@@ -56,7 +56,7 @@ Status: `hubsync admin plan -f` — implemented; `hubsync admin apply -f` (with 
 
    `admin backfill` re-emits every current row of `T` from the local node as `I` rows, 5,000 rows per transaction, each registered with `hs_register`, at the table's channel priority (spec section 9). Use the exact table/node arguments printed by `plan`.
 
-6. Let agents converge configuration. Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when behind; they apply `hs_table` changes by installing or removing triggers through the same code as `hubsync admin capture install` (spec section 6). A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued. Verify capture on every node after changes:
+6. Let agents converge configuration. Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when behind; they apply `hs_table` changes and enabled LWW route changes by installing or removing capture and touch triggers through the same code as `hubsync admin capture install` (spec section 6). `admin capture install --all` also removes stale `hs_touch`/`hs_lww_nodelete` triggers from tables that no longer have an enabled LWW route. A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued. Verify capture on every node after changes:
 
    ```sh
    hubsync admin capture verify

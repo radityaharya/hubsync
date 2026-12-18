@@ -235,6 +235,7 @@ func TestAgentConfig_ReconcilesChangedTables(t *testing.T) {
 		name        string
 		old         []tableRow
 		tables      []wire.TableConfig
+		routeLWW    bool
 		wantInstall []string
 		wantRemove  []string
 	}{
@@ -250,9 +251,26 @@ func TestAgentConfig_ReconcilesChangedTables(t *testing.T) {
 			wantInstall: []string{"public.a"},
 		},
 		{
-			name:   "unchanged",
-			old:    []tableRow{oldRow("public.a", "row")},
-			tables: []wire.TableConfig{tbl("public.a", "row")},
+			name:     "unchanged",
+			old:      []tableRow{oldRow("public.a", "row")},
+			tables:   []wire.TableConfig{tbl("public.a", "row")},
+			routeLWW: false,
+		},
+		{
+			name:        "lww route turned on",
+			old:         []tableRow{oldRow("public.a", "row")},
+			tables:      []wire.TableConfig{tbl("public.a", "row")},
+			routeLWW:    true,
+			wantInstall: []string{"public.a"},
+		},
+		{
+			name: "lww route turned off",
+			old: []tableRow{{
+				Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}, LWW: true,
+			}},
+			tables:      []wire.TableConfig{tbl("public.a", "row")},
+			routeLWW:    false,
+			wantInstall: []string{"public.a"},
 		},
 		{
 			name:       "removed",
@@ -277,7 +295,7 @@ func TestAgentConfig_ReconcilesChangedTables(t *testing.T) {
 				}},
 				Tables: tt.tables,
 				Routes: []wire.RouteConfig{{
-					Table: "public.a", FromGroup: "store", ToGroup: "hub", Filter: "", LWW: false, Enabled: true,
+					Table: "public.a", FromGroup: "store", ToGroup: "hub", Filter: "", LWW: tt.routeLWW, Enabled: true,
 				}},
 			}
 			hub := newConfigHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
