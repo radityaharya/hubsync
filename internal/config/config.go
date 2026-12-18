@@ -86,7 +86,7 @@ type HubConfig struct {
 	SpoolDir              string        `yaml:"spool_dir"`
 	MaxCompressedBody     int64         `yaml:"max_compressed_body"`
 	MaxUncompressedBody   int64         `yaml:"max_uncompressed_body"`
-	MaxDecompressionRatio int           `yaml:"max_decompression_ratio"`
+	MaxDecompressionRatio int           `yaml:"max_decompression_ratio"` // 0 disables
 	PullPoolSize          int           `yaml:"pull_pool_size"`
 	HelloPoolSize         int           `yaml:"hello_pool_size"`
 	AdminPoolSize         int           `yaml:"admin_pool_size"`
@@ -111,6 +111,7 @@ const (
 	// DefaultMaxDecompressionRatio is the decompressed/compressed ratio guard.
 	// It leaves headroom above the measured 92.6:1 gzip ratio of a legitimate
 	// 10k-row repeated-value batch while still rejecting typical zip bombs.
+	// Setting hub.max_decompression_ratio to 0 disables the guard.
 	DefaultMaxDecompressionRatio = 500
 	// DefaultPullPoolSize, DefaultHelloPoolSize and DefaultAdminPoolSize are
 	// per-class request concurrency limits over the hub database pool.
@@ -588,7 +589,7 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 		add("hub.max_uncompressed_body", "must be positive")
 	}
 	if h.MaxDecompressionRatio < 0 {
-		add("hub.max_decompression_ratio", "must not be negative")
+		add("hub.max_decompression_ratio", "must not be negative (0 disables)")
 	}
 	if h.PullPoolSize < 1 {
 		add("hub.pull_pool_size", "must be at least 1")

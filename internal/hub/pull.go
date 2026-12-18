@@ -248,7 +248,7 @@ func (s *Server) streamPullBatch(
 		panic(http.ErrAbortHandler)
 	}
 
-	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), wire.EncZstd)
+	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), s.compression)
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Content-Encoding", string(enc))
 	w.WriteHeader(http.StatusOK)

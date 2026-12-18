@@ -181,6 +181,28 @@ func TestPush_DecompressionRatioGuard(t *testing.T) {
 	}
 }
 
+func TestPush_DecompressionRatioZeroDisablesGuard(t *testing.T) {
+	ap := &fakeBatchApplier{result: apply.Applied}
+	s := newPushServer(t, ap, 0, "active")
+	s.maxDecompressionRatio = 0
+
+	bigName := strings.Repeat("a", 1<<20)
+	rows := make([]wire.Row, 70)
+	for i := range rows {
+		rows[i] = pushRow(pushTestNode, bigName)
+		rows[i].Seq = int64(i + 1)
+	}
+	body := encodePushBatch(t, pushHeader(pushTestNode, pushTestChan, len(rows)), rows...)
+	compressed := compressPushBody(t, body, wire.EncGzip)
+	rec := doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "gzip", compressed)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 with ratio guard disabled (body: %s)", rec.Code, rec.Body.String())
+	}
+	if got := ap.callCount(); got != 1 {
+		t.Fatalf("applier calls = %d, want 1", got)
+	}
+}
+
 // TestPush_DecompressionRatioAllowsMaxRows pushes twenty captured rows just
 // under 1 MiB of repetitive text with zstd (over 1000:1) at the default ratio:
 // it is a legitimate batch and must reach the applier.
@@ -500,6 +522,7 @@ func TestPool_AuthNotStarvedWhileApplyWorkersBusy(t *testing.T) {
 		pushTestNode: {hash: HashToken(pushTestToken), status: "active"},
 	}}
 	s.applier = ap
+	s.channelBacklog = func(context.Context, string) (int64, error) { return 0, nil }
 	s.schemaVersionFunc = func(context.Context) (int64, error) { return 1, nil }
 	s.handler = s.buildHandler()
 

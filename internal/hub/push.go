@@ -15,6 +15,7 @@ import (
 	"hubsync/internal/apply"
 	"hubsync/internal/logging"
 	"hubsync/internal/wire"
+	sqlfs "hubsync/sql"
 )
 
 // batchApplier is the part of *apply.Applier the push handler needs.
@@ -62,6 +63,20 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	if err := s.checkPushNode(r.Context(), nodeID); err != nil {
 		wire.WriteError(w, err)
 		return
+	}
+
+	if s.channelBacklogLimit > 0 && s.channelBacklog != nil {
+		backlog, err := s.channelBacklog(r.Context(), channel)
+		if err != nil {
+			s.log.Warn("channel backlog check failed",
+				logging.KeyNodeID, nodeID, logging.KeyChannel, channel, "error", err)
+		} else if backlog > s.channelBacklogLimit {
+			if s.admission != nil {
+				s.admission.noteResult(channel, "busy_backlog")
+			}
+			wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, poolBusyRetry, "channel backlog over limit"))
+			return
+		}
 	}
 
 	// Reject an already-busy channel before reading the body: reuploads of a
@@ -212,6 +227,21 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("write push response failed",
 			logging.KeyNodeID, nodeID, logging.KeyChannel, channel, "error", err)
 	}
+}
+
+var hubChannelBacklogSQL = sqlfs.Must("hub_channel_backlog.sql")
+
+// queryChannelBacklog returns the rows waiting in the hub outbox for active
+// store peers on channel, matching the metrics_peer_backlog definition.
+func (s *Server) queryChannelBacklog(ctx context.Context, channel string) (int64, error) {
+	if s.pool == nil {
+		return 0, nil
+	}
+	var rows int64
+	if err := s.pool.QueryRow(ctx, hubChannelBacklogSQL, channel).Scan(&rows); err != nil {
+		return 0, fmt.Errorf("hub: push: channel backlog: %w", err)
+	}
+	return rows, nil
 }
 
 // maxRatioSlack is the decompressed size allowed before the ratio guard

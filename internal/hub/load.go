@@ -366,7 +366,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), wire.EncZstd)
+	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), s.compression)
 	cw, err := wire.NewCompressWriter(w, enc)
 	if err != nil {
 		wire.WriteError(w, fmt.Errorf("hub: load table: compression: %w", err))

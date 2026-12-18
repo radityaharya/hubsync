@@ -143,6 +143,36 @@ func runHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hu
 	return serveHub(ctx, cfg, logger, ls, nil)
 }
 
+// hubOptionsFromConfig maps the hub section of the process config onto
+// hub.Options. Pool, Clock, Logger, Registry and AdminExtra are filled by the
+// caller because serveHub and tests construct them differently.
+func hubOptionsFromConfig(cfg *config.Config) hub.Options {
+	lwwMaxFutureSkew := cfg.Hub.LWWMaxFutureSkew
+	maxDecompressionRatio := cfg.Hub.MaxDecompressionRatio
+	return hub.Options{
+		NodeID:                cfg.NodeID,
+		Version:               version,
+		ApplyWorkers:          cfg.Hub.ApplyWorkers,
+		ChannelBacklogLimit:   cfg.Hub.ChannelBacklogLimit,
+		MaxConcurrentLoads:    cfg.Hub.MaxConcurrentLoads,
+		LoadTTL:               cfg.Hub.LoadTTL,
+		MaxUncompressedBody:   cfg.Hub.MaxUncompressedBody,
+		MaxCompressedBody:     cfg.Hub.MaxCompressedBody,
+		MaxDecompressionRatio: &maxDecompressionRatio,
+		PushMinBytesPerSec:    cfg.Hub.PushMinBytesPerSec,
+		PushMaxDuration:       cfg.Hub.PushMaxDuration,
+		PullMinBytesPerSec:    cfg.Hub.PullMinBytesPerSec,
+		PullMaxDuration:       cfg.Hub.PullMaxDuration,
+		Compression:           cfg.Compression,
+		SpoolDir:              cfg.Hub.SpoolDir,
+		PullPoolSize:          cfg.Hub.PullPoolSize,
+		HelloPoolSize:         cfg.Hub.HelloPoolSize,
+		AdminPoolSize:         cfg.Hub.AdminPoolSize,
+		LWWMaxFutureSkew:      &lwwMaxFutureSkew,
+		RequireClientCert:     cfg.Hub.TLSClientCAFile != "",
+	}
+}
+
 // serveHub is runHub plus the SIGHUP channel (nil in tests that do not send
 // one): each value reloads the TLS certificate.
 func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *hubListeners, hup <-chan os.Signal) error {
@@ -230,32 +260,13 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 			adminExtra = consoleRT.handler
 		}
 	}
-	lwwMaxFutureSkew := cfg.Hub.LWWMaxFutureSkew
-	srv, err := hub.New(hub.Options{
-		NodeID:                cfg.NodeID,
-		Pool:                  pool,
-		Clock:                 clk,
-		Logger:                logger,
-		Version:               version,
-		Registry:              reg,
-		ApplyWorkers:          cfg.Hub.ApplyWorkers,
-		MaxConcurrentLoads:    cfg.Hub.MaxConcurrentLoads,
-		LoadTTL:               cfg.Hub.LoadTTL,
-		AdminExtra:            adminExtra,
-		MaxUncompressedBody:   cfg.Hub.MaxUncompressedBody,
-		MaxCompressedBody:     cfg.Hub.MaxCompressedBody,
-		MaxDecompressionRatio: cfg.Hub.MaxDecompressionRatio,
-		PushMinBytesPerSec:    cfg.Hub.PushMinBytesPerSec,
-		PushMaxDuration:       cfg.Hub.PushMaxDuration,
-		PullMinBytesPerSec:    cfg.Hub.PullMinBytesPerSec,
-		PullMaxDuration:       cfg.Hub.PullMaxDuration,
-		SpoolDir:              cfg.Hub.SpoolDir,
-		PullPoolSize:          cfg.Hub.PullPoolSize,
-		HelloPoolSize:         cfg.Hub.HelloPoolSize,
-		AdminPoolSize:         cfg.Hub.AdminPoolSize,
-		LWWMaxFutureSkew:      &lwwMaxFutureSkew,
-		RequireClientCert:     cfg.Hub.TLSClientCAFile != "",
-	})
+	opts := hubOptionsFromConfig(cfg)
+	opts.Pool = pool
+	opts.Clock = clk
+	opts.Logger = logger
+	opts.Registry = reg
+	opts.AdminExtra = adminExtra
+	srv, err := hub.New(opts)
 	if err != nil {
 		return err
 	}

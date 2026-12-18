@@ -38,7 +38,7 @@ type admissionHubEnv struct {
 
 // admissionStartHub starts a hub with an explicit ApplyWorkers value and an
 // optional fake clock, mirroring testutil.StartHub without editing testutil.
-func admissionStartHub(t *testing.T, workers int, fake *clock.Fake) *admissionHubEnv {
+func admissionStartHub(t *testing.T, workers int, fake *clock.Fake, mutate ...func(*hub.Options)) *admissionHubEnv {
 	t.Helper()
 	ctx := context.Background()
 	pool := testutil.NewMigratedDB(t, "hub")
@@ -51,7 +51,7 @@ func admissionStartHub(t *testing.T, workers int, fake *clock.Fake) *admissionHu
 		clk = fake
 	}
 	reg := prometheus.NewRegistry()
-	srv, err := hub.New(hub.Options{
+	opts := hub.Options{
 		NodeID:       "hub",
 		Pool:         pool,
 		Clock:        clk,
@@ -59,7 +59,11 @@ func admissionStartHub(t *testing.T, workers int, fake *clock.Fake) *admissionHu
 		Version:      "test",
 		Registry:     reg,
 		ApplyWorkers: workers,
-	})
+	}
+	for _, m := range mutate {
+		m(&opts)
+	}
+	srv, err := hub.New(opts)
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}

@@ -128,3 +128,26 @@ func TestHubCmd_ConsolePlaintextExposure(t *testing.T) {
 		t.Errorf("override warning missing: %s", buf.String())
 	}
 }
+
+func TestHubOptionsFromConfig(t *testing.T) {
+	cfg := config.Default()
+	cfg.NodeID = "hub"
+	cfg.Role = config.RoleHub
+	cfg.Compression = "gzip"
+	cfg.Hub.ChannelBacklogLimit = 12345
+	cfg.Hub.MaxDecompressionRatio = 0
+	cfg.Hub.LWWMaxFutureSkew = 0
+	cfg.Hub.ApplyWorkers = 7
+	cfg.Hub.SpoolDir = "/tmp/spool"
+	opts := hubOptionsFromConfig(cfg)
+	if opts.NodeID != "hub" || opts.Compression != "gzip" || opts.ChannelBacklogLimit != 12345 ||
+		opts.ApplyWorkers != 7 || opts.SpoolDir != "/tmp/spool" {
+		t.Fatalf("hub.Options not mapped from config: %+v", opts)
+	}
+	if opts.MaxDecompressionRatio == nil || *opts.MaxDecompressionRatio != 0 {
+		t.Fatalf("MaxDecompressionRatio = %v, want pointer to 0", opts.MaxDecompressionRatio)
+	}
+	if opts.LWWMaxFutureSkew == nil || *opts.LWWMaxFutureSkew != 0 {
+		t.Fatalf("LWWMaxFutureSkew = %v, want pointer to 0", opts.LWWMaxFutureSkew)
+	}
+}

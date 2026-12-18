@@ -560,6 +560,8 @@ func TestConfig_Validate_Rules(t *testing.T) {
 		{name: "hub token_grace negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.TokenGrace = -time.Second }, wantErr: true},
 		{name: "hub lww_max_future_skew negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.LWWMaxFutureSkew = -time.Second }, wantErr: true},
 		{name: "hub lww_max_future_skew zero disables", base: validHubConfig, mutate: func(c *Config) { c.Hub.LWWMaxFutureSkew = 0 }},
+		{name: "hub max_decompression_ratio zero disables", base: validHubConfig, mutate: func(c *Config) { c.Hub.MaxDecompressionRatio = 0 }},
+		{name: "hub max_decompression_ratio negative", base: validHubConfig, mutate: func(c *Config) { c.Hub.MaxDecompressionRatio = -1 }, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -906,7 +906,7 @@ node_id: store-017
 role: agent                      # hub | agent
 database_url: postgres://hubsync@127.0.0.1:5432/pos?sslmode=verify-full
 log: { level: info, format: json }
-compression: zstd                # zstd | gzip
+compression: zstd                # zstd | gzip; agent push/pull/load and hub pull/load responses
 agent:
   hub_url: https://hub.example.com
   token_file: /etc/hubsync/token
@@ -932,7 +932,7 @@ hub:                             # used when role: hub
   spool_dir: ""                  # bounded push spool dir; empty uses the system temp dir
   max_compressed_body: 268435456 # 256 MiB wire cap before decompression
   max_uncompressed_body: 1073741824 # 1 GiB decompressed batch cap
-  max_decompression_ratio: 500   # decompressed:compressed guard (applies past 64 MiB)
+  max_decompression_ratio: 500   # decompressed:compressed guard past 64 MiB (0 disables)
   channel_backlog_limit: 2000000 # rows waiting per channel before 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2

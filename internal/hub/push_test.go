@@ -113,6 +113,7 @@ func newPushServer(t *testing.T, ap batchApplier, workers int, status string) *S
 		pushTestNode: {hash: HashToken(pushTestToken), status: status},
 	}}
 	s.applier = ap
+	s.channelBacklog = func(context.Context, string) (int64, error) { return 0, nil }
 	s.handler = s.buildHandler()
 	s.admin = s.buildAdminHandler()
 	return s
@@ -678,5 +679,61 @@ func TestPush_Metrics(t *testing.T) {
 	}
 	if !sawDuration {
 		t.Fatal("push duration histogram has no metrics")
+	}
+}
+
+func TestPush_ChannelBacklogLimit429(t *testing.T) {
+	ap := &fakeBatchApplier{result: apply.Applied}
+	s := newPushServer(t, ap, 0, "active")
+	s.channelBacklogLimit = 10
+	var gotChannel string
+	s.channelBacklog = func(_ context.Context, channel string) (int64, error) {
+		gotChannel = channel
+		return 11, nil
+	}
+	body := validPushBody(t, pushTestNode, pushTestChan)
+	rec := doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "identity", body)
+	env := assertPushError(t, rec, http.StatusTooManyRequests, "channel_busy")
+	if env.Error.RetryAfterS != 2 {
+		t.Fatalf("retry_after_s = %d, want 2", env.Error.RetryAfterS)
+	}
+	if gotChannel != pushTestChan {
+		t.Fatalf("backlog checked channel %q, want %q", gotChannel, pushTestChan)
+	}
+	if got := ap.callCount(); got != 0 {
+		t.Fatalf("applier calls = %d, want 0", got)
+	}
+
+	s.channelBacklog = func(context.Context, string) (int64, error) { return 10, nil }
+	rec = doPush(t, s.Handler(), pushTestNode, pushTestToken, pushTestChan, "identity", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status at limit = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if got := ap.callCount(); got != 1 {
+		t.Fatalf("applier calls = %d, want 1", got)
+	}
+}
+
+func TestNew_DecompressionRatioOption(t *testing.T) {
+	zero := 0
+	neg := -1
+	build := func(ratio *int) (*Server, error) {
+		return New(Options{
+			NodeID:                "hub",
+			Pool:                  &pgxpool.Pool{},
+			Registry:              prometheus.NewRegistry(),
+			MaxDecompressionRatio: ratio,
+		})
+	}
+	s, err := build(nil)
+	if err != nil || s.maxDecompressionRatio != defaultMaxDecompressionRatio {
+		t.Fatalf("nil ratio = %v, %v; want default %d", s, err, defaultMaxDecompressionRatio)
+	}
+	s, err = build(&zero)
+	if err != nil || s.maxDecompressionRatio != 0 {
+		t.Fatalf("zero ratio = %v, %v; want disabled (0)", s, err)
+	}
+	if _, err := build(&neg); err == nil {
+		t.Fatal("negative ratio accepted")
 	}
 }

@@ -280,6 +280,11 @@ func (f *fakePullOutbox) totalNextCalls() int {
 
 func newPullTestServer(t *testing.T, cutter *fakePullOutbox, status string) (*Server, *fakePullRouter) {
 	t.Helper()
+	return newPullTestServerWithOptions(t, cutter, status, nil)
+}
+
+func newPullTestServerWithOptions(t *testing.T, cutter *fakePullOutbox, status string, mutate func(*Options)) (*Server, *fakePullRouter) {
+	t.Helper()
 	if status == "" {
 		status = "active"
 	}
@@ -287,7 +292,7 @@ func newPullTestServer(t *testing.T, cutter *fakePullOutbox, status string) (*Se
 		cutter = newFakePullOutbox()
 	}
 	router := &fakePullRouter{}
-	s, err := New(Options{
+	o := Options{
 		NodeID:   "hub",
 		Pool:     &pgxpool.Pool{},
 		Clock:    &clock.Fake{T: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
@@ -295,7 +300,11 @@ func newPullTestServer(t *testing.T, cutter *fakePullOutbox, status string) (*Se
 		Registry: prometheus.NewRegistry(),
 		Router:   router,
 		Outbox:   cutter,
-	})
+	}
+	if mutate != nil {
+		mutate(&o)
+	}
+	s, err := New(o)
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
@@ -1166,4 +1175,41 @@ func TestTAPPLY5_HubPullBlockedBatchReturns204AndWarnsOncePerMinute(t *testing.T
 			t.Fatalf("status = %d, want 204", rec.Code)
 		}
 	})
+}
+
+func TestPull_ConfiguredCompressionPreferred(t *testing.T) {
+	cutter := newFakePullOutbox()
+	cutter.add(&fakePullBatch{
+		batch: &outbox.Batch{
+			ID:   uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f"),
+			Peer: pullTestNode, Channel: pullTestChan,
+			FromNo: 0, ToNo: 1, TxnCount: 1, RowCount: 1,
+		},
+		rows: []wire.Row{pullTestRow(1)},
+	})
+	s, _ := newPullTestServerWithOptions(t, cutter, "active", func(o *Options) {
+		o.Compression = "gzip"
+	})
+	rec := doPull(s.Handler(), pullTestNode, pullTestToken, "?channel="+pullTestChan, "zstd, gzip")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", ce)
+	}
+	if _, rows := decodePullResponse(t, rec); len(rows) != 1 {
+		t.Fatalf("decoded rows = %d, want 1", len(rows))
+	}
+}
+
+func TestNew_InvalidCompressionRejected(t *testing.T) {
+	_, err := New(Options{
+		NodeID:      "hub",
+		Pool:        &pgxpool.Pool{},
+		Registry:    prometheus.NewRegistry(),
+		Compression: "lz4",
+	})
+	if err == nil || !strings.Contains(err.Error(), "compression") {
+		t.Fatalf("New invalid compression err = %v, want compression error", err)
+	}
 }

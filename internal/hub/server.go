@@ -39,6 +39,7 @@ const (
 	defaultPullPoolSize          = 8
 	defaultHelloPoolSize         = 8
 	defaultAdminPoolSize         = 2
+	defaultChannelBacklogLimit   = 2_000_000
 )
 
 // Options configures a hub Server.
@@ -50,6 +51,7 @@ type Options struct {
 	Version               string
 	Registry              *prometheus.Registry       // non-nil; caller creates; never the global default
 	ApplyWorkers          int                        // max concurrent applies; default 16
+	ChannelBacklogLimit   int64                      // rows waiting per channel before 429 channel_busy; default 2,000,000
 	Applier               *apply.Applier             // optional; built from Pool/Clock/Logger when nil
 	Channels              map[string]ChannelSettings // optional channel settings override for tests; nil loads hs_channel
 	Router                pullRouter                 // optional; built from Pool when nil (tests)
@@ -61,11 +63,12 @@ type Options struct {
 	AdminExtra            http.Handler               // optional; mounted on the admin listener at /console/* with GET / -> /console/
 	MaxUncompressedBody   int64                      // decompressed push body cap; default 1 GiB
 	MaxCompressedBody     int64                      // compressed push body cap; default 256 MiB
-	MaxDecompressionRatio int                        // decompressed:compressed ratio guard; default 500
+	MaxDecompressionRatio *int                       // decompressed:compressed ratio guard; nil default 500, pointer to 0 disables
 	PushMinBytesPerSec    int64                      // minimum push upload rate; default 4096
 	PushMaxDuration       time.Duration              // maximum push request duration; default 30m
 	PullMinBytesPerSec    int64                      // minimum pull download rate; default 4096
 	PullMaxDuration       time.Duration              // maximum pull request duration; default 30m
+	Compression           string                     // preferred response encoding for /pull and /load; default zstd
 	SpoolDir              string                     // push spool directory; empty = os.TempDir()
 	PullPoolSize          int                        // pull/ack/load DB request slots; default 8
 	HelloPoolSize         int                        // hello/config/auth DB request slots; default 8
@@ -90,9 +93,12 @@ type Server struct {
 	admin             http.Handler
 	adminExtra        http.Handler
 	requireClientCert bool
+	compression       wire.Encoding
 
 	applier               batchApplier
 	admission             *Admission
+	channelBacklogLimit   int64
+	channelBacklog        func(context.Context, string) (int64, error)
 	maxPushBody           int64
 	maxCompressedBody     int64
 	maxDecompressionRatio int
@@ -147,6 +153,14 @@ func New(o Options) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	comp := o.Compression
+	if comp == "" {
+		comp = string(wire.EncZstd)
+	}
+	compression, err := wire.ParseEncoding(comp)
+	if err != nil {
+		return nil, fmt.Errorf("hub: compression: %w", err)
+	}
 	s := &Server{
 		nodeID:            o.NodeID,
 		pool:              o.Pool,
@@ -156,6 +170,7 @@ func New(o Options) (*Server, error) {
 		registry:          o.Registry,
 		adminExtra:        o.AdminExtra,
 		requireClientCert: o.RequireClientCert,
+		compression:       compression,
 	}
 	workers := o.ApplyWorkers
 	if workers <= 0 {
@@ -223,10 +238,19 @@ func New(o Options) (*Server, error) {
 	if s.maxCompressedBody <= 0 {
 		s.maxCompressedBody = defaultMaxCompressedBody
 	}
-	s.maxDecompressionRatio = o.MaxDecompressionRatio
-	if s.maxDecompressionRatio <= 0 {
+	switch {
+	case o.MaxDecompressionRatio == nil:
 		s.maxDecompressionRatio = defaultMaxDecompressionRatio
+	case *o.MaxDecompressionRatio < 0:
+		return nil, errors.New("hub: max_decompression_ratio must not be negative")
+	default:
+		s.maxDecompressionRatio = *o.MaxDecompressionRatio
 	}
+	s.channelBacklogLimit = o.ChannelBacklogLimit
+	if s.channelBacklogLimit <= 0 {
+		s.channelBacklogLimit = defaultChannelBacklogLimit
+	}
+	s.channelBacklog = s.queryChannelBacklog
 	s.pushMinBytesPerSec = o.PushMinBytesPerSec
 	if s.pushMinBytesPerSec <= 0 {
 		s.pushMinBytesPerSec = defaultPushMinBytesPerSec
