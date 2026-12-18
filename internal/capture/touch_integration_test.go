@@ -486,6 +486,60 @@ func assertTouchDrift(t *testing.T, drifts []capture.TouchDrift, trigger, kind s
 	}
 }
 
+// TestLWW_TouchMonotonicLaggingClock replaces the hs_touch_clock wrapper with
+// a controlled clock that lags behind the row's stored updated_at and checks
+// that an UPDATE still stamps strictly after OLD.updated_at, while INSERT
+// keeps using the clock value.
+func TestLWW_TouchMonotonicLaggingClock(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+	touchCreateLWWTables(t, pool, "lww_items")
+	if err := capture.InstallTouch(ctx, pool, "public.lww_items"); err != nil {
+		t.Fatalf("InstallTouch: %v", err)
+	}
+
+	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	setClock := func(ts time.Time) {
+		t.Helper()
+		touchExec(t, pool, `CREATE OR REPLACE FUNCTION hs_touch_clock() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
+			SELECT '`+ts.UTC().Format(time.RFC3339Nano)+`'::timestamptz
+		$$`)
+	}
+	setClock(fixed)
+	touchExec(t, pool, `INSERT INTO public.lww_items (id, name, updated_at, updated_by)
+		VALUES (1, 'a', '2000-01-01T00:00:00Z', 'caller')`)
+	var insAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM public.lww_items WHERE id = 1`).Scan(&insAt); err != nil {
+		t.Fatalf("read insert updated_at: %v", err)
+	}
+	if !insAt.Equal(fixed) {
+		t.Fatalf("insert updated_at = %v, want clock value %v", insAt, fixed)
+	}
+
+	// The controlled clock now lags 1 hour behind the stored row.
+	setClock(fixed.Add(-time.Hour))
+	touchExec(t, pool, `UPDATE public.lww_items SET name = 'b' WHERE id = 1`)
+	var updAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM public.lww_items WHERE id = 1`).Scan(&updAt); err != nil {
+		t.Fatalf("read update updated_at: %v", err)
+	}
+	want := insAt.Add(time.Microsecond)
+	if !updAt.Equal(want) {
+		t.Fatalf("lagging update updated_at = %v, want OLD + 1us = %v", updAt, want)
+	}
+
+	// A clock ahead of the row still stamps the clock value.
+	ahead := want.Add(time.Hour)
+	setClock(ahead)
+	touchExec(t, pool, `UPDATE public.lww_items SET name = 'c' WHERE id = 1`)
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM public.lww_items WHERE id = 1`).Scan(&updAt); err != nil {
+		t.Fatalf("read ahead update updated_at: %v", err)
+	}
+	if !updAt.Equal(ahead) {
+		t.Fatalf("ahead update updated_at = %v, want clock value %v", updAt, ahead)
+	}
+}
+
 func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewDB(t)
@@ -510,8 +564,21 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
+	if version != 11 {
+		t.Errorf("migration version = %d, want 11", version)
+	}
+	functionsExist(true)
+
+	// 00011 reverts first and keeps the touch functions (00004) in place.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00011: %v", err)
+	}
+	version, err = db.MigrationVersion(ctx, pool)
+	if err != nil {
+		t.Fatalf("MigrationVersion after down 00011: %v", err)
+	}
 	if version != 7 {
-		t.Errorf("migration version = %d, want 7", version)
+		t.Errorf("migration version after down 00011 = %d, want 7", version)
 	}
 	functionsExist(true)
 
@@ -538,8 +605,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 7 {
-		t.Errorf("migration version after re-up = %d, want 7", version)
+	if version != 11 {
+		t.Errorf("migration version after re-up = %d, want 11", version)
 	}
 	functionsExist(true)
 }
