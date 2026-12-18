@@ -195,16 +195,17 @@ next:
 	return out
 }
 
-func cliRun(t testing.TB, bin string, args ...string) (string, int) {
+// cliRun keeps stdout and stderr apart: stdout carries command results such as
+// a newly registered node token, while audit and error lines go to stderr.
+func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // test binary
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
-	code := 0
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -213,14 +214,14 @@ func cliRun(t testing.TB, bin string, args ...string) (string, int) {
 			t.Fatalf("run %v: %v", args, err)
 		}
 	}
-	return strings.TrimSpace(out.String()), code
+	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), code
 }
 
 func mustCLI(t testing.TB, bin string, args ...string) string {
 	t.Helper()
-	out, code := cliRun(t, bin, args...)
+	out, errOut, code := cliRun(t, bin, args...)
 	if code != 0 {
-		t.Fatalf("hubsync %s: exit %d\n%s", strings.Join(args, " "), code, out)
+		t.Fatalf("hubsync %s: exit %d\nstdout:\n%s\nstderr:\n%s", strings.Join(args, " "), code, out, errOut)
 	}
 	return out
 }
@@ -708,8 +709,8 @@ func (f *pfleet) finish(timeout time.Duration, hubWrites bool) {
 			if c.where != "" {
 				args = append(args, "--where", c.where)
 			}
-			if out, code := cliRun(t, f.bin, args...); code != 0 {
-				t.Errorf("admin verify %s %s: exit %d\n%s", s.id, c.table, code, out)
+			if out, errOut, code := cliRun(t, f.bin, args...); code != 0 {
+				t.Errorf("admin verify %s %s: exit %d\nstdout:\n%s\nstderr:\n%s", s.id, c.table, code, out, errOut)
 			}
 		}
 	}
