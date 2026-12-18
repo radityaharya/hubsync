@@ -907,21 +907,29 @@ One YAML file per process, with environment variable overrides (`HUBSYNC_` prefi
 node_id: store-017
 role: agent                      # hub | agent
 database_url: postgres://hubsync@127.0.0.1:5432/pos?sslmode=verify-full
+database_url_file: ""            # secret form; set exactly one of database_url or database_url_file
 log: { level: info, format: json }
 compression: zstd                # zstd | gzip; agent push/pull/load and hub pull/load responses
 agent:
   hub_url: https://hub.example.com
   token_file: /etc/hubsync/token
   tls_ca_file: /etc/hubsync/ca.pem   # optional
+  tls_client_cert_file: /etc/hubsync/client.crt # optional hub mTLS client cert
+  tls_client_key_file: /etc/hubsync/client.key  # optional key paired with tls_client_cert_file
+  admin_listen: 127.0.0.1:9091   # /healthz /readyz /metrics, never public
+  insecure_plaintext: false      # tests only: allow http:// hub_url
   poll_interval: 5s
   max_parallel_channels: 2
   max_attempts: 10
+  data_dir: /var/lib/postgresql/18/docker # optional Postgres data dir for disk telemetry
   on_row_error: block            # optional, block | dead_letter; for hub-to-spoke batches (default block)
 hub:                             # used when role: hub
   listen: :8443
   admin_listen: 127.0.0.1:9090   # /metrics, never public
   tls_cert_file: /etc/hubsync/tls.crt
   tls_key_file: /etc/hubsync/tls.key
+  tls_client_ca_file: /etc/hubsync/clients-ca.pem # optional agent mTLS client CA (requires hub TLS)
+  insecure_plaintext: false      # serve HTTP (in-process tests only)
   token_grace: 24h
   apply_workers: 16
   pull_pool_size: 8              # DB request slots for pull, ack and load
@@ -938,6 +946,7 @@ hub:                             # used when role: hub
   channel_backlog_limit: 2000000 # one store's unacked hub-outbox rows on a channel before that store's push gets 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2
+  load_ttl: 30m                  # release an unfinished load snapshot after this
   on_row_error: block            # block | dead_letter
   lww_max_future_skew: 5m        # reject LWW rows stamped further ahead; 0 disables
   console:                       # web console (D-026)
@@ -946,6 +955,8 @@ hub:                             # used when role: hub
     environment: prod            # sidebar label
     lag_target: 30s              # must be greater than 0
     public_url: ""               # install snippet base URL; empty uses the request host
+    trusted_proxies: []          # CIDRs whose X-Forwarded-For/-Proto are trusted
+    allow_plaintext_remote: false # override refusal of plaintext console on non-loopback
 ```
 
 `--config` selects the file; without it `HUBSYNC_CONFIG`, then `/etc/hubsync/config.yaml`. `agent.tls_ca_file` (optional) names a PEM bundle trusted for the hub certificate in addition to the system roots; use it for private or self-signed CAs. `hub.tls_client_ca_file` (optional, requires hub TLS) enables agent mTLS: the hub requires a client certificate signed by that CA whose CN, DNS SAN or URI SAN equals the node id, and agents present `agent.tls_client_cert_file`/`agent.tls_client_key_file`. TLS is never disabled for the agent's connection to the hub. `SIGHUP` makes the hub re-read `hub.tls_cert_file`/`hub.tls_key_file` and, when set, `hub.tls_client_ca_file`, and the agent re-read `agent.tls_ca_file` and, when set, its client certificate/key pair, without a restart; a bad new file is refused and the old one keeps serving (D-037 item 5). At start the hub writes `hub.on_row_error` to `hs_meta` key `on_row_error` (D-029), which apply reads; `agent.on_row_error` (optional, default `block`, same values) is the spoke's own setting for the hub-to-spoke batches it applies and is never read from `hs_meta`.
