@@ -182,7 +182,9 @@ every node (spec §8 "Conflict policy by table class"):
   microsecond')`, so a lagging node clock never moves a row's version
   backwards. Application writes must let `hs_touch()` stamp the row;
   `hubsync admin capture install` also installs the touch triggers for an LWW
-  table (spec §8).
+  table and removes them when the table no longer has an enabled LWW route;
+  `capture verify` reports stale touch triggers on a non-LWW table as orphan
+  triggers (spec §4, §8).
 - Shared tables use soft delete (`deleted_at`). A hard `DELETE` on an LWW table
   fails the batch as `apply_failed` (spec §8).
 - Every differing decision is written to `hs_conflict_log` with the local row,

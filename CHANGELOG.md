@@ -75,6 +75,7 @@ First public version.
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its
   row or an insert plus update of one key failed with SQLSTATE 21000.
+- An LWW route change reconciles its touch triggers on every node: disabling or clearing `lww` makes `admin capture install` and agent config sync remove `hs_touch` and `hs_lww_nodelete`, and `capture verify` reports leftover touch triggers on a non-LWW table as orphan triggers. Before, stale `hs_lww_nodelete` kept rejecting every hard `DELETE` on a table that was no longer last-write-wins and `capture verify` stayed clean; turning `lww` on for an existing table did not install the touch triggers on agents.
 - An agent that sends plain HTTP to the hub's TLS port now reports "the hub
   speaks TLS on this port; use an https:// hub_url" instead of the bare word
   "unavailable".
