@@ -15,6 +15,7 @@
 ## Reference
 
 - [Engineering spec](spec.md): the contract. DDL is in section 3 and the wire format in section 7.
+- [Design notes](design/README.md): proposed designs for hub-assigned versions and conflict resolution, continuous anti-entropy, logical decoding, ingest/apply split and scale-out.
 - [CLI reference](cli.md): generated from `--help` by `scripts/gen-cli-docs.sh`; `make docs-check` fails if it is stale.
 - [`sync.schema.json`](sync.schema.json): JSON Schema for `sync.yaml`.
 - [Benchmarks](benchmarks/README.md): capture, commit-ticket and apply measurements, plus PostgreSQL tuning.
