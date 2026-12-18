@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/nodestate"
 	sqlfs "hubsync/sql"
 )
 
@@ -68,9 +69,9 @@ func RegisterNode(ctx context.Context, pool *pgxpool.Pool, nodeID, group string,
 		return "", err
 	}
 	var hash []byte
-	status := "needs_load"
+	status := string(nodestate.NeedsLoad)
 	if group == "hub" {
-		status = "active"
+		status = string(nodestate.Active)
 	} else {
 		token, hash, err = generateToken(r)
 		if err != nil {
@@ -90,9 +91,9 @@ func RegisterNodeWithToken(ctx context.Context, pool *pgxpool.Pool, nodeID, grou
 		return err
 	}
 	var hash []byte
-	status := "needs_load"
+	status := string(nodestate.NeedsLoad)
 	if group == "hub" {
-		status = "active"
+		status = string(nodestate.Active)
 	} else {
 		if token == "" {
 			return errors.New("admin: token is required")
