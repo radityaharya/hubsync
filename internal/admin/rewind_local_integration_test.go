@@ -359,7 +359,9 @@ func TestRewindLocal_ResendsAckedRows(t *testing.T) {
 		return ok && resp.NodeStatus == "active", nil
 	})
 
-	// Six single-row transactions become three acked batches (max_rows 2).
+	// Six single-row transactions become acked batches of at most two rows
+	// (max_rows 2). The exact count depends on when the cutter runs, but it is
+	// always at least three.
 	for i := 1; i <= 6; i++ {
 		rewindLocalExec(t, a.Pool,
 			`INSERT INTO public.rewind_local_sale (id, v) VALUES ($1, $2)`,
@@ -438,8 +440,8 @@ func TestRewindLocal_ResendsAckedRows(t *testing.T) {
 		return hubRows == 6 && acked >= maxCommit, nil
 	})
 	if got := rewindLocalQueryInt(t, h.Pool,
-		`SELECT count(*) FROM hs_applied_batch WHERE peer = $1`, a.NodeID); got < spokeBatches {
-		t.Fatalf("hub applied batches after re-push = %d, want >= %d", got, spokeBatches)
+		`SELECT count(*) FROM hs_applied_batch WHERE peer = $1`, a.NodeID); got < 3 {
+		t.Fatalf("hub applied batches after re-push = %d, want >= 3 (6 rows, max_rows 2)", got)
 	}
 	spokeRows := rewindLocalReadRows(t, a.Pool)
 	hubRows := rewindLocalReadRows(t, h.Pool)
