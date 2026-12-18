@@ -90,8 +90,11 @@ type GapInfo struct {
 // janitor has recorded purge watermarks, the per-channel watermark is exact:
 // any purged transaction for the channel above acked_no is a gap. Before any
 // purge watermark exists (an upgraded or manually damaged database), it falls
-// back to comparing acked_no+1 with the oldest retained commit_no for the
-// channel; a fresh channel with no cursor row is not treated as a gap.
+// back to comparing acked_no+1 with the oldest retained commit_no over all
+// channels. Commit numbers come from one sequence shared by every channel, so a
+// channel's own oldest commit_no can be above acked_no+1 without any purge
+// (the lower numbers went to other channels); the global minimum cannot. A
+// fresh channel with no cursor row is not treated as a gap.
 func (g GapInfo) Gapped() bool {
 	if g.PurgeSeen {
 		return g.PurgedThrough > g.AckedNo

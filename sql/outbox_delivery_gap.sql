@@ -5,10 +5,11 @@ WITH cur AS (
          EXISTS (SELECT 1 FROM hs_cursor WHERE peer = $1 AND channel = $2) AS has_cursor
 ),
 ret AS (
+  -- commit numbers are global across channels, so the oldest retained one
+  -- over all channels is the purge boundary when no watermark exists
   SELECT min(commit_no)::bigint AS oldest_commit_no
     FROM hs_txn
-   WHERE channel = $2
-     AND commit_no IS NOT NULL
+   WHERE commit_no IS NOT NULL
 ),
 meta AS (
   SELECT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'purge_watermark') AS purge_seen,

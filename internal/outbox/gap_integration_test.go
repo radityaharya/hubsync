@@ -164,3 +164,30 @@ func TestReadGap_NilQueryer(t *testing.T) {
 		t.Fatal("ReadGap(nil) = nil error, want error")
 	}
 }
+
+// Commit numbers are shared by all channels. Before any purge watermark
+// exists, a channel whose first transaction is commit 3 (1 and 2 went to
+// another channel) is not a gap for a cursor at 0.
+func TestNext_NoWatermarkSparseChannelIsNotAGap(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := setup(t)
+	mustExec(t, ctx, pool, `
+		INSERT INTO hs_node (node_id, node_group, status) VALUES ('store1', 'store', 'active')`)
+	mustExec(t, ctx, pool, `
+		INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', $1, 0)`, testChannel)
+	seedTxn(t, ctx, pool, "catalog", 1, 1)
+	seedTxn(t, ctx, pool, "catalog", 2, 1)
+	seedTxn(t, ctx, pool, testChannel, 3, 1)
+
+	c := outbox.New(outbox.Options{Pool: pool})
+	b, err := c.Next(ctx, "store1", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("Next = (%+v, %v), want a batch", b, err)
+	}
+	if b.FromNo != 0 || b.ToNo != 3 {
+		t.Fatalf("batch range = (%d,%d], want (0,3]", b.FromNo, b.ToNo)
+	}
+	if got := mustQueryString(t, ctx, pool, `SELECT status FROM hs_node WHERE node_id = 'store1'`); got != "active" {
+		t.Fatalf("node status = %q, want active", got)
+	}
+}

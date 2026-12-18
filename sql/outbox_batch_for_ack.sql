@@ -14,9 +14,9 @@ cur AS (
     FROM b
 ),
 ret AS (
-  SELECT min(t.commit_no)::bigint AS oldest_commit_no
-    FROM hs_txn t, b
-   WHERE t.channel = b.channel AND t.commit_no IS NOT NULL
+  SELECT min(t.commit_no)::bigint AS oldest_commit_no  -- over all channels: numbers are global
+    FROM hs_txn t
+   WHERE t.commit_no IS NOT NULL
 ),
 meta AS (
   SELECT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'purge_watermark') AS purge_seen,

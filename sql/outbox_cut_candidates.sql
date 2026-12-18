@@ -13,9 +13,9 @@ ch AS (
   SELECT (SELECT max_rows FROM hs_channel WHERE channel = $2)::bigint AS max_rows
 ),
 ret AS (
-  SELECT min(commit_no)::bigint AS oldest_commit_no
+  SELECT min(commit_no)::bigint AS oldest_commit_no  -- over all channels: numbers are global
     FROM hs_txn
-   WHERE channel = $2 AND commit_no IS NOT NULL
+   WHERE commit_no IS NOT NULL
 ),
 meta AS (
   SELECT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'purge_watermark') AS purge_seen,
