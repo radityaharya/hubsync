@@ -16,6 +16,7 @@ import (
 
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
+	"hubsync/internal/logaudit"
 	"hubsync/internal/logging"
 	sqlfs "hubsync/sql"
 )
@@ -212,6 +213,7 @@ func (o *BatchOps) Retry(ctx context.Context, id uuid.UUID, by string) error {
 		slog.String(logging.KeyChannel, row.channel),
 		slog.String("by", by),
 	)
+	logaudit.Log(ctx, o.Logger, by, "batch.retry", id.String(), "peer", row.peer, "channel", row.channel)
 	return nil
 }
 
@@ -260,6 +262,7 @@ func (o *BatchOps) Skip(ctx context.Context, id uuid.UUID, by string) error {
 		slog.Int("row_count", row.rowCount),
 		slog.String("by", by),
 	)
+	logaudit.Log(ctx, o.Logger, by, "batch.skip", id.String(), "peer", row.peer, "channel", row.channel, "row_count", row.rowCount)
 	return nil
 }
 

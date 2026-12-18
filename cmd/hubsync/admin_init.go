@@ -46,9 +46,12 @@ func newAdminInitCmd() *cobra.Command {
 			if err := admin.Init(ctx, pool, opts); err != nil {
 				return fmt.Errorf("admin init: %w", err)
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(),
-				"initialised node %s (group %s)\n", opts.NodeID, opts.NodeGroup)
-			return err
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(),
+				"initialised node %s (group %s)\n", opts.NodeID, opts.NodeGroup); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "init", opts.NodeID, "group", opts.NodeGroup)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&f.node, "node", "", "node id (default: config node_id)")

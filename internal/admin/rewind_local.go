@@ -13,6 +13,7 @@ import (
 
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
+	"hubsync/internal/logaudit"
 	"hubsync/internal/logging"
 	sqlfs "hubsync/sql"
 )
@@ -166,6 +167,7 @@ func RewindLocal(ctx context.Context, pool *pgxpool.Pool, to time.Time, by strin
 	}
 	sort.Strings(res.TruncatedChannels)
 
+	logaudit.Log(ctx, slog.Default(), by, "rewind.local", "local", "to", toUTC.Format(time.RFC3339))
 	slog.Default().Warn("admin: rewind --local",
 		logging.KeyNodeID, localNode,
 		logging.KeyPeer, "hub",

@@ -56,6 +56,7 @@ the generated password must be changed at the next login. Nothing is logged.`,
 			if err := writeResetCredentials(cmd.OutOrStdout(), username, password); err != nil {
 				return fmt.Errorf("admin console reset-password: %w", err)
 			}
+			auditCLI(cmd, currentOperator(), "console.password.reset", username)
 			return nil
 		},
 	}

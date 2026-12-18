@@ -21,6 +21,7 @@ import (
 	"hubsync/internal/clock"
 	"hubsync/internal/console/dto"
 	"hubsync/internal/db"
+	"hubsync/internal/logaudit"
 	"hubsync/internal/logging"
 	sqlfs "hubsync/sql"
 )
@@ -141,6 +142,10 @@ func mapAdminError(err error) error {
 	default:
 		return err
 	}
+}
+
+func (o *Ops) audit(ctx context.Context, actor, action, target string, extra ...any) {
+	logaudit.Log(ctx, o.log, actor, action, target, extra...)
 }
 
 func (o *Ops) logAction(ctx context.Context, msg, actor, nodeID string, extra ...any) {

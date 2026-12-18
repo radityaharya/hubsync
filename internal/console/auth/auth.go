@@ -24,6 +24,7 @@ import (
 	"hubsync/internal/clock"
 	"hubsync/internal/console/dto"
 	"hubsync/internal/db"
+	"hubsync/internal/logaudit"
 	sqlfs "hubsync/sql"
 )
 
@@ -266,6 +267,7 @@ func (a *Auth) EnsureCredentials(ctx context.Context) (Created, error) {
 	if !created {
 		return Created{}, nil
 	}
+	logaudit.Log(ctx, a.log, "system", "console.credentials.initialize", "admin")
 	return Created{Username: "admin", Password: password, Created: true}, nil
 }
 
@@ -407,11 +409,15 @@ func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request
 	}
 	a.setSessionCookie(w, r, value, now)
 	a.throttle.succeed(now, ip, req.Username)
+	logaudit.Log(ctx, a.log, creds.Username, "console.login", creds.Username)
 	return nil
 }
 
 // Logout clears the session cookie.
 func (a *Auth) Logout(w http.ResponseWriter, r *http.Request) {
+	if user, _, ok := a.Current(r); ok {
+		logaudit.Log(r.Context(), a.log, user, "console.logout", user)
+	}
 	a.clearSessionCookie(w, r)
 }
 
@@ -659,6 +665,7 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 	if newUsername != user {
 		a.throttle.succeed(now, ip, newUsername)
 	}
+	logaudit.Log(ctx, a.log, user, "console.credentials.change", newUsername)
 	return nil
 }
 

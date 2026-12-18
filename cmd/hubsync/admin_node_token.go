@@ -74,6 +74,7 @@ The token is never logged.`,
 			if err := writeRotatedToken(cmd.OutOrStdout(), res.Token, tokenFile); err != nil {
 				return fmt.Errorf("admin node token rotate: %w", err)
 			}
+			auditCLI(cmd, currentOperator(), "node.token.rotate", node)
 			return nil
 		},
 	}

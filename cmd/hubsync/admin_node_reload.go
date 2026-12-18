@@ -34,7 +34,11 @@ func newAdminNodeReloadCmd() *cobra.Command {
 			if err := admin.ReloadNode(ctx, pool, node); err != nil {
 				return fmt.Errorf("admin node reload: %w", err)
 			}
-			return writeReloadNodeResult(cmd.OutOrStdout(), node)
+			if err := writeReloadNodeResult(cmd.OutOrStdout(), node); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "node.reload", node)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&node, "node", "", "node id")

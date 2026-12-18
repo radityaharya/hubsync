@@ -64,7 +64,11 @@ func newAdminMigrateCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), v)
 				return err
 			}
-			return db.Migrate(ctx, pool, target)
+			if err := db.Migrate(ctx, pool, target); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "migrate."+target, "database")
+			return nil
 		},
 	}
 }
@@ -103,7 +107,11 @@ func newAdminNodeRegisterCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return admin.RegisterNodeWithToken(ctx, pool, node, group, tok)
+				if err := admin.RegisterNodeWithToken(ctx, pool, node, group, tok); err != nil {
+					return err
+				}
+				auditCLI(cmd, currentOperator(), "node.register", node, "group", group)
+				return nil
 			}
 			token, err := admin.RegisterNode(ctx, pool, node, group, rand.Reader)
 			if err != nil {
@@ -114,6 +122,7 @@ func newAdminNodeRegisterCmd() *cobra.Command {
 					return err
 				}
 			}
+			auditCLI(cmd, currentOperator(), "node.register", node, "group", group)
 			return nil
 		},
 	}

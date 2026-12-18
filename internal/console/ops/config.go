@@ -288,6 +288,7 @@ func (o *Ops) ApplyConfig(ctx context.Context, actor string, req dto.PlanRequest
 	}
 	res.NewVersion = applied.ConfigVersion
 	res.Applied = true
+	o.audit(ctx, actor, "config.apply", "config", "config_version", applied.ConfigVersion)
 	o.logAction(ctx, "config applied", actor, "", "config_version", applied.ConfigVersion)
 	return res, nil
 }

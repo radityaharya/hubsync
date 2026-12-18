@@ -68,11 +68,19 @@ with this binary's migrations.`,
 				return fmt.Errorf("admin capture install: migrate up: %w", err)
 			}
 			inst := admin.NewCaptureInstaller(pool)
-			return runCaptureInstall(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), inst, func(listCtx context.Context) ([]string, error) {
+			if err := runCaptureInstall(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), inst, func(listCtx context.Context) ([]string, error) {
 				return listCaptureTables(listCtx, pool)
 			}, func(checkCtx context.Context, tables []string) ([]admin.Problem, error) {
 				return admin.CheckEligibility(checkCtx, pool, tables)
-			}, table, all, strict)
+			}, table, all, strict); err != nil {
+				return err
+			}
+			target := table
+			if all {
+				target = "all"
+			}
+			auditCLI(cmd, currentOperator(), "capture.install", target)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&table, "table", "", "schema-qualified table name (default schema public)")
@@ -114,7 +122,11 @@ func newAdminCaptureRemoveCmd() *cobra.Command {
 				return err
 			}
 			defer pool.Close()
-			return runCaptureRemove(ctx, admin.NewCaptureInstaller(pool), table)
+			if err := runCaptureRemove(ctx, admin.NewCaptureInstaller(pool), table); err != nil {
+				return err
+			}
+			auditCLI(cmd, currentOperator(), "capture.remove", table)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&table, "table", "", "schema-qualified table name (default schema public)")
