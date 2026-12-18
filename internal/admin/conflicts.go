@@ -254,10 +254,11 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 		if hasCurrent {
 			op = "U"
 		}
-		if _, err := tx.Exec(ctx, adminConflictEmitSQL, channel, localNode, c.TableName, op, string(c.PK), string(rowJSON)); err != nil {
+		var emittedBytes int64
+		if err := tx.QueryRow(ctx, adminConflictEmitSQL, channel, localNode, c.TableName, op, string(c.PK), string(rowJSON)).Scan(&emittedBytes); err != nil {
 			return fmt.Errorf("emit accepted row to outbox: %w", err)
 		}
-		if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, int64(1)); err != nil {
+		if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, int64(1), emittedBytes); err != nil {
 			return fmt.Errorf("register accepted row: %w", err)
 		}
 		tag, err := tx.Exec(ctx, adminConflictResolveSQL, id, clk.Now().UTC(), by)

@@ -118,6 +118,18 @@ func TestConflicts_ListShowAndAccept(t *testing.T) {
 	if outboxCount != 1 {
 		t.Fatalf("outbox rows after accept = %d, want exactly 1 (manual emit, no capture duplicate)", outboxCount)
 	}
+	var txnBytes, rowBytes int64
+	if err := pool.QueryRow(ctx, `SELECT t.byte_count, pg_column_size(o.row_data)
+		  FROM hs_txn t
+		  JOIN hs_outbox o ON o.day = t.day AND o.txid = t.txid AND o.channel = t.channel
+		 WHERE t.channel = 'shared' AND t.commit_no IS NOT NULL
+		 ORDER BY t.commit_no DESC
+		 LIMIT 1`).Scan(&txnBytes, &rowBytes); err != nil {
+		t.Fatalf("read accepted byte_count: %v", err)
+	}
+	if txnBytes <= 0 || rowBytes <= 0 || txnBytes < rowBytes/2 || txnBytes > rowBytes*2 {
+		t.Fatalf("accepted byte_count = %d, outbox row bytes = %d (want >0 within 2x)", txnBytes, rowBytes)
+	}
 	var origin, op string
 	var rowData string
 	if err := pool.QueryRow(ctx, `SELECT origin, op, row_data::text FROM hs_outbox
