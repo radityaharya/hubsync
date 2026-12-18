@@ -1,7 +1,7 @@
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
     SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
     FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
@@ -22,7 +22,7 @@ END $$;
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
                SELECT 1 FROM new_rows hs__n
                WHERE (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no) = (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no))) THEN
@@ -60,5 +60,10 @@ CREATE TRIGGER hs_cap_del AFTER DELETE ON public.stocktake_line
   REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_del();
 
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_ins;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_upd;
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_del;
+
 CREATE TRIGGER hs_no_truncate BEFORE TRUNCATE ON public.stocktake_line
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_no_truncate;

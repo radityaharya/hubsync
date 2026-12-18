@@ -517,3 +517,193 @@ func TestBackfill_D028_CanonicalTableNameForQuotedNames(t *testing.T) {
 		}
 	}
 }
+
+// TestBackfill_LocksChunkRowsAgainstConcurrentWriter races an application
+// update against a backfill chunk while the chunk is uncommitted. The chunk
+// row locks must make the writer wait until the backfill commits; otherwise
+// the writer gets a lower commit_no and the stale backfill image is applied
+// last by the receiver.
+func TestBackfill_LocksChunkRowsAgainstConcurrentWriter(t *testing.T) {
+	const iterations = 8
+	const pauseLock = int64(4242424243)
+	pool := testutil.NewMigratedDB(t, "store-017")
+	ctx := context.Background()
+
+	bfExec(t, pool, `
+		CREATE FUNCTION public.bf_race_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+		  IF NEW.table_name LIKE 'public.bf_race_%' AND NEW.op = 'I' THEN
+		    PERFORM pg_advisory_xact_lock(`+fmt.Sprint(pauseLock)+`);
+		  END IF;
+		  RETURN NEW;
+		END $$`)
+	bfExec(t, pool, `
+		CREATE TRIGGER bf_race_pause BEFORE INSERT ON public.hs_outbox
+		  FOR EACH ROW EXECUTE FUNCTION public.bf_race_pause()`)
+
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+
+	inst := admin.NewCaptureInstaller(pool)
+	for iter := 0; iter < iterations; iter++ {
+		t.Run(fmt.Sprintf("iteration %d", iter), func(t *testing.T) {
+			short := fmt.Sprintf("bf_race_%d", iter)
+			table := "public." + short
+			bfExec(t, pool, `CREATE TABLE `+table+` (id int PRIMARY KEY, v text)`)
+			bfExec(t, pool, `INSERT INTO `+table+` (id, v) VALUES (1, 'old')`)
+			bfRegisterTable(t, pool, table, "trading", "row", []string{"id"})
+			if err := inst.Install(ctx, table); err != nil {
+				t.Fatalf("install capture: %v", err)
+			}
+
+			if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock($1)`, pauseLock); err != nil {
+				t.Fatalf("take advisory lock: %v", err)
+			}
+			defer func() {
+				_, _ = lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, pauseLock)
+			}()
+
+			type backfillOutcome struct {
+				res admin.BackfillResult
+				err error
+			}
+			backfillDone := make(chan backfillOutcome, 1)
+			go func() {
+				res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: table})
+				backfillDone <- backfillOutcome{res: res, err: err}
+			}()
+
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				var waiting int
+				if err := pool.QueryRow(ctx, `
+					SELECT count(*)
+					  FROM pg_stat_activity
+					 WHERE datname = current_database()
+					   AND state = 'active'
+					   AND wait_event_type = 'Lock'
+					   AND wait_event = 'advisory'`).Scan(&waiting); err != nil {
+					t.Fatalf("check waiting backfill backend: %v", err)
+				}
+				if waiting > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("backfill never reached the hs_outbox pause trigger")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			writerConn, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatalf("acquire writer connection: %v", err)
+			}
+			defer writerConn.Release()
+			var writerPID int32
+			if err := writerConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
+				t.Fatalf("writer pid: %v", err)
+			}
+			writerDone := make(chan error, 1)
+			go func() {
+				_, err := writerConn.Exec(ctx, `UPDATE `+table+` SET v = 'new' WHERE id = 1`)
+				writerDone <- err
+			}()
+
+			early := false
+			writerDeadline := time.Now().Add(15 * time.Second)
+			for {
+				select {
+				case err := <-writerDone:
+					if err != nil {
+						t.Fatalf("writer update: %v", err)
+					}
+					early = true
+				default:
+				}
+				if early {
+					break
+				}
+				var waitType *string
+				if err := pool.QueryRow(ctx, `
+					SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1`,
+					writerPID).Scan(&waitType); err != nil {
+					t.Fatalf("query writer wait: %v", err)
+				}
+				if waitType != nil && *waitType == "Lock" {
+					break
+				}
+				if time.Now().After(writerDeadline) {
+					t.Fatal("writer did not complete or block")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, pauseLock); err != nil {
+				t.Fatalf("release advisory lock: %v", err)
+			}
+
+			var bf backfillOutcome
+			select {
+			case bf = <-backfillDone:
+			case <-time.After(15 * time.Second):
+				t.Fatal("backfill did not finish after pause release")
+			}
+			if bf.err != nil {
+				t.Fatalf("Backfill: %v", bf.err)
+			}
+			if bf.res.Rows != 1 || bf.res.Chunks != 1 {
+				t.Fatalf("Backfill result = %+v, want Rows=1 Chunks=1", bf.res)
+			}
+			if !early {
+				select {
+				case err := <-writerDone:
+					if err != nil {
+						t.Fatalf("writer update: %v", err)
+					}
+				case <-time.After(15 * time.Second):
+					t.Fatal("writer did not finish after backfill commit")
+				}
+			}
+
+			rows, err := pool.Query(ctx, `
+				SELECT t.commit_no, o.op::text, o.row_data->>'v'
+				  FROM hs_outbox o
+				  JOIN hs_txn t
+				    ON t.day = o.day AND t.txid = o.txid AND t.channel = o.channel
+				 WHERE o.table_name = $1 AND o.pk = '{"id": 1}'::jsonb
+				 ORDER BY t.commit_no, o.seq`, table)
+			if err != nil {
+				t.Fatalf("read ordered outbox rows: %v", err)
+			}
+			defer rows.Close()
+			type orderedRow struct {
+				commitNo int64
+				op       string
+				v        string
+			}
+			var got []orderedRow
+			for rows.Next() {
+				var r orderedRow
+				if err := rows.Scan(&r.commitNo, &r.op, &r.v); err != nil {
+					t.Fatalf("scan ordered outbox row: %v", err)
+				}
+				got = append(got, r)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows: %v", err)
+			}
+			if early {
+				t.Errorf("writer committed before the uncommitted backfill chunk finished (row lock not held)")
+			}
+			if len(got) != 2 {
+				t.Fatalf("ordered outbox rows = %+v, want 2 (backfill I then writer U)", got)
+			}
+			if got[0].op != "I" || got[0].v != "old" || got[1].op != "U" || got[1].v != "new" {
+				t.Errorf("ordered outbox rows = %+v, want I/old then U/new (stale image must not have a higher commit_no)", got)
+			}
+		})
+	}
+}

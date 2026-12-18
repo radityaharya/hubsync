@@ -68,7 +68,7 @@ func concSeedDefaultDay(t *testing.T, ctx context.Context, pool *pgxpool.Pool, d
 		FROM generate_series(1, $2::int) g`, day, n); err != nil {
 		t.Fatalf("seed hs_outbox: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE TRIGGER hs_commit_ticket`); err != nil {
+	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE ALWAYS TRIGGER hs_commit_ticket`); err != nil {
 		t.Fatalf("enable trigger after seed: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -124,13 +124,13 @@ func concTriggerEnabled(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			t.Errorf("%s has no hs_commit_ticket trigger", rel)
 			continue
 		}
-		if state != "O" {
-			t.Errorf("%s hs_commit_ticket tgenabled = %q, want O", rel, state)
+		if state != "A" {
+			t.Errorf("%s hs_commit_ticket tgenabled = %q, want A", rel, state)
 		}
 	}
 	for rel, state := range states {
-		if state != "O" {
-			t.Errorf("hs_commit_ticket on %s tgenabled = %q, want O", rel, state)
+		if state != "A" {
+			t.Errorf("hs_commit_ticket on %s tgenabled = %q, want A", rel, state)
 		}
 	}
 }

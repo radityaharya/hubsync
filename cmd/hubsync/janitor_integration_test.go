@@ -75,7 +75,7 @@ func janitorSeedOldRows(t *testing.T, pool *pgxpool.Pool, day time.Time) {
 		FROM generate_series(1, 5) g`, day); err != nil {
 		t.Fatalf("seed hs_outbox: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE TRIGGER hs_commit_ticket`); err != nil {
+	if _, err := tx.Exec(ctx, `ALTER TABLE hs_txn ENABLE ALWAYS TRIGGER hs_commit_ticket`); err != nil {
 		t.Fatalf("enable commit ticket: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

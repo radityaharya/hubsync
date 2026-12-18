@@ -57,7 +57,7 @@ func TestDoctorIntegration_DBChecksHealthyOnMigratedDB(t *testing.T) {
 	for _, name := range []string{
 		"database", "server_version", "privileges", "schema", "capture",
 		"capture_functions", "max_connections", "track_functions", "timeouts",
-		"pg_stat_statements",
+		"pg_stat_statements", "applying_role", "prepared_transactions",
 	} {
 		c := findCheck(t, rep, name)
 		if c.Status != doctor.StatusOK {
@@ -71,6 +71,10 @@ func TestDoctorIntegration_DBChecksHealthyOnMigratedDB(t *testing.T) {
 	server := findCheck(t, rep, "server_version")
 	if !strings.Contains(server.Detail, "wal_level=") {
 		t.Errorf("server_version detail = %q, want wal_level reported", server.Detail)
+	}
+	prep := findCheck(t, rep, "prepared_transactions")
+	if !strings.Contains(prep.Detail, "max_prepared_transactions=") {
+		t.Errorf("prepared_transactions detail = %q, want max_prepared_transactions reported", prep.Detail)
 	}
 }
 
@@ -217,5 +221,32 @@ func TestDoctorIntegration_MaxConnectionsExceededFails(t *testing.T) {
 	}
 	if rep.ExitCode() != 2 {
 		t.Errorf("ExitCode = %d, want 2", rep.ExitCode())
+	}
+}
+
+func TestDoctorIntegration_ApplyingRoleMissingWarns(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	if _, err := pool.Exec(ctx, `DELETE FROM hs_meta WHERE key = 'applying_role'`); err != nil {
+		t.Fatalf("delete applying_role: %v", err)
+	}
+	dsn := testutil.DSN(t, pool)
+	pg, err := doctor.OpenPG(ctx, dsn)
+	if err != nil {
+		t.Fatalf("OpenPG: %v", err)
+	}
+	defer pg.Close()
+	rep := doctor.Run(ctx, hubCfg(dsn), doctor.Env{
+		Clock:           clock.Real{},
+		DB:              pg,
+		BinaryMigration: doctor.BinaryMigrationVersion(),
+		StatFS:          doctor.RealStatFS,
+	})
+	c := findCheck(t, rep, "applying_role")
+	if c.Status != doctor.StatusWarn || !strings.Contains(c.Detail, "applying_role") {
+		t.Errorf("applying_role = %+v, want warn about missing key", c)
+	}
+	if rep.ExitCode() != 1 {
+		t.Errorf("ExitCode = %d, want 1", rep.ExitCode())
 	}
 }

@@ -18,6 +18,8 @@ var (
 	doctorPrivilegesSQL       = sqlfs.Must("doctor_privileges.sql")
 	doctorHSTablesSQL         = sqlfs.Must("doctor_hs_tables.sql")
 	doctorPGStatStatementsSQL = sqlfs.Must("doctor_pg_stat_statements.sql")
+	doctorApplyingRoleSQL     = sqlfs.Must("doctor_applying_role.sql")
+	doctorPreparedXactsSQL    = sqlfs.Must("doctor_prepared_xacts.sql")
 )
 
 // PG implements DB over a pgx pool. Unlike db.NewPool it does not ping or run
@@ -88,6 +90,12 @@ func (p *PG) Settings(ctx context.Context) (Settings, error) {
 				return Settings{}, fmt.Errorf("parse max_connections %q: %w", setting, err)
 			}
 			s.MaxConnections = n
+		case "max_prepared_transactions":
+			n, err := strconv.Atoi(setting)
+			if err != nil {
+				return Settings{}, fmt.Errorf("parse max_prepared_transactions %q: %w", setting, err)
+			}
+			s.MaxPreparedTransactions = n
 		case "track_functions":
 			s.TrackFunctions = setting
 		case "statement_timeout":
@@ -110,6 +118,11 @@ func (p *PG) Settings(ctx context.Context) (Settings, error) {
 	if !foundVersion {
 		return Settings{}, errors.New("pg_settings returned no server_version_num")
 	}
+	var prepared int64
+	if err := p.pool.QueryRow(ctx, doctorPreparedXactsSQL).Scan(&prepared); err != nil {
+		return Settings{}, fmt.Errorf("count pg_prepared_xacts: %w", err)
+	}
+	s.PreparedXacts = int(prepared)
 	return s, nil
 }
 
@@ -190,6 +203,15 @@ func (p *PG) MigrationVersion(ctx context.Context) (int64, error) {
 // Capture runs the same capture verification as admin capture verify.
 func (p *PG) Capture(ctx context.Context) ([]admin.Drift, error) {
 	return admin.NewCaptureInstaller(p.pool).Verify(ctx)
+}
+
+// ApplyingRole returns hs_meta.applying_role, or "" when the key is absent.
+func (p *PG) ApplyingRole(ctx context.Context) (string, error) {
+	var role string
+	if err := p.pool.QueryRow(ctx, doctorApplyingRoleSQL).Scan(&role); err != nil {
+		return "", fmt.Errorf("read hs_meta applying_role: %w", err)
+	}
+	return role, nil
 }
 
 // PGStatStatements reports pg_stat_statements availability.

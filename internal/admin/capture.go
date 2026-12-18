@@ -24,6 +24,7 @@ var (
 	adminCapturePKColsSQL     = sqlfs.Must("admin_capture_pk_cols.sql")
 	adminCaptureTriggersSQL   = sqlfs.Must("admin_capture_triggers.sql")
 	adminCaptureRowCompareSQL = sqlfs.Must("admin_capture_row_compare.sql")
+	adminCaptureReplRoleSQL   = sqlfs.Must("admin_capture_replication_role.sql")
 	errCaptureModeUnsupported = errors.New("admin: unsupported capture mode")
 )
 
@@ -270,6 +271,30 @@ func loadTriggers(ctx context.Context, tx pgx.Tx) ([]triggerInfo, error) {
 	return out, nil
 }
 
+func loadReplicationRoleDrifts(ctx context.Context, tx pgx.Tx) ([]Drift, error) {
+	rows, err := tx.Query(ctx, adminCaptureReplRoleSQL)
+	if err != nil {
+		return nil, fmt.Errorf("read pg_db_role_setting: %w", err)
+	}
+	defer rows.Close()
+	var drifts []Drift
+	for rows.Next() {
+		var datname, rolname, value string
+		if err := rows.Scan(&datname, &rolname, &value); err != nil {
+			return nil, fmt.Errorf("scan pg_db_role_setting: %w", err)
+		}
+		drifts = append(drifts, Drift{
+			Table:  "database:" + datname,
+			Kind:   "session_replication_role",
+			Detail: fmt.Sprintf("database=%s role=%s session_replication_role=%s", datname, rolname, value),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pg_db_role_setting: %w", err)
+	}
+	return drifts, nil
+}
+
 func sortDrifts(drifts []Drift) {
 	sort.Slice(drifts, func(i, j int) bool {
 		a, b := drifts[i], drifts[j]
@@ -302,6 +327,11 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 		if err != nil {
 			return err
 		}
+		roleDrifts, err := loadReplicationRoleDrifts(ctx, tx)
+		if err != nil {
+			return err
+		}
+		drifts = append(drifts, roleDrifts...)
 
 		registered := make(map[string]bool, len(tables))
 		triggersByTable := make(map[string]map[string]string, len(tables))
@@ -366,7 +396,7 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 					})
 					continue
 				}
-				if enabled != "O" {
+				if enabled != "A" {
 					drifts = append(drifts, Drift{
 						Table:  key,
 						Kind:   "trigger_disabled",

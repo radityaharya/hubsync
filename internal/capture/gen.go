@@ -56,11 +56,12 @@ type Script struct {
 	// Functions holds CREATE OR REPLACE FUNCTION statements. It is empty in
 	// row mode and has ins, upd, del in that order in statement mode.
 	Functions []string
-	// Triggers holds DROP TRIGGER IF EXISTS and CREATE TRIGGER statements for
-	// the capture triggers, with every drop before every create.
+	// Triggers holds DROP TRIGGER IF EXISTS, CREATE TRIGGER and
+	// ALTER TABLE ... ENABLE ALWAYS TRIGGER statements for the capture
+	// triggers, with every drop before every create.
 	Triggers []string
 	// NoTruncate installs the hs_no_truncate trigger on the table in both
-	// modes. It contains the idempotent DROP followed by the CREATE.
+	// modes. It contains the idempotent DROP, the CREATE and ENABLE ALWAYS.
 	NoTruncate string
 }
 
@@ -122,10 +123,14 @@ func Install(t Table) (Script, error) {
 			createStatementTrigger(t, "hs_cap_upd", "UPDATE", "OLD TABLE AS old_rows NEW TABLE AS new_rows", "upd"),
 			createStatementTrigger(t, "hs_cap_del", "DELETE", "OLD TABLE AS old_rows", "del"),
 		)
+		for _, name := range []string{"hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
+			s.Triggers = append(s.Triggers, enableAlwaysSQL(name, t))
+		}
 	} else {
 		s.Triggers = []string{
 			dropTriggerSQL("hs_cap_row", t),
 			createRowTrigger(t),
+			enableAlwaysSQL("hs_cap_row", t),
 		}
 	}
 	s.NoTruncate = noTruncateSQL(t)
@@ -239,6 +244,13 @@ func dropTriggerSQL(name string, t Table) string {
 	return fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s;", quoteIdent(name), qualifiedTable(t))
 }
 
+// enableAlwaysSQL makes a trigger fire also when session_replication_role is
+// replica or local, so pg_restore and ETL tools cannot silence capture. The
+// trigger functions still honour hubsync.applying='on' for the applier.
+func enableAlwaysSQL(name string, t Table) string {
+	return fmt.Sprintf("ALTER TABLE %s ENABLE ALWAYS TRIGGER %s;", qualifiedTable(t), quoteIdent(name))
+}
+
 func createRowTrigger(t Table) string {
 	args := []string{sqlLiteral(t.Channel)}
 	for _, col := range t.PKCols {
@@ -256,7 +268,8 @@ func createStatementTrigger(t Table, name, event, referencing, suffix string) st
 func noTruncateSQL(t Table) string {
 	return dropTriggerSQL("hs_no_truncate", t) + "\n" +
 		fmt.Sprintf("CREATE TRIGGER %s BEFORE TRUNCATE ON %s\n  FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();",
-			quoteIdent("hs_no_truncate"), qualifiedTable(t))
+			quoteIdent("hs_no_truncate"), qualifiedTable(t)) + "\n" +
+		enableAlwaysSQL("hs_no_truncate", t)
 }
 
 // Every identifier the generated statement-mode SQL introduces (transition
@@ -320,7 +333,7 @@ func statementInsertFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
     FROM new_rows %[2]s, %[3]s
@@ -356,7 +369,7 @@ func statementUpdateFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
                SELECT 1 FROM new_rows %[2]s
                WHERE %[16]s = %[17]s)) THEN
@@ -389,7 +402,7 @@ func statementDeleteFunction(t Table) string {
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, to_jsonb(%[2]s.*) AS %[7]srow, pg_column_size(to_jsonb(%[2]s.*)) AS %[7]ssz
     FROM old_rows %[2]s

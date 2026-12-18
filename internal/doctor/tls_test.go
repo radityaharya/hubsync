@@ -495,10 +495,11 @@ func okDB() *fakeDB {
 			TrackFunctions:                    "pl",
 			IdleInTransactionSessionTimeoutMS: 60000,
 		},
-		privileges: Privileges{CanCreateSchema: true},
-		hs:         HSTables{Present: []string{"hs_meta", "hs_node"}},
-		migration:  5,
-		pgStat:     PGStatStatements{Installed: true, Available: true},
+		privileges:   Privileges{CanCreateSchema: true},
+		hs:           HSTables{Present: []string{"hs_meta", "hs_node"}},
+		migration:    5,
+		pgStat:       PGStatStatements{Installed: true, Available: true},
+		applyingRole: "hubsync",
 	}
 }
 

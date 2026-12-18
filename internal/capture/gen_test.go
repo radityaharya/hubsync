@@ -172,7 +172,9 @@ func TestTCAP7_StatementModeStocktakeLineMatchesSpecReference(t *testing.T) {
 	var generated []string
 	generated = append(generated, script.Functions[0], script.Functions[1]) // ins, upd
 	for _, stmt := range script.Triggers {
-		if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE TRIGGER") {
+		trimmed := strings.TrimSpace(stmt)
+		if strings.HasPrefix(trimmed, "CREATE TRIGGER") ||
+			strings.Contains(trimmed, "ENABLE ALWAYS TRIGGER") {
 			generated = append(generated, stmt)
 		}
 	}
@@ -551,8 +553,11 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 				if !strings.HasPrefix(fn, "CREATE OR REPLACE FUNCTION ") {
 					t.Errorf("Functions[%d] is not CREATE OR REPLACE FUNCTION: %q", i, fn)
 				}
-				if !strings.Contains(fn, "current_setting('hubsync.applying', true)") {
-					t.Errorf("Functions[%d] lacks applying guard", i)
+				if !strings.Contains(fn, "IF hs_applying() THEN RETURN NULL; END IF;") {
+					t.Errorf("Functions[%d] lacks role-aware applying guard", i)
+				}
+				if strings.Contains(fn, "current_setting('hubsync.applying', true)") {
+					t.Errorf("Functions[%d] checks hubsync.applying directly instead of hs_applying()", i)
 				}
 				if strings.Count(fn, "hs_register(") != 1 || !strings.Contains(fn, "IF hs__cnt > 0 THEN") {
 					t.Errorf("Functions[%d] does not call hs_register only when cnt > 0", i)
@@ -572,6 +577,7 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 			}
 
 			seenCreate := false
+			creates, always := 0, 0
 			for i, stmt := range script.Triggers {
 				if strings.HasPrefix(stmt, "DROP TRIGGER IF EXISTS ") {
 					if seenCreate {
@@ -581,17 +587,26 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 				}
 				if strings.HasPrefix(stmt, "CREATE TRIGGER ") {
 					seenCreate = true
+					creates++
+					continue
+				}
+				if strings.Contains(stmt, "ENABLE ALWAYS TRIGGER ") {
+					always++
 					continue
 				}
 				t.Errorf("Triggers[%d] unexpected statement: %q", i, stmt)
+			}
+			if creates == 0 || always != creates {
+				t.Errorf("Triggers creates=%d always=%d, want one ENABLE ALWAYS per trigger", creates, always)
 			}
 			if strings.Count(script.NoTruncate, "DROP TRIGGER IF EXISTS ") != 1 {
 				t.Errorf("NoTruncate lacks idempotent drop: %q", script.NoTruncate)
 			}
 			if !strings.Contains(script.NoTruncate, "CREATE TRIGGER ") ||
 				!strings.Contains(script.NoTruncate, "BEFORE TRUNCATE") ||
-				!strings.Contains(script.NoTruncate, "hs_block_truncate()") {
-				t.Errorf("NoTruncate is not the hs_no_truncate trigger: %q", script.NoTruncate)
+				!strings.Contains(script.NoTruncate, "hs_block_truncate()") ||
+				!strings.Contains(script.NoTruncate, "ENABLE ALWAYS TRIGGER") {
+				t.Errorf("NoTruncate is not the hs_no_truncate always trigger: %q", script.NoTruncate)
 			}
 		})
 	}

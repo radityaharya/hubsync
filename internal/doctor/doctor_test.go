@@ -32,6 +32,8 @@ type fakeDB struct {
 	captureErr    error
 	pgStat        PGStatStatements
 	pgStatErr     error
+	applyingRole  string
+	applyingErr   error
 }
 
 func (f *fakeDB) Ping(context.Context) error { return f.pingErr }
@@ -54,6 +56,10 @@ func (f *fakeDB) Capture(context.Context) ([]admin.Drift, error) { return f.drif
 
 func (f *fakeDB) PGStatStatements(context.Context) (PGStatStatements, error) {
 	return f.pgStat, f.pgStatErr
+}
+
+func (f *fakeDB) ApplyingRole(context.Context) (string, error) {
+	return f.applyingRole, f.applyingErr
 }
 
 type fakeDoer struct {
@@ -1025,10 +1031,11 @@ func TestDoctor_RunAgentAndHub(t *testing.T) {
 				TrackFunctions:                    "pl",
 				IdleInTransactionSessionTimeoutMS: 60000,
 			},
-			privileges: Privileges{CanCreateSchema: true},
-			hs:         HSTables{Present: []string{"hs_meta", "hs_node"}},
-			migration:  5,
-			pgStat:     PGStatStatements{Installed: true, Available: true},
+			privileges:   Privileges{CanCreateSchema: true},
+			hs:           HSTables{Present: []string{"hs_meta", "hs_node"}},
+			migration:    5,
+			pgStat:       PGStatStatements{Installed: true, Available: true},
+			applyingRole: "hubsync",
 		}
 	}
 	doer := &fakeDoer{fn: func(req *http.Request) (*http.Response, error) {
@@ -1131,7 +1138,70 @@ func TestDoctor_RunDatabaseUnavailableStillChecksAgent(t *testing.T) {
 }
 
 func TestDoctor_BinaryMigrationVersion(t *testing.T) {
-	if got := BinaryMigrationVersion(); got != 7 {
-		t.Errorf("BinaryMigrationVersion = %d, want 7", got)
+	if got := BinaryMigrationVersion(); got != 10 {
+		t.Errorf("BinaryMigrationVersion = %d, want 10", got)
+	}
+}
+
+func TestDoctor_CheckApplyingRole(t *testing.T) {
+	t.Run("role recorded", func(t *testing.T) {
+		c := CheckApplyingRole("hubsync", nil)
+		assertCheck(t, c, StatusOK, "hubsync", "")
+	})
+	t.Run("old install warns", func(t *testing.T) {
+		c := CheckApplyingRole("", nil)
+		assertCheck(t, c, StatusWarn, "applying_role", "admin init")
+	})
+	t.Run("read error fails", func(t *testing.T) {
+		c := CheckApplyingRole("", errors.New("boom"))
+		assertCheck(t, c, StatusFail, "boom", "privileges")
+	})
+}
+
+func TestDoctor_CheckPreparedTransactions(t *testing.T) {
+	tests := []struct {
+		name       string
+		settings   Settings
+		err        error
+		wantStatus Status
+		wantDetail string
+	}{
+		{
+			name:       "disabled and empty",
+			settings:   Settings{MaxPreparedTransactions: 0, PreparedXacts: 0},
+			wantStatus: StatusOK,
+			wantDetail: "max_prepared_transactions=0",
+		},
+		{
+			name:       "max_prepared_transactions enabled warns",
+			settings:   Settings{MaxPreparedTransactions: 10, PreparedXacts: 0},
+			wantStatus: StatusWarn,
+			wantDetail: "max_prepared_transactions=10",
+		},
+		{
+			name:       "prepared xacts present warns",
+			settings:   Settings{MaxPreparedTransactions: 10, PreparedXacts: 2},
+			wantStatus: StatusWarn,
+			wantDetail: "2 prepared transaction",
+		},
+		{
+			name:       "settings error fails",
+			err:        errors.New("boom"),
+			wantStatus: StatusFail,
+			wantDetail: "boom",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := CheckPreparedTransactions(tc.settings, tc.err)
+			wantFix := ""
+			switch tc.wantStatus {
+			case StatusWarn:
+				wantFix = "max_prepared_transactions"
+			case StatusFail:
+				wantFix = "privileges"
+			}
+			assertCheck(t, c, tc.wantStatus, tc.wantDetail, wantFix)
+		})
 	}
 }

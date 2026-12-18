@@ -101,6 +101,8 @@ type Settings struct {
 	TrackFunctions                    string
 	StatementTimeoutMS                int64
 	IdleInTransactionSessionTimeoutMS int64
+	MaxPreparedTransactions           int
+	PreparedXacts                     int
 }
 
 // Privileges is the connection privilege summary for the hubsync role.
@@ -141,6 +143,7 @@ type DB interface {
 	MigrationVersion(ctx context.Context) (int64, error)
 	Capture(ctx context.Context) ([]admin.Drift, error)
 	PGStatStatements(ctx context.Context) (PGStatStatements, error)
+	ApplyingRole(ctx context.Context) (string, error)
 }
 
 // HTTPDoer is the HTTP client surface used by the agent checks.
@@ -413,6 +416,33 @@ func CheckCaptureFunctions() Check {
 	}
 }
 
+// CheckApplyingRole reports whether hs_meta records the hubsync role allowed to
+// use hubsync.applying='on'. A missing key is an old install: capture still
+// uses the previous fallback (any role) and admin init should be re-run.
+func CheckApplyingRole(role string, err error) Check {
+	if err != nil {
+		return Check{
+			Name:   "applying_role",
+			Status: StatusFail,
+			Detail: fmt.Sprintf("read hs_meta applying_role: %v", err),
+			Fix:    "check the database role privileges and that PostgreSQL is reachable",
+		}
+	}
+	if strings.TrimSpace(role) == "" {
+		return Check{
+			Name:   "applying_role",
+			Status: StatusWarn,
+			Detail: "hs_meta.applying_role is missing; hubsync.applying='on' is honoured for every role",
+			Fix:    "run hubsync admin init (idempotent) to record the hubsync role for the applying guard",
+		}
+	}
+	return Check{
+		Name:   "applying_role",
+		Status: StatusOK,
+		Detail: fmt.Sprintf("hs_meta.applying_role=%s; applying='on' honoured only for that role", role),
+	}
+}
+
 // CheckMaxConnections compares max_connections with the hub's pool target of
 // apply_workers+8.
 func CheckMaxConnections(s Settings, err error, cfg *config.Config) Check {
@@ -509,6 +539,34 @@ func CheckTimeouts(s Settings, err error) Check {
 		Name:   "timeouts",
 		Status: StatusOK,
 		Detail: fmt.Sprintf("statement_timeout=%dms idle_in_transaction_session_timeout=%dms", s.StatementTimeoutMS, s.IdleInTransactionSessionTimeoutMS),
+	}
+}
+
+// CheckPreparedTransactions warns when prepared transactions are enabled or
+// present: the commit ticket holds the advisory lock from PREPARE TRANSACTION
+// until COMMIT/ROLLBACK PREPARED and stalls every capturing commit.
+func CheckPreparedTransactions(s Settings, err error) Check {
+	if err != nil {
+		return Check{
+			Name:   "prepared_transactions",
+			Status: StatusFail,
+			Detail: fmt.Sprintf("read PostgreSQL settings: %v", err),
+			Fix:    "check the database role privileges and that PostgreSQL is reachable",
+		}
+	}
+	if s.MaxPreparedTransactions > 0 || s.PreparedXacts > 0 {
+		return Check{
+			Name:   "prepared_transactions",
+			Status: StatusWarn,
+			Detail: fmt.Sprintf("max_prepared_transactions=%d; %d prepared transaction(s) in pg_prepared_xacts; PREPARE TRANSACTION stalls all capturing commits until COMMIT/ROLLBACK PREPARED",
+				s.MaxPreparedTransactions, s.PreparedXacts),
+			Fix: "set max_prepared_transactions = 0 (requires a PostgreSQL restart) and COMMIT PREPARED or ROLLBACK PREPARED existing pg_prepared_xacts entries",
+		}
+	}
+	return Check{
+		Name:   "prepared_transactions",
+		Status: StatusOK,
+		Detail: fmt.Sprintf("max_prepared_transactions=%d; no prepared transactions", s.MaxPreparedTransactions),
 	}
 }
 
@@ -957,6 +1015,8 @@ func dbSkippedChecks() []Check {
 		fail("track_functions"),
 		fail("timeouts"),
 		fail("pg_stat_statements"),
+		fail("applying_role"),
+		fail("prepared_transactions"),
 	}
 }
 
@@ -995,6 +1055,7 @@ func Run(ctx context.Context, cfg *config.Config, env Env) Report {
 			mv, mverr := env.DB.MigrationVersion(ctx)
 			drifts, derr := env.DB.Capture(ctx)
 			pgs, pgerr := env.DB.PGStatStatements(ctx)
+			applyingRole, arerr := env.DB.ApplyingRole(ctx)
 			rep.Checks = append(rep.Checks,
 				CheckServer(s, serr),
 				CheckPrivileges(priv, hs, perr, herr),
@@ -1005,6 +1066,8 @@ func Run(ctx context.Context, cfg *config.Config, env Env) Report {
 				CheckTrackFunctions(s, serr),
 				CheckTimeouts(s, serr),
 				CheckPGStatStatements(pgs, pgerr),
+				CheckApplyingRole(applyingRole, arerr),
+				CheckPreparedTransactions(s, serr),
 			)
 		}
 	}

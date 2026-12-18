@@ -2,7 +2,7 @@
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_9f9882c6a0e2f216"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
     SELECT jsonb_build_object('id', hs__n."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
     FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__n.*::"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes", to_jsonb(hs__n.*)) END AS hs__m) hs__j
@@ -23,7 +23,7 @@ END $$;
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_e9abe83c4fa22499"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
                SELECT 1 FROM new_rows hs__n
                WHERE (hs__n."id") = (hs__o."id"))) THEN
@@ -52,7 +52,7 @@ END $$;
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_5414e51982f2e80b"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
 DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
-  IF coalesce(current_setting('hubsync.applying', true), '') = 'on' THEN RETURN NULL; END IF;
+  IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
     SELECT jsonb_build_object('id', hs__o."id") AS hs__pk, to_jsonb(hs__o.*) AS hs__row, pg_column_size(to_jsonb(hs__o.*)) AS hs__sz
     FROM old_rows hs__o
@@ -89,7 +89,14 @@ CREATE TRIGGER "hs_cap_del" AFTER DELETE ON "public"."very_long_table_name_that_
   REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_5414e51982f2e80b"();
 
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_ins";
+
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_upd";
+
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_cap_del";
+
 -- NoTruncate
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
 CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"
   FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+ALTER TABLE "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes" ENABLE ALWAYS TRIGGER "hs_no_truncate";
