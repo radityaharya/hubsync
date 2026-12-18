@@ -99,10 +99,11 @@ func assertProblems(t *testing.T, got []admin.Problem, want []wantProblem) {
 
 func TestM2Plancheck_CheckDesired(t *testing.T) {
 	tests := []struct {
-		name string
-		ddl  string
-		yaml string
-		want []wantProblem
+		name       string
+		ddl        string
+		yaml       string
+		minVersion int
+		want       []wantProblem
 	}{
 		{
 			name: "missing table",
@@ -340,6 +341,252 @@ routes:
 			},
 		},
 		{
+			name: "statement mode referencing child with on update set null on primary key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE SET NULL DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON UPDATE SET NULL", "child_parent_fk", "public.parent", "primary-key column", "NOT NULL"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on update set default on primary key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON UPDATE SET DEFAULT", "child_parent_fk", "public.parent", "primary-key column", "default"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on delete set null on primary key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON DELETE SET NULL", "child_parent_fk", "public.parent", "primary-key column", "NOT NULL"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on delete set default on primary key",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON DELETE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON DELETE SET DEFAULT", "child_parent_fk", "public.parent", "primary-key column", "default"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with on delete cascade on primary key is warning only",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with set actions outside primary key is warning only",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  id int PRIMARY KEY,
+  del_null int CONSTRAINT fk_del_null REFERENCES public.parent(id) ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE,
+  del_default int DEFAULT 0 CONSTRAINT fk_del_default REFERENCES public.parent(id) ON DELETE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE,
+  upd_null int CONSTRAINT fk_upd_null REFERENCES public.parent(id) ON UPDATE SET NULL DEFERRABLE INITIALLY IMMEDIATE,
+  upd_default int DEFAULT 0 CONSTRAINT fk_upd_default REFERENCES public.parent(id) ON UPDATE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name:       "statement mode referencing child with delete set null column list excluding primary key is warning only",
+			minVersion: 150000,
+			ddl: `CREATE TABLE public.parent (id1 int, id2 int, PRIMARY KEY (id1, id2));
+CREATE TABLE public.child (
+  k int NOT NULL,
+  id1 int,
+  id2 int NOT NULL,
+  CONSTRAINT child_parent_fk FOREIGN KEY (id1, id2) REFERENCES public.parent(id1, id2) ON DELETE SET NULL (id1) DEFERRABLE INITIALLY IMMEDIATE,
+  PRIMARY KEY (k, id2)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name:       "statement mode referencing child with delete set null column list including primary key",
+			minVersion: 150000,
+			ddl: `CREATE TABLE public.parent (id1 int, id2 int, PRIMARY KEY (id1, id2));
+CREATE TABLE public.child (
+  k int NOT NULL,
+  id1 int NOT NULL,
+  id2 int NOT NULL,
+  CONSTRAINT child_parent_fk FOREIGN KEY (id1, id2) REFERENCES public.parent(id1, id2) ON DELETE SET NULL (id2) DEFERRABLE INITIALLY IMMEDIATE,
+  PRIMARY KEY (k, id2)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON DELETE SET NULL", "child_parent_fk", "public.parent", "primary-key column", "NOT NULL"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
+			name: "statement mode referencing child with two hazardous actions reports both",
+			ddl: `CREATE TABLE public.parent (id int PRIMARY KEY);
+CREATE TABLE public.child (
+  parent_id int CONSTRAINT child_parent_fk REFERENCES public.parent(id) ON UPDATE CASCADE ON DELETE SET DEFAULT DEFERRABLE INITIALLY IMMEDIATE,
+  line_no int NOT NULL,
+  qty int NOT NULL,
+  PRIMARY KEY (parent_id, line_no)
+);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.parent:
+    channel: c
+  public.child:
+    channel: c
+    capture: statement
+routes:
+  - tables: [public.parent, public.child]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON UPDATE CASCADE", "child_parent_fk", "public.parent", "primary-key column"}},
+				{severity: admin.SeverityError, code: "statement_mode_pk_cascade", table: "public.child", contains: []string{"ON DELETE SET DEFAULT", "child_parent_fk", "public.parent", "primary-key column"}},
+				{severity: admin.SeverityWarning, code: "statement_mode_pk_mutable", table: "public.child", contains: []string{"immutable primary key"}},
+			},
+		},
+		{
 			name: "statement mode without cascade is warning only",
 			ddl: `CREATE TABLE public.st (id int PRIMARY KEY);
 CREATE TABLE public.ref (
@@ -400,6 +647,15 @@ tables:
 		t.Run(tc.name, func(t *testing.T) {
 			pool := testutil.NewMigratedDB(t, "hub")
 			ctx := context.Background()
+			if tc.minVersion > 0 {
+				var version int
+				if err := pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+					t.Fatalf("read server version: %v", err)
+				}
+				if version < tc.minVersion {
+					t.Skipf("requires PostgreSQL server_version_num >= %d, got %d", tc.minVersion, version)
+				}
+			}
 			if tc.ddl != "" {
 				plancheckExec(t, pool, tc.ddl)
 			}

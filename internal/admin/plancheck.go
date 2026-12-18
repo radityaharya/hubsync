@@ -305,27 +305,41 @@ func checkCascades(ctx context.Context, q pgxQuerier, statementKeys []string) ([
 	defer rows.Close()
 	var problems []Problem
 	for rows.Next() {
-		var child, parent, conname string
-		if err := rows.Scan(&child, &parent, &conname); err != nil {
+		var child, parent, conname, action string
+		if err := rows.Scan(&child, &parent, &conname, &action); err != nil {
 			return nil, fmt.Errorf("scan cascade foreign key: %w", err)
 		}
-		// The cascade updates the referencing child when the parent's key
-		// changes, so only a key column of the statement-mode child can be
-		// changed by the foreign key. Incoming cascades on a statement-mode
-		// parent update the child instead and are not a hazard beyond the
-		// parent's own immutable key.
+		// Referential actions that rewrite the referencing child's key columns
+		// run an UPDATE on the statement-mode table outside the application's
+		// own UPDATE statement: cascade changes the key, SET DEFAULT resets it
+		// and SET NULL violates its NOT NULL constraint. Incoming actions on a
+		// statement-mode referenced parent update the child instead and are not
+		// a hazard beyond the parent's own immutable key.
 		problems = append(problems, Problem{
 			Severity: SeverityError,
 			Code:     "statement_mode_pk_cascade",
 			Table:    child,
-			Message: fmt.Sprintf("outgoing foreign key %q to %s has ON UPDATE CASCADE on a primary-key column and can change the statement-mode primary key",
-				conname, parent),
+			Message:  cascadeForeignKeyMessage(conname, parent, action),
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read cascade foreign keys: %w", err)
 	}
 	return problems, nil
+}
+
+func cascadeForeignKeyMessage(conname, parent, action string) string {
+	switch action {
+	case "ON UPDATE SET NULL", "ON DELETE SET NULL":
+		return fmt.Sprintf("outgoing foreign key %q to %s has %s on a primary-key column; PostgreSQL sets the statement-mode primary-key column to NULL and violates its NOT NULL constraint",
+			conname, parent, action)
+	case "ON UPDATE SET DEFAULT", "ON DELETE SET DEFAULT":
+		return fmt.Sprintf("outgoing foreign key %q to %s has %s on a primary-key column; PostgreSQL resets the statement-mode primary-key column to its default and can change the statement-mode primary key",
+			conname, parent, action)
+	default:
+		return fmt.Sprintf("outgoing foreign key %q to %s has %s on a primary-key column and can change the statement-mode primary key",
+			conname, parent, action)
+	}
 }
 
 func checkUniqueSecondary(ctx context.Context, q pgxQuerier, keys []string) ([]Problem, error) {
