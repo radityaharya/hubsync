@@ -45,12 +45,18 @@ First public version.
   whatever its key. Before, only keys that name a credential were dropped, so a
   token passed under a key such as `note` was logged. Values that are not
   strings are still logged as given.
-- `admin plan` rejects `statement_mode_pk_cascade` only for an outgoing
-  `ON UPDATE CASCADE` foreign key whose referencing columns include the
-  statement-mode table's own primary key (the cascade updates the child). An
-  incoming cascade on a statement-mode referenced parent updates the child
-  instead and is not rejected; the parent's own key update raises from its
-  statement capture trigger either way.
+- `admin plan` rejects `statement_mode_pk_cascade` only when an outgoing
+  foreign key's referential action rewrites a column of the statement-mode
+  child's own primary key; an incoming action on a statement-mode referenced
+  parent updates the child instead and is not rejected. For `ON UPDATE` it
+  rejects `CASCADE`, `SET NULL` and `SET DEFAULT`, and for `ON DELETE` it
+  rejects `SET NULL` and `SET DEFAULT` (respecting a PostgreSQL 15+ column
+  list, so a list that excludes the key is allowed). `SET NULL` violates the
+  key's `NOT NULL` constraint; `ON UPDATE CASCADE` and `ON UPDATE`/`ON DELETE
+  SET DEFAULT` run an `UPDATE` on the child that statement-mode capture
+  refuses when it changes the key (or captures as a normal update when the
+  columns are outside the key). `ON DELETE CASCADE` deletes child rows and is
+  captured as deletes.
 
 ### Upgrade notes
 
