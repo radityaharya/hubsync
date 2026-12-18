@@ -638,8 +638,8 @@ A table may also set `owner_key: <column>` to require each pushed row's value in
 | Channel add, table add, route add with flows into the hub only, channel priority and size changes | none |
 | Route add or enable that targets stores; route filter change; route remove or disable; route `lww` change | confirm (`--confirm`) |
 | Table capture mode change; table remove; channel disable | confirm |
-| Table channel change | blocked until the drain procedure below is available, then confirm |
-| Channel remove | blocked while a table uses it or an undelivered backlog exists; otherwise confirm |
+| Table channel change | blocked (the drained channel-move procedure is not implemented); `apply` refuses it even with `--confirm` |
+| Channel remove | blocked while a table in the desired file uses it; otherwise confirm (the undelivered-backlog check is not implemented) |
 
 `apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one.
 
@@ -649,7 +649,7 @@ A table may also set `owner_key: <column>` to require each pushed row's value in
 - Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when it is behind. Agents apply `hs_table` changes by installing or removing triggers through the same code as `admin capture install`.
 - A route added or enabled applies to transactions that commit from then on. Existing rows are not sent unless an operator runs `hubsync admin backfill --table T --node N` (section 9). `admin plan` flags it and `admin apply` requires `--confirm`.
 - A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued.
-- Moving a table to another channel requires a drained channel: `admin apply --confirm` pauses capture for the table, waits until both channels are fully acked by every active peer, then switches.
+- Moving a table to another channel is refused: `admin plan` classifies it as `blocked` and `admin apply` refuses it even with `--confirm`, because the drained channel-move procedure (pause capture for the table, wait until both channels are fully acked by every active peer, then switch) is not implemented. Do not edit `hs_table` by hand.
 
 ### Ownership enforcement
 
