@@ -148,11 +148,69 @@ func TestM4Security_SecurityIssueString(t *testing.T) {
 		{SecurityIssue{Kind: SecurityKindRolePrivilege, Role: "app", Table: "public.hs_node"}, "role_hs_privilege: role app has privileges on public.hs_node"},
 		{SecurityIssue{Kind: SecurityKindTokenHashReadable, Role: "app"}, "token_hash_readable: role app can read hs_node.token_hash"},
 		{SecurityIssue{Kind: SecurityKindHubPlaintext, Detail: "plaintext"}, "hub_insecure_plaintext: plaintext"},
+		{SecurityIssue{Kind: SecurityKindConsolePlaintext, Detail: "console"}, "hub_console_insecure_plaintext: console"},
 		{SecurityIssue{Kind: SecurityKindTokenFilePerms, Detail: "mode 0644"}, "token_file_permissions: mode 0644"},
 	}
 	for _, tc := range cases {
 		if got := tc.issue.String(); got != tc.want {
 			t.Errorf("String() = %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestM4Security_ConfigSecurity_ConsolePlaintext(t *testing.T) {
+	base := func() *config.Config {
+		cfg := config.Default()
+		cfg.Role = config.RoleHub
+		cfg.NodeID = "hub"
+		return cfg
+	}
+	cases := []struct {
+		name      string
+		mutate    func(*config.Config)
+		wantIssue bool
+		wantNote  string
+	}{
+		{"loopback admin clean", func(c *config.Config) {}, false, ""},
+		{"non-loopback admin flagged", func(c *config.Config) { c.Hub.AdminListen = ":9090" }, true, ""},
+		{"override still flagged with note", func(c *config.Config) {
+			c.Hub.AdminListen = ":9090"
+			c.Hub.Console.AllowPlaintextRemote = true
+		}, true, "overridden"},
+		{"own console listener with tls clean", func(c *config.Config) {
+			c.Hub.AdminListen = ":9090"
+			c.Hub.Console.Listen = "0.0.0.0:9443"
+			c.Hub.TLSCertFile = "c"
+			c.Hub.TLSKeyFile = "k"
+		}, false, ""},
+		{"own console listener plaintext remote flagged", func(c *config.Config) {
+			c.Hub.Console.Listen = "0.0.0.0:9443"
+		}, true, ""},
+		{"console disabled clean", func(c *config.Config) {
+			c.Hub.AdminListen = ":9090"
+			c.Hub.Console.Enabled = false
+		}, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(cfg)
+			var got []SecurityIssue
+			for _, i := range CheckConfigSecurity(cfg) {
+				if i.Kind == SecurityKindConsolePlaintext {
+					got = append(got, i)
+				}
+			}
+			if tc.wantIssue {
+				if len(got) != 1 {
+					t.Fatalf("console plaintext issues = %+v, want 1", got)
+				}
+				if tc.wantNote != "" && !strings.Contains(got[0].Detail, tc.wantNote) {
+					t.Errorf("detail = %q, want %q", got[0].Detail, tc.wantNote)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("console plaintext issues = %+v, want none", got)
+			}
+		})
 	}
 }

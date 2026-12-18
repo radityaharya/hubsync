@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -49,6 +50,9 @@ type Options struct {
 	Rand         io.Reader
 	Log          *slog.Logger
 	SecureCookie func(*http.Request) bool
+	// TrustedProxies lists CIDR ranges whose X-Forwarded-Proto and
+	// X-Forwarded-For headers are trusted. Empty means untrusted.
+	TrustedProxies []string
 }
 
 // Created is the result of EnsureCredentials. Password is set only when this
@@ -61,11 +65,12 @@ type Created struct {
 
 // Auth implements dto.Authenticator.
 type Auth struct {
-	pool   *pgxpool.Pool
-	clk    clock.Clock
-	rand   io.Reader
-	log    *slog.Logger
-	secure func(*http.Request) bool
+	pool    *pgxpool.Pool
+	clk     clock.Clock
+	rand    io.Reader
+	log     *slog.Logger
+	secure  func(*http.Request) bool
+	trusted []netip.Prefix
 
 	throttle *throttle
 }
@@ -85,12 +90,17 @@ func New(pool *pgxpool.Pool, o Options) (*Auth, error) {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
+	trusted, err := parseTrustedProxies(o.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
 	return &Auth{
 		pool:     pool,
 		clk:      o.Clock,
 		rand:     o.Rand,
 		log:      o.Log,
 		secure:   o.SecureCookie,
+		trusted:  trusted,
 		throttle: newThrottle(),
 	}, nil
 }
@@ -336,13 +346,13 @@ func (a *Auth) ResetPassword(ctx context.Context) (username, password string, er
 // for the client IP of r, taking the longest active throttle bucket for that
 // IP.
 func (a *Auth) RetryAfter(r *http.Request) time.Duration {
-	return a.throttle.retryAfter(a.now(), clientIP(r))
+	return a.throttle.retryAfter(a.now(), a.clientIP(r))
 }
 
 // Login verifies the credentials and sets the session cookie.
 func (a *Auth) Login(ctx context.Context, w http.ResponseWriter, r *http.Request, req dto.LoginRequest) error {
 	now := a.now()
-	ip := clientIP(r)
+	ip := a.clientIP(r)
 	// reserve checks and records the attempt atomically before the slow
 	// password check, so concurrent guesses cannot outrun the limit.
 	if !a.throttle.reserve(now, ip, req.Username) {
@@ -556,7 +566,7 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 		return dto.ErrUnauthorized
 	}
 	now := a.now()
-	ip := clientIP(r)
+	ip := a.clientIP(r)
 	if !a.throttle.reserve(now, ip, user) {
 		return dto.ErrThrottled
 	}
@@ -653,3 +663,24 @@ func (a *Auth) ChangeCredentials(ctx context.Context, w http.ResponseWriter, r *
 }
 
 var _ dto.Authenticator = (*Auth)(nil)
+
+// parseTrustedProxies parses the configured CIDR list. Empty entries are
+// ignored; an invalid prefix is an error.
+func parseTrustedProxies(list []string) ([]netip.Prefix, error) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(list))
+	for _, raw := range list {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("console auth: trusted proxy %q is not a CIDR prefix: %w", raw, err)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}

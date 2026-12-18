@@ -888,6 +888,26 @@ func CheckConsole(cfg *config.Config) Check {
 	}
 	if c.PublicURL != "" {
 		parts = append(parts, "public_url="+c.PublicURL)
+	} else {
+		parts = append(parts, "public_url is not set (uses request host)")
+	}
+	if listen, risky := cfg.ConsolePlaintextRemote(); risky {
+		if c.AllowPlaintextRemote {
+			return Check{
+				Name:   name,
+				Status: StatusWarn,
+				Detail: strings.Join(parts, " ") + fmt.Sprintf("; plaintext console on non-loopback listener %q (hub.console.allow_plaintext_remote is true)", listen),
+				Fix:    "bind hub.admin_listen or hub.console.listen to 127.0.0.1, give the console listener TLS with hub.tls_* files, or keep the override only on a trusted private network",
+			}
+		}
+		return Check{
+			Name:   name,
+			Status: StatusFail,
+			Detail: strings.Join(parts, " ") + fmt.Sprintf("; console would serve plaintext on non-loopback listener %q and the hub will refuse to start", listen),
+			Fix:    "bind hub.admin_listen or hub.console.listen to 127.0.0.1, give the console listener TLS with hub.tls_* files, or explicitly set hub.console.allow_plaintext_remote: true",
+		}
+	}
+	if c.PublicURL != "" {
 		return Check{
 			Name:   name,
 			Status: StatusOK,
@@ -897,7 +917,7 @@ func CheckConsole(cfg *config.Config) Check {
 	return Check{
 		Name:   name,
 		Status: StatusOK,
-		Detail: strings.Join(parts, " ") + "; public_url is not set (uses request host)",
+		Detail: strings.Join(parts, " "),
 		Fix:    "set hub.console.public_url when the hub is behind a reverse proxy so install snippets use the public URL",
 	}
 }

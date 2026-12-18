@@ -143,10 +143,15 @@ type consoleEnv struct {
 // the fixture credentials seeded. initial=true sets the must-change flag.
 func newConsole(t *testing.T, user string, initial bool) *consoleEnv {
 	t.Helper()
+	return newConsoleWithTrusted(t, user, initial, nil)
+}
+
+func newConsoleWithTrusted(t *testing.T, user string, initial bool, trusted []string) *consoleEnv {
+	t.Helper()
 	pool := testutil.NewMigratedDB(t, "hub")
 	logs := &lockedBuffer{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	a, err := auth.New(pool, auth.Options{Log: log})
+	a, err := auth.New(pool, auth.Options{Log: log, TrustedProxies: trusted})
 	if err != nil {
 		t.Fatalf("auth.New: %v", err)
 	}

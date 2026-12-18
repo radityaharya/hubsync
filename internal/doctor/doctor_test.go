@@ -930,6 +930,22 @@ func TestDoctor_CheckConsole(t *testing.T) {
 			wantFix:    "public_url",
 		},
 		{
+			name: "hub console non-loopback plaintext fails",
+			cfg: &config.Config{Role: config.RoleHub, Hub: config.HubConfig{AdminListen: ":9090",
+				Console: config.ConsoleConfig{Enabled: true, Environment: "prod"}}},
+			wantStatus: StatusFail,
+			wantDetail: "refuse to start",
+			wantFix:    "allow_plaintext_remote",
+		},
+		{
+			name: "hub console non-loopback plaintext override warns",
+			cfg: &config.Config{Role: config.RoleHub, Hub: config.HubConfig{AdminListen: ":9090",
+				Console: config.ConsoleConfig{Enabled: true, Environment: "prod", AllowPlaintextRemote: true}}},
+			wantStatus: StatusWarn,
+			wantDetail: "allow_plaintext_remote",
+			wantFix:    "127.0.0.1",
+		},
+		{
 			name:       "hub console disabled",
 			cfg:        &config.Config{Role: config.RoleHub, Hub: config.HubConfig{Console: config.ConsoleConfig{Enabled: false}}},
 			wantStatus: StatusOK,

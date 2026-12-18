@@ -157,7 +157,11 @@ func (r *consoleReader) Health(ctx context.Context) dto.Health {
 // process created them, and starts the insight sampler.
 func buildConsole(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, reg *prometheus.Registry, logger *slog.Logger, clk clock.Clock, tlsEnabled bool) (*consoleRuntime, error) {
 	cons := cfg.Hub.Console
-	a, err := auth.New(pool, auth.Options{Clock: clk, Log: logger})
+	a, err := auth.New(pool, auth.Options{
+		Clock:          clk,
+		Log:            logger,
+		TrustedProxies: cons.TrustedProxies,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("hub: console: auth: %w", err)
 	}

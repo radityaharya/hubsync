@@ -16,3 +16,7 @@ hub:
   console:
     enabled: true
     public_url: https://127.0.0.1:18443
+    # The Compose network and Prometheus scrape hub-1:9090 / hub-2:9090 inside
+    # the private Docker network; the host publishes admin only on 127.0.0.1.
+    # Never expose this plaintext admin/console listener outside that network.
+    allow_plaintext_remote: true

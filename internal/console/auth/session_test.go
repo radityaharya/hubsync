@@ -144,8 +144,8 @@ func TestConsoleAuth_SecureCookieDefault(t *testing.T) {
 	}{
 		{"plain http", func(r *http.Request) {}, "", false},
 		{"tls", func(r *http.Request) { r.TLS = &tls.ConnectionState{} }, "", true},
-		{"x-forwarded-proto https", func(r *http.Request) {}, "https", true},
-		{"x-forwarded-proto HTTPS", func(r *http.Request) {}, "HTTPS", true},
+		{"x-forwarded-proto https untrusted", func(r *http.Request) {}, "https", false},
+		{"x-forwarded-proto HTTPS untrusted", func(r *http.Request) {}, "HTTPS", false},
 		{"x-forwarded-proto http", func(r *http.Request) {}, "http", false},
 		{"x-forwarded-proto empty", func(r *http.Request) {}, "", false},
 	}
@@ -160,6 +160,31 @@ func TestConsoleAuth_SecureCookieDefault(t *testing.T) {
 				t.Fatalf("secureCookie = %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	// Trusted proxies may assert https through X-Forwarded-Proto.
+	trusted, err := parseTrustedProxies([]string{"10.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := &Auth{trusted: trusted}
+	for _, tc := range []struct {
+		remote string
+		proto  string
+		want   bool
+	}{
+		{"10.1.2.3:1234", "https", true},
+		{"10.1.2.3:1234", "HTTPS", true},
+		{"10.1.2.3:1234", "http, https", true},
+		{"10.1.2.3:1234", "https, http", false},
+		{"203.0.113.9:1234", "https", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/console/", nil)
+		r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-Proto", tc.proto)
+		if got := at.secureCookie(r); got != tc.want {
+			t.Errorf("trusted secureCookie(%s, %q) = %v, want %v", tc.remote, tc.proto, got, tc.want)
+		}
 	}
 
 	a.secure = func(*http.Request) bool { return false }
@@ -194,6 +219,43 @@ func TestConsoleAuth_ClientIP(t *testing.T) {
 				t.Fatalf("clientIP = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConsoleAuth_ClientIPTrustedProxies(t *testing.T) {
+	trusted, err := parseTrustedProxies([]string{"10.0.0.0/8", "192.0.2.10/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Auth{trusted: trusted}
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       string
+	}{
+		{"untrusted peer ignores xff", "203.0.113.5:4444", "198.51.100.9", "203.0.113.5"},
+		{"trusted peer uses xff", "10.1.2.3:4444", "198.51.100.9", "198.51.100.9"},
+		{"trusted chain skips trusted hops", "10.1.2.3:4444", "198.51.100.9, 10.9.9.9", "198.51.100.9"},
+		{"all trusted falls back to leftmost", "10.1.2.3:4444", "10.1.1.1, 10.2.2.2", "10.1.1.1"},
+		{"malformed xff falls back to peer", "10.1.2.3:4444", "not-an-ip", "10.1.2.3"},
+		{"trusted ipv4 in ipv6-mapped form", "[::ffff:10.1.2.3]:4444", "198.51.100.8", "198.51.100.8"},
+		{"ipv6 trusted peer", "192.0.2.10:4444", "2001:db8::5", "2001:db8::5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/console/", nil)
+			r.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				r.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if got := a.clientIP(r); got != tc.want {
+				t.Fatalf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if _, err := parseTrustedProxies([]string{"not-a-cidr"}); err == nil {
+		t.Fatal("parseTrustedProxies invalid = nil error")
 	}
 }
 

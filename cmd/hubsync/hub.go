@@ -69,6 +69,24 @@ func loadConfig(cmd *cobra.Command) (*config.Config, error) {
 	return cfg, nil
 }
 
+// enforceConsoleExposure refuses to start when the console would be served
+// over plaintext HTTP on a non-loopback listener without an explicit
+// hub.console.allow_plaintext_remote: true override. With the override it
+// logs a loud WARN because console credentials and new node tokens travel in
+// clear.
+func enforceConsoleExposure(cfg *config.Config, logger *slog.Logger) error {
+	listen, risky := cfg.ConsolePlaintextRemote()
+	if !risky {
+		return nil
+	}
+	if !cfg.Hub.Console.AllowPlaintextRemote {
+		return fmt.Errorf("hub: console: refusing to serve plaintext HTTP on non-loopback listener %q; bind hub.admin_listen or hub.console.listen to loopback, configure hub.tls_cert_file/hub.tls_key_file for a separate console listener, or explicitly set hub.console.allow_plaintext_remote: true", listen)
+	}
+	logger.Warn("hub: console: serving plaintext HTTP on a non-loopback listener; credentials and node tokens travel in clear",
+		"listen", listen, "override", "hub.console.allow_plaintext_remote")
+	return nil
+}
+
 // buildTLSConfig returns the hub's server tls.Config and the reloader behind
 // its GetCertificate. Both are nil when the hub serves plaintext.
 func buildTLSConfig(certFile, keyFile string, insecurePlaintext bool, logger *slog.Logger) (*tls.Config, *hub.CertReloader, error) {
@@ -125,6 +143,9 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if err := enforceConsoleExposure(cfg, logger); err != nil {
+		return err
 	}
 	tlsConf, certs, err := buildTLSConfig(cfg.Hub.TLSCertFile, cfg.Hub.TLSKeyFile, cfg.Hub.InsecurePlaintext, logger)
 	if err != nil {

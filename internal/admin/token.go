@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -180,6 +178,7 @@ const (
 	SecurityKindRolePrivilege     = "role_hs_privilege"
 	SecurityKindTokenHashReadable = "token_hash_readable"
 	SecurityKindHubPlaintext      = "hub_insecure_plaintext"
+	SecurityKindConsolePlaintext  = "hub_console_insecure_plaintext"
 	SecurityKindTokenFilePerms    = "token_file_permissions"
 )
 
@@ -286,10 +285,20 @@ func CheckConfigSecurity(cfg *config.Config) []SecurityIssue {
 		return nil
 	}
 	var issues []SecurityIssue
-	if cfg.Role == config.RoleHub && cfg.Hub.InsecurePlaintext && !isLoopbackListen(cfg.Hub.Listen) {
+	if cfg.Role == config.RoleHub && cfg.Hub.InsecurePlaintext && !config.IsLoopbackListen(cfg.Hub.Listen) {
 		issues = append(issues, SecurityIssue{
 			Kind:   SecurityKindHubPlaintext,
 			Detail: fmt.Sprintf("hub.insecure_plaintext is true on non-loopback listener %q", cfg.Hub.Listen),
+		})
+	}
+	if listen, risky := cfg.ConsolePlaintextRemote(); risky {
+		detail := fmt.Sprintf("console is enabled on non-loopback plaintext listener %q", listen)
+		if cfg.Hub.Console.AllowPlaintextRemote {
+			detail += " (explicitly overridden by hub.console.allow_plaintext_remote)"
+		}
+		issues = append(issues, SecurityIssue{
+			Kind:   SecurityKindConsolePlaintext,
+			Detail: detail,
 		})
 	}
 	if cfg.Role == config.RoleAgent && cfg.Agent.TokenFile != "" {
@@ -310,17 +319,4 @@ func CheckConfigSecurity(cfg *config.Config) []SecurityIssue {
 		}
 	}
 	return issues
-}
-
-func isLoopbackListen(listen string) bool {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen
-	}
-	host = strings.Trim(strings.TrimSpace(host), "[]")
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
