@@ -27,18 +27,6 @@ import (
 	"hubsync/internal/wire"
 )
 
-const knownBugsEnv = "HS_SIM_KNOWN_BUGS"
-
-// skipKnownBug keeps the default suite green while the unfixed product code
-// still has this bug. Set HS_SIM_KNOWN_BUGS=1 to run the scenario as a
-// regression gate (it must fail on the unfixed code and pass once fixed).
-func skipKnownBug(t *testing.T, bug string) {
-	t.Helper()
-	if os.Getenv(knownBugsEnv) != "1" {
-		t.Skipf("known bug: %s (set %s=1 to run and enforce)", bug, knownBugsEnv)
-	}
-}
-
 func adversarialSeeds(t *testing.T) []Seed {
 	t.Helper()
 	if v := strings.TrimSpace(os.Getenv("HS_SIM_SEED")); v != "" {
@@ -199,6 +187,34 @@ func injectCapturedRow(t *testing.T, ctx context.Context, pool *pgxpool.Pool, or
 	}
 }
 
+// waitPushRejected waits until the hub records a push_error for node whose
+// message contains want (a hub-side rejection of a hostile batch).
+func waitPushRejected(t *testing.T, ctx context.Context, env *dbEnv, node, channel, want string) {
+	t.Helper()
+	waitUntil(t, 30*time.Second, fmt.Sprintf("hub rejects %s push on %s (%s)", node, channel, want), func() (bool, error) {
+		var v string
+		err := env.world.Hub.Pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = $1`, "push_error:"+node).Scan(&v)
+		if err == pgx.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return strings.Contains(v, want) && strings.Contains(v, `"channel":"`+channel+`"`), nil
+	})
+}
+
+// honestNodes is the hub plus every spoke except the hostile one.
+func honestNodes(env *dbEnv, hostile string) []*Node {
+	out := []*Node{env.world.Hub}
+	for _, n := range env.world.Spokes {
+		if n.ID != hostile {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func injectHostileCustomer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, origin string, id int64, name string, updatedAt time.Time) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)
@@ -295,7 +311,6 @@ func productName(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id int64
 }
 
 func TestAdversarial_HostileOriginForgery(t *testing.T) {
-	skipKnownBug(t, "origin forgery")
 	seeds := adversarialSeeds(t)
 	for _, seed := range seeds {
 		seed := seed
@@ -319,10 +334,12 @@ func TestAdversarial_HostileOriginForgery(t *testing.T) {
 			quiesceOK(t, ctx, env, 30*time.Second)
 
 			// Forged origin on a spoke-owned row written by the hostile node.
+			// The hub must reject the whole batch (origin != authenticated node).
 			forgedSale := fmt.Sprintf(`{"site_id":%q,"sale_id":424243,"total":666,"qty":1}`, victimID)
 			forgedPK := fmt.Sprintf(`{"site_id":%q,"sale_id":424243}`, victimID)
 			injectCapturedRow(t, ctx, env.world.Spokes[hostile].Pool,
 				victimID, "trading", "public.sale", "I", forgedPK, forgedSale)
+			waitPushRejected(t, ctx, env, hostileID, "trading", "origin other than the authenticated node")
 
 			putCustomer := func() {
 				if _, err := env.world.Hub.Pool.Exec(ctx, `
@@ -336,17 +353,14 @@ func TestAdversarial_HostileOriginForgery(t *testing.T) {
 			}
 			putCustomer()
 			allNodesHaveCustomerName(t, ctx, env, 1, "legit")
-			quiesceOK(t, ctx, env, 30*time.Second)
 
-			// Forged origin on a shared LWW row: the relay predicate excludes
-			// the forged origin's node, so that node never receives the write.
+			// Forged origin on a shared LWW row: before the fix the hub applied
+			// it and the router hid it from the forged origin's node. Now the
+			// hub rejects the batch and no honest node changes.
 			updatedAt := dbNowPlus(t, env.world.Hub.Pool, 30*time.Second)
 			injectHostileCustomer(t, ctx, env.world.Spokes[hostile].Pool, victimID, 1, "forged", updatedAt)
-			quiesceOK(t, ctx, env, 30*time.Second)
+			waitPushRejected(t, ctx, env, hostileID, "shared", "origin other than the authenticated node")
 
-			// Other nodes' data must not be altered beyond ownership: the
-			// victim's sale rows must match between hub and victim and every
-			// shared row must be identical on all nodes.
 			var hubForged int
 			if err := env.world.Hub.Pool.QueryRow(ctx,
 				`SELECT count(*) FROM public.sale WHERE site_id = $1 AND sale_id = 424243`,
@@ -356,7 +370,16 @@ func TestAdversarial_HostileOriginForgery(t *testing.T) {
 			if hubForged != 0 {
 				t.Fatalf("hostile node %s altered %s's sale row through forged origin", hostileID, victimID)
 			}
-			requireNoViolations(t, ctx, env.world, "I8_lww_convergence")
+			// Honest nodes keep the legitimate shared row; the hostile node's
+			// own tampered copy is its problem (its channel is blocked).
+			putCustomer()
+			for _, n := range honestNodes(env, hostileID) {
+				waitCustomerName(t, ctx, n.Pool, 1, "legit")
+			}
+			var hubName string
+			if err := env.world.Hub.Pool.QueryRow(ctx, `SELECT name FROM public.customer WHERE customer_id = 1`).Scan(&hubName); err != nil || hubName != "legit" {
+				t.Fatalf("hub customer = %q, %v; want legit", hubName, err)
+			}
 		})
 	}
 }
@@ -426,7 +449,6 @@ func TestAdversarial_HostileReplayFutureOutOfRangeOwnership(t *testing.T) {
 }
 
 func TestAdversarial_HostileFutureUpdatedAt(t *testing.T) {
-	skipKnownBug(t, "LWW behind-clock non-convergence (future updated_at)")
 	env, ctx := newAdversarialEnv(t, 12, 2)
 	hostile := env.world.Spokes[0]
 	if _, err := env.world.Hub.Pool.Exec(ctx, `
@@ -439,17 +461,19 @@ func TestAdversarial_HostileFutureUpdatedAt(t *testing.T) {
 	quiesceOK(t, ctx, env, 30*time.Second)
 	future := dbNowPlus(t, env.world.Hub.Pool, 365*24*time.Hour)
 	injectHostileCustomer(t, ctx, hostile.Pool, hostile.ID, 1, "future", future)
-	quiesceOK(t, ctx, env, 30*time.Second)
+	// hub.lww_max_future_skew (default 5m) rejects the far-future stamp, so
+	// it can never pin the key on the hub or other spokes.
+	waitPushRejected(t, ctx, env, hostile.ID, "shared", "future_updated_at")
 	if _, err := env.world.Spokes[1].Pool.Exec(ctx,
 		`UPDATE public.customer SET name = 'recovered' WHERE customer_id = 1`); err != nil {
 		t.Fatalf("legit update after future write: %v", err)
 	}
-	quiesceOK(t, ctx, env, 30*time.Second)
-	requireNoViolations(t, ctx, env.world, "I8_lww_convergence")
+	for _, n := range honestNodes(env, hostile.ID) {
+		waitCustomerName(t, ctx, n.Pool, 1, "recovered")
+	}
 }
 
 func TestAdversarial_LWWBehindClock(t *testing.T) {
-	skipKnownBug(t, "LWW behind-clock non-convergence")
 	env, ctx := newAdversarialEnv(t, 21, 3)
 	ahead := env.world.Spokes[0]
 	behind := env.world.Spokes[1]
@@ -490,7 +514,6 @@ func TestAdversarial_LWWBehindClock(t *testing.T) {
 }
 
 func TestAdversarial_PauseResumePurgeLoss(t *testing.T) {
-	skipKnownBug(t, "pause/resume purge loss")
 	env, ctx := newAdversarialEnv(t, 31, 2)
 	target := 0
 	targetID := env.world.Spokes[target].ID
@@ -544,16 +567,19 @@ func TestAdversarial_PauseResumePurgeLoss(t *testing.T) {
 		t.Fatalf("PurgePartitions: %v", err)
 	}
 	key := today.Format("2006-01-02")
-	// Dropping is the bug trigger: a paused/disabled node is excluded from the
-	// active-peer minimum even though a cursor exists and it will resume active.
-	foundDrop := false
+	// Before the fix a paused (disabled) node was excluded from the purge floor
+	// and today's partition was dropped under it. Now the paused node holds
+	// the floor, so the partition must be retained for it.
 	for _, d := range dropped {
 		if d == key {
-			foundDrop = true
+			t.Fatalf("janitor dropped today's partition %s under paused node %s (retained=%v)", key, targetID, retained)
 		}
 	}
-	if !foundDrop {
-		t.Fatalf("today's partition %s was not dropped (dropped=%v retained=%v)", key, dropped, retained)
+	// The janitor reports the first blocking reason it finds (an open sim
+	// transaction can come before the paused node's cursor); the end-to-end
+	// check after resume below proves the paused node gets its data.
+	if retained[key] == "" {
+		t.Fatalf("today's partition %s neither dropped nor retained (retained=%v)", key, retained)
 	}
 
 	if err := op.ResumeSpoke(ctx, "sim", targetID); err != nil {
@@ -577,7 +603,6 @@ func TestAdversarial_PauseResumePurgeLoss(t *testing.T) {
 }
 
 func TestAdversarial_CaptureReplicaRoleBypass(t *testing.T) {
-	skipKnownBug(t, "capture bypass via session_replication_role")
 	env, ctx := newAdversarialEnv(t, 41, 2)
 	spoke := env.world.Spokes[0]
 	tx, err := spoke.Pool.Begin(ctx)
@@ -629,7 +654,6 @@ func TestAdversarial_TruncateBlockedOutsideLoader(t *testing.T) {
 }
 
 func TestAdversarial_CaptureReplicaTruncateBypass(t *testing.T) {
-	skipKnownBug(t, "capture bypass via session_replication_role (TRUNCATE)")
 	env, ctx := newAdversarialEnv(t, 43, 2)
 	spoke := env.world.Spokes[0]
 	if _, err := spoke.Pool.Exec(ctx,
@@ -648,12 +672,14 @@ func TestAdversarial_CaptureReplicaTruncateBypass(t *testing.T) {
 		_ = tx.Rollback(ctx)
 		t.Fatalf("set replica role: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `TRUNCATE public.sale`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("replica-role truncate: %v", err)
+	// The TRUNCATE guard is ENABLE ALWAYS, so it fires under replica too.
+	_, terr := tx.Exec(ctx, `TRUNCATE public.sale`)
+	_ = tx.Rollback(ctx)
+	if terr == nil {
+		t.Fatalf("replica-role TRUNCATE succeeded; hs_no_truncate must fire under session_replication_role=replica")
 	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit replica truncate: %v", err)
+	if !strings.Contains(terr.Error(), "TRUNCATE is not allowed") {
+		t.Fatalf("replica-role TRUNCATE error = %v, want the hs_block_truncate guard", terr)
 	}
 	quiesceOK(t, ctx, env, 30*time.Second)
 	var spokeRows, hubRows int
@@ -671,7 +697,6 @@ func TestAdversarial_CaptureReplicaTruncateBypass(t *testing.T) {
 }
 
 func TestAdversarial_BackfillStaleImage(t *testing.T) {
-	skipKnownBug(t, "backfill stale image")
 	env, ctx := newAdversarialEnv(t, 51, 2)
 	spoke := env.world.Spokes[0]
 	if _, err := spoke.Pool.Exec(ctx, `
@@ -724,12 +749,25 @@ func TestAdversarial_BackfillStaleImage(t *testing.T) {
 			   AND query LIKE 'WITH chunk AS MATERIALIZED%'`).Scan(&n)
 		return n > 0, err
 	})
-	if _, err := spoke.Pool.Exec(ctx,
-		`UPDATE public.sale SET total = 777 WHERE site_id = $1 AND sale_id = 1`, spoke.ID); err != nil {
-		t.Fatalf("racing writer update: %v", err)
+	// The chunk holds FOR SHARE row locks, so the writer must wait for the
+	// backfill to commit and then take the higher commit number. Run it
+	// concurrently: blocking here would deadlock against the gate.
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := spoke.Pool.Exec(ctx,
+			`UPDATE public.sale SET total = 777 WHERE site_id = $1 AND sale_id = 1`, spoke.ID)
+		writerDone <- err
+	}()
+	select {
+	case err := <-writerDone:
+		t.Fatalf("racing writer committed while the backfill chunk was uncommitted (err=%v); chunk rows must be locked", err)
+	case <-time.After(500 * time.Millisecond):
 	}
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock(742198311)`); err != nil {
 		t.Fatalf("release advisory lock: %v", err)
+	}
+	if err := <-writerDone; err != nil {
+		t.Fatalf("racing writer update: %v", err)
 	}
 	bf := <-done
 	if bf.err != nil {

@@ -57,8 +57,9 @@ sim:
 	go run ./internal/sim/cmd/sim -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),)
 
 # Adversarial simulator scenarios against real Postgres (Docker/testcontainers or
-# HS_PG_DSN). Known-bug scenarios are skipped unless HS_SIM_KNOWN_BUGS=1; set
-# that to run them as regression gates. SEEDS controls how many seeds the
+# HS_PG_DSN). Every scenario is a regression gate for a fixed bug (origin
+# forgery, future updated_at, LWW behind-clock, pause/resume purge loss,
+# replica-role capture and TRUNCATE bypass, backfill stale image). SEEDS controls how many seeds the
 # fuzzing scenarios run (default 1 per scenario to keep the shared Docker host
 # small; replay with SEED via HS_SIM_SEED).
 sim-adversarial:
