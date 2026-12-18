@@ -88,23 +88,31 @@ First public version.
 - An initial load no longer loses unpushed local writes to shared store-to-store
   tables. A node in `needs_load` or `loading` may now push its own pending local
   outbox batches while it still cannot pull. The agent first drains the loaded
-  tables' channels to a fixed per-channel commit cutoff without locks, then
-  takes `ACCESS EXCLUSIVE` locks with a 2 s `lock_timeout`, drains again to a
-  new fixed cutoff on the pool, and only then asks for the snapshot before
-  truncating and copying in the same transaction. Bounded cutoffs stop a
-  channel shared with a `store->hub`-only table from looping forever while the
-  loaded table is locked; a conflicting lock fails retryably (`55P03`) instead
-  of hanging. The cutoff/cursor queries do not stay in the load transaction, so
-  janitor partition DETACH is not blocked through a long COPY. Before, the load
-  truncated every returned table from a snapshot taken without those local
-  writes, and the hub never echoes a row back to its origin, so the spoke lost
-  them permanently.
+  tables' channels to fixed per-channel commit cutoffs without table locks (up
+  to four unlocked passes), then takes `ACCESS EXCLUSIVE` locks with a 2 s
+  `lock_timeout` that is reset once the locks are held, drains again to a new
+  fixed cutoff on the pool, and only then asks for the snapshot before
+  truncating and copying in the same transaction. Cutoffs count only
+  transactions with outbox rows for the tables the load replaces above the
+  local hub cursor, so a channel shared with a busy `store->hub`-only table
+  neither loops forever nor inflates the locked drain with that table's
+  backlog; a conflicting lock on a loaded table fails retryably (`55P03`)
+  instead of hanging, while TRUNCATE/COPY/deferred checks at commit are not
+  bounded by that timeout. The cutoff/cursor queries do not stay in the load
+  transaction, so janitor partition DETACH is not blocked through a long COPY.
+  Before, the load truncated every returned table from a snapshot taken without
+  those local writes, and the hub never echoes a row back to its origin, so the
+  spoke lost them permanently.
 - `hubsync admin node reload --node N --skip-outbox-drain` is an explicit
   operator escape for a permanently failing local outbox batch that would
   otherwise abort every load: while `needs_load`/`loading`, `/v1/hello` adds
   the `skip_outbox_drain` directive and the loader skips draining; load finish
-  consumes the override and a normal reload clears it. Older agents ignore the
-  unknown directive and older hubs never send it.
+  consumes the override, a normal reload or node re-registration clears it, and
+  an active-node hello clears a stale key left by an older hub. Older agents
+  ignore the unknown directive and older hubs never send or consume it. Using
+  the override truncates unpushed local rows of the loaded tables on the spoke;
+  they later reach the hub but are not sent back to their origin, so recover
+  with a normal reload after resolving the stuck batch (spec section 9).
 - Removing a spoke from the console also deletes its `telemetry:`,
   `agent_version:`, `push_error:`, `push_skipped:` and
   `reload_skip_outbox_drain:` `hs_meta` keys with the node row and token

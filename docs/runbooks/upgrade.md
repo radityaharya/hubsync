@@ -23,6 +23,8 @@ Everything below was observed with real processes by `test/upgrade` (run it with
 
 Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one. The new hub also accepts `/v1/push` from `needs_load`/`loading` nodes so a reloading agent can drain pending local writes before its snapshot; an old hub rejects that drain with `409 reload_required`, so upgrade the hub first.
 
+An old hub also does not know the `reload_skip_outbox_drain:<node>` override or the `skip_outbox_drain` directive: it never sends the directive and does not consume the key at `/v1/load/finish`. Upgrade the hub before using `--skip-outbox-drain`; on a new hub, `/v1/hello` on an `active` node clears any stale override key (and a normal `admin node reload` clears it too), so a later automatic `needs_load` does not inherit a skip-drain override left behind by an old hub.
+
 ### 1. Hub
 
 1. Stop the old hub (SIGTERM; it exits 0).
