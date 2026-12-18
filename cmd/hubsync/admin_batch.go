@@ -221,12 +221,16 @@ func newAdminDeadletterReplayCmd() *cobra.Command {
 				return fmt.Errorf("admin deadletter replay: invalid id %q: %w", args[0], err)
 			}
 			by := resolveBatchBy(byFlag, os.Getenv)
+			cfg, err := loadConfig(cmd)
+			if err != nil {
+				return fmt.Errorf("admin deadletter replay: %w", err)
+			}
 			ops, closeFn, err := openAdminBatchOps(cmd)
 			if err != nil {
 				return fmt.Errorf("admin deadletter replay: %w", err)
 			}
 			defer closeFn()
-			if err := admin.ReplayDeadLetter(cmd.Context(), ops.Pool, id, by, ops.Clock); err != nil {
+			if err := admin.ReplayDeadLetterWithSkew(cmd.Context(), ops.Pool, id, by, ops.Clock, cfg.Hub.LWWMaxFutureSkew); err != nil {
 				return fmt.Errorf("admin deadletter replay: %w", err)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "dead letter %d replayed\n", id)

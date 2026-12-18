@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hubsync/internal/apply"
 	"log/slog"
 	"time"
 
@@ -357,7 +358,7 @@ func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ id
 	for _, name := range names {
 		q := pgx.Identifier{name}.Sanitize()
 		qcols = append(qcols, q)
-		sel = append(sel, "r."+q)
+		sel = append(sel, apply.FidelityColExpr("r", name, "$1::jsonb"))
 		info := cols[name]
 		if info.identityAlways {
 			override = true

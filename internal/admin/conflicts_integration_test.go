@@ -254,3 +254,48 @@ func TestDeadletter_ReplayAndDiscard(t *testing.T) {
 		t.Fatalf("failed replay changed dead letter to %+v, want pending", dl)
 	}
 }
+
+// TestConflicts_AcceptKeepsScalarJSONBNull: an accepted incoming row whose
+// jsonb column holds JSON null (carried by the capture fidelity marker) must
+// keep JSON null, not become SQL NULL, exactly as the normal apply path does.
+func TestConflicts_AcceptKeepsScalarJSONBNull(t *testing.T) {
+	ctx := context.Background()
+	pool := setupConflictDB(t)
+	lwwPurgeExec(t, pool, `ALTER TABLE public.customer ADD COLUMN doc jsonb`)
+	if err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.customer (customer_id, name, updated_at, updated_by, doc)
+			VALUES ('c1', 'local', '2026-06-02T00:00:00Z', 'hub', '{"a":1}')`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed local row: %v", err)
+	}
+	var key string
+	if err := pool.QueryRow(ctx, `SELECT hs_fx_key()`).Scan(&key); err != nil {
+		t.Fatalf("hs_fx_key: %v", err)
+	}
+	keyJSON, _ := json.Marshal(key)
+	incoming := `{"customer_id":"c1","name":"incoming","doc":null,"updated_at":"2026-06-01T00:00:00Z","updated_by":"store1","deleted_at":null,` +
+		string(keyJSON) + `:{"doc":"null"}}`
+	var id int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO hs_conflict_log (table_name, pk, origin, decision, local_row, incoming)
+		VALUES ('public.customer', '{"customer_id":"c1"}'::jsonb, 'store1', 'local_won',
+		        '{"customer_id":"c1","name":"local","updated_at":"2026-06-02T00:00:00Z","updated_by":"hub"}'::jsonb, $1::jsonb)
+		RETURNING id`, incoming).Scan(&id); err != nil {
+		t.Fatalf("insert conflict: %v", err)
+	}
+	if err := admin.AcceptConflict(ctx, pool, id, "alice", &clock.Fake{T: time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC)}); err != nil {
+		t.Fatalf("AcceptConflict: %v", err)
+	}
+	var sqlNull bool
+	var typ *string
+	if err := pool.QueryRow(ctx, `SELECT doc IS NULL, jsonb_typeof(doc) FROM public.customer WHERE customer_id = 'c1'`).Scan(&sqlNull, &typ); err != nil {
+		t.Fatalf("read doc: %v", err)
+	}
+	if sqlNull || typ == nil || *typ != "null" {
+		t.Fatalf("accepted doc: sql NULL=%v jsonb_typeof=%v, want JSON null", sqlNull, typ)
+	}
+}

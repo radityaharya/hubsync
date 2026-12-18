@@ -43,6 +43,12 @@ const (
 // replayed with the operator identity. A transaction that still fails leaves
 // the dead letter pending and returns the error.
 func ReplayDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, by string, clk clock.Clock) error {
+	return ReplayDeadLetterWithSkew(ctx, pool, id, by, clk, 0)
+}
+
+// ReplayDeadLetterWithSkew is ReplayDeadLetter with the hub's
+// lww_max_future_skew guard applied to the replayed rows, as on /v1/push.
+func ReplayDeadLetterWithSkew(ctx context.Context, pool *pgxpool.Pool, id int64, by string, clk clock.Clock, maxFutureSkew time.Duration) error {
 	if pool == nil {
 		return errors.New("admin: replay dead letter: nil pool")
 	}
@@ -119,6 +125,7 @@ func ReplayDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, by stri
 		Logger:        slog.Default(),
 		Relay:         isHub,
 		EnforceRoutes: isHub && row.Peer != "",
+		MaxFutureSkew: maxFutureSkew,
 		OnRowError:    func(context.Context, pgx.Tx) (string, error) { return OnRowErrorBlock, nil },
 	})
 	if err != nil {

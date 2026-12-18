@@ -39,6 +39,13 @@ func fidelityColExpr(alias, col, rowData string) string {
 		rowData, fidelityStringLiteral(fidelityKey), val, rowData, fidelityStringLiteral(col), val)
 }
 
+// FidelityColExpr is fidelityColExpr for callers outside the package that
+// write row_data through their own upsert (admin conflicts accept), so scalar
+// jsonb nulls and inline replacements survive exactly as on the apply path.
+func FidelityColExpr(alias, col, rowData string) string {
+	return fidelityColExpr(alias, col, rowData)
+}
+
 // fidelityLWWColExpr is fidelityColExpr for buildLWWUpsertSQL, whose row_data
 // expression is l.row_data on the fast path and $1::jsonb on the sequential
 // path.
