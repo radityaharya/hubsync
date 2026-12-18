@@ -413,8 +413,8 @@ func CheckCaptureFunctions() Check {
 	}
 }
 
-// CheckMaxConnections compares max_connections with the hub's pool target of
-// apply_workers+8.
+// CheckMaxConnections compares max_connections with the hub's database pool
+// target (apply, pull, hello/auth, admin and background headroom).
 func CheckMaxConnections(s Settings, err error, cfg *config.Config) Check {
 	if err != nil {
 		return Check{
@@ -431,19 +431,19 @@ func CheckMaxConnections(s Settings, err error, cfg *config.Config) Check {
 			Detail: "not applicable for role agent",
 		}
 	}
-	need := cfg.Hub.ApplyWorkers + 8
+	need := cfg.Hub.DBPoolConns()
 	if s.MaxConnections < need {
 		return Check{
 			Name:   "max_connections",
 			Status: StatusFail,
-			Detail: fmt.Sprintf("max_connections=%d is below hub.apply_workers+8=%d", s.MaxConnections, need),
-			Fix:    fmt.Sprintf("raise PostgreSQL max_connections to at least %d or lower hub.apply_workers", need),
+			Detail: fmt.Sprintf("max_connections=%d is below hub database pool size=%d (apply_workers=%d plus isolated pools)", s.MaxConnections, need, cfg.Hub.ApplyWorkers),
+			Fix:    fmt.Sprintf("raise PostgreSQL max_connections to at least %d or lower hub.apply_workers / pool sizes", need),
 		}
 	}
 	return Check{
 		Name:   "max_connections",
 		Status: StatusOK,
-		Detail: fmt.Sprintf("max_connections=%d covers hub.apply_workers+8=%d", s.MaxConnections, need),
+		Detail: fmt.Sprintf("max_connections=%d covers hub database pool size=%d", s.MaxConnections, need),
 	}
 }
 

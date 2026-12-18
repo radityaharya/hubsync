@@ -92,15 +92,26 @@ func Auth(l NodeLookup, log *slog.Logger) func(http.Handler) http.Handler {
 
 // AuthWithClock is Auth using clk to evaluate previous-token grace expiry.
 func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Handler) http.Handler {
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	return authWithLimiter(l, log, clk, newAuthLimiter(clk))
+}
+
+func authWithLimiter(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authLimiter) func(http.Handler) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 	if clk == nil {
 		clk = clock.Real{}
 	}
+	if lim == nil {
+		lim = newAuthLimiter(clk)
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fail := func(nodeID, reason string) {
+				lim.recordFailure(clk.Now().UTC(), clientIP(r.RemoteAddr), nodeID)
 				log.Warn("auth failed", logging.KeyNodeID, nodeID, "reason", reason)
 				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
 			}
@@ -109,6 +120,20 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 			logNodeID := ""
 			if validNodeID(nodeID) {
 				logNodeID = nodeID
+			}
+			ip := clientIP(r.RemoteAddr)
+
+			// Cheap pre-auth checks: rate limiting and the unknown-node
+			// negative cache run before any DB lookup.
+			now := clk.Now().UTC()
+			if ok, retry := lim.allow(now, ip, logNodeID); !ok {
+				log.Debug("auth rate limited", logging.KeyNodeID, logNodeID)
+				wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retry, "too many failed auth attempts"))
+				return
+			}
+			if logNodeID != "" && lim.isUnknown(now, logNodeID) {
+				fail(logNodeID, "unknown node")
+				return
 			}
 
 			scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -128,7 +153,13 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 			hash, status, err := l.TokenHash(r.Context(), nodeID)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
+					lim.rememberUnknown(clk.Now().UTC(), nodeID)
 					fail(nodeID, "unknown node")
+					return
+				}
+				if status, _ := wire.Status(err); status == http.StatusTooManyRequests {
+					log.Debug("auth lookup busy", logging.KeyNodeID, nodeID)
+					wire.WriteError(w, err)
 					return
 				}
 				if errors.Is(err, context.Canceled) {
@@ -148,6 +179,11 @@ func AuthWithClock(l NodeLookup, log *slog.Logger, clk clock.Clock) func(http.Ha
 			if subtle.ConstantTimeCompare(hash, tokenHash) != 1 {
 				matched, lookupErr := previousTokenMatches(r.Context(), l, nodeID, tokenHash, clk.Now().UTC())
 				if lookupErr != nil {
+					if status, _ := wire.Status(lookupErr); status == http.StatusTooManyRequests {
+						log.Debug("auth lookup busy", logging.KeyNodeID, nodeID)
+						wire.WriteError(w, lookupErr)
+						return
+					}
 					if errors.Is(lookupErr, context.Canceled) {
 						log.Debug("auth lookup canceled", logging.KeyNodeID, nodeID, "error", lookupErr)
 						wire.WriteError(w, fmt.Errorf("hub: auth lookup: %w", lookupErr))

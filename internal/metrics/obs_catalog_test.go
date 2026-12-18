@@ -56,6 +56,10 @@ var registeredMetricSpecs = []metricSpec{
 	{name: "hubsync_load_rows_total", typ: "counter", labels: []string{"table"}},
 	{name: "hubsync_load_seconds", typ: "histogram"},
 	{name: "hubsync_capture_drift", typ: "gauge", labels: []string{"table"}},
+	{name: "hubsync_stream_aborted_total", typ: "counter", labels: []string{"direction", "reason"}},
+	{name: "hubsync_db_pool_in_use", typ: "gauge", labels: []string{"class"}},
+	{name: "hubsync_db_pool_limit", typ: "gauge", labels: []string{"class"}},
+	{name: "hubsync_db_pool_saturated_total", typ: "counter", labels: []string{"class"}},
 }
 
 // allowedLabelNames is the complete set of label names any hubsync_* metric
@@ -71,6 +75,7 @@ var allowedLabelNames = map[string]bool{
 	"result":    true,
 	"decision":  true,
 	"reason":    true,
+	"class":     true,
 }
 
 var forbiddenLabelPattern = regexp.MustCompile(`(?i)(^id$|_id$|batch|row|error|message|uuid|commit)`)

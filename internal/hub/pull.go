@@ -119,7 +119,20 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.leavePull(key)
 
-	ctx := r.Context()
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+
+	maxDur := s.pullMaxDuration
+	if maxDur <= 0 {
+		maxDur = defaultPullMaxDuration
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), maxDur)
+	defer cancel()
+	r = r.WithContext(ctx)
 	if s.router == nil {
 		wire.WriteError(w, fmt.Errorf("hub: pull: no router configured"))
 		return
@@ -217,12 +230,17 @@ func (s *Server) streamPullBatch(
 	schemaVersion int64,
 ) {
 	ctx := r.Context()
-	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), wire.EncZstd)
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Content-Encoding", string(enc))
-	w.WriteHeader(http.StatusOK)
-
+	maxDur := s.pullMaxDuration
+	if maxDur <= 0 {
+		maxDur = defaultPullMaxDuration
+	}
+	dw := newWriteWatchdog(w, time.Now(), maxDur, s.pullMinBytesPerSec)
 	abort := func(stage string, err error) {
+		if reason := dw.abortReason(); reason != "" {
+			s.recordStreamAbort("pull", reason)
+		} else {
+			s.recordStreamAbort("pull", abortReasonError)
+		}
 		s.log.Warn("pull stream failed after response started",
 			logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
 			logging.KeyBatchID, b.ID.String(), logging.KeyChannel, channel,
@@ -230,7 +248,12 @@ func (s *Server) streamPullBatch(
 		panic(http.ErrAbortHandler)
 	}
 
-	cw, err := wire.NewCompressWriter(w, enc)
+	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), wire.EncZstd)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Encoding", string(enc))
+	w.WriteHeader(http.StatusOK)
+
+	cw, err := wire.NewCompressWriter(dw, enc)
 	if err != nil {
 		abort("compress writer", err)
 	}
@@ -256,9 +279,7 @@ func (s *Server) streamPullBatch(
 			abort("flush compressor", err)
 		}
 	}
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	dw.Flush()
 
 	n, err := s.pullOutbox.Stream(ctx, b, encr)
 	if err != nil {
@@ -273,6 +294,7 @@ func (s *Server) streamPullBatch(
 	if err := cw.Close(); err != nil {
 		abort("close compressor", err)
 	}
+	_ = dw.rc.SetWriteDeadline(time.Time{})
 }
 
 func (s *Server) enterPull(key pullKey) (bool, time.Duration) {
@@ -374,6 +396,13 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid batch_id"))
 		return
 	}
+
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
 
 	ctx := r.Context()
 	info, err := s.ackOwner.BatchInfo(ctx, id)
