@@ -127,6 +127,12 @@ First public version.
   alerting for a removed node; re-registering the same node id inherited stale
   telemetry/error records. The metric query also joins `hs_node`, so an
   already-orphaned `push_error:` key is ignored.
+- `hubsync admin backfill` applies its future-timestamp guard only when the
+  table's `updated_at` column is `timestamp with time zone` (the exact LWW
+  type), and compares that typed column directly. Before, any table with an
+  `updated_at` column of another type (text, integer, date, `timestamp without
+  time zone`) was cast from JSON text to `timestamptz`, so backfill either
+  failed with a cast error or refused rows using the wrong semantics.
 
 ### Upgrade notes
 
