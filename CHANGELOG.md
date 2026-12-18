@@ -47,6 +47,10 @@ First public version.
   `admin node reload`, `admin tables discover` and `hubsync init`.
 - Web console on the hub admin listener: fleet overview, spoke detail, errors,
   conflicts, performance, config plan/apply, spoke and batch actions.
+- The console Performance network table shows each spoke's `retry_rate`
+  (`retries_total / attempts_total`, clamped to 0..1, null when either count
+  is missing or `attempts_total` is 0) from fresh `/v1/hello` telemetry. Before,
+  the row always reported `retry_rate` as not collected.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory

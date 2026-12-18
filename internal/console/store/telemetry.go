@@ -70,6 +70,12 @@ func (t Telemetry) Fresh(now time.Time, staleAfter time.Duration) bool {
 	return t.At != nil && now.Sub(*t.At) <= staleAfter
 }
 
+// RetryRate returns retries_total / attempts_total for the report, clamped to
+// 0..1, or nil when either count is absent or no attempt was made yet.
+func (t Telemetry) RetryRate() *float64 {
+	return retryRate(t.AttemptsTotal, t.RetriesTotal)
+}
+
 func decodeTelemetry(raw []byte) (Telemetry, error) {
 	var t Telemetry
 	if err := json.Unmarshal(raw, &t); err != nil {

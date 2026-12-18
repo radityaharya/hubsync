@@ -129,7 +129,10 @@ func buildNetworkRows(rows []dto.SpokeRow, tels map[string]store.Telemetry) []dt
 			row.Timeouts = &v
 			has = true
 		}
-		// RetryRate needs "sent batches today", which is not reported, and
+		if rate := t.RetryRate(); rate != nil {
+			row.RetryRate = rate
+			has = true
+		}
 		// Compression is a ratio while agents report only the algorithm name.
 		if !has {
 			continue

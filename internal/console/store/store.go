@@ -1493,7 +1493,7 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		retriesCount = copyInt64(tel.Retries)
 		timeoutsCount = copyInt64(tel.Timeouts)
 		pushMs, pullMs, applyMs = copyFloat64(tel.PushMeanMs), copyFloat64(tel.PullMeanMs), copyFloat64(tel.ApplyMeanMs)
-		retryPct = retryRate(tel.AttemptsTotal, tel.RetriesTotal)
+		retryPct = tel.RetryRate()
 		pacedSec = copyFloat64(tel.PacedSeconds)
 		if tel.ClockOffsetMs != nil {
 			v := float64(*tel.ClockOffsetMs) / 1000
