@@ -37,6 +37,11 @@ First public version.
 - An agent that sends plain HTTP to the hub's TLS port now reports "the hub
   speaks TLS on this port; use an https:// hub_url" instead of the bare word
   "unavailable".
+- Audit log events redact any string value that holds a token-shaped run (43 or
+  more URL-safe base64 characters mixing upper case, lower case and a digit),
+  whatever its key. Before, only keys that name a credential were dropped, so a
+  token passed under a key such as `note` was logged. Values that are not
+  strings are still logged as given.
 
 ### Upgrade notes
 

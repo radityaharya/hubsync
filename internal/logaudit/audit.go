@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -12,6 +13,33 @@ import (
 const EventMessage = "audit event"
 
 const maxAuditFieldRunes = 200
+
+// tokenRun matches a run as long as a token from auth.NewToken (43 URL-safe
+// base64 characters). redactTokens only replaces runs that mix upper case,
+// lower case and a digit, so UUIDs, node ids, timestamps and hex digests stay.
+var tokenRun = regexp.MustCompile(`[A-Za-z0-9_-]{43,}`)
+
+const redacted = "[redacted]"
+
+func redactTokens(s string) string {
+	return tokenRun.ReplaceAllStringFunc(s, func(m string) string {
+		var upper, lower, digit bool
+		for _, r := range m {
+			switch {
+			case r >= 'A' && r <= 'Z':
+				upper = true
+			case r >= 'a' && r <= 'z':
+				lower = true
+			case r >= '0' && r <= '9':
+				digit = true
+			}
+		}
+		if upper && lower && digit {
+			return redacted
+		}
+		return m
+	})
+}
 
 // SanitizeField makes an audit field safe for one log record: control
 // characters become spaces, leading/trailing whitespace is trimmed and the
@@ -23,7 +51,7 @@ func SanitizeField(s string) string {
 		}
 		return r
 	}, s)
-	s = strings.TrimSpace(s)
+	s = redactTokens(strings.TrimSpace(s))
 	if r := []rune(s); len(r) > maxAuditFieldRunes {
 		s = string(r[:maxAuditFieldRunes]) + "..."
 	}
@@ -34,7 +62,7 @@ func SanitizeField(s string) string {
 // extra key/value attributes. Attributes whose key names a credential (token,
 // password, secret, authorization, cookie, hash) are dropped, and string values
 // are sanitized, so an audit event never carries secrets or log-injection
-// newlines.
+// newlines. A value holding a token-shaped run is redacted whatever its key.
 func Log(ctx context.Context, logger *slog.Logger, actor, action, target string, attrs ...any) {
 	if logger == nil {
 		logger = slog.Default()
