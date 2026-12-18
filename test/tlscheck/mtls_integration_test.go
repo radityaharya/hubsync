@@ -5,6 +5,7 @@ package tlscheck
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -63,7 +64,20 @@ func TestMTLS_HubRequiresClientCertAndBindsNode(t *testing.T) {
 	certFile, keyFile := writeBundle(t, dir, serverRoot.issue(t, leafSpec{}), true)
 	h := newHubProc(t, dir, hubDSN, certFile, keyFile)
 	h.clientCAFile = clientCAFile
+	h.consolePort = freePort(t)
 	h.start(t, "hub-mtls", true)
+
+	// The operator console listener uses server TLS without agent mTLS.
+	consoleClient := mTLSClient(t, serverRoot, nil)
+	consoleResp, err := consoleClient.Get(fmt.Sprintf("https://127.0.0.1:%d/console/", h.consolePort))
+	if err != nil {
+		t.Fatalf("console GET over TLS without client cert: %v", err)
+	}
+	_ = consoleResp.Body.Close()
+	if consoleResp.StatusCode != http.StatusOK {
+		t.Errorf("console status without client cert = %d, want 200", consoleResp.StatusCode)
+	}
+	consoleClient.CloseIdleConnections()
 
 	uri, err := url.Parse("spiffe://hubsync/nodes/store1")
 	if err != nil {

@@ -443,6 +443,7 @@ Usage:
   hubsync admin node token [command]
 
 Available Commands:
+  list        List store node tokens with created, rotated and last-used times (never secrets)
   rotate      Issue a new token for a node; the old token stays valid for token_grace
   show        Show whether a node has a previous token still inside its grace window
 
@@ -453,6 +454,21 @@ Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 
 Use "hubsync admin node token [command] --help" for more information about a command.
+```
+
+## `hubsync admin node token list --help`
+
+```text
+List store node tokens with created, rotated and last-used times (never secrets)
+
+Usage:
+  hubsync admin node token list [flags]
+
+Flags:
+  -h, --help   help for list
+
+Global Flags:
+      --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)
 ```
 
 ## `hubsync admin node token rotate --help`

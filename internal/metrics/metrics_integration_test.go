@@ -444,7 +444,7 @@ func TestObs_NodeBlockedAndPushErrorMetrics(t *testing.T) {
 	if _, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-paused"}); ok {
 		t.Error("disabled node emitted hubsync_node_blocked series")
 	}
-	if got, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-ok"}); ok {
+	if _, ok := gauge(t, c, "hubsync_node_blocked", map[string]string{"peer": "store-ok"}); ok {
 		t.Error("active node emitted hubsync_node_blocked series")
 	}
 	for _, peer := range []string{"store-ok", "store-paused"} {

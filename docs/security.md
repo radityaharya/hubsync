@@ -51,6 +51,24 @@ to stdout. The token is never logged.
 still valid and its expiry (or `none` / `invalid`). It never prints hashes or
 tokens.
 
+### Token operability
+
+`hubsync admin node token list` prints each store node with its `created_at`
+from `hs_node` and the last rotation and last successful authentication times.
+Because `hs_node` has no rotation/last-used columns and v1 adds no migration,
+these two timestamps live in existing `hs_meta` keys:
+
+- `token_rotated:<node_id>` — written in the same transaction as a rotation
+  (RFC3339Nano UTC).
+- `token_last_used:<node_id>` — written by the hub after a successful token
+  authentication, at most once per minute per node per hub process (an
+  in-memory throttle on `PoolNodeLookup`); failures are ignored and never fail
+  the request.
+
+The list shows `never` when a key is absent and never prints hashes or tokens.
+Removing a spoke deletes both keys with `token_prev:<node_id>`. The throttle is
+per hub process, so two hub processes can each write once per minute per node.
+
 ### Rotation procedure for a spoke
 
 1. On the hub, confirm the node id and rotate its token:
@@ -87,14 +105,29 @@ tokens.
   `tls_key_file` must be set together. Plaintext HTTP requires
   `insecure_plaintext: true`, which is intended for in-process tests and
   loopback-only use.
+- **Optional mTLS for agents (default off):** setting `hub.tls_client_ca_file`
+  (requires hub TLS) makes the public hub listener require and verify a client
+  certificate signed by that CA (`tls.RequireAndVerifyClientCert`). In addition
+  to the bearer token, the request middleware requires the verified client
+  certificate to identify the authenticated node id: its Subject CommonName, a
+  DNS SAN, or a URI SAN (exact string or last path segment) must equal the node
+  id; a mismatch gets the same `401 unauthorized` body. Agents enable mTLS with
+  `agent.tls_client_cert_file` and `agent.tls_client_key_file` (set together).
+  The operator console listener keeps server TLS without agent client
+  certificates. Both `hub.tls_client_ca_file` and the agent client pair are
+  re-read on `SIGHUP` with the same atomic swap/refuse-bad-file behaviour as
+  the existing TLS files; a bad file logs ERROR and the previous CA/certificate
+  keeps serving. The hub CA file is only the configured client CA bundle (not
+  the system roots).
 - Agents never disable TLS for the hub connection. `agent.tls_ca_file` adds a
   private CA bundle to the system roots. The agent refuses a redirect from
   `https://` to `http://`, so the bearer token is never resent in clear.
 - TLS 1.0 and 1.1 are refused; of the TLS 1.2 suites only ECDHE ones are
   accepted (no RC4, 3DES or static-RSA key exchange). Verified by
   `test/tlscheck`.
-- Certificate and key files (hub) and the CA file (agent) are read at start and
-  again on `SIGHUP`, with no restart (D-037 item 5). The hub serves the
+- Certificate and key files (hub), the hub client CA file, and the CA file and
+  client certificate/key files (agent) are read at start and again on
+  `SIGHUP`, with no restart (D-037 item 5). The hub serves the
   certificate through `GetCertificate` backed by an atomic pointer: a pair that
   loads and matches is used by new handshakes (the console listener included),
   anything else is refused with an ERROR log and the old pair keeps serving;
@@ -105,11 +138,15 @@ tokens.
   nothing. See [TLS runbook](runbooks/tls.md).
 - `hubsync doctor` checks the key pair, leaf expiry (warning under 14 days,
   failure when expired), SAN coverage, key file mode, the agent CA file and
-  `agent.hub_url` scheme. Keep the hub key file mode `0600`.
+  `agent.hub_url` scheme; it also flags a console that would serve plaintext on
+  a non-loopback listener. Keep the hub key file mode `0600`.
 - The hub admin listener (`/metrics`, `/healthz`, `/readyz`) must be bound to
   localhost or a private interface; it is never public.
 - `insecure_plaintext: true` on a non-loopback hub listener is reported by
-  `hubsync admin security check`.
+  `hubsync admin security check` (`hub_insecure_plaintext`), which also reports
+  a plaintext console on a non-loopback listener
+  (`hub_console_insecure_plaintext`, including when
+  `hub.console.allow_plaintext_remote: true` overrides the startup refusal).
 
 ## Database roles
 
@@ -125,13 +162,13 @@ tokens.
 
 ## Web console
 
-The web console is mounted by the hub process (default `hub.console.enabled: true`) on the admin listener, `hub.admin_listen` (default `127.0.0.1:9090`) under `/console/`; `GET /` on that listener redirects to `/console/`. The public hub listener never serves the console. When `hub.console.listen` is set, the console is served on that address instead, using the hub TLS configuration when `hub.tls_cert_file`/`hub.tls_key_file` are set; without TLS the hub logs a WARN that credentials travel in clear unless behind a TLS proxy. The admin listener and any plaintext console listener must stay on localhost or a private interface.
+The web console is mounted by the hub process (default `hub.console.enabled: true`) on the admin listener, `hub.admin_listen` (default `127.0.0.1:9090`) under `/console/`; `GET /` on that listener redirects to `/console/`. The public hub listener never serves the console. When `hub.console.listen` is set, the console is served on that address instead, using the hub TLS configuration when `hub.tls_cert_file`/`hub.tls_key_file` are set (the admin listener itself is always plaintext). **Plaintext remote exposure is refused at startup:** if the console is enabled and would be served over plaintext HTTP on a non-loopback listener (any non-loopback `hub.admin_listen` when mounted there, or a non-loopback `hub.console.listen` without hub TLS), the hub refuses to start unless `hub.console.allow_plaintext_remote: true` is set explicitly; with the override it logs a loud WARN naming the listener. The Compose deploy configs set the override with a comment because the admin listener is reachable only inside the private Docker network and is published on host loopback. `hubsync doctor` fails/warns on the same condition and `security check` reports it. The admin listener and any plaintext console listener must stay on localhost or a private interface. **Trusted proxies:** `hub.console.trusted_proxies` is a CIDR list (empty by default = no proxy trusted). `X-Forwarded-Proto` and `X-Forwarded-For` are honoured only when the direct peer (`RemoteAddr`) is inside one of those prefixes; otherwise they are ignored.
 
 - **Credentials:** stored only in the hub database `hs_meta` key `console_admin` as `v1|<username>|<salt hex>|<iterations>|<pbkdf2-sha256 hex>` (PBKDF2-SHA256, 600,000 iterations, 16-byte salt, standard library `crypto/pbkdf2`). The session signing key is `hs_meta` key `console_session_key` (32 random bytes, hex). Both live in the hub database so `hub-1` and `hub-2` share them; they are never in a file or the config.
 - **First run:** with no `console_admin`, the hub creates user `admin` with a random 20-character password (no look-alike characters) and logs the message `console: initial credentials generated` at WARN once, from only the hub whose insert won, plus one plain-text line on stderr so it survives JSON logging. The password is printed once and must be changed at first login (`Me.must_change: true`); until then every console API endpoint except `GET /me`, `POST /credentials` and `POST /logout` answers `403 forbidden` "change the initial password" (the gate matches the escaped path, so percent-encoded spellings never pass for an allowed route). Restarts and the other hub never log the credentials again.
 - **Changing it:** `POST /console/api/credentials` verifies the current password, enforces 12+ characters and not equal to the username, stores a new hash, bumps `console_session_epoch` so every other session dies, and sets a fresh cookie. The new password is never logged. `hubsync admin console reset-password` generates a new password, stores its hash, bumps the session epoch and prints the username and new password once to stdout; it writes nothing to logs.
-- **Sessions:** cookie `hubsync_console` is `HttpOnly`, `SameSite=Strict`, `Path=/console`, 12-hour lifetime, and `Secure` when the request came over TLS or carried `X-Forwarded-Proto: https`. Session values are HMAC-SHA256 signed and carry the epoch. State-changing methods, including `POST /login`, require the `X-Hubsync-Console: 1` header as a CSRF guard. The session value is canonical base64url (strict decoding plus a re-encode check), so exactly one cookie string is valid per session. Session validity (epoch, user, expiry) is read from the database on every request; there is no in-process cache, so a reset from `hubsync admin console reset-password` or from the other hub kills a stolen cookie at once.
-- **Login throttle:** 5 failures in 5 minutes per client IP and username (and 20 per IP) in memory, then `429 busy` with `Retry-After`; wrong username and wrong password return the same `401 unauthorized` body, and comparison is constant-time. An attempt is reserved atomically before the password check (and refunded when the password is right), so parallel guesses cannot outrun the limit. The client address is `RemoteAddr` only (`X-Forwarded-For` is ignored); IPv6 is bucketed per /64 and IPv4-mapped addresses equal their IPv4 form; usernames are lower-cased and trimmed, and names that cannot be a stored username share one bucket, so the map is bounded in both size and key length.
+- **Sessions:** cookie `hubsync_console` is `HttpOnly`, `SameSite=Strict`, `Path=/console`, 12-hour lifetime, and `Secure` when the request came over TLS or, from a configured trusted proxy peer, carried `X-Forwarded-Proto: https` (the rightmost protocol value; untrusted headers are ignored). Session values are HMAC-SHA256 signed and carry the epoch. State-changing methods, including `POST /login`, require the `X-Hubsync-Console: 1` header as a CSRF guard. The session value is canonical base64url (strict decoding plus a re-encode check), so exactly one cookie string is valid per session. Session validity (epoch, user, expiry) is read from the database on every request; there is no in-process cache, so a reset from `hubsync admin console reset-password` or from the other hub kills a stolen cookie at once.
+- **Login throttle:** 5 failures in 5 minutes per client IP and username (and 20 per IP) in memory, then `429 busy` with `Retry-After`; wrong username and wrong password return the same `401 unauthorized` body, and comparison is constant-time. An attempt is reserved atomically before the password check (and refunded when the password is right), so parallel guesses cannot outrun the limit. The client address is `RemoteAddr` by default. When the direct peer is a configured trusted proxy, `X-Forwarded-For` is walked right to left skipping trusted proxy hops (malformed chains fall back to `RemoteAddr`); IPv6 is bucketed per /64 and IPv4-mapped addresses equal their IPv4 form; usernames are lower-cased and trimmed, and names that cannot be a stored username share one bucket, so the map is bounded in both size and key length.
 - **Response headers:** every console response carries `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; API responses are `Cache-Control: no-store`. Logs record method, path, status, duration, user and request id, never request bodies or passwords.
 - **Not collected:** agent disk and memory, capture cost, uptime, compression ratio per spoke, RTT, per-stage latency and standby lag are `null` in the DTO and shown as "not collected" because agents do not report them in `/hello` yet. In-memory history restarts with the hub.
 
@@ -148,8 +185,9 @@ The attacker is anyone who can reach the public hub listener (node endpoints) or
 | Header smuggling: duplicate `X-Node-Id` or `Authorization`, comma-joined ids, proxy identity headers | One value is read and the same value is used by handlers; proxy headers ignored | `TestSec_NodeHeaderSmuggling` |
 | Rotation: old token after grace, after second rotation, after `--grace 0`, used as another node | Previous-token entry per node, hub clock, exact expiry instant | `TestSec_NodeTokenRotationGrace` |
 | Oversized or hostile bodies on hello, ack, load finish | `MaxBytesReader` on every node endpoint; 4xx, never 5xx | `TestSec_NodeBodySizeLimits` |
-| Paused (disabled) node keeps using its token | `403 node_blocked` on hello, push, pull, load. **`GET /v1/config` still answers 200: deferred, see below** | `TestSec_DisabledNodeCannotUseEndpoints` (skips with the reason) |
-| Login throttle bypass: rotating `X-Forwarded-For` and other proxy headers, source port, username case, whitespace, Unicode look-alikes, unique junk names, IPv6 /64 rotation, IPv4-mapped spelling | Key is `RemoteAddr` normalised, username normalised, IPv6 per /64 | `TestSec_LoginThrottleBypassAttempts`, `internal/console/auth` `TestSec_Throttle*` |
+| Paused (disabled) or blocked node keeps using its token | `403 node_blocked` on hello, push, pull, load **and `GET /v1/config`**; needs_load/loading may still read config to bootstrap | `TestSec_DisabledNodeCannotUseEndpoints` |
+| Login throttle bypass: rotating `X-Forwarded-For` and other proxy headers, source port, username case, whitespace, Unicode look-alikes, unique junk names, IPv6 /64 rotation, IPv4-mapped spelling | Key is `RemoteAddr` normalised by default; `X-Forwarded-For` is used only from configured `trusted_proxies` CIDRs, username normalised, IPv6 per /64 | `TestSec_LoginThrottleBypassAttempts`, `internal/console/auth` `TestSec_Throttle*`, `TestConsoleAuth_ClientIPTrustedProxies` |
+| Spoofed `X-Forwarded-Proto: https` from an untrusted peer | Ignored unless peer is in `hub.console.trusted_proxies` | `TestConsoleAuth_SecureCookieDefault`, `TestSec_CookieAttributesAndForgery` |
 | Concurrent guesses outrun the limit (check, slow PBKDF2, record) | Atomic reserve before the password check, refund on success | `TestSec_ConcurrentGuessesAreCounted`, `TestSec_ConcurrentLoginsCannotOutrunThrottle`, `TestSec_ThrottleReserveIsAtomic` |
 | Legitimate admin locks themselves out by logging in repeatedly | Refund on success | `TestSec_LoginDoesNotBurnTheThrottleBudget`, `TestSec_ThrottleRefund` |
 | Throttle map memory growth (many addresses, 200 KB usernames) | 4096-entry bound, keys at most 32 bytes, junk names share a bucket | `TestSec_ThrottleMapStaysBounded`, `TestSec_ThrottleKeysAreBounded` |
@@ -171,9 +209,31 @@ The first-run line `console: initial credentials generated` and the plain stderr
 
 ### Known weaknesses, deferred
 
-- `GET /v1/config` does not check the node status, so a paused node still downloads the sync config (channels, tables and routes; no row data). The fix belongs in `internal/hub/config.go` (call `checkPushNode` as the pull handler does). Pinned by a skipped test.
 - The login throttle is per process and in memory: with two hubs an attacker gets 5 guesses per hub. The 600,000-iteration PBKDF2 and the 20-character generated password bound the damage; a shared throttle would need a table.
-- `clientIP` ignores `X-Forwarded-For` on purpose; behind a reverse proxy every client shares the proxy's bucket (20 failures per 5 minutes lock all operators out). Operators should not put a shared proxy in front of the console without a trusted-proxy setting, which does not exist yet.
+- Behind an untrusted/undesignated reverse proxy every client shares the proxy's bucket (20 failures per 5 minutes lock all operators out). Configure `hub.console.trusted_proxies` for the proxy's CIDR so the throttle keys on the forwarded client address; do not trust proxy headers from arbitrary peers.
+- The audit trail is structured logs (stdout/stderr / journald), not a tamper-evident database table; its retention and access control are deployment/OS responsibilities.
+- Token last-used tracking is in memory per hub process and written at most once per minute per node, so `token list` can lag by up to a minute and two hubs may each write. Rotation/last-used metadata uses `hs_meta` keys rather than schema columns to avoid a migration.
+
+### What a compromised spoke token can and cannot do
+
+A compromised spoke token means the attacker has the 256-bit bearer token and
+node id of one store node (for example from a bad `agent.token_file`
+permission or a leaked install snippet), not the hub database. Capabilities
+below are marked **hub-enforced** (the hub process/HTTP/TLS layer refuses or
+limits it) or **DB-privilege-only** (PostgreSQL grants/ownership must prevent
+it; the hub itself cannot enforce it for a role that has the privilege).
+
+| Capability | Enforcement | Detail |
+| --- | --- | --- |
+| Authenticate as another node id | hub-enforced | The middleware hashes the bearer token and compares it with the authenticated `X-Node-Id` row's `token_hash`; using another id or rotation rules fails with the same `401` body. A blocked/disabled node gets `403 node_blocked` on every node endpoint, including `/v1/config`. |
+| Read sync configuration | hub-enforced | `GET /v1/config` returns channels, tables and routes (no row data, no tokens). |
+| Pull rows and load snapshots | hub-enforced | `GET /v1/pull` and `/v1/ack` operate only on batches with `peer =` the authenticated node id; load sessions are looked up by `(load_id, node_id)` and snapshot streams only expose tables/routes for the node's group and target filter. The attacker gets the data routed to that spoke, not other nodes' batches or cursors. |
+| Push rows into synced tables | hub-enforced (limits) + DB-privilege-only (data integrity) | The hub requires a valid channel, matching header node, a registered table and a table with an enabled route from the node's group to `hub` (other rows are skipped as `no_route`); body size, admission and `max_attempts` bound resource use. **In this branch the applier does not check that a row's `origin` equals the authenticated node** (ownership/origin validation and `hubsync_rows_rejected_total` are added by domain B); until that is merged a stolen token can forge `origin`/row contents for any table routed `store->hub`, subject to the hub table's own constraints. The hub's `hubsync` DB role can write every synced table; per-node row authorization is not a database feature. |
+| Update its own node state/telemetry | hub-enforced (bounds) | `/v1/hello` updates only that node's `last_seen`, `schema_version`, agent version and bounded 4 KiB telemetry, and moves `needs_load` to `loading`; `POST /v1/load/begin` is refused for an active node (`node already active`), and `finish` only sets that node to `active` and writes its cursors. It cannot set `blocked`/`disabled`, register/remove nodes, rotate tokens, change config/routes/tables or call the console/admin APIs (those are on the separate admin listener with console auth/session/CSRF). |
+| Read tokens, hashes or console secrets | hub-enforced (API) + DB-privilege-only (database) | No `/v1` response includes `token_hash`, another node's token or console credentials; install snippets/tokens are shown only once in the console/CLI. **PostgreSQL privileges** must keep application roles from `hs_*` and `hs_node.token_hash`; `hubsync admin security check` only detects misconfiguration — a role that can `SELECT` `hs_meta`/`hs_node` can read hashes, console credential hashes and the session key, and a role that can write `hs_*` can change config/tokens. |
+| Protect transport / proxy headers | hub-enforced (when configured) | Hub TLS is mandatory unless `insecure_plaintext`. Optional agent mTLS (`hub.tls_client_ca_file` + agent client cert) requires a verified client cert bound to the node id; client certificates are checked in TLS and middleware. Console proxy headers are ignored unless the peer is in `hub.console.trusted_proxies`. |
+| Protect the token at rest / audit trail | deployment/OS-only | `agent.token_file` mode `0400` is an OS permission checked by `doctor`/`security check`, not enforced by the hub. Structured audit events (`audit event` with `actor`, `action`, `target`) are emitted by the hub/CLI but stored only in logs; retention/tamper-resistance are deployment concerns and the token itself never appears in audit events or logs. |
+| Deny service within its own scope | hub-enforced (bounded) | A compromised token can consume its own channel's admission/apply capacity and push data within `max_txn_rows`/body limits; hub admission (`429 channel_busy`), per-node/per-channel serialization, `max_attempts` and timeouts bound the impact, but this is an authenticated-availability risk, not prevented by tokens alone. |
 
 ## Logs
 
@@ -184,10 +244,21 @@ The first-run line `console: initial credentials generated` and the plain stderr
   bearer token or hash.
 - `hubsync admin node token rotate` and `token show` never log the new token or hash
   material; `--token-file` prints only the path.
+- **Audit events:** every console/admin mutating action emits a structured
+  `audit event` log record through `internal/logaudit.Log` with `audit=true`,
+  `actor`, `action` and `target` (for example `spoke.create`, `spoke.pause`,
+  `spoke.resume`, `spoke.reload`, `spoke.remove`, `node.token.rotate`,
+  `config.apply`, `batch.retry`, `batch.skip`, `rewind.node`, `rewind.local`,
+  `console.credentials.change`, `console.password.reset`, `node.register`,
+  `node.reload`, `backfill`, `capture.install`, `capture.remove`, `init`,
+  `migrate.up`/`migrate.down`). `logaudit.Log` drops attributes whose key names
+  a credential and sanitizes values, so tokens, passwords and row contents are
+  never included. Audit events are logs; they are not a tamper-evident table.
 - `internal/logaudit.AssertNoRowData` drives integration tests that run real
-  push, pull, load, apply-failure, admin plan/apply, janitor purge and
-  CLI/startup flows at DEBUG with canary row values, a canary token and a canary
-  DSN password, failing if any canary appears in a log line.
+  push, pull, load, apply-failure, admin plan/apply, janitor purge, console
+  spoke/token actions and CLI/startup flows at DEBUG with canary row values, a
+  canary token and a canary DSN password, failing if any canary appears in a log
+  line; `AssertNoCredentials` rejects credential-shaped lines.
 
 ## Commands and exit codes
 
@@ -195,19 +266,28 @@ The first-run line `console: initial credentials generated` and the plain stderr
 | --- | --- | --- |
 | `hubsync admin node token rotate --node N [--grace D] [--token-file PATH]` | Issue a new token and keep the old one for `D` (default config `token_grace` or 24h) | 0 ok, 1 error (unknown node, hub node, node without token, bad flags) |
 | `hubsync admin node token show --node N` | Show previous-token validity and expiry | 0 ok, 1 error |
-| `hubsync admin security check` | Check hs_* privileges, `hs_node.token_hash` access, plaintext hub config and agent token file mode | 0 clean, 3 issues found, 1 error |
+| `hubsync admin node token list` | List store node tokens with created, rotated and last-used times (never secrets) | 0 ok, 1 error |
+| `hubsync admin security check` | Check hs_* privileges, `hs_node.token_hash` access, plaintext hub/console config and agent token file mode | 0 clean, 3 issues found, 1 error |
 | `hubsync admin ownership check` | Check application table ownership and write privileges | 3 issues found (see ownership docs) |
 | `hubsync admin console reset-password` | Generate a new console password, invalidate sessions and print username + password once to stdout | 0 ok, 1 error |
 
 ## Known gaps for v1
 
-- mTLS is optional (load balancer or `tls.Config.ClientAuth`) and is not
-  required or configured by hubsync itself.
+- mTLS is optional and off by default (`hub.tls_client_ca_file` plus agent
+  `tls_client_cert_file`/`tls_client_key_file`); without it a stolen bearer
+  token is sufficient to authenticate as its node over TLS.
 - Tokens have no expiry of their own; the only way to expire or revoke a token
   is `hubsync admin node token rotate` (with `--grace 0` to revoke the previous
-  token immediately). There is no scheduled automatic rotation and no
-  node disable/delete command in v1.
+  token immediately). There is no scheduled automatic rotation. Node pause
+  (`disabled`) is a console action; there is no node delete CLI command in v1
+  (the console can remove a spoke).
 - Expired `token_prev:<node_id>` entries are removed lazily on the next
   rotation; there is no janitor sweep.
 - The hub admin listener uses plaintext HTTP; it must be protected by network
-  placement (loopback or private interface).
+  placement (loopback or private interface). The console on that listener
+  refuses to start on a non-loopback address unless
+  `hub.console.allow_plaintext_remote: true` is set, and `security check` /
+  `doctor` keep flagging that exposure.
+- Ownership/origin validation of pushed rows (`hubsync_rows_rejected_total`)
+  is added by domain B and is not present in this branch; see the threat-model
+  table above.

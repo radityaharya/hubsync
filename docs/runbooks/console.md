@@ -24,6 +24,8 @@ Status: `hubsync hub` (console mount, first-run credentials, insight sampler) â€
   | --- | --- | --- |
   | `enabled` | `true` | Build and mount the console; `false` skips it with no credentials or sampler. |
   | `listen` | `""` | Empty: serve on `hub.admin_listen`. Set: serve on this address instead, using `hub.tls_*` when set. |
+  | `trusted_proxies` | `[]` | CIDR list whose `X-Forwarded-Proto` / `X-Forwarded-For` are trusted; empty ignores both headers. |
+  | `allow_plaintext_remote` | `false` | Explicit override to allow plaintext console on a non-loopback listener; the hub refuses to start otherwise and logs a loud WARN when overridden. |
   | `environment` | `prod` | Label shown in the sidebar and build identity. |
   | `lag_target` | `30s` | Lag target shown and used by console views; must be positive. |
   | `public_url` | `""` | Base URL for new-spoke install snippets; empty falls back to the request host. |
@@ -48,9 +50,9 @@ The command prints `<username> <password>` once to stdout (and nothing to logs),
 
 ## Putting it behind a TLS proxy
 
-- Preferred: keep `hub.admin_listen` on `127.0.0.1` and use an SSH tunnel or a TLS-terminating reverse proxy (for example nginx or HAProxy in HTTP mode) that forwards to `127.0.0.1:9090` and sends `X-Forwarded-Proto: https`. The session cookie then carries `Secure`. Restrict the proxy path and source addresses to operators.
+- Preferred: keep `hub.admin_listen` on `127.0.0.1` and use an SSH tunnel or a TLS-terminating reverse proxy (for example nginx or HAProxy in HTTP mode) that forwards to `127.0.0.1:9090` and sends `X-Forwarded-Proto: https`. Add the proxy's CIDR to `hub.console.trusted_proxies` so `Secure` cookies and the login throttle use the forwarded headers; from untrusted peers both headers are ignored. Restrict the proxy path and source addresses to operators.
 - Alternatively set `hub.console.listen` on a private interface together with `hub.tls_cert_file` and `hub.tls_key_file`; the console listener then serves HTTPS with TLS 1.2 or newer like the public listener. Without those TLS files the console listener is plain HTTP and the hub logs a WARN: credentials travel in clear unless behind a TLS proxy.
-- Never bind either listener to the public internet without TLS; the cookie `Secure` flag follows the request being TLS or `X-Forwarded-Proto: https`, and the login throttle is in memory per hub process.
+- Never bind either listener to the public internet without TLS: the hub refuses to start a plaintext console on a non-loopback listener unless `hub.console.allow_plaintext_remote: true` is set (it logs a loud WARN and `security check`/`doctor` flag it). The cookie `Secure` flag follows request TLS or `X-Forwarded-Proto: https` from a trusted proxy, and the login throttle is in memory per hub process. Optional agent mTLS (`hub.tls_client_ca_file`) applies to the public agent listener only, not the console listener.
 
 ## What is "not collected" and why
 

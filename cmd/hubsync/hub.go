@@ -273,7 +273,14 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 
 	var consoleStop func() error
 	if consoleRT != nil && cfg.Hub.Console.Listen != "" {
-		stop, err := startConsoleListener(ctx, cfg.Hub.Console.Listen, consoleRT.handler, tlsConf, logger)
+		// mTLS (hub.tls_client_ca_file) is for agent node endpoints on the
+		// public listener; the operator console listener keeps server TLS
+		// without requiring agent client certificates.
+		consoleTLS := tlsConf
+		if certs != nil {
+			consoleTLS = certs.Config()
+		}
+		stop, err := startConsoleListener(ctx, cfg.Hub.Console.Listen, consoleRT.handler, consoleTLS, logger)
 		if err != nil {
 			return fmt.Errorf("hub: console: %w", err)
 		}
