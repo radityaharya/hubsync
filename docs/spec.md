@@ -944,7 +944,7 @@ hub:                             # used when role: hub
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
-Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then).
+Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed.
 
 ### PostgreSQL settings (starting points, tune after M4 benchmarks)
 
@@ -1078,7 +1078,7 @@ No ORM. No global mutable state. Add other dependencies only with a one-line jus
 
 ### Makefile targets
 
-`make lint`, `make test`, `make itest`, `make sim SEEDS=200`, `make build`, `make migrate-up`.
+`make lint`, `make test`, `make itest` (`ITEST_GROUP=core|apply-sim|e2e|cluster` runs one CI group, `RACE=0` drops `-race`), `make bench-check` (performance guardrails, meaningful only on the CI runner), `make sim SEEDS=200`, `make build`, `make migrate-up`.
 
 ## 12. Testing strategy
 
@@ -1110,7 +1110,7 @@ Rules:
 | Property | Fast path equals sequential path; row mode equals statement mode; applying a batch k times equals once | `rapid` | Every pull request |
 | Smoke | The real binaries and images in Docker Compose: two stores, two hub replicas, fault proxy | `make smoke`, build tag `smoke` | Before commits to core packages, every pull request |
 | Simulation | Seeded random workload, including stocktake bursts, with injected faults; invariants checked at quiescence | `internal/sim` | 20 seeds per pull request, 200 nightly |
-| Benchmark | Capture overhead, commit ticket ceiling, cut and stream speed, apply throughput | `go test -bench`, `pgbench` scripts | Nightly; over 10% regression fails |
+| Benchmark | Capture overhead, commit ticket ceiling, `hs_applying()` cost, apply fast path; full cut, stream and apply throughput | `make bench-check` (build tags `integration bench`), `go test -bench`, `pgbench` scripts | Guardrails on every pull request and push to `m0`, tracked against `m0` history; full benchmarks nightly |
 | Soak | 20 simulated spokes, nightly stocktakes, random faults, 72 hours | Compose stack plus `internal/sim` driver | Before each release |
 
 ### Docker environment
@@ -1136,7 +1136,9 @@ Rules:
 
 | Stage | Command | Trigger | Budget |
 | --- | --- | --- | --- |
+| Plan | Decides whether the Postgres, image and simulation stages run (skipped when a pull request changes only documentation) | Every pull request | 2 min |
 | Lint and unit | `make lint test`, `go vet -tags integration` | Every push | 5 min |
+| Coverage gate | `scripts/coverage-gate.sh`: at least 85% on `outbox`, `apply`, `wire`, `route`, `capture` | Every push | 5 min |
 | Integration and property | `make itest ITEST_GROUP=…` on Postgres 14, 16, 18 x core / apply-sim / e2e / cluster (12 parallel jobs); `-race` on 18 only | Every pull request that changes code | 30 min per job |
 | Image and smoke | Image built once with the GitHub Actions layer cache, then `make smoke` | Every pull request that changes code | 15 min each |
 | Short simulation | `make sim SEEDS=20` | Every pull request that changes code | 5 min |
@@ -1145,6 +1147,8 @@ Rules:
 | Soak | `make soak HOURS=72` | Before release | 72 h |
 
 A final `CI result` job passes only when every stage above it passed or was skipped because the pull request changes only documentation; it is the one check branch protection requires.
+
+Performance is tracked between runs. Each guardrail test logs its measurements as `PERF name=… value=… unit=… better=lower|higher gate=true|false` lines; `test/bench/cmd/perfreport` compares every metric with the median of the last 10 runs recorded from `m0` and needs 3 of them before it judges a metric. A gated metric more than 25% worse than that baseline fails the check; ungated metrics are shown for context. Pushes to `m0` (and manual runs of the Benchmarks workflow on `m0`) append their run as one JSON line to `history.jsonl` on the `perf-data` branch, keeping the last 500. The report, with status, baseline, change and a trend sparkline per metric, goes to the job summary and to one pull-request comment that each run updates. The fixed guardrails in the test code still apply on top of the history check.
 
 `make ci` runs every pull-request stage locally in the same order, so the agent gets the same feedback before it pushes, except the performance guardrails: their rates and ratios depend on the machine, so they run only on the GitHub runner.
 
@@ -1200,6 +1204,15 @@ A final `CI result` job passes only when every stage above it passed or was skip
 - Commit ticket ceiling on target spoke and hub hardware: measured and recorded; must exceed 500 capturing commits per second.
 - Batch cut plus stream: 20,000 rows in under 1 s on an outbox holding 10 million rows.
 - Hub apply: at least 10,000 rows/s sustained across 16 workers, with 100 spokes posting stocktakes at once.
+
+CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail on a more than 25% regression against `m0` history):
+
+| Metric | Guardrail | Notes |
+| --- | --- | --- |
+| `capture_row_ratio` | at most 3.0x bare | median of 5 alternating bare/captured rounds, single-row insert transactions |
+| `commit_ticket_commits_per_s` | above 100 commits/s | spec target above 500 on target hardware |
+| `hs_applying_vs_flag_only` | at most 1.5x the flag-only check | applied rows through capture and `hs_touch` with `hubsync.applying = on`; the 00009 table lookup measured about 9x |
+| `apply_fast_path_speedup` | at least 2x the sequential path | 100,000 rows |
 
 ## 13. Milestones and tasks
 
@@ -1340,6 +1353,7 @@ what the code does now. Design notes for the remaining work are in
 | Origin trust | A spoke could put another node id in row `origin` to hide rows from it or misattribute conflicts. | The hub rejects any batch whose row `origin` is not the authenticated node, and enforces `owner_key` where declared (`internal/apply/ownership.go`, `sql/apply_check_origin.sql`, `sql/apply_check_owner.sql`). Tables without `owner_key` still accept any row from any authenticated store. | fixed (origin); partial (ownership is opt-in per table) |
 | Purge vs paused nodes | A paused or blocked node used to be excluded from the purge minimum, so its unsent history could be dropped and skipped on resume. | The floor includes `active`, `disabled` and `blocked` peers (`sql/janitor_purge_peer_acked.sql`); safety checks re-run inside the drop transaction; the cutter and ack refuse cursors behind the per-channel purge watermark and mark the node `needs_load`. | fixed |
 | Capture bypass via `session_replication_role` | With `replica`, ordinary triggers do not fire, so writes and `TRUNCATE` went uncaptured. | Capture, touch, TRUNCATE-guard and commit-ticket triggers are `ENABLE ALWAYS` (migration 00009, `internal/capture/gen.go`); `capture verify` requires `tgenabled = 'A'` and flags role/database defaults; `hubsync.applying` is honoured only for `hs_meta.applying_role`. Dropping or disabling triggers by a privileged role is still only detectable, not preventable. | fixed (replica role); detect-only (trigger DDL) |
+| Applier check cost | The role-checked `hs_applying()` (migration 00009) read `hs_meta` on every applied row, about 23 µs per row locally and 49 µs on the CI runner. | Migration 00011 compiles the recorded role into an inlinable one-line SQL function regenerated by a trigger on `hs_meta`; the role is not cached in a session setting, which any client could set. CI guardrail `hs_applying_vs_flag_only` at most 1.5x. | fixed |
 | LWW skew non-convergence | A node whose clock is behind could make a local edit that loses at the hub and is never reconciled; a far-future stamp could pin a key. | `hs_touch` never moves `updated_at` backwards (migration 00010); the hub relays its winning row back when an incoming row loses (`internal/apply/relay.go`); `updated_at` beyond `hub.lww_max_future_skew` is rejected. Skew within the bound still decides winners. | fixed (non-convergence); accepted (skew decides winners) |
 | Slow-client pinning | A slow push used to hold an apply slot, connection and transaction while the body streamed. | Push spools under min-throughput and max-duration deadlines before admission; compressed, uncompressed and ratio caps; per-class request slots; failed-auth limiter (`internal/hub/push.go`, `stream.go`, `pools.go`, `ratelimit.go`). Apply is still synchronous in the request and a slow pull holds a pull-class slot and snapshot until its deadline. | mitigated |
 
