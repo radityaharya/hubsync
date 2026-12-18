@@ -458,9 +458,15 @@ func TestTLOAD1_LoadWhileHubKeepsWriting(t *testing.T) {
 	t.Cleanup(stopWriter)
 	waitForCondition(t, 5*time.Second, "hub writer to start", func() bool { return writerIters.Load() >= 2 })
 
+	// Run Load directly rather than through Agent.Run: once a running agent
+	// finishes the load it starts pull workers, which can apply post-snapshot
+	// batches to the spoke while this test is still stopping the writer and
+	// reading K, racing the snapshot comparison below.
 	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
-	startLoadAgent(t, a)
-	waitNodeStatus(t, hubPool, "store1", "active", 90*time.Second)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	waitNodeStatus(t, hubPool, "store1", "active", 10*time.Second)
 	waitNodeStatus(t, spokePool, "store1", "active", 10*time.Second)
 	beforeStop := writerIters.Load()
 	if beforeStop < 2 {
