@@ -210,10 +210,10 @@ func TestLoadFinish_RetiresStaleFailedBlockedBatch(t *testing.T) {
 // leave cursors untouched, and release the held snapshot session immediately.
 func TestLoadFinish_RejectsNonLoadingStatusAndPreservesState(t *testing.T) {
 	cases := []struct {
-		name       string
-		status     string
-		wantHTTP   int
-		wantCode   string
+		name     string
+		status   string
+		wantHTTP int
+		wantCode string
 	}{
 		{"disabled", "disabled", http.StatusForbidden, "node_blocked"},
 		{"blocked", "blocked", http.StatusForbidden, "node_blocked"},
