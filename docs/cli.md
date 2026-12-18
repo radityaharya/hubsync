@@ -849,10 +849,12 @@ Compare row counts and per-key-range checksums between the hub database
 and one node database.
 
 Both databases are read in REPEATABLE READ READ ONLY transactions; nothing is
-modified. The key space of each table is split into hash buckets computed by
-SQL from the primary key, so both sides agree on the ranges without exchanging
-boundaries. For differing buckets the first 20 differing primary keys are
-reported as JSON; row contents are never printed.
+modified. Both transactions pin TimeZone (UTC) and the other session GUCs that
+affect how values render in JSON and text, so equal rows hash the same
+regardless of each database's defaults. The key space of each table is split
+into hash buckets computed by SQL from the primary key, so both sides agree on
+the ranges without exchanging boundaries. For differing buckets the first 20
+differing primary keys are reported as JSON; row contents are never printed.
 
 --where takes an operator-supplied SQL boolean expression over the table
 (alias t), for example --where "t.store_id = 1". It is applied to both sides.

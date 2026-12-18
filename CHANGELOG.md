@@ -76,6 +76,10 @@ First public version.
   blocks only its own channel.
 - `hub.on_row_error` is written to `hs_meta` when the hub starts. Spokes keep
   `block` unless `agent.on_row_error` is set.
+- `admin verify` pins `TimeZone` (UTC), `DateStyle`, `IntervalStyle`,
+  `extra_float_digits`, `bytea_output` and `lc_monetary` in both read
+  transactions, so hub and node sessions with different defaults no longer
+  report false differences on timestamps, intervals, floats, bytea or money.
 - `admin plan` and `admin capture install` warn about UNLOGGED tables,
   inheritance, and primary-key types that do not round-trip well
   (`timestamp`, `float`, `json`, `money`). `--strict` turns warnings into a
