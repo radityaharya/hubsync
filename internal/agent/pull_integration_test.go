@@ -490,6 +490,19 @@ func TestPull_OrderPreservedAcrossBatches(t *testing.T) {
 		}
 	}
 
+	// The spoke commits the applied rows before it posts /ack, so matching
+	// data can be visible while the last hub batch is still sent. Wait for the
+	// hub cursor to acknowledge every catalog commit before counting batches.
+	maxCommit := iQueryInt(t, ctx, h.Pool, `SELECT coalesce(max(commit_no), 0) FROM hs_txn WHERE channel = 'catalog'`)
+	if maxCommit == 0 {
+		t.Fatal("hub has no catalog commit numbers")
+	}
+	pullWaitFor(t, 30*time.Second, "hub catalog cursor acked", func() bool {
+		acked := pullCount(t, h.Pool,
+			`SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = 'catalog'), 0)`, a.NodeID)
+		return acked >= maxCommit
+	})
+
 	// With max_rows=2 and one row per transaction, 12 txns must span at least
 	// six batches (concurrent pulls can make more if they catch a boundary).
 	batches := pullCount(t, h.Pool,
