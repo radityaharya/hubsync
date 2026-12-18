@@ -15,7 +15,11 @@ package apply
 // deferred constraints. Deferred foreign keys are forced with
 // SET CONSTRAINTS <each deferrable f/u/x constraint> IMMEDIATE at the end of
 // each successful range, then set back ALL DEFERRED, so a violation is
-// attributed to the transaction that caused it. Only f/u/x constraints are set
+// attributed to the transaction that caused it. Only permanent tables in
+// schemas the applier role can resolve are included: pg_temp_* belongs to
+// individual sessions (SET CONSTRAINTS on another session's temp constraint
+// fails with permission denied) and unrelated inaccessible schemas must not
+// break attribution. Only f/u/x constraints are set
 // (not ALL), so constraint triggers such as the commit ticket are not fired
 // early (spec section 5). A transaction whose deferred
 // constraint depends on a dead-lettered or not-yet-applied transaction will

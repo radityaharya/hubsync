@@ -1,0 +1,112 @@
+//go:build integration
+
+package apply_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hubsync/internal/apply"
+	"hubsync/internal/db"
+)
+
+// TestApply_DeadLetterIgnoresForeignSchemaConstraints reproduces an applier
+// failure when dead-letter bisection forced every deferrable constraint in the
+// database IMMEDIATE: another session's temporary table (pg_temp_N) and an
+// unrelated schema the applier role cannot use made SET CONSTRAINTS fail with
+// permission denied, aborting the whole dead-letter apply.
+func TestApply_DeadLetterIgnoresForeignSchemaConstraints(t *testing.T) {
+	pool := setupDeadLetterCheckDB(t)
+	setOnRowErrorMode(t, pool, "dead_letter")
+	ctx := context.Background()
+
+	// A deferrable constraint in a schema the applier role has no USAGE on.
+	mustExec(t, pool, `CREATE SCHEMA unrelated_schema`)
+	mustExec(t, pool, `CREATE TABLE unrelated_schema.t (
+		id int PRIMARY KEY,
+		u int UNIQUE DEFERRABLE INITIALLY DEFERRED
+	)`)
+
+	// Another session's temporary table with deferrable constraints. Held on a
+	// separate connection from the postgres pool for the duration of the apply.
+	stray, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire stray connection: %v", err)
+	}
+	defer stray.Release()
+	if _, err := stray.Exec(ctx, `CREATE TEMP TABLE stray_parent (id int PRIMARY KEY)`); err != nil {
+		t.Fatalf("create stray parent: %v", err)
+	}
+	if _, err := stray.Exec(ctx, `CREATE TEMP TABLE stray_child (
+		id int PRIMARY KEY,
+		pid int REFERENCES stray_parent(id) DEFERRABLE INITIALLY DEFERRED,
+		u int UNIQUE DEFERRABLE INITIALLY DEFERRED
+	)`); err != nil {
+		t.Fatalf("create stray child: %v", err)
+	}
+
+	role := "dl_applier_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	roleIdent := pgx.Identifier{role}.Sanitize()
+	mustExec(t, pool, `CREATE ROLE `+roleIdent)
+	rolePool, err := newRolePool(ctx, pool, roleIdent)
+	if err != nil {
+		t.Fatalf("role pool: %v", err)
+	}
+	t.Cleanup(func() {
+		rolePool.Close()
+		_, _ = pool.Exec(context.Background(), `DROP OWNED BY `+roleIdent+` CASCADE`)
+		_, _ = pool.Exec(context.Background(), `DROP ROLE `+roleIdent)
+	})
+	for _, stmt := range []string{
+		`GRANT USAGE ON SCHEMA app TO ` + roleIdent,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app TO ` + roleIdent,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ` + roleIdent,
+		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ` + roleIdent,
+	} {
+		mustExec(t, pool, stmt)
+	}
+
+	a := newApplier(t, rolePool)
+	body := deadLetterCheckBody(t, uuid.New(), 4, func(c int) bool { return c == 2 })
+	res, err := applyBatch(t, a, body)
+	if err != nil || res != apply.Applied {
+		t.Fatalf("apply = (%q, %v), want (%q, nil)", res, err, apply.Applied)
+	}
+	if got := a.LastDeadLettered(); got != 1 {
+		t.Fatalf("LastDeadLettered = %d, want 1 (dead letters: %+v)", got, readDeadLetters(t, pool))
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.dl_parent`); got != 3 {
+		t.Fatalf("app.dl_parent rows = %d, want 3", got)
+	}
+	dls := readDeadLetters(t, pool)
+	if len(dls) != 1 || dls[0].CommitNo != 2 || !strings.Contains(dls[0].Error, "23514") {
+		t.Fatalf("dead letters = %+v, want one 23514 row for commit 2", dls)
+	}
+}
+
+func newRolePool(ctx context.Context, base *pgxpool.Pool, roleIdent string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(base.Config().ConnString())
+	if err != nil {
+		return nil, err
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if _, err := conn.Exec(ctx, `SET ROLE `+roleIdent); err != nil {
+			return err
+		}
+		return db.CreateStage(ctx, conn)
+	}
+	p, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Ping(ctx); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
