@@ -1219,7 +1219,7 @@ CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail
 
 | Metric | Guardrail | Notes |
 | --- | --- | --- |
-| `capture_row_ratio` | at most 3.0x bare | median of 5 alternating bare/captured rounds, single-row insert transactions |
+| `capture_row_ratio` | at most 3.75x bare | median of 5 alternating bare/captured rounds, single-row insert transactions; GitHub runners measure 2.65x to 3.32x for unchanged code, so the spec's 3x target is checked on a quiet host (above), not here |
 | `commit_ticket_commits_per_s` | above 100 commits/s | spec target above 500 on target hardware |
 | `hs_applying_vs_flag_only` | at most 1.5x the flag-only check | applied rows through capture and `hs_touch` with `hubsync.applying = on`; the 00009 table lookup measured about 9x |
 | `apply_fast_path_speedup` | at least 2x the sequential path | 100,000 rows |
