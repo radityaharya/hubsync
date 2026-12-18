@@ -72,6 +72,8 @@ restore-rehearsal:
 smoke: dev-secrets
 	go test -v -count=1 -timeout 20m -tags smoke ./test/smoke/...
 
+# In-memory skeleton only: builds the deterministic world and runs the invariant
+# stubs (no workload, no database). CI's real short simulation is `make sim-db`.
 sim:
 	go run ./internal/sim/cmd/sim -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),)
 
@@ -90,9 +92,11 @@ sim-adversarial:
 # burst (default 5000 lines). Each seed prints its fired/planned fault ratio
 # and fails with F0_fault_coverage when below MIN_FIRED (CLI default 0.75).
 # Example with the shared test container:
-#   HS_PG_PORT=55815 scripts/itest-shared.sh up
-#   HS_PG_DSN=postgres://postgres:postgres@127.0.0.1:55815/postgres?sslmode=disable make sim-db SEEDS=10
-# Not part of `make ci` yet.
+#   HS_PG_PORT=55514 scripts/itest-shared.sh up
+#   HS_PG_DSN=postgres://postgres:postgres@127.0.0.1:55514/postgres?sslmode=disable make sim-db SEEDS=3
+# CI runs this in the short-simulation job of .github/workflows/ci.yml (3 seeds,
+# PostgreSQL 18 service) and in nightly.yml (20 seeds, 6 spokes). Replay a
+# failing seed with `make sim-db SEEDS=1 SEED=<n>`.
 sim-db:
 	go run ./internal/sim/cmd/sim -db -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),) $(if $(SPOKES),-spokes $(SPOKES),) $(if $(MIN_FIRED),-min-fired $(MIN_FIRED),)
 
@@ -180,6 +184,8 @@ cover:
 	go test -coverprofile=cover.out ./internal/outbox/... ./internal/apply/... ./internal/wire/... ./internal/route/... ./internal/capture/...
 	go tool cover -func=cover.out | tail -1
 
+# Local mirror of the PR stages. Its simulation stage is the in-memory skeleton;
+# CI's short simulation is `make sim-db` against a PostgreSQL service.
 ci: lint test itest image smoke
 	$(MAKE) sim SEEDS=20
 
