@@ -34,7 +34,7 @@ import (
 // which legitimately differ between the paths.
 //
 // Seeds: HS_APPLY_PROP_SEED=<n> replays one seed; HS_APPLY_PROP_SEEDS=<k> runs
-// k seeds starting at 1 (default 4). The seed is in every failure message.
+// k seeds starting at 1 (default 8). The seed is in every failure message.
 
 type propModel struct {
 	rnd      *rand.Rand
@@ -284,7 +284,7 @@ func propSeeds(t *testing.T) []int64 {
 		}
 		return []int64{n}
 	}
-	k := 4
+	k := 8
 	if v := os.Getenv("HS_APPLY_PROP_SEEDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
@@ -358,7 +358,7 @@ func TestAdvProp_CollapseEqualsSequentialOnModelStreams(t *testing.T) {
 		})
 	}
 	t.Logf("coverage over %d seeds: mixed-path batches=%d, backward-clock batches=%d", len(seeds), cov.mixed, cov.backward)
-	if len(seeds) >= 8 && (cov.mixed == 0 || cov.backward == 0) {
+	if cov.mixed == 0 || cov.backward == 0 {
 		t.Fatalf("generator never produced a mixed-path batch (%d) or a backward clock (%d): the property is vacuous for D-028", cov.mixed, cov.backward)
 	}
 }

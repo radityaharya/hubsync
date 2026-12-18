@@ -1,10 +1,11 @@
 SEEDS ?= 20
+ADV_SEEDS ?= 1
 PKG ?= ./...
 NODE ?= store1
 HOURS ?= 72
 VERSION ?= dev
 
-.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared itest-versions smoke sim bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
+.PHONY: lint test itest itest-pg-up itest-pg-down itest-shared itest-versions smoke sim sim-db sim-adversarial bench soak build web web-if-present release version docs-check obs-check image migrate-up up down logs psql reset ci cover restore-rehearsal bench-full ha fuzz demo demo-down upgrade-test
 
 lint:
 	golangci-lint run ./...
@@ -54,6 +55,14 @@ smoke: dev-secrets
 
 sim:
 	go run ./internal/sim/cmd/sim -seeds $(SEEDS) $(if $(SEED),-seed $(SEED),)
+
+# Adversarial simulator scenarios against real Postgres (Docker/testcontainers or
+# HS_PG_DSN). Known-bug scenarios are skipped unless HS_SIM_KNOWN_BUGS=1; set
+# that to run them as regression gates. SEEDS controls how many seeds the
+# fuzzing scenarios run (default 1 per scenario to keep the shared Docker host
+# small; replay with SEED via HS_SIM_SEED).
+sim-adversarial:
+	HS_SIM_SEEDS=$(if $(filter command line environment,$(origin SEEDS)),$(SEEDS),$(ADV_SEEDS)) $(if $(SEED),HS_SIM_SEED=$(SEED),) go test -count=1 -tags integration -run '^TestAdversarial_' -timeout 25m ./internal/sim/...
 
 # Real-Postgres simulator: runs RunDB for seeds 1..N against the Postgres server
 # named by HS_PG_DSN (a server DSN; each seed creates and drops its own hub and
