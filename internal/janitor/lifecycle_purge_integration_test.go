@@ -72,19 +72,24 @@ func TestPurge_DisabledAndBlockedNodesHoldFloorAndMarkOffline(t *testing.T) {
 	}
 
 	oldSeen := base.AddDate(0, 0, -8)
+	oldDay := base.AddDate(0, 0, -3)
+	purgeEnsureDay(t, ctx, pool, oldDay)
+	purgeSeedDay(t, ctx, pool, oldDay, "trading", 10, 1)
 	purgeAddPeer(t, ctx, pool, "store-disabled-old", "store", "disabled", &oldSeen)
 	purgeAddPeer(t, ctx, pool, "store-blocked-old", "store", "blocked", &oldSeen)
 	purgeAddPeer(t, ctx, pool, "store-needs-old", "store", "needs_load", &oldSeen)
 	purgeAddPeer(t, ctx, pool, "store-loading-old", "store", "loading", &oldSeen)
+	purgeSetCursor(t, ctx, pool, "store-disabled-old", "trading", 5)
+	purgeSetCursor(t, ctx, pool, "store-blocked-old", "trading", 6)
+	purgeSetCursor(t, ctx, pool, "store-needs-old", "trading", 0)
+	purgeSetCursor(t, ctx, pool, "store-loading-old", "trading", 0)
 
 	nodes, err := j.MarkOfflineNodes(ctx)
 	if err != nil {
 		t.Fatalf("MarkOfflineNodes: %v", err)
 	}
 	wantNodes := map[string]bool{
-		"store-disabled-old": true,
-		"store-blocked-old":  true,
-		"store-loading-old":  true,
+		"store-loading-old": true,
 	}
 	if len(nodes) != len(wantNodes) {
 		t.Fatalf("MarkOfflineNodes = %v, want keys %v", nodes, wantNodes)
@@ -94,14 +99,30 @@ func TestPurge_DisabledAndBlockedNodesHoldFloorAndMarkOffline(t *testing.T) {
 			t.Errorf("unexpected offline node %q", id)
 		}
 	}
-	for _, id := range []string{"store-disabled-old", "store-blocked-old", "store-needs-old", "store-loading-old"} {
+	wantStatus := map[string]string{
+		"store-disabled-old": "disabled",
+		"store-blocked-old":  "blocked",
+		"store-needs-old":    "needs_load",
+		"store-loading-old":  "needs_load",
+	}
+	for id, want := range wantStatus {
 		var status string
 		if err := pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = $1`, id).Scan(&status); err != nil {
 			t.Fatalf("read status of %s: %v", id, err)
 		}
-		if status != "needs_load" {
-			t.Errorf("%s status = %q, want needs_load", id, status)
+		if status != want {
+			t.Errorf("%s status = %q, want %q", id, status, want)
 		}
+	}
+
+	// Once blocked/disabled nodes are offline past max_outbox_age they leave
+	// the purge floor without changing status, so the old day can drop.
+	dropped, retained, err = j.PurgePartitions(ctx)
+	if err != nil {
+		t.Fatalf("PurgePartitions after stale blocked/disabled: %v", err)
+	}
+	if !contains(dropped, dayKey(oldDay)) {
+		t.Fatalf("day %s not dropped after stale blocked/disabled left floor; retained=%v", dayKey(oldDay), retained)
 	}
 }
 
