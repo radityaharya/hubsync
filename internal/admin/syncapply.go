@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,20 +18,21 @@ import (
 )
 
 var (
-	adminSyncLockSQL          = sqlfs.Must("admin_sync_lock.sql")
-	adminSyncReadChannelsSQL  = sqlfs.Must("admin_sync_read_channels.sql")
-	adminSyncReadTablesSQL    = sqlfs.Must("admin_sync_read_tables.sql")
-	adminSyncReadRoutesSQL    = sqlfs.Must("admin_sync_read_routes.sql")
-	adminSyncReadTablePKsSQL  = sqlfs.Must("admin_sync_read_table_pk_cols.sql")
-	adminSyncUpsertChannelSQL = sqlfs.Must("admin_sync_upsert_channel.sql")
-	adminSyncUpsertTableSQL   = sqlfs.Must("admin_sync_upsert_table.sql")
-	adminSyncDeleteRouteSQL   = sqlfs.Must("admin_sync_delete_route.sql")
-	adminSyncDeleteTableSQL   = sqlfs.Must("admin_sync_delete_table.sql")
-	adminSyncDeleteChannelSQL = sqlfs.Must("admin_sync_delete_channel.sql")
-	adminSyncUpsertRouteSQL   = sqlfs.Must("admin_sync_upsert_route.sql")
-	adminSyncBumpVersionSQL   = sqlfs.Must("admin_sync_bump_version.sql")
-	adminSyncSetHashSQL       = sqlfs.Must("admin_sync_set_hash.sql")
-	adminSyncConfigVersionSQL = sqlfs.Must("admin_sync_config_version.sql")
+	adminSyncLockSQL           = sqlfs.Must("admin_sync_lock.sql")
+	adminSyncReadChannelsSQL   = sqlfs.Must("admin_sync_read_channels.sql")
+	adminSyncReadTablesSQL     = sqlfs.Must("admin_sync_read_tables.sql")
+	adminSyncReadRoutesSQL     = sqlfs.Must("admin_sync_read_routes.sql")
+	adminSyncReadTablePKsSQL   = sqlfs.Must("admin_sync_read_table_pk_cols.sql")
+	adminSyncUpsertChannelSQL  = sqlfs.Must("admin_sync_upsert_channel.sql")
+	adminSyncUpsertTableSQL    = sqlfs.Must("admin_sync_upsert_table.sql")
+	adminSyncDeleteRouteSQL    = sqlfs.Must("admin_sync_delete_route.sql")
+	adminSyncDeleteTableSQL    = sqlfs.Must("admin_sync_delete_table.sql")
+	adminSyncDeleteChannelSQL  = sqlfs.Must("admin_sync_delete_channel.sql")
+	adminSyncUpsertRouteSQL    = sqlfs.Must("admin_sync_upsert_route.sql")
+	adminSyncBumpVersionSQL    = sqlfs.Must("admin_sync_bump_version.sql")
+	adminSyncSetHashSQL        = sqlfs.Must("admin_sync_set_hash.sql")
+	adminSyncConfigVersionSQL  = sqlfs.Must("admin_sync_config_version.sql")
+	adminSyncChannelBacklogSQL = sqlfs.Must("admin_sync_channel_backlog.sql")
 )
 
 // ErrBlocked is returned by Apply when the sync config contains a blocked
@@ -57,9 +59,16 @@ type PlanResult struct {
 	Backfills    []string
 }
 
+// PlanOptions controls PlanWithOptions. Zero MaxOutboxAge selects the 7-day
+// default, matching the janitor and LWW purge floor.
+type PlanOptions struct {
+	MaxOutboxAge time.Duration
+}
+
 // ApplyOptions controls Apply.
 type ApplyOptions struct {
-	Confirm bool
+	Confirm      bool
+	MaxOutboxAge time.Duration
 }
 
 // ApplyResult describes what Apply did.
@@ -208,7 +217,7 @@ func pkColsDisplay(cols []string) string {
 // planChanges returns syncconf.Diff plus one informational (no-risk) change
 // for each existing table whose stored pk_cols differs from the database
 // catalog.
-func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.Desired, problems []Problem) ([]syncconf.Change, error) {
+func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.Desired, problems []Problem, maxOutboxAge time.Duration) ([]syncconf.Change, error) {
 	changes := syncconf.Diff(current, desired)
 	currentTables := make(map[string]bool, len(current.Tables))
 	for _, t := range current.Tables {
@@ -249,7 +258,69 @@ func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.De
 		})
 	}
 	sortChanges(changes)
+	changes, err = blockChannelRemovesWithBacklog(ctx, q, changes, maxOutboxAge)
+	if err != nil {
+		return nil, err
+	}
 	return changes, nil
+}
+
+type channelBacklog struct {
+	OpenBatches int64
+	UnackedTxns int64
+}
+
+func (b channelBacklog) empty() bool {
+	return b.OpenBatches == 0 && b.UnackedTxns == 0
+}
+
+// channelBacklogReason returns the blocked reason for a channel remove, or ""
+// when there is no undelivered backlog.
+func channelBacklogReason(b channelBacklog) string {
+	if b.empty() {
+		return ""
+	}
+	var parts []string
+	if b.OpenBatches > 0 {
+		parts = append(parts, fmt.Sprintf("%d open hs_batch", b.OpenBatches))
+	}
+	if b.UnackedTxns > 0 {
+		parts = append(parts, fmt.Sprintf("%d unacked hs_txn", b.UnackedTxns))
+	}
+	return fmt.Sprintf("removing a channel would strand an undelivered backlog (%s)", strings.Join(parts, ", "))
+}
+
+// blockChannelRemovesWithBacklog upgrades a confirm-risk channel remove to
+// blocked when the hub still has an open hs_batch or an unacked hs_txn for the
+// channel. A channel remove already blocked by a table reference keeps its
+// reason.
+func blockChannelRemovesWithBacklog(ctx context.Context, q pgxQuerier, changes []syncconf.Change, maxOutboxAge time.Duration) ([]syncconf.Change, error) {
+	if maxOutboxAge <= 0 {
+		maxOutboxAge = defaultMaxOutboxAge
+	}
+	cutoff := time.Now().UTC().Add(-maxOutboxAge)
+	for i := range changes {
+		c := changes[i]
+		if c.Kind != syncconf.Remove || c.Object != "channel" || c.Risk != syncconf.RiskConfirm {
+			continue
+		}
+		var b channelBacklog
+		if err := q.QueryRow(ctx, adminSyncChannelBacklogSQL, c.Key, cutoff).Scan(&b.OpenBatches, &b.UnackedTxns); err != nil {
+			return nil, fmt.Errorf("check undelivered backlog for channel %s: %w", c.Key, err)
+		}
+		blockChannelRemoveChange(&changes[i], b)
+	}
+	return changes, nil
+}
+
+func blockChannelRemoveChange(c *syncconf.Change, b channelBacklog) {
+	if c.Kind != syncconf.Remove || c.Object != "channel" || c.Risk != syncconf.RiskConfirm {
+		return
+	}
+	if reason := channelBacklogReason(b); reason != "" {
+		c.Risk = syncconf.RiskBlocked
+		c.Reason = reason
+	}
 }
 
 func changeObjectRank(o string) int {
@@ -280,6 +351,12 @@ func sortChanges(changes []syncconf.Change) {
 // Plan validates file, reads the current state, runs the catalog checks and
 // diffs the normalised file against the database.
 func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanResult, error) {
+	return PlanWithOptions(ctx, pool, file, PlanOptions{})
+}
+
+// PlanWithOptions is Plan with the caller's hub max_outbox_age for the
+// channel-remove backlog check.
+func PlanWithOptions(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts PlanOptions) (PlanResult, error) {
 	if file == nil {
 		return PlanResult{}, errors.New("admin: sync plan: nil file")
 	}
@@ -320,7 +397,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File) (PlanRes
 		}
 		return a.Message < b.Message
 	})
-	changes, err := planChanges(ctx, pool, current, desired, problems)
+	changes, err := planChanges(ctx, pool, current, desired, problems, opts.MaxOutboxAge)
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
@@ -378,7 +455,7 @@ func parseRouteKey(key string) (table, from, to string, err error) {
 // plans first, refuses blocked changes even with Confirm, requires Confirm for
 // risky changes, and leaves config_version untouched when there is no change.
 func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts ApplyOptions) (ApplyResult, error) {
-	plan, err := Plan(ctx, pool, file)
+	plan, err := PlanWithOptions(ctx, pool, file, PlanOptions{MaxOutboxAge: opts.MaxOutboxAge})
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -417,7 +494,7 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 		if err != nil {
 			return err
 		}
-		changes, err := planChanges(ctx, tx, current, desired, problems)
+		changes, err := planChanges(ctx, tx, current, desired, problems, opts.MaxOutboxAge)
 		if err != nil {
 			return err
 		}

@@ -141,7 +141,7 @@ func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) 
 		return admin.PlanResult{}, nil, fmt.Errorf("open database: %w", err)
 	}
 	defer pool.Close()
-	res, err := admin.Plan(ctx, pool, file)
+	res, err := admin.PlanWithOptions(ctx, pool, file, admin.PlanOptions{MaxOutboxAge: cfg.Hub.MaxOutboxAge})
 	if err != nil {
 		return admin.PlanResult{}, nil, err
 	}
@@ -195,7 +195,7 @@ func runAdminApply(ctx context.Context, cfg *config.Config, file *syncconf.File,
 		return admin.ApplyResult{}, fmt.Errorf("open database: %w", err)
 	}
 	defer pool.Close()
-	return admin.Apply(ctx, pool, file, admin.ApplyOptions{Confirm: confirm})
+	return admin.Apply(ctx, pool, file, admin.ApplyOptions{Confirm: confirm, MaxOutboxAge: cfg.Hub.MaxOutboxAge})
 }
 
 func formatChange(c syncconf.Change) string {

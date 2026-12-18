@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"hubsync/internal/syncconf"
@@ -95,5 +96,72 @@ func TestAdminSync_ParseRouteKeyColonInTableName(t *testing.T) {
 	}
 	if table != "public.my:table:v2" || from != "hub" || to != "store" {
 		t.Fatalf("parseRouteKey = (%q, %q, %q), want (public.my:table:v2, hub, store)", table, from, to)
+	}
+}
+
+func TestAdminSync_ChannelBacklogReason(t *testing.T) {
+	tests := []struct {
+		name string
+		b    channelBacklog
+		want string
+	}{
+		{name: "none", b: channelBacklog{}},
+		{name: "open batch", b: channelBacklog{OpenBatches: 2}, want: "undelivered backlog (2 open hs_batch)"},
+		{name: "unacked txn", b: channelBacklog{UnackedTxns: 3}, want: "undelivered backlog (3 unacked hs_txn)"},
+		{name: "both", b: channelBacklog{OpenBatches: 1, UnackedTxns: 4}, want: "undelivered backlog (1 open hs_batch, 4 unacked hs_txn)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := channelBacklogReason(tc.b)
+			if tc.want == "" {
+				if got != "" {
+					t.Errorf("channelBacklogReason(%+v) = %q, want empty", tc.b, got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("channelBacklogReason(%+v) = %q, want it to contain %q", tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdminSync_BlockChannelRemoveChange(t *testing.T) {
+	const confirmReason = "removing a channel can strand an undelivered backlog; plan checks hs_txn and hs_batch"
+	backlog := channelBacklog{OpenBatches: 1}
+	confirm := syncconf.Change{
+		Kind: syncconf.Remove, Object: "channel", Key: "c",
+		Risk: syncconf.RiskConfirm, Reason: confirmReason,
+	}
+	blockChannelRemoveChange(&confirm, backlog)
+	if confirm.Risk != syncconf.RiskBlocked || !strings.Contains(confirm.Reason, "undelivered backlog") {
+		t.Errorf("confirm channel remove after backlog = %+v, want blocked with backlog reason", confirm)
+	}
+
+	// No backlog leaves the change untouched.
+	noBacklog := syncconf.Change{
+		Kind: syncconf.Remove, Object: "channel", Key: "c",
+		Risk: syncconf.RiskConfirm, Reason: confirmReason,
+	}
+	blockChannelRemoveChange(&noBacklog, channelBacklog{})
+	if noBacklog.Risk != syncconf.RiskConfirm || noBacklog.Reason != confirmReason {
+		t.Errorf("confirm channel remove without backlog = %+v, want unchanged", noBacklog)
+	}
+
+	// An existing blocked reason (table reference) keeps precedence.
+	tableBlocked := syncconf.Change{
+		Kind: syncconf.Remove, Object: "channel", Key: "c",
+		Risk: syncconf.RiskBlocked, Reason: "channel is referenced by a table",
+	}
+	blockChannelRemoveChange(&tableBlocked, backlog)
+	if tableBlocked.Risk != syncconf.RiskBlocked || tableBlocked.Reason != "channel is referenced by a table" {
+		t.Errorf("table-blocked channel remove after backlog = %+v, want reason preserved", tableBlocked)
+	}
+
+	// Other change kinds are untouched.
+	other := syncconf.Change{Kind: syncconf.Remove, Object: "table", Key: "public.t", Risk: syncconf.RiskConfirm}
+	blockChannelRemoveChange(&other, backlog)
+	if other.Risk != syncconf.RiskConfirm || other.Reason != "" {
+		t.Errorf("table remove after backlog = %+v, want unchanged", other)
 	}
 }
