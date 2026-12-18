@@ -287,19 +287,24 @@ nextLine:
 	return out
 }
 
-// cli runs a short hubsync command and returns stdout+stderr and the exit code.
-func cli(t testing.TB, bin string, args ...string) (string, int) {
+// cliRun keeps stdout and stderr apart: stdout carries command results such as
+// a newly registered node token, while audit and error lines go to stderr.
+func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	const timeout = 3 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // test binary built by this package
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
-	code := 0
 	if err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("%s %s: timed out after %s (%v)\nstdout:\n%s\nstderr:\n%s",
+				filepath.Base(bin), strings.Join(args, " "), timeout, ctx.Err(),
+				strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()))
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			code = ee.ExitCode()
@@ -307,14 +312,15 @@ func cli(t testing.TB, bin string, args ...string) (string, int) {
 			t.Fatalf("run %s %v: %v", bin, args, err)
 		}
 	}
-	return strings.TrimSpace(out.String()), code
+	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), code
 }
 
 func mustCLI(t testing.TB, bin string, args ...string) string {
 	t.Helper()
-	out, code := cli(t, bin, args...)
+	out, errOut, code := cliRun(t, bin, args...)
 	if code != 0 {
-		t.Fatalf("%s %s: exit %d\n%s", filepath.Base(bin), strings.Join(args, " "), code, out)
+		t.Fatalf("%s %s: exit %d\nstdout:\n%s\nstderr:\n%s",
+			filepath.Base(bin), strings.Join(args, " "), code, out, errOut)
 	}
 	return out
 }
@@ -854,9 +860,10 @@ func (f *fleet) verifyAll(ver string) {
 			if c.where != "" {
 				args = append(args, "--where", c.where)
 			}
-			out, code := cli(f.t, f.bin(ver), args...)
+			out, errOut, code := cliRun(f.t, f.bin(ver), args...)
 			if code != 0 {
-				f.t.Fatalf("admin verify %s %s: exit %d\n%s", s.id, c.table, code, out)
+				f.t.Fatalf("admin verify %s %s: exit %d\nstdout:\n%s\nstderr:\n%s",
+					s.id, c.table, code, out, errOut)
 			}
 		}
 	}
