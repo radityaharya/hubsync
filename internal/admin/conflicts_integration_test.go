@@ -174,8 +174,8 @@ func TestDeadletter_ReplayAndDiscard(t *testing.T) {
 	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group)
 		VALUES ('app.items', 'store', 'hub'), ('app.items', 'store', 'store')`)
 	oldBatch := uuid.New()
-	lwwPurgeExec(t, pool, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts)
-		VALUES ($1, 'store1', 'trading', 0, 7, 1, 1, 'acked', 0)`, oldBatch)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_applied_batch (peer, batch_id)
+		VALUES ('store1', $1)`, oldBatch)
 
 	validRows := `[{"c":7,"seq":1,"origin":"store1","t":"app.items","op":"I","pk":{"id":1},"row":{"id":1,"name":"replayed"}}]`
 	id := insertDeadLetterRow(t, pool, oldBatch, 7, validRows)
@@ -198,8 +198,8 @@ func TestDeadletter_ReplayAndDiscard(t *testing.T) {
 		(SELECT count(*) FROM hs_applied_batch WHERE peer = 'store1' AND batch_id <> $1)`, oldBatch).Scan(&oldApplied, &newApplied); err != nil {
 		t.Fatalf("read applied batches: %v", err)
 	}
-	if oldApplied != 0 || newApplied != 1 {
-		t.Fatalf("applied batches old=%d new=%d, want 0/1", oldApplied, newApplied)
+	if oldApplied != 1 || newApplied != 1 {
+		t.Fatalf("applied batches old=%d new=%d, want 1/1", oldApplied, newApplied)
 	}
 	// Replay on the hub relays store->store rows with their original origin.
 	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox WHERE table_name = 'app.items' AND origin = 'store1' AND op = 'I'`); got != 1 {

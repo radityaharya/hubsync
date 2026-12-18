@@ -28,7 +28,15 @@ var (
 
 	adminDeadLetterForUpdateSQL = sqlfs.Must("admin_deadletter_for_update.sql")
 	adminDeadLetterResolveSQL   = sqlfs.Must("admin_deadletter_resolve.sql")
+	adminDeadLetterLockSQL      = sqlfs.Must("admin_deadletter_lock.sql")
+	adminDeadLetterUnlockSQL    = sqlfs.Must("admin_deadletter_unlock.sql")
+	adminDeadLetterXactLockSQL  = sqlfs.Must("admin_deadletter_xact_lock.sql")
 	adminDeadLetterTableSQL     = sqlfs.Must("admin_capture_hs_table.sql")
+
+	// deadLetterReplayNamespace is a fixed UUIDv5 namespace used to derive a
+	// deterministic replay batch_id per dead letter so hs_applied_batch
+	// deduplicates retries after a crash between ap.Apply and resolveDeadLetter.
+	deadLetterReplayNamespace = uuid.MustParse("c3d4e5f6-7a8b-4c9d-8e0f-1a2b3c4d5e6f")
 )
 
 const (
@@ -37,11 +45,18 @@ const (
 	DeadLetterDiscarded = "discarded"
 )
 
+func deadLetterReplayBatchID(id int64, origBatchID uuid.UUID) uuid.UUID {
+	return uuid.NewSHA1(deadLetterReplayNamespace, []byte(fmt.Sprintf("deadletter:%d:%s", id, origBatchID)))
+}
+
 // ReplayDeadLetter re-applies the stored transaction through the normal
-// applier path with a fresh batch id (so hs_applied_batch does not treat it as
-// a duplicate of the original batch). On success the dead letter is marked
-// replayed with the operator identity. A transaction that still fails leaves
-// the dead letter pending and returns the error.
+// applier path with a deterministic replay batch id derived from the dead
+// letter id (so hs_applied_batch does not treat it as a duplicate of the
+// original batch, while crash retries remain idempotent). Concurrent replays
+// and discards of the same dead letter are serialized with an advisory lock.
+// On success the dead letter is marked replayed with the operator identity. A
+// transaction that still fails leaves the dead letter pending and returns the
+// error.
 func ReplayDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, by string, clk clock.Clock) error {
 	return ReplayDeadLetterWithSkew(ctx, pool, id, by, clk, 0)
 }
@@ -55,7 +70,32 @@ func ReplayDeadLetterWithSkew(ctx context.Context, pool *pgxpool.Pool, id int64,
 	if clk == nil {
 		clk = clock.Real{}
 	}
-	row, err := Get(ctx, pool, id)
+
+	// Serialize concurrent replays and discards of the same dead letter across
+	// both transactions (ap.Apply and resolveDeadLetter).
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("admin: replay dead letter %d: acquire lock conn: %w", id, err)
+	}
+	if _, err := lockConn.Exec(ctx, adminDeadLetterLockSQL, id); err != nil {
+		// Close the connection before releasing so a cancelled context cannot
+		// return a connection still holding a session advisory lock to the pool.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = lockConn.Conn().Close(closeCtx)
+		cancel()
+		lockConn.Release()
+		return fmt.Errorf("admin: replay dead letter %d: lock: %w", id, err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, uerr := lockConn.Exec(unlockCtx, adminDeadLetterUnlockSQL, id); uerr != nil {
+			_ = lockConn.Conn().Close(unlockCtx)
+		}
+		lockConn.Release()
+	}()
+
+	row, err := getDeadLetter(ctx, lockConn, id)
 	if err != nil {
 		return fmt.Errorf("admin: replay dead letter %d: %w", id, err)
 	}
@@ -74,14 +114,30 @@ func ReplayDeadLetterWithSkew(ctx context.Context, pool *pgxpool.Pool, id int64,
 	if channel == "" {
 		var mode string
 		var pkCols []string
-		err := pool.QueryRow(ctx, adminDeadLetterTableSQL, rows[0].T).Scan(&channel, &mode, &pkCols)
+		err := lockConn.QueryRow(ctx, adminDeadLetterTableSQL, rows[0].T).Scan(&channel, &mode, &pkCols)
 		if err != nil {
 			return fmt.Errorf("admin: replay dead letter %d: resolve channel for %s: %w", id, rows[0].T, err)
 		}
 	}
+
+	var localNode string
+	var hasHubNode, hasHubCursor bool
+	if err := lockConn.QueryRow(ctx, adminIdentitySQL).Scan(&localNode, &hasHubNode, &hasHubCursor); err != nil {
+		return fmt.Errorf("admin: replay dead letter %d: identify local node: %w", id, err)
+	}
+	isHub := localNode == "hub"
+
 	peer := row.Peer
 	if peer == "" {
-		peer = "hub"
+		if isHub {
+			if rows[0].Origin != "" && rows[0].Origin != "hub" {
+				peer = rows[0].Origin
+			} else {
+				return fmt.Errorf("admin: replay dead letter %d: cannot determine pushing peer", id)
+			}
+		} else {
+			peer = "hub"
+		}
 	}
 	fromNo := int64(0)
 	toNo := int64(1)
@@ -90,7 +146,7 @@ func ReplayDeadLetterWithSkew(ctx context.Context, pool *pgxpool.Pool, id int64,
 		toNo = row.CommitNo
 	}
 	h := wire.Header{
-		BatchID:       uuid.New(),
+		BatchID:       deadLetterReplayBatchID(id, row.BatchID),
 		Node:          peer,
 		Channel:       channel,
 		SchemaVersion: 1,
@@ -113,32 +169,27 @@ func ReplayDeadLetterWithSkew(ctx context.Context, pool *pgxpool.Pool, id int64,
 		return fmt.Errorf("admin: replay dead letter %d: flush batch: %w", id, err)
 	}
 
-	var localNode string
-	var hasHubNode, hasHubCursor bool
-	if err := pool.QueryRow(ctx, adminIdentitySQL).Scan(&localNode, &hasHubNode, &hasHubCursor); err != nil {
-		return fmt.Errorf("admin: replay dead letter %d: identify local node: %w", id, err)
-	}
-	isHub := localNode == "hub"
 	ap, err := apply.New(apply.Options{
 		Pool:          pool,
 		Clock:         clk,
 		Logger:        slog.Default(),
 		Relay:         isHub,
-		EnforceRoutes: isHub && row.Peer != "",
+		EnforceRoutes: isHub,
 		MaxFutureSkew: maxFutureSkew,
 		OnRowError:    func(context.Context, pgx.Tx) (string, error) { return OnRowErrorBlock, nil },
 	})
 	if err != nil {
 		return fmt.Errorf("admin: replay dead letter %d: applier: %w", id, err)
 	}
-	if _, err := ap.Apply(ctx, peer, wire.NewDecoder(bytes.NewReader(buf.Bytes()))); err != nil {
+	res, err := ap.Apply(ctx, peer, wire.NewDecoder(bytes.NewReader(buf.Bytes())))
+	if err != nil {
 		return fmt.Errorf("admin: replay dead letter %d: %w", id, err)
 	}
-	if err := resolveDeadLetter(ctx, pool, id, DeadLetterReplayed, by, clk.Now().UTC()); err != nil {
+	if err := resolveDeadLetter(ctx, lockConn, id, DeadLetterReplayed, by, clk.Now().UTC(), false); err != nil {
 		return fmt.Errorf("admin: replay dead letter %d: %w", id, err)
 	}
 	slog.Default().Info("admin: dead letter replayed",
-		logging.KeyBatchID, row.BatchID.String(), "dead_letter_id", id, "by", by)
+		logging.KeyBatchID, row.BatchID.String(), "dead_letter_id", id, "by", by, "duplicate", res == apply.Duplicate)
 	return nil
 }
 
@@ -150,7 +201,7 @@ func DiscardDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, by str
 	if clk == nil {
 		clk = clock.Real{}
 	}
-	if err := resolveDeadLetter(ctx, pool, id, DeadLetterDiscarded, by, clk.Now().UTC()); err != nil {
+	if err := resolveDeadLetter(ctx, pool, id, DeadLetterDiscarded, by, clk.Now().UTC(), true); err != nil {
 		return fmt.Errorf("admin: discard dead letter %d: %w", id, err)
 	}
 	slog.Default().Warn("admin: dead letter discarded",
@@ -158,8 +209,13 @@ func DiscardDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, by str
 	return nil
 }
 
-func resolveDeadLetter(ctx context.Context, pool *pgxpool.Pool, id int64, status, by string, at time.Time) error {
-	return db.InTx(ctx, pool, func(tx pgx.Tx) error {
+func resolveDeadLetter(ctx context.Context, b db.TxBeginner, id int64, status, by string, at time.Time, acquireLock bool) error {
+	return db.InTx(ctx, b, func(tx pgx.Tx) error {
+		if acquireLock {
+			if _, err := tx.Exec(ctx, adminDeadLetterXactLockSQL, id); err != nil {
+				return fmt.Errorf("lock dead letter: %w", err)
+			}
+		}
 		var current string
 		err := tx.QueryRow(ctx, adminDeadLetterForUpdateSQL, id).Scan(&current)
 		if errors.Is(err, pgx.ErrNoRows) {

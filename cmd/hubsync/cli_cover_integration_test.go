@@ -551,6 +551,9 @@ func TestPollCover_CLIBatchAndDeadLetter(t *testing.T) {
 	}
 
 	var dlID int64
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_applied_batch (peer, batch_id) VALUES ('store-a', $1)`, b2); err != nil {
+		t.Fatalf("insert applied batch: %v", err)
+	}
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO hs_dead_letter (batch_id, commit_no, error, rows)
 		VALUES ($1, 7, 'whole txn failed', '[{"t":"public.t","op":"I","pk":{"id":1}}]'::jsonb)

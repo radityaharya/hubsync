@@ -290,8 +290,8 @@ type DeadLetter struct {
 	Error    string
 }
 
-// DeadLetterRow is one hs_dead_letter row with peer and channel from hs_batch
-// (left join) and list summaries derived from rows.
+// DeadLetterRow is one hs_dead_letter row with peer from hs_applied_batch,
+// channel from hs_table, and list summaries derived from rows.
 type DeadLetterRow struct {
 	ID         int64
 	At         time.Time
@@ -383,7 +383,11 @@ func Get(ctx context.Context, pool *pgxpool.Pool, id int64) (DeadLetterRow, erro
 	if pool == nil {
 		return DeadLetterRow{}, errors.New("admin: get dead letter: nil pool")
 	}
-	rows, err := pool.Query(ctx, adminBatchDeadLetterGetSQL, id)
+	return getDeadLetter(ctx, pool, id)
+}
+
+func getDeadLetter(ctx context.Context, q pgxQuerier, id int64) (DeadLetterRow, error) {
+	rows, err := q.Query(ctx, adminBatchDeadLetterGetSQL, id)
 	if err != nil {
 		return DeadLetterRow{}, fmt.Errorf("admin: get dead letter %d: %w", id, err)
 	}

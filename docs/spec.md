@@ -853,7 +853,7 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 - For a batch pulled by a spoke the batch state lives on the hub, so the spoke reports an apply failure with `POST /v1/ack` result `failed`; the hub counts the attempt, and after `max_attempts` the batch is `failed` and the hub stops serving that channel to that node (`204`) until an operator runs `admin batch retry` or `skip`.
 - `on_row_error` setting: `block` (default) keeps the channel blocked until an operator acts; `dead_letter` bisects the batch by transaction, writes failing transactions whole to `hs_dead_letter`, and applies the rest. A transaction is never partly applied.
 - `hubsync admin batch retry ID` clears `failed` and retries; `hubsync admin batch skip ID` marks it acked and advances the cursor, and records who did it. Skipping loses data on purpose and is logged at `WARN`.
-- `hubsync admin deadletter replay ID` re-applies the stored transaction through the normal applier path with a fresh batch id (relaying on the hub) and marks it `replayed` with the operator; `hubsync admin deadletter discard ID` marks it `discarded` with the operator. Both refuse a dead letter that is no longer `pending`.
+- `hubsync admin deadletter replay ID` re-applies the stored transaction through the normal applier path with a deterministic replay batch id derived from the dead-letter id (enforcing hub route, origin and `owner_key` checks using the peer from `hs_applied_batch` and relaying on the hub), serialized per dead letter with an advisory lock, and marks it `replayed` with the operator; `hubsync admin deadletter discard ID` marks it `discarded` with the operator. Both refuse a dead letter that is no longer `pending`.
 
 ### Hub apply capacity
 

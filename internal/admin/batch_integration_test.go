@@ -375,9 +375,18 @@ func TestTAPPLY5_DeadLetterRecordListAndOnRowError(t *testing.T) {
 	pool, ctx := newBatchTestDB(t)
 	batchID := uuid.New()
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status)
-		VALUES ($1, 'store-1', 'trading', 0, 7, 1, 2, 'failed')`, batchID); err != nil {
-		t.Fatalf("insert hs_batch: %v", err)
+		INSERT INTO hs_channel (channel) VALUES ('trading') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("insert hs_channel: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.t_trade', 'trading', 'row', ARRAY['id'])`); err != nil {
+		t.Fatalf("insert hs_table: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO hs_applied_batch (peer, batch_id)
+		VALUES ('store-1', $1)`, batchID); err != nil {
+		t.Fatalf("insert hs_applied_batch: %v", err)
 	}
 
 	rows := []json.RawMessage{
@@ -403,7 +412,7 @@ func TestTAPPLY5_DeadLetterRecordListAndOnRowError(t *testing.T) {
 		t.Errorf("dead letter row = %+v", got)
 	}
 	if got.Peer != "store-1" || got.Channel != "trading" {
-		t.Errorf("peer/channel = %q/%q, want store-1/trading (join hs_batch)", got.Peer, got.Channel)
+		t.Errorf("peer/channel = %q/%q, want store-1/trading (join hs_applied_batch/hs_table)", got.Peer, got.Channel)
 	}
 	if got.RowCount != 2 {
 		t.Errorf("RowCount = %d, want 2", got.RowCount)
@@ -426,8 +435,12 @@ func TestTAPPLY5_DeadLetterRecordListAndOnRowError(t *testing.T) {
 		t.Errorf("Get unknown err = %v, want ErrDeadLetterNotFound", err)
 	}
 
-	// A dead letter whose batch row is gone still lists, with empty peer/channel.
-	orphan := admin.DeadLetter{BatchID: uuid.New(), CommitNo: 8, Rows: rows[:1], Error: strings.Repeat("e", 1200)}
+	// A dead letter whose hs_applied_batch row is gone still lists, with empty peer
+	// (and empty channel when its table is unregistered).
+	orphanRows := []json.RawMessage{
+		json.RawMessage(`{"c":8,"seq":1,"origin":"store-1","t":"public.unregistered","op":"I","pk":{"id":1},"row":{"id":1}}`),
+	}
+	orphan := admin.DeadLetter{BatchID: uuid.New(), CommitNo: 8, Rows: orphanRows, Error: strings.Repeat("e", 1200)}
 	if err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		return admin.Record(ctx, tx, orphan)
 	}); err != nil {
