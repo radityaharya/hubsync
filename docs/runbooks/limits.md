@@ -31,6 +31,7 @@ Prepared transactions (two-phase commit) are not supported on synced databases. 
 
 - Keep `max_prepared_transactions = 0` (the PostgreSQL default) on hub and spoke databases, and do not use two-phase commit for transactions that write synced tables.
 - Do not run `SET CONSTRAINTS ALL IMMEDIATE` in transactions that write synced tables; leave the commit ticket deferred until commit.
+- The stall is reproduced by `TestPreparedTransaction_HoldsCommitTicket` (run with `HS_PG_DSN` pointing at a server started with `-c max_prepared_transactions=5`; it skips on the default test container).
 - `hubsync doctor` warns when `max_prepared_transactions > 0` and when `pg_prepared_xacts` is non-empty (`prepared_transactions` check). Clear an accidental prepared transaction with `COMMIT PREPARED` or `ROLLBACK PREPARED`, and disable prepared transactions with `ALTER SYSTEM SET max_prepared_transactions = 0` plus a PostgreSQL restart.
 
 ## Concurrent backfill
@@ -72,6 +73,11 @@ These are safe defaults enforced by `hubsync hub`; all are configured under `hub
 The hub database pool is sized to `apply_workers + pull_pool_size + hello_pool_size + admin_pool_size + 4`; `hubsync doctor` checks PostgreSQL `max_connections` against that total.
 
 ### Auth rate limiting and proxy/NAT addresses
+
+Two known limits of the failed-auth limiter (deferred, not fixed):
+
+- **It does not save database lookups.** A request is charged against its IP and (IP, node id) budgets only after `TokenHash` has run and the token failed, so that a valid token can never be refused by an empty bucket. A flood of wrong tokens for real node ids therefore still costs one control-class lookup each until the bucket answers `429`; after that the limiter rejects before the next lookup only for unknown node ids (negative cache). The lookups are bounded by `hub.hello_pool_size` (control class), so the flood cannot take apply or pull connections, but it can make `hello` and `auth` answer `429 channel_busy` for other nodes while it lasts.
+- **A new node may wait up to 30 s.** If an agent contacts the hub before `admin node register` (or its token rotation) has committed, the hub caches the node id as unknown for 30 s, and `admin node register` runs in another process, so it cannot clear the hub's cache. Requests during that window get `401`, and the agent backs off for 5 minutes after an unauthorized `hello`. Workaround: add the node before starting its agent, or restart the agent (or the hub, which clears the cache) after adding it.
 
 The hub auth limiter identifies a client by the TCP peer address (`RemoteAddr`) only. `X-Forwarded-For`, `X-Real-IP` and other forwarding headers are ignored for the public listener, and there is **no** `trusted_proxies`-style configuration for the public listener (or the console login throttle) yet. Behind a load balancer or retail NAT, every agent shares the proxy/NAT address and therefore one per-IP failed-auth bucket. Valid tokens are never rejected by the limiter, so ordinary sync from the shared address is unaffected; however, failed-auth attempts from one node can consume the shared per-IP failure budget for other nodes behind the same address and cause failures to be answered with `429 channel_busy` sooner. To preserve per-agent addresses, put an L4 pass-through proxy in front of the public listener (terminate TLS on the hub or pass traffic through without rewriting the source address) rather than an HTTP proxy that hides client addresses; do not enable forwarded-header trust because no trusted-proxy setting exists for the public listener.
 
