@@ -189,7 +189,7 @@ routes:
 	}
 	found := false
 	for _, p := range res.Problems {
-		if p.Severity == admin.SeverityWarning && p.Code == "ownership_write_privilege" &&
+		if p.Severity == admin.SeverityWarning && p.Code == admin.OwnershipKindWritePrivilege &&
 			p.Table == "public.plan_owned" && strings.Contains(p.Message, "plan_owner_rw") &&
 			strings.Contains(p.Message, "INSERT") {
 			found = true

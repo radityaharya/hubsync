@@ -314,14 +314,14 @@ func planOwnershipProblems(ctx context.Context, pool *pgxpool.Pool, desired sync
 		case OwnershipKindWritePrivilege:
 			out = append(out, Problem{
 				Severity: SeverityWarning,
-				Code:     "ownership_write_privilege",
+				Code:     OwnershipKindWritePrivilege,
 				Table:    issue.Table,
 				Message:  fmt.Sprintf("role %s has %s privilege: %s", issue.Role, issue.Privilege, issue.Detail),
 			})
 		case OwnershipKindOwnerNotHubsync:
 			out = append(out, Problem{
 				Severity: SeverityWarning,
-				Code:     "ownership_owner_not_hubsync",
+				Code:     OwnershipKindOwnerNotHubsync,
 				Table:    issue.Table,
 				Message:  issue.Detail,
 			})
