@@ -250,7 +250,8 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 }
 
 // TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
-// 00010 restores the non-monotonic hs_touch; 00009 restores ordinary trigger firing; 00007 restores the pre-fidelity
+// 00010 restores the non-monotonic hs_touch; 00009 restores ordinary trigger
+// firing; 00008 drops owner_id/owner_key; 00007 restores the pre-fidelity
 // hs_capture_row and drops the hs_fx_* functions; 00006 restores the old
 // hs_capture_row; 00005 drops hs_txn.started_at.
 func TestMigrate_DownOneStep(t *testing.T) {
@@ -266,6 +267,10 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	assertVersion(t, pool, 9)
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down (00009): %v", err)
+	}
+	assertVersion(t, pool, 8)
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down (00008): %v", err)
 	}
 	assertVersion(t, pool, 7)
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
@@ -504,7 +509,7 @@ func TestMigrate_F002_StartedAt(t *testing.T) {
 	if err := db.Migrate(ctx, base, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 5; i++ { // 00010, 00009, 00007, 00006, then 00005
+	for i := 0; i < 6; i++ { // 00010, 00009, 00008, 00007, 00006, then 00005
 		if err := db.Migrate(ctx, base, "down"); err != nil {
 			t.Fatalf("migrate down to 00004: %v", err)
 		}
@@ -702,7 +707,7 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store1')`)
 
 	// down lowers it, one step at a time.
-	for _, want := range []int64{9, 7, 6, 5} {
+	for _, want := range []int64{9, 8, 7, 6, 5} {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}
@@ -749,7 +754,7 @@ func TestUPG4_InitAtV4ThenUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}

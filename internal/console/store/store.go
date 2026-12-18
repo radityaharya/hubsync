@@ -184,6 +184,7 @@ type spokeInfo struct {
 	waitingToSpoke int64
 	telemetry      *Telemetry // fresh report only; nil when absent or stale
 	pushError      *pushErrorRecord
+	pushSkipped    *pushSkippedRecord
 }
 
 type storeData struct {
@@ -300,6 +301,15 @@ func (s *Store) loadData(ctx context.Context) (*storeData, error) {
 	for id, rec := range pushErrors {
 		if si := data.spokes[id]; si != nil {
 			si.pushError = rec
+		}
+	}
+	pushSkipped, err := readPushSkipped(ctx, s.pool)
+	if err != nil {
+		return nil, err
+	}
+	for id, rec := range pushSkipped {
+		if si := data.spokes[id]; si != nil {
+			si.pushSkipped = rec
 		}
 	}
 	ensureChannel := func(spokeID, channel string, priority int, enabled bool) *channelState {
@@ -1288,6 +1298,18 @@ func (s *Store) buildEvents(ctx context.Context, data *storeData, si *spokeInfo)
 	}
 	rows.Close()
 
+	if si.pushSkipped != nil {
+		at := si.node.CreatedAt
+		if si.pushSkipped.At != nil {
+			at = *si.pushSkipped.At
+		}
+		events = append(events, dto.Event{
+			T:       at.UTC(),
+			Level:   "wrn",
+			Message: pushSkippedDetail(si.pushSkipped),
+		})
+	}
+
 	if !si.node.CreatedAt.IsZero() {
 		events = append(events, dto.Event{
 			T:       si.node.CreatedAt,
@@ -1411,6 +1433,10 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 	if si.pushError != nil {
 		pushErrDTO = si.pushError.dto()
 	}
+	var pushSkippedDTO *dto.PushSkipped
+	if si.pushSkipped != nil {
+		pushSkippedDTO = si.pushSkipped.dto()
+	}
 	var failing *dto.FailingChange
 	if len(si.failing) > 0 {
 		b := si.failing[0]
@@ -1497,6 +1523,7 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		RetryRate:          retryPct,
 		PacedSeconds:       pacedSec,
 		PushError:          pushErrDTO,
+		PushSkipped:        pushSkippedDTO,
 		Failing:            failing,
 		Agent:              agent,
 		LagSend:            send,
@@ -1564,7 +1591,12 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	if err != nil {
 		return dto.ErrorsPage{}, err
 	}
+	pushSkips, err := readPushSkipped(ctx, s.pool)
+	if err != nil {
+		return dto.ErrorsPage{}, err
+	}
 	groups := append(groupFailedBatches(failed), pushErrorGroups(pushErrs)...)
+	groups = append(groups, pushSkippedGroups(pushSkips)...)
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].First.After(groups[j].First) })
 	return dto.ErrorsPage{
 		Groups:      groups,

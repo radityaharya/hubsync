@@ -88,6 +88,7 @@ type Applier struct {
 	relay             bool
 	enforceRoutes     bool
 	skipWarn          skipWarnState
+	skipSummary       skipSummaryState
 	onRowError        func(ctx context.Context, tx pgx.Tx) (string, error)
 	deadLetterCap     int
 	maxFutureSkew     time.Duration
@@ -321,6 +322,8 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	var relayed []relayCount
 	var deadLettered []deadLetterItem
 	var skipped []skippedRows
+	var rejectReason string
+	var rejectRows int64
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
 			return fmt.Errorf("apply: setup transaction: %w", err)
@@ -356,8 +359,27 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			return fmt.Errorf("%w: header row_count %d but staged %d rows", wire.ErrBadBatch, h.RowCount, copied)
 		}
 
-		// D-037.1: drop rows the peer may not push before any apply step.
+		// Hub-side push validation and routing (spec sections 6 and 8): every
+		// pushed row must carry the authenticated node as origin, satisfy its
+		// table's owner_key, and have a store->hub route. A failed origin or
+		// ownership check rejects the whole batch; unrouted rows are skipped.
 		if a.enforceRoutes {
+			n, err := checkOriginalOrigin(ctx, tx, peer)
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				rejectReason, rejectRows = ReasonOriginMismatch, n
+				return fmt.Errorf("%w: %d row(s) have an origin other than the authenticated node", wire.ErrBadBatch, n)
+			}
+			n, err = checkOwnerKey(ctx, tx, peer)
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				rejectReason, rejectRows = ReasonOwnerViolation, n
+				return fmt.Errorf("%w: %d row(s) violate owner_key ownership for the authenticated node", wire.ErrBadBatch, n)
+			}
 			skipped, err = skipUnrouted(ctx, tx, peer)
 			if err != nil {
 				return err
@@ -465,6 +487,9 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		return Duplicate, nil
 	}
 	if err != nil {
+		if rejectReason != "" {
+			a.recordRejected(h.Channel, rejectReason, rejectRows)
+		}
 		if errors.Is(err, wire.ErrSchemaMismatch) {
 			a.invalidateTables()
 		}
@@ -509,6 +534,9 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		a.recordRows(h.Channel, counts, tally)
 	}
 	a.recordSkipped(h.BatchID.String(), peer, skipped)
+	if a.enforceRoutes {
+		a.recordPushSkipped(ctx, peer, h.Channel, skipped)
+	}
 	a.spec.finish(h.Channel, Applied, nil, a.clk.Now().Sub(start))
 	a.recordDeadLettered(h, peer, deadLettered)
 	a.log.Debug("batch applied", logging.KeyPeer, peer, logging.KeyBatchID, h.BatchID.String(), "rows", h.RowCount, "path", path)

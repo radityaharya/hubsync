@@ -49,6 +49,9 @@ func Render(d syncconf.Desired) string {
 		m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		appendMap(m, "channel", strNode(t.Channel))
 		appendMap(m, "capture", strNode(t.Capture))
+		if t.OwnerKey != "" {
+			appendMap(m, "owner_key", strNode(t.OwnerKey))
+		}
 		appendMap(tblNode, t.Table, m)
 	}
 	appendMap(root, "tables", tblNode)

@@ -116,6 +116,7 @@ CREATE TABLE hs_node (               -- hub is the source of truth; agents keep 
                  CHECK (status IN ('needs_load','loading','active','blocked','disabled')),
   schema_version int,
   last_seen      timestamptz,
+  owner_id       text NOT NULL,      -- defaults to node_id; ownership key compared on push
   created_at     timestamptz NOT NULL DEFAULT now()
 );
 
@@ -132,7 +133,8 @@ CREATE TABLE hs_table (              -- one row per synced table, on every node
   table_name    text PRIMARY KEY,    -- canonical <schema>.<relname>, unquoted, e.g. public.stocktake_line (see Table names)
   channel       text NOT NULL REFERENCES hs_channel,
   capture_mode  text NOT NULL CHECK (capture_mode IN ('row','statement')),
-  pk_cols       text[] NOT NULL
+  pk_cols       text[] NOT NULL,
+  owner_key     text                 -- optional column name; value must equal pushing node's owner_id
 );
 
 CREATE TABLE hs_route (
@@ -559,7 +561,7 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 - `filter_expr` is a SQL boolean expression over `o.row_data`, `o.pk`, `o.op` and the bound parameter `:target` (the target node id). Example: `o.row_data->>'store_id' = :target`.
 - Filter columns must be immutable after insert (section 3), because an update that moves a row between targets is not detected.
 - The hub is the only node that evaluates filters for hub to store traffic. A spoke pushes every row of a table that has a route from its group to `hub`.
-- The hub enforces that rule on every pushed batch and never trusts the agent: it applies and relays a pushed row only when an enabled route sends its table from the pushing node's group to `hub`. Any other row (a table with no such route, including a table routed only `hub to store`) is skipped, not applied, not relayed and not failed; the batch is still acknowledged and the skip is counted in `hubsync_rows_skipped_total{channel,table,reason}`.
+- The hub enforces that rule on every pushed batch and never trusts the agent: it applies and relays a pushed row only when an enabled route sends its table from the pushing node's group to `hub`. Any other row (a table with no such route, including a table routed only `hub to store`) is skipped, not applied, not relayed and not failed; the batch is still acknowledged and the skip is counted in `hubsync_rows_skipped_total{channel,table,reason}`. The hub also writes an `hs_meta` record `push_skipped:<node_id>` (push_error-style JSON, no row data) so the console shows the node pushing unrouted rows, and logs a rate-limited WARN per node and table plus an ERROR-level hourly summary.
 - A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store. For a losing LWW row (`local_won`) the hub instead relays its winning row with origin = the hub node id so the sender converges; ordinary rows never go back to their origin.
 - Filters are written by trusted administrators. `hubsync admin plan` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
 - In the sync config a route lists `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); each table x flow becomes one `hs_route` row. `store->store` means hub relay and requires `store->hub`. Filters are allowed only on flows into stores.
@@ -621,7 +623,7 @@ routes:
     lww: true
 ```
 
-Apply is declarative: an object absent from the file is removed. `plan` classifies each change:
+A table may also set `owner_key: <column>` to require each pushed row's value in that column to equal the pushing node's `hs_node.owner_id` (spec section 8); `admin plan` validates the column exists, is NOT NULL and is part of the primary key. Apply is declarative: an object absent from the file is removed. `plan` classifies each change:
 
 | Change | Risk |
 | --- | --- |
@@ -643,7 +645,14 @@ Apply is declarative: an object absent from the file is removed. `plan` classifi
 
 ### Ownership enforcement
 
-Ownership is enforced by database privileges, not by convention. On spokes the application role has no write privilege on hub-owned tables; on the hub it has none on spoke-owned tables. Only the `hubsync` role writes them. `hubsync admin ownership check` lists tables where a route and the privileges disagree.
+Ownership is enforced by database privileges, not by convention. On spokes the application role has no write privilege on hub-owned tables; on the hub it has none on spoke-owned tables. Only the `hubsync` role writes them. `hubsync admin ownership check` lists tables where a route and the privileges disagree; `hubsync admin plan` runs the same hub checks and reports them as warnings.
+
+The hub also enforces ownership on every `/v1/push`, never trusting the agent:
+
+- Every pushed row's `origin` must equal the authenticated pushing node id. A row claiming another node (even one that exists) or an unknown node rejects the whole batch with a `bad_batch` wire error, no partial apply, counted in `hubsync_rows_rejected_total{channel,reason="origin_mismatch"}` and recorded in `push_error:<node_id>`.
+- A table may declare `owner_key: <column>` in `sync.yaml`, stored as `hs_table.owner_key`. The column must exist, be NOT NULL and be part of the primary key (`admin plan` rejects otherwise; the sync config carries `owner_key` through `hs_table`, plan, diff and `/v1/config`). A pushed row's `owner_key` value must equal the pushing node's `hs_node.owner_id` (default `node_id`); a mismatch rejects the whole batch the same way, with `reason="owner_violation"`, and is recorded in `push_error:<node_id>`.
+
+Relayed rows pulled by a spoke legitimately carry other origins; these push checks apply only to `/v1/push`.
 
 ## 7. Transport protocol
 
@@ -752,6 +761,16 @@ COMMIT;
 - The `hs_applied_batch` insert and the data changes commit together, so a crash between commit and ack is safe: the retry finds the batch id and replies `duplicate`.
 - Deletes run before upserts, children before parents, so `ON DELETE CASCADE` only reaches rows the batch also deletes. Foreign keys are checked at commit, against the final state.
 - The applier role gets `work_mem = 64MB` so collapsing a 30,000-row batch stays in memory.
+
+### Hub-side validation on push
+
+On the hub, before any apply step, every pushed batch is validated in the same transaction:
+
+- Every staged row's `origin` must equal the authenticated peer. Mismatches reject the whole batch with `bad_batch`, are counted in `hubsync_rows_rejected_total{channel,reason="origin_mismatch"}`, and are recorded in `push_error:<node_id>`.
+- For tables with `hs_table.owner_key`, every staged row's value in that column must equal the pushing node's `hs_node.owner_id` (default `node_id`). Mismatches reject the whole batch with `bad_batch`, count in `hubsync_rows_rejected_total{channel,reason="owner_violation"}` and are recorded in `push_error:<node_id>`.
+- Unrouted rows are then skipped as described in section 6; the batch is acknowledged and a `push_skipped:<node_id>` record is written for the console.
+
+A rejected batch leaves no staged changes and no `hs_applied_batch` row. The pull path on a spoke applies relayed rows with other origins unchanged; these checks run only on the hub's push path.
 
 ### Fast path: collapse, then apply set-based
 
@@ -936,6 +955,7 @@ Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hub
 | `hubsync_batches_total{channel,direction,result}` | counter | Batches sent, applied, duplicate, failed |
 | `hubsync_rows_applied_total{channel,table,path}` | counter | Rows applied, by fast or sequential path |
 | `hubsync_rows_skipped_total{channel,table,reason}` | counter | Pushed rows the hub skipped (`reason=no_route`) |
+| `hubsync_rows_rejected_total{channel,reason}` | counter | Pushed rows rejected by hub validation (`origin_mismatch`, `owner_violation`); the whole batch is rejected |
 | `hubsync_apply_duration_seconds{channel}` | histogram | Time to apply one batch |
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |

@@ -117,8 +117,9 @@ hubsync admin ownership check --config /etc/hubsync/config.yaml
 
 It exits `3` when it finds a write-privilege or owner mismatch (and prints
 `no_route` as informational only); pass `--group hub` or `--group store` and
-repeat `--role` to check specific application roles. It is a separate command
-from `admin plan` (runbook [`sync-config.md`](runbooks/sync-config.md)).
+repeat `--role` to check specific application roles. `admin plan` includes the
+hub-side ownership checks as warnings; the separate command is still needed on
+spokes and for explicit role lists (runbook [`sync-config.md`](runbooks/sync-config.md)).
 
 A spoke must only write rows it owns unless the route is `lww: true` because
 Hubsync has **no conflict resolution** for spoke-owned and HQ-owned tables
@@ -129,6 +130,24 @@ ownership check finds disagreements between routes and privileges, but a
 superuser or the `hubsync` role can bypass privileges. If two groups genuinely
 must write the same rows, put the table on a shared route with `lww: true`
 (spec §6, §8) or give the rows disjoint keys.
+
+The hub also enforces ownership on every `/v1/push` (spec §6, §8). Each pushed
+row's `origin` must equal the authenticated pushing node id; a row claiming
+another or an unknown origin rejects the whole batch as `bad_batch` (no partial
+apply). Tables can declare `owner_key: <column>` in `sync.yaml`: that NOT NULL
+primary-key column's value in each pushed row must equal the pushing node's
+`hs_node.owner_id` (default `node_id`), otherwise the whole batch is rejected
+as `bad_batch` with `reason="owner_violation"`. Rejections are counted in
+`hubsync_rows_rejected_total{channel,reason}` (`origin_mismatch` or
+`owner_violation`), recorded in `hs_meta` `push_error:<node_id>`, and shown by
+the console and `hubsync status`. Relayed hub-to-spoke rows on the pull path
+legitimately carry other origins and are not affected. `admin plan` validates
+`owner_key` (column exists, NOT NULL, part of the primary key) and reports hub
+ownership privilege/owner mismatches as plan warnings; `hubsync admin ownership
+check` remains available for spokes and explicit role lists. Rows whose table
+has no `store->hub` route are still skipped and acknowledged, but the hub also
+writes `push_skipped:<node_id>` for the console and logs an ERROR-level hourly
+summary in addition to the rate-limited WARN.
 
 By default one transaction may write only one channel
 (`hubsync.cross_channel = reject`, set by `hubsync admin init`), so the receiver

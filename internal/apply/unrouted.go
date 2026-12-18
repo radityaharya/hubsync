@@ -2,7 +2,10 @@ package apply
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,13 +24,23 @@ import (
 // because nothing is reordered, only removed. The batch is still recorded in
 // hs_applied_batch and acknowledged.
 
-var skipUnroutedSQL = sqlfs.Must("apply_skip_unrouted.sql")
+var (
+	skipUnroutedSQL      = sqlfs.Must("apply_skip_unrouted.sql")
+	pushSkippedUpsertSQL = sqlfs.Must("apply_push_skipped_upsert.sql")
+	pushSkippedClearSQL  = sqlfs.Must("apply_push_skipped_clear.sql")
+)
 
 // ReasonNoRoute is the reason label of hubsync_rows_skipped_total.
 const ReasonNoRoute = "no_route"
 
+const pushSkippedKeyPrefix = "push_skipped:"
+
 // skipWarnWindow is how long a (node, table) pair stays quiet after its WARN.
 const skipWarnWindow = 10 * time.Minute
+
+// skipSummaryWindow is how often the ERROR-level cumulative summary is
+// emitted for a node pushing unrouted rows.
+const skipSummaryWindow = time.Hour
 
 // maxSkipWarnEntries bounds the warn-once map; expired entries are pruned first.
 const maxSkipWarnEntries = 4096
@@ -39,6 +52,47 @@ type skippedRows struct {
 }
 
 type skipWarnKey struct{ node, table string }
+
+// skipSummaryState accumulates skipped rows per node and returns a summary
+// when at least skipSummaryWindow passed since the previous ERROR summary.
+type skipSummaryState struct {
+	mu     sync.Mutex
+	last   map[string]time.Time
+	rows   map[string]int64
+	tables map[string]map[string]int64
+}
+
+// summarize adds this batch's skipped rows and reports whether an ERROR
+// summary is due, returning the accumulated rows and per-table counts.
+func (s *skipSummaryState) summarize(node string, skipped []skippedRows, now time.Time) (bool, int64, map[string]int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last == nil {
+		s.last = make(map[string]time.Time)
+		s.rows = make(map[string]int64)
+		s.tables = make(map[string]map[string]int64)
+	}
+	if s.tables[node] == nil {
+		s.tables[node] = make(map[string]int64)
+	}
+	for _, sk := range skipped {
+		s.rows[node] += sk.rows
+		s.tables[node][sk.table] += sk.rows
+	}
+	t, ok := s.last[node]
+	if ok && now.Sub(t) < skipSummaryWindow {
+		return false, 0, nil
+	}
+	rows := s.rows[node]
+	tables := make(map[string]int64, len(s.tables[node]))
+	for table, n := range s.tables[node] {
+		tables[table] = n
+	}
+	s.last[node] = now
+	delete(s.rows, node)
+	delete(s.tables, node)
+	return true, rows, tables
+}
 
 type skipWarnState struct {
 	mu   sync.Mutex
@@ -109,5 +163,70 @@ func (a *Applier) recordSkipped(batchID, peer string, skipped []skippedRows) {
 				logging.KeyChannel, s.channel, logging.KeyTable, s.table,
 				"reason", ReasonNoRoute, "rows", s.rows)
 		}
+	}
+	if due, rows, tables := a.skipSummary.summarize(peer, skipped, now); due {
+		names := make([]string, 0, len(tables))
+		for table := range tables {
+			names = append(names, table)
+		}
+		sort.Strings(names)
+		parts := make([]string, 0, len(names))
+		for _, table := range names {
+			parts = append(parts, fmt.Sprintf("%s=%d", table, tables[table]))
+		}
+		a.log.Error("rows skipped summary: tables have no enabled route from the pushing node's group to hub",
+			logging.KeyPeer, peer, "reason", ReasonNoRoute,
+			"rows", rows, "tables", len(names), "by_table", strings.Join(parts, ","))
+	}
+}
+
+type pushSkippedPayload struct {
+	At      time.Time `json:"at"`
+	Code    string    `json:"code"`
+	Message string    `json:"message"`
+	Channel string    `json:"channel"`
+	Tables  []string  `json:"tables"`
+	Rows    int64     `json:"rows"`
+}
+
+// recordPushSkipped writes or clears the push_error-style hs_meta record
+// push_skipped:<node_id> for the console. It is bookkeeping only, runs after
+// the batch committed, and never changes the batch result.
+func (a *Applier) recordPushSkipped(ctx context.Context, peer, channel string, skipped []skippedRows) {
+	key := pushSkippedKeyPrefix + peer
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if len(skipped) == 0 {
+		if _, err := a.pool.Exec(rctx, pushSkippedClearSQL, key); err != nil {
+			a.log.Debug("clear push_skipped record failed", logging.KeyPeer, peer, "error", err)
+		}
+		return
+	}
+	byTable := make(map[string]int64, len(skipped))
+	var total int64
+	for _, sk := range skipped {
+		byTable[sk.table] += sk.rows
+		total += sk.rows
+	}
+	tables := make([]string, 0, len(byTable))
+	for table := range byTable {
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	msg := "rows skipped: table has no enabled route from the pushing node's group to hub"
+	payload, err := json.Marshal(pushSkippedPayload{
+		At:      a.clk.Now().UTC(),
+		Code:    "unrouted_rows",
+		Message: msg,
+		Channel: channel,
+		Tables:  tables,
+		Rows:    total,
+	})
+	if err != nil {
+		a.log.Debug("encode push_skipped record failed", logging.KeyPeer, peer, "error", err)
+		return
+	}
+	if _, err := a.pool.Exec(rctx, pushSkippedUpsertSQL, key, string(payload)); err != nil {
+		a.log.Debug("store push_skipped record failed", logging.KeyPeer, peer, "error", err)
 	}
 }

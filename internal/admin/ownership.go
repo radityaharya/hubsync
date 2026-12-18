@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/db"
+	"hubsync/internal/syncconf"
 	sqlfs "hubsync/sql"
 )
 
@@ -30,9 +31,10 @@ const (
 var ErrOwnershipUnknownRole = errors.New("admin: ownership: unknown role")
 
 var (
-	adminOwnershipTablesSQL     = sqlfs.Must("admin_ownership_tables.sql")
-	adminOwnershipRolesSQL      = sqlfs.Must("admin_ownership_roles.sql")
-	adminOwnershipPrivilegesSQL = sqlfs.Must("admin_ownership_privileges.sql")
+	adminOwnershipTablesSQL         = sqlfs.Must("admin_ownership_tables.sql")
+	adminOwnershipRolesSQL          = sqlfs.Must("admin_ownership_roles.sql")
+	adminOwnershipPrivilegesSQL     = sqlfs.Must("admin_ownership_privileges.sql")
+	adminOwnershipRelationOwnersSQL = sqlfs.Must("admin_ownership_relation_owners.sql")
 )
 
 // OwnershipOptions selects what OwnershipCheck verifies.
@@ -102,6 +104,11 @@ func privilegeRank(priv string) int {
 // no_route info. The table owner always has privileges, so an owner other than
 // hubsync is reported as owner_not_hubsync and excluded from the write
 // privilege check.
+type ownershipTableRow struct {
+	table, owner                    string
+	enabled, hubToStore, storeToHub int
+}
+
 func OwnershipCheck(ctx context.Context, pool *pgxpool.Pool, opts OwnershipOptions) ([]OwnershipIssue, error) {
 	if opts.NodeGroup != "hub" && opts.NodeGroup != "store" {
 		return nil, fmt.Errorf("admin: ownership check: invalid node group %q (use hub or store)", opts.NodeGroup)
@@ -123,85 +130,12 @@ func OwnershipCheck(ctx context.Context, pool *pgxpool.Pool, opts OwnershipOptio
 					return err
 				}
 			}
-
-			rows, err := tx.Query(ctx, adminOwnershipTablesSQL)
+			rows, err := readOwnershipTableRows(ctx, tx)
 			if err != nil {
-				return fmt.Errorf("read tables and routes: %w", err)
+				return err
 			}
-			var ownedTables, ownedOwners []string
-			for rows.Next() {
-				var table, owner string
-				var enabled, hubToStore, storeToHub int
-				if err := rows.Scan(&table, &owner, &enabled, &hubToStore, &storeToHub); err != nil {
-					rows.Close()
-					return fmt.Errorf("scan tables and routes: %w", err)
-				}
-				if enabled == 0 {
-					issues = append(issues, OwnershipIssue{
-						Table:  table,
-						Kind:   OwnershipKindNoRoute,
-						Detail: "table has no enabled route",
-					})
-					continue
-				}
-				owned := false
-				switch opts.NodeGroup {
-				case "store":
-					owned = hubToStore == enabled
-				case "hub":
-					owned = storeToHub == enabled
-				}
-				if !owned || owner == "" {
-					continue
-				}
-				if owner != "hubsync" {
-					issues = append(issues, OwnershipIssue{
-						Table:  table,
-						Role:   owner,
-						Kind:   OwnershipKindOwnerNotHubsync,
-						Detail: fmt.Sprintf("table owner is %s, want hubsync", owner),
-					})
-				}
-				ownedTables = append(ownedTables, table)
-				ownedOwners = append(ownedOwners, owner)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return fmt.Errorf("read tables and routes: %w", err)
-			}
-			rows.Close()
-
-			if len(ownedTables) == 0 {
-				return nil
-			}
-			detail := "role has write privilege on a hub-owned table"
-			if opts.NodeGroup == "hub" {
-				detail = "role has write privilege on a spoke-owned table"
-			}
-			prows, err := tx.Query(ctx, adminOwnershipPrivilegesSQL, ownedTables, ownedOwners, roles)
-			if err != nil {
-				return fmt.Errorf("read table privileges: %w", err)
-			}
-			for prows.Next() {
-				var table, role, priv string
-				if err := prows.Scan(&table, &role, &priv); err != nil {
-					prows.Close()
-					return fmt.Errorf("scan table privileges: %w", err)
-				}
-				issues = append(issues, OwnershipIssue{
-					Table:     table,
-					Role:      role,
-					Privilege: priv,
-					Kind:      OwnershipKindWritePrivilege,
-					Detail:    detail,
-				})
-			}
-			if err := prows.Err(); err != nil {
-				prows.Close()
-				return fmt.Errorf("read table privileges: %w", err)
-			}
-			prows.Close()
-			return nil
+			issues, err = checkOwnershipRows(ctx, tx, opts.NodeGroup, roles, rows)
+			return err
 		})
 	if err != nil {
 		if errors.Is(err, ErrOwnershipUnknownRole) {
@@ -211,6 +145,189 @@ func OwnershipCheck(ctx context.Context, pool *pgxpool.Pool, opts OwnershipOptio
 	}
 	sortOwnershipIssues(issues)
 	return issues, nil
+}
+
+func readOwnershipTableRows(ctx context.Context, q pgxQuerier) ([]ownershipTableRow, error) {
+	rows, err := q.Query(ctx, adminOwnershipTablesSQL)
+	if err != nil {
+		return nil, fmt.Errorf("read tables and routes: %w", err)
+	}
+	defer rows.Close()
+	var out []ownershipTableRow
+	for rows.Next() {
+		var r ownershipTableRow
+		if err := rows.Scan(&r.table, &r.owner, &r.enabled, &r.hubToStore, &r.storeToHub); err != nil {
+			return nil, fmt.Errorf("scan tables and routes: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read tables and routes: %w", err)
+	}
+	return out, nil
+}
+
+func checkOwnershipRows(ctx context.Context, tx pgx.Tx, nodeGroup string, roles []string, rows []ownershipTableRow) ([]OwnershipIssue, error) {
+	var issues []OwnershipIssue
+	var ownedTables, ownedOwners []string
+	for _, r := range rows {
+		if r.enabled == 0 {
+			issues = append(issues, OwnershipIssue{
+				Table:  r.table,
+				Kind:   OwnershipKindNoRoute,
+				Detail: "table has no enabled route",
+			})
+			continue
+		}
+		owned := false
+		switch nodeGroup {
+		case "store":
+			owned = r.hubToStore == r.enabled
+		case "hub":
+			owned = r.storeToHub == r.enabled
+		}
+		if !owned || r.owner == "" {
+			continue
+		}
+		if r.owner != "hubsync" {
+			issues = append(issues, OwnershipIssue{
+				Table:  r.table,
+				Role:   r.owner,
+				Kind:   OwnershipKindOwnerNotHubsync,
+				Detail: fmt.Sprintf("table owner is %s, want hubsync", r.owner),
+			})
+		}
+		ownedTables = append(ownedTables, r.table)
+		ownedOwners = append(ownedOwners, r.owner)
+	}
+
+	if len(ownedTables) == 0 {
+		return issues, nil
+	}
+	detail := "role has write privilege on a hub-owned table"
+	if nodeGroup == "hub" {
+		detail = "role has write privilege on a spoke-owned table"
+	}
+	prows, err := tx.Query(ctx, adminOwnershipPrivilegesSQL, ownedTables, ownedOwners, roles)
+	if err != nil {
+		return nil, fmt.Errorf("read table privileges: %w", err)
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var table, role, priv string
+		if err := prows.Scan(&table, &role, &priv); err != nil {
+			return nil, fmt.Errorf("scan table privileges: %w", err)
+		}
+		issues = append(issues, OwnershipIssue{
+			Table:     table,
+			Role:      role,
+			Privilege: priv,
+			Kind:      OwnershipKindWritePrivilege,
+			Detail:    detail,
+		})
+	}
+	if err := prows.Err(); err != nil {
+		return nil, fmt.Errorf("read table privileges: %w", err)
+	}
+	return issues, nil
+}
+
+// ownershipCheckDesired runs the hub ownership rules against the desired sync
+// config so admin plan reports privilege problems before config is applied.
+func ownershipCheckDesired(ctx context.Context, pool *pgxpool.Pool, desired syncconf.Desired) ([]OwnershipIssue, error) {
+	if pool == nil {
+		return nil, errors.New("admin: ownership check: nil pool")
+	}
+	var issues []OwnershipIssue
+	err := db.InTxOpts(ctx, pool,
+		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			byTable := make(map[string]*ownershipTableRow, len(desired.Tables))
+			names := make([]string, 0, len(desired.Tables))
+			for _, t := range desired.Tables {
+				byTable[t.Table] = &ownershipTableRow{table: t.Table}
+				names = append(names, t.Table)
+			}
+			owners := make(map[string]string, len(names))
+			rows, err := tx.Query(ctx, adminOwnershipRelationOwnersSQL, names)
+			if err != nil {
+				return fmt.Errorf("read relation owners: %w", err)
+			}
+			for rows.Next() {
+				var table, owner string
+				if err := rows.Scan(&table, &owner); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan relation owners: %w", err)
+				}
+				owners[table] = owner
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("read relation owners: %w", err)
+			}
+			rows.Close()
+			for _, t := range desired.Tables {
+				byTable[t.Table].owner = owners[t.Table]
+			}
+			for _, r := range desired.Routes {
+				if !r.Enabled {
+					continue
+				}
+				row := byTable[r.Table]
+				if row == nil {
+					continue
+				}
+				row.enabled++
+				if r.FromGroup == "hub" && r.ToGroup == "store" {
+					row.hubToStore++
+				}
+				if r.FromGroup == "store" && r.ToGroup == "hub" {
+					row.storeToHub++
+				}
+			}
+			rowsOut := make([]ownershipTableRow, 0, len(names))
+			for _, name := range names {
+				rowsOut = append(rowsOut, *byTable[name])
+			}
+			issues, err = checkOwnershipRows(ctx, tx, "hub", []string{}, rowsOut)
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	sortOwnershipIssues(issues)
+	return issues, nil
+}
+
+// planOwnershipProblems runs the hub ownership check during admin plan. The
+// plan runs on the hub, so spoke-owned tables are checked for application
+// role write privileges and table ownership. no_route is left to the existing
+// table_no_route plan warning.
+func planOwnershipProblems(ctx context.Context, pool *pgxpool.Pool, desired syncconf.Desired) ([]Problem, error) {
+	issues, err := ownershipCheckDesired(ctx, pool, desired)
+	if err != nil {
+		return nil, err
+	}
+	var out []Problem
+	for _, issue := range issues {
+		switch issue.Kind {
+		case OwnershipKindWritePrivilege:
+			out = append(out, Problem{
+				Severity: SeverityWarning,
+				Code:     OwnershipKindWritePrivilege,
+				Table:    issue.Table,
+				Message:  fmt.Sprintf("role %s has %s privilege: %s", issue.Role, issue.Privilege, issue.Detail),
+			})
+		case OwnershipKindOwnerNotHubsync:
+			out = append(out, Problem{
+				Severity: SeverityWarning,
+				Code:     OwnershipKindOwnerNotHubsync,
+				Table:    issue.Table,
+				Message:  issue.Detail,
+			})
+		}
+	}
+	return out, nil
 }
 
 func checkOwnershipRoles(ctx context.Context, tx pgx.Tx, roles []string) error {

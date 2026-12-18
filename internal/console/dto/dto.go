@@ -433,7 +433,8 @@ type SpokeDetail struct {
 	ApplyMeanMs  *float64       `json:"apply_mean_ms"`
 	RetryRate    *float64       `json:"retry_rate"`
 	PacedSeconds *float64       `json:"paced_seconds"`
-	PushError    *PushError     `json:"push_error"` // hub rejected this spoke's push; null when none
+	PushError    *PushError     `json:"push_error"`   // hub rejected this spoke's push; null when none
+	PushSkipped  *PushSkipped   `json:"push_skipped"` // last push from this spoke had unrouted rows skipped; null when none
 	Failing      *FailingChange `json:"failing"`
 	Agent        AgentHealth    `json:"agent"`
 	LagSend      []Point        `json:"lag_send"`
@@ -452,6 +453,18 @@ type PushError struct {
 	Code    string     `json:"code"`
 	Message string     `json:"message"`
 	Channel string     `json:"channel"`
+}
+
+// PushSkipped is the hub's record of a push from this spoke that had rows
+// skipped because their table had no enabled route to the hub. The batch was
+// still acknowledged; the message is the hub's sanitised text, no row data.
+type PushSkipped struct {
+	At      *time.Time `json:"at"`
+	Code    string     `json:"code"`
+	Message string     `json:"message"`
+	Channel string     `json:"channel"`
+	Tables  []string   `json:"tables"`
+	Rows    int64      `json:"rows"`
 }
 
 // TokenInfo is the token state shown on the spoke page (never the token).

@@ -48,6 +48,7 @@ var registeredMetricSpecs = []metricSpec{
 	{name: "hubsync_batches_total", typ: "counter", labels: []string{"channel", "direction", "result"}},
 	{name: "hubsync_rows_applied_total", typ: "counter", labels: []string{"channel", "path", "table"}},
 	{name: "hubsync_rows_skipped_total", typ: "counter", labels: []string{"channel", "reason", "table"}},
+	{name: "hubsync_rows_rejected_total", typ: "counter", labels: []string{"channel", "reason"}},
 	{name: "hubsync_apply_duration_seconds", typ: "histogram", labels: []string{"channel"}},
 	{name: "hubsync_conflicts_total", typ: "counter", labels: []string{"decision", "table"}},
 	{name: "hubsync_lww_future_rejected_total", typ: "counter", labels: []string{"table"}},

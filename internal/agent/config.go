@@ -44,6 +44,7 @@ type tableRow struct {
 	Channel     string
 	CaptureMode string
 	PKCols      []string
+	OwnerKey    string
 }
 
 // configStore replaces the agent's local channel, table and route rows in one
@@ -232,7 +233,7 @@ func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse
 		oldRows := make([]tableRow, 0)
 		for rows.Next() {
 			var r tableRow
-			if err := rows.Scan(&r.Table, &r.Channel, &r.CaptureMode, &r.PKCols); err != nil {
+			if err := rows.Scan(&r.Table, &r.Channel, &r.CaptureMode, &r.PKCols, &r.OwnerKey); err != nil {
 				rows.Close()
 				return fmt.Errorf("scan hs_table: %w", err)
 			}
@@ -260,7 +261,7 @@ func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse
 				pk = []string{}
 			}
 			if _, err := tx.Exec(ctx, agentConfigUpsertTableSQL,
-				t.Table, t.Channel, t.CaptureMode, pk); err != nil {
+				t.Table, t.Channel, t.CaptureMode, pk, t.OwnerKey); err != nil {
 				return fmt.Errorf("upsert table %s: %w", t.Table, err)
 			}
 		}

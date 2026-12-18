@@ -640,9 +640,9 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	}
 	functionsExist(true)
 
-	// "down" reverts one step at a time: 9 -> 7 -> 6 -> 5 -> 4 keep the
-	// touch functions (00004), a fifth step 4 -> 3 removes them.
-	for i := 0; i < 5; i++ {
+	// "down" reverts one step at a time: 9 -> 8 -> 7 -> 6 -> 5 -> 4 keep the
+	// touch functions (00004), a sixth step 4 -> 3 removes them.
+	for i := 0; i < 6; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down step %d: %v", i+1, err)
 		}

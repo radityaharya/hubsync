@@ -33,6 +33,7 @@ type TableConfig struct {
 	Channel     string   `json:"channel"`
 	CaptureMode string   `json:"capture_mode"`
 	PKCols      []string `json:"pk_cols"`
+	OwnerKey    string   `json:"owner_key,omitempty"`
 }
 
 // RouteConfig is one hs_route row.
@@ -385,6 +386,12 @@ func decodeConfigTables(dec *json.Decoder) ([]TableConfig, error) {
 						return err
 					}
 					t.PKCols = cols
+				case "owner_key":
+					s, err := decodeConfigString(dec)
+					if err != nil {
+						return err
+					}
+					t.OwnerKey = s
 				default:
 					return fmt.Errorf("unknown field %q", key)
 				}

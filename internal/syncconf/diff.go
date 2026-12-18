@@ -43,6 +43,7 @@ const (
 	reasonChannelDisable       = "disabling a channel stops sending"
 	reasonTableRemove          = "capture stops on every node; outbox history is still delivered"
 	reasonTableCapture         = "agents reinstall triggers; statement mode requires an immutable primary key"
+	reasonTableOwnerKey        = "changing owner_key changes which pushed rows pass ownership checks"
 	reasonTableChannel         = "moving a table to another channel requires the drain procedure"
 	reasonRouteAddStore        = "existing rows are not sent; run admin backfill for the target"
 	reasonRouteFilter          = "rows that move between targets are not re-sent"
@@ -149,6 +150,13 @@ func Diff(current, desired Desired) []Change {
 					Risk: RiskConfirm, Reason: reasonTableCapture,
 				})
 			}
+			if c.OwnerKey != d.OwnerKey {
+				out = append(out, Change{
+					Kind: Modify, Object: "table", Key: k, Field: "owner_key",
+					Old: c.OwnerKey, New: d.OwnerKey,
+					Risk: RiskConfirm, Reason: reasonTableOwnerKey,
+				})
+			}
 			if c.Channel != d.Channel {
 				out = append(out, Change{
 					Kind: Modify, Object: "table", Key: k, Field: "channel",
@@ -251,7 +259,11 @@ func channelDisplay(c ChannelRow) string {
 }
 
 func tableDisplay(t TableRow) string {
-	return fmt.Sprintf("channel=%s capture=%s", t.Channel, t.Capture)
+	s := fmt.Sprintf("channel=%s capture=%s", t.Channel, t.Capture)
+	if t.OwnerKey != "" {
+		s += " owner_key=" + t.OwnerKey
+	}
+	return s
 }
 
 func routeDisplay(r RouteRow) string {

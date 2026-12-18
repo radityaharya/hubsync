@@ -446,3 +446,46 @@ func TestSyncConf_D028_CanonicalTableNames(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncConf_OwnerKey(t *testing.T) {
+	const doc = `version: 1
+channels:
+  c: {}
+tables:
+  public.a:
+    channel: c
+    owner_key: store_id
+routes:
+  - tables: [public.a]
+    flows: [store->hub]
+`
+	f, err := syncconf.Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	d := f.Normalize()
+	if len(d.Tables) != 1 || d.Tables[0].OwnerKey != "store_id" {
+		t.Fatalf("Normalize tables = %+v, want owner_key store_id", d.Tables)
+	}
+	row := syncconf.TableRow{Table: "public.a", Channel: "c", Capture: "row"}
+	ch := syncconf.Diff(syncconf.Desired{Tables: []syncconf.TableRow{row}}, d)
+	foundOwner := false
+	for _, c := range ch {
+		if c.Object == "table" && c.Field == "owner_key" {
+			foundOwner = true
+			if c.Old != "" || c.New != "store_id" || c.Risk != syncconf.RiskConfirm {
+				t.Fatalf("Diff owner_key = %+v, want confirm modify owner_key", c)
+			}
+		}
+	}
+	if !foundOwner {
+		t.Fatalf("Diff owner_key missing: %+v", ch)
+	}
+	if d.Hash() == (syncconf.Desired{Tables: []syncconf.TableRow{row}, Channels: d.Channels, Routes: d.Routes}).Hash() {
+		t.Fatal("owner_key did not change Desired.Hash")
+	}
+	badDoc := strings.Replace(doc, "owner_key: store_id", "owner_key: \""+strings.Repeat("x", 64)+"\"", 1)
+	if _, err := syncconf.Parse([]byte(badDoc)); !errors.Is(err, syncconf.ErrInvalid) {
+		t.Errorf("Parse(overlong owner_key) err = %v, want ErrInvalid", err)
+	}
+}

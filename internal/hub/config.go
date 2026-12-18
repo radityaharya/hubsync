@@ -140,7 +140,7 @@ func loadConfigTables(ctx context.Context, tx pgx.Tx) ([]wire.TableConfig, error
 	out := make([]wire.TableConfig, 0)
 	for rows.Next() {
 		var t wire.TableConfig
-		if err := rows.Scan(&t.Table, &t.Channel, &t.CaptureMode, &t.PKCols); err != nil {
+		if err := rows.Scan(&t.Table, &t.Channel, &t.CaptureMode, &t.PKCols, &t.OwnerKey); err != nil {
 			return nil, fmt.Errorf("scan hs_table: %w", err)
 		}
 		if t.PKCols == nil {

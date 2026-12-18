@@ -36,8 +36,9 @@ type ChannelSpec struct { // nil pointer = DDL default
 }
 
 type TableSpec struct {
-	Channel string `yaml:"channel"` // required, must be a key of Channels
-	Capture string `yaml:"capture"` // "row" (default) | "statement"
+	Channel  string `yaml:"channel"`   // required, must be a key of Channels
+	Capture  string `yaml:"capture"`   // "row" (default) | "statement"
+	OwnerKey string `yaml:"owner_key"` // optional column; row value must equal the pushing node's owner id
 }
 
 type RouteSpec struct {
@@ -108,6 +109,27 @@ func tableNameProblem(name string) string {
 	return ""
 }
 
+// columnNameProblem returns why name is not a valid column name for
+// owner_key, or "". PostgreSQL identifiers are at most 63 bytes; control
+// characters and NUL cannot appear in a catalog column name.
+func columnNameProblem(name string) string {
+	if name == "" {
+		return "column name is empty"
+	}
+	if !utf8.ValidString(name) {
+		return fmt.Sprintf("column name %q is not valid UTF-8", name)
+	}
+	if len(name) > maxIdentBytes {
+		return fmt.Sprintf("column name %q is longer than 63 bytes", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Sprintf("column name %q contains a control character", name)
+		}
+	}
+	return ""
+}
+
 // Parse decodes b strictly (unknown fields rejected, duplicate map keys are an
 // error) and then validates the result.
 func Parse(b []byte) (*File, error) {
@@ -174,6 +196,11 @@ func (f *File) Validate() error {
 		}
 		if capture != "row" && capture != "statement" {
 			errs = append(errs, fmt.Errorf("%w: %s.capture: unsupported capture mode %q", ErrInvalid, path, ts.Capture))
+		}
+		if ts.OwnerKey != "" {
+			if msg := columnNameProblem(ts.OwnerKey); msg != "" {
+				errs = append(errs, fmt.Errorf("%w: %s.owner_key: %s", ErrInvalid, path, msg))
+			}
 		}
 	}
 
@@ -375,9 +402,10 @@ type ChannelRow struct {
 }
 
 type TableRow struct {
-	Table   string `json:"table"`
-	Channel string `json:"channel"`
-	Capture string `json:"capture"`
+	Table    string `json:"table"`
+	Channel  string `json:"channel"`
+	Capture  string `json:"capture"`
+	OwnerKey string `json:"owner_key,omitempty"`
 }
 
 // Normalize applies DDL defaults and sorts channels, tables and routes.
@@ -420,7 +448,7 @@ func (f *File) Normalize() Desired {
 		if capture == "" {
 			capture = "row"
 		}
-		d.Tables = append(d.Tables, TableRow{Table: name, Channel: ts.Channel, Capture: capture})
+		d.Tables = append(d.Tables, TableRow{Table: name, Channel: ts.Channel, Capture: capture, OwnerKey: ts.OwnerKey})
 	}
 	return d
 }
