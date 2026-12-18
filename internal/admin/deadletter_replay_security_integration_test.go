@@ -160,9 +160,10 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 
 	lwwPurgeExec(t, pool, `CREATE SCHEMA app`)
 	lwwPurgeExec(t, pool, `CREATE TABLE app.orders (
-		id int PRIMARY KEY,
+		id int NOT NULL,
 		store_id text NOT NULL,
-		name text NOT NULL
+		name text NOT NULL,
+		PRIMARY KEY (id, store_id)
 	)`)
 	lwwPurgeExec(t, pool, `CREATE TABLE app.hub_only (
 		id int PRIMARY KEY,
@@ -174,7 +175,7 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 		('store2', 'store', 'store2', 'active')`)
 	lwwPurgeExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('trading')`)
 	lwwPurgeExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols, owner_key) VALUES
-		('app.orders', 'trading', 'row', ARRAY['id'], 'store_id'),
+		('app.orders', 'trading', 'row', ARRAY['id', 'store_id'], 'store_id'),
 		('app.hub_only', 'trading', 'row', ARRAY['id'], NULL)`)
 	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group) VALUES
 		('app.orders', 'store', 'hub'),
@@ -188,7 +189,7 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 		b := uuid.New()
 		lwwPurgeExec(t, pool, `INSERT INTO hs_applied_batch (peer, batch_id) VALUES ('store1', $1)`, b)
 		id := insertDeadLetterRow(t, pool, b, 10,
-			`[{"c":10,"seq":1,"origin":"store2","t":"app.orders","op":"I","pk":{"id":101},"row":{"id":101,"store_id":"store1","name":"forged"}}]`)
+			`[{"c":10,"seq":1,"origin":"store2","t":"app.orders","op":"I","pk":{"id":101,"store_id":"store1"},"row":{"id":101,"store_id":"store1","name":"forged"}}]`)
 
 		err := admin.ReplayDeadLetterWithSkew(ctx, pool, id, "sec", clk, 0)
 		if !errors.Is(err, wire.ErrBadBatch) {
@@ -213,7 +214,7 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 		b := uuid.New()
 		lwwPurgeExec(t, pool, `INSERT INTO hs_applied_batch (peer, batch_id) VALUES ('store1', $1)`, b)
 		id := insertDeadLetterRow(t, pool, b, 11,
-			`[{"c":11,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":102},"row":{"id":102,"store_id":"store2","name":"wrong-owner"}}]`)
+			`[{"c":11,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":102,"store_id":"store2"},"row":{"id":102,"store_id":"store2","name":"wrong-owner"}}]`)
 
 		err := admin.ReplayDeadLetterWithSkew(ctx, pool, id, "sec", clk, 0)
 		if !errors.Is(err, wire.ErrBadBatch) {
@@ -255,7 +256,7 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 		b := uuid.New()
 		lwwPurgeExec(t, pool, `INSERT INTO hs_applied_batch (peer, batch_id) VALUES ('store1', $1)`, b)
 		id := insertDeadLetterRow(t, pool, b, 13,
-			`[{"c":13,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":104},"row":{"id":104,"store_id":"store1","name":"legit"}}]`)
+			`[{"c":13,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":104,"store_id":"store1"},"row":{"id":104,"store_id":"store1","name":"legit"}}]`)
 
 		if err := admin.ReplayDeadLetterWithSkew(ctx, pool, id, "alice", clk, 0); err != nil {
 			t.Fatalf("legitimate replay err = %v", err)
@@ -289,13 +290,13 @@ func TestDeadletter_HubReplayEnforcesRoutesOriginAndOwnerKey(t *testing.T) {
 		bPurged := uuid.New()
 		// No hs_applied_batch row (simulates post-30-day janitor purge).
 		badOwnerID := insertDeadLetterRow(t, pool, bPurged, 14,
-			`[{"c":14,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":105},"row":{"id":105,"store_id":"store2","name":"bad-owner-purged"}}]`)
+			`[{"c":14,"seq":1,"origin":"store1","t":"app.orders","op":"I","pk":{"id":105,"store_id":"store2"},"row":{"id":105,"store_id":"store2","name":"bad-owner-purged"}}]`)
 		if err := admin.ReplayDeadLetterWithSkew(ctx, pool, badOwnerID, "sec", clk, 0); !errors.Is(err, wire.ErrBadBatch) {
 			t.Fatalf("purged wrong owner_key err = %v, want wire.ErrBadBatch", err)
 		}
 
 		noOriginID := insertDeadLetterRow(t, pool, bPurged, 15,
-			`[{"c":15,"seq":1,"origin":"hub","t":"app.orders","op":"I","pk":{"id":106},"row":{"id":106,"store_id":"store1","name":"hub-origin"}}]`)
+			`[{"c":15,"seq":1,"origin":"hub","t":"app.orders","op":"I","pk":{"id":106,"store_id":"store1"},"row":{"id":106,"store_id":"store1","name":"hub-origin"}}]`)
 		if err := admin.ReplayDeadLetterWithSkew(ctx, pool, noOriginID, "sec", clk, 0); err == nil {
 			t.Fatalf("purged hub-origin dead letter replay succeeded, want fail-closed error")
 		}
@@ -562,4 +563,3 @@ func TestDeadletter_ReplayConcurrencyAndCrashRetry(t *testing.T) {
 		}
 	})
 }
-
