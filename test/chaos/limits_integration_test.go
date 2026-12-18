@@ -163,10 +163,14 @@ func TestChaosLimitMaxTxnRowsDefault(t *testing.T) {
 }
 
 func TestChaosLimitSingleRowSizes(t *testing.T) {
-	t.Parallel()
+	// Deliberately not parallel: a 1 MiB row of repeated text compresses to a
+	// few hundred wire bytes, so the hub's 5 s slow-upload grace is nearly the
+	// whole upload budget. Under the parallel chaos suite CPU starvation can
+	// push one upload past that grace, the hub answers retryable 503 and the
+	// agent backs off. This test checks write-time rejection and convergence,
+	// not stream pacing, so keep it out of the CPU-sharing pool.
 	const mib = 1 << 20
 	t.Run("row_mode_rejects_over_1MiB", func(t *testing.T) {
-		t.Parallel()
 		r := newRig(t, 1)
 		r.ddl(`CREATE TABLE public.hv (id int PRIMARY KEY, v text)`)
 		r.applySync(syncYAML("row", "public.hv"))
@@ -204,7 +208,9 @@ func TestChaosLimitSingleRowSizes(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "exceeds 1 MiB") {
 			t.Fatalf("growing update: %v", err)
 		}
-		r.converge(30*time.Second, verifyOpts{})
+		// A retryable 503 from the push watchdog backs off before retrying;
+		// convergence checks the final state, not latency.
+		r.converge(2*time.Minute, verifyOpts{})
 		r.assertNothingStuck()
 	})
 
@@ -213,7 +219,6 @@ func TestChaosLimitSingleRowSizes(t *testing.T) {
 	// reaches the outbox.
 	for _, size := range []int{2 * mib, 3 * mib, 5 * mib, 10 * mib} {
 		t.Run(fmt.Sprintf("statement_mode_%dMiB", size/mib), func(t *testing.T) {
-			t.Parallel()
 			r := newRig(t, 1)
 			r.ddl(`CREATE TABLE public.hv (id int PRIMARY KEY, v text)`)
 			r.applySync(syncYAML("statement", "public.hv"))
@@ -221,27 +226,17 @@ func TestChaosLimitSingleRowSizes(t *testing.T) {
 			err := inTx(sp, func(tx pgx.Tx) error {
 				return txExec(tx, `INSERT INTO public.hv VALUES (1, repeat('x', $1)), (2, 'neighbour')`, size)
 			})
-			if err != nil {
-				obs(t, "statement mode %d MiB row: rejected at write: %v", size/mib, err)
-				return
+			if err == nil || !strings.Contains(err.Error(), "hubsync: row in public.hv exceeds 1 MiB") {
+				t.Fatalf("statement mode %d MiB row: %v", size/mib, err)
 			}
-			deadline := time.Now().Add(25 * time.Second)
-			for time.Now().Before(deadline) {
-				if queryInt(t, r.hub.Pool, `SELECT count(*) FROM public.hv`) == 2 {
-					break
-				}
-				time.Sleep(200 * time.Millisecond)
+			obs(t, "statement mode %d MiB row: rejected at write: %v", size/mib, err)
+			if n := queryInt(t, sp, `SELECT count(*) FROM public.hv`); n != 0 {
+				t.Fatalf("statement mode %d MiB row persisted %d rows on the spoke", size/mib, n)
 			}
-			hubRows := queryInt(t, r.hub.Pool, `SELECT count(*) FROM public.hv`)
-			if hubRows == 2 {
-				obs(t, "statement mode %d MiB row: synced to the hub", size/mib)
-				r.converge(30*time.Second, verifyOpts{})
-				r.assertNothingStuck()
-				return
+			if n := queryInt(t, r.hub.Pool, `SELECT count(*) FROM public.hv`); n != 0 {
+				t.Fatalf("statement mode %d MiB row reached the hub: %d rows", size/mib, n)
 			}
-			bs := queryStr(t, sp, `SELECT status || '/attempts=' || attempts || '/' || coalesce(left(last_error,200),'') FROM hs_batch ORDER BY created_at DESC LIMIT 1`)
-			obs(t, "statement mode %d MiB row: NOT on the hub after 25 s; spoke batch %s; log: %s", size/mib, bs, lastLine(r.sink.tail(2)))
-			t.Logf("diagnose: %s", r.diagnose(r.spoke()))
+			r.assertNothingStuck()
 		})
 	}
 }
