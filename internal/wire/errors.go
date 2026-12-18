@@ -173,10 +173,16 @@ func DecodeError(resp *http.Response) error {
 	var body Envelope
 	tlsPort := false
 	if resp.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		if err == nil && len(raw) > 0 {
-			jd := json.NewDecoder(bytes.NewReader(raw))
-			if err := jd.Decode(&body); err != nil {
+		// ReadAll returns what it read even on error. A TLS server answers a
+		// plain request and closes with the request body unread, so the client
+		// can see the 400 text followed by a connection reset.
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		if len(raw) > 0 {
+			var decodeErr error
+			if readErr == nil {
+				decodeErr = json.NewDecoder(bytes.NewReader(raw)).Decode(&body)
+			}
+			if readErr != nil || decodeErr != nil {
 				body = Envelope{}
 				tlsPort = resp.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte(plainToTLSMarker))
 			}

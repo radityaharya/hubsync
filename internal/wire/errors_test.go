@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -388,6 +389,27 @@ func TestWire_DecodeError(t *testing.T) {
 				t.Fatal("Status returned zero")
 			}
 		})
+	}
+}
+
+// A TLS server answers a plain request and closes with the request body
+// unread, so the client can read the 400 text and then get a reset.
+func TestWire_DecodeError_PlainToTLSPortWithReset(t *testing.T) {
+	body := io.MultiReader(
+		strings.NewReader("Client sent an HTTP request to an HTTPS server.\n"),
+		iotest.ErrReader(errors.New("read: connection reset by peer")),
+	)
+	resp := &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(body)}
+	err := DecodeError(resp)
+	var we *Error
+	if !errors.As(err, &we) {
+		t.Fatalf("error %T is not *Error", err)
+	}
+	if want := "unavailable: the hub speaks TLS on this port; use an https:// hub_url"; we.Msg != want {
+		t.Fatalf("Msg = %q, want %q", we.Msg, want)
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("error %v does not match ErrUnavailable", err)
 	}
 }
 
