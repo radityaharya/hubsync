@@ -444,6 +444,87 @@ func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 	}
 }
 
+// bindTargetParameter must keep the substituted expression a token of its own,
+// matching load.RewriteFilter and route.substituteTarget. Without a separating
+// space "AND:target" became "AND$1::text", which PostgreSQL lexes as the
+// identifier "and$1" followed by "::text".
+func TestM2Explain_BindTargetParameterTokenBoundaries(t *testing.T) {
+	cases := []struct {
+		name, expr, want string
+	}{
+		{
+			name: "basic unchanged",
+			expr: `o.row_data->>'store_id' = :target AND o.op = 'I'`,
+			want: `o.row_data->>'store_id' = $1::text AND o.op = 'I'`,
+		},
+		{
+			name: "keyword before target",
+			expr: `o.row_data->>'store_id' = :target AND:target IS NULL`,
+			want: `o.row_data->>'store_id' = $1::text AND $1::text IS NULL`,
+		},
+		{
+			name: "number before target",
+			expr: `o.op = 'I' AND 1:target`,
+			want: `o.op = 'I' AND 1 $1::text`,
+		},
+		{
+			name: "literal before target",
+			expr: `o.op = 'I' AND 'a':target`,
+			want: `o.op = 'I' AND 'a' $1::text`,
+		},
+		{
+			name: "literal after target",
+			expr: `o.row_data->>'x' = :target'abc'`,
+			want: `o.row_data->>'x' = $1::text 'abc'`,
+		},
+		{
+			name: "two targets",
+			expr: `o.row_data->>'x' = :target:target`,
+			want: `o.row_data->>'x' = $1::text $1::text`,
+		},
+		{
+			name: "inside string literal untouched",
+			expr: `o.row_data->>'x' = ':target' AND o.row_data->>'store_id' = :target`,
+			want: `o.row_data->>'x' = ':target' AND o.row_data->>'store_id' = $1::text`,
+		},
+		{
+			name: "cast unchanged",
+			expr: `(o.row_data->>'store_id')::text = :target::text`,
+			want: `(o.row_data->>'store_id')::text = $1::text::text`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := bindTargetParameter(tc.expr)
+			if err != nil {
+				t.Fatalf("bindTargetParameter(%q): %v", tc.expr, err)
+			}
+			if got != tc.want {
+				t.Errorf("bindTargetParameter(%q)\n got %q\nwant %q", tc.expr, got, tc.want)
+			}
+			if strings.Contains(got, "AND$1") || strings.Contains(got, "1$1") {
+				t.Errorf("bindTargetParameter glued token to $1: %q", got)
+			}
+		})
+	}
+}
+
+func TestM2Explain_TableFilterQueryTokenBoundaries(t *testing.T) {
+	q, err := tableFilterExplainQuery("public.Price",
+		`o.row_data->>'store_id' = :target AND:target IS NULL`)
+	if err != nil {
+		t.Fatalf("tableFilterExplainQuery: %v", err)
+	}
+	if !strings.Contains(q, `"public"."Price"`) ||
+		!strings.Contains(q, "AND $1::text IS NULL") ||
+		!strings.Contains(q, "= $1::text AND") {
+		t.Errorf("tableFilterExplainQuery = %q", q)
+	}
+	if strings.Contains(q, "AND$1") {
+		t.Errorf("tableFilterExplainQuery glued token to $1: %q", q)
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return strings.Contains(s, sub)
 }

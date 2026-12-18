@@ -262,6 +262,43 @@ func TestM2Explain_FilterSeqScanWarning_Indexed(t *testing.T) {
 	assertProblems(t, problems, nil)
 }
 
+// A filter accepted at runtime must not fail the table-filter EXPLAIN merely
+// because :target immediately follows a word or number. Before bindTargetParameter
+// added token-boundary spaces, "AND:target" became "AND$1::text".
+func TestM2Explain_BoundaryFilterNoFalseInvalidSQL(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.big_boundary (id int PRIMARY KEY, store_id text NOT NULL)`)
+	plancheckExec(t, pool, `INSERT INTO public.big_boundary (id, store_id)
+		SELECT g, 'store-' || (g % 10) FROM generate_series(1, 200000) AS g`)
+	plancheckExec(t, pool, `ANALYZE public.big_boundary`)
+
+	f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.big_boundary:
+    channel: c
+routes:
+  - tables: [public.big_boundary]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = :target AND:target IS NOT NULL"
+`))
+	if err != nil {
+		t.Fatalf("syncconf.Parse: %v", err)
+	}
+	problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+	if err != nil {
+		t.Fatalf("CheckDesired: %v", err)
+	}
+	assertProblems(t, problems, []wantProblem{{
+		severity: admin.SeverityWarning,
+		code:     "filter_seq_scan_warning",
+		table:    "public.big_boundary",
+		contains: []string{"route filter on public.big_boundary has no supporting index (store_id)"},
+	}})
+}
+
 func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 	ctx := context.Background()
 

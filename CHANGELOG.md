@@ -171,6 +171,12 @@ First public version.
   (including any stray `@` when no userinfo was found before the first `/`),
   malformed query pairs, or any other unparseable structure could hide part of
   a password.
+- `admin plan` and the console plan check no longer report a false
+  `filter_invalid_sql` for a route filter with `:target` directly adjacent to
+  a word, number or literal (for example `AND:target` or `1:target`). The
+  table-filter `EXPLAIN` rewrite now keeps `$1::text` a separate token, as the
+  runtime route and load rewrites already did; previously `AND:target` became
+  `AND$1::text`, which PostgreSQL rejects.
 
 ### Upgrade notes
 

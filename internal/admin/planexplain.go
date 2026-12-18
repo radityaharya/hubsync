@@ -561,11 +561,28 @@ func bindTargetParameter(expr string) (string, error) {
 			return "", fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
 		b.WriteString(expr[last:tok.Start])
+		// Keep $1::text a token of its own, matching load.RewriteFilter and
+		// route.substituteTarget: "AND:target" must not become "AND$1" and
+		// ":target'x'" must not become "$1::text'x'".
+		if tok.Start > 0 && filterParamGlues(expr[tok.Start-1]) {
+			b.WriteByte(' ')
+		}
 		b.WriteString("$1::text")
+		if tok.End < len(expr) && filterParamGlues(expr[tok.End]) {
+			b.WriteByte(' ')
+		}
 		last = tok.End
 	}
 	b.WriteString(expr[last:])
 	return b.String(), nil
+}
+
+// filterParamGlues reports whether c directly next to a bound parameter
+// placeholder would merge with it into one token (identifier, number, literal
+// quote or cast). Same set as load.RewriteFilter.
+func filterParamGlues(c byte) bool {
+	return c == '_' || c == '.' || c == '\'' || c == '$' || c >= 0x80 ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func referencedFilterColumns(expr string) ([]string, error) {
