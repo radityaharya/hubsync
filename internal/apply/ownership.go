@@ -13,6 +13,9 @@ import (
 const (
 	ReasonOriginMismatch = "origin_mismatch"
 	ReasonOwnerViolation = "owner_violation"
+	// ReasonPositionMismatch counts one batch (at least one row) refused by the
+	// position guard: it re-sends a range the receiver already applied.
+	ReasonPositionMismatch = "position_mismatch"
 )
 
 var (

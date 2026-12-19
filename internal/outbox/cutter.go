@@ -140,6 +140,7 @@ type Batch struct {
 	Channel  string
 	FromNo   int64
 	ToNo     int64
+	Epoch    int64 // cursor epoch the batch was cut under (migration 00013)
 	TxnCount int
 	RowCount int
 	Status   string
@@ -271,7 +272,7 @@ func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, e
 	var b Batch
 	err := c.pool.QueryRow(ctx, sqlOpenBatch, peer, channel).Scan(
 		&b.ID, &b.Peer, &b.Channel, &b.FromNo, &b.ToNo,
-		&b.TxnCount, &b.RowCount, &b.Status, &b.Attempts,
+		&b.TxnCount, &b.RowCount, &b.Status, &b.Attempts, &b.Epoch,
 	)
 	if err != nil {
 		return nil, err
@@ -348,10 +349,10 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 			Status:   "ready",
 			Attempts: 0,
 		}
-		if _, err := tx.Exec(ctx, sqlInsertBatch,
+		if err := tx.QueryRow(ctx, sqlInsertBatch,
 			rec.ID, rec.Peer, rec.Channel, rec.FromNo, rec.ToNo,
 			rec.TxnCount, rec.RowCount, c.clk.Now(),
-		); err != nil {
+		).Scan(&rec.Epoch); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "hs_batch_one_open" {
 				return errBatchConflict

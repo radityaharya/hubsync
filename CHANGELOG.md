@@ -217,6 +217,12 @@ First public version.
 - The fast apply path reads the staged rows twice per batch (one profile scan and
   one column-name scan) instead of five probes per table, so validation cost no
   longer grows with the number of tables in the batch.
+- A receiver refuses a batch that re-sends a range it already applied under the
+  same sender epoch (`bad_batch`, reason `position_mismatch`), so a spoke or hub
+  restored from a backup can no longer overwrite newer rows with a stale re-cut
+  range. Admin rewind, node reload and operator skip bump the sender's cursor
+  epoch (migration 00013, `hs_peer_position`, header field `epoch`), which makes
+  the deliberate re-send legal.
 
 ### Known limitations
 

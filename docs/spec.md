@@ -207,7 +207,8 @@ CREATE TABLE hs_batch (              -- kept by the SENDING side; content is nev
   attempts    int NOT NULL DEFAULT 0,
   last_error  text,
   created_at  timestamptz NOT NULL DEFAULT now(),
-  acked_at    timestamptz
+  acked_at    timestamptz,
+  epoch       bigint NOT NULL DEFAULT 1   -- hs_cursor.epoch when the batch was cut (migration 00013)
 );
 -- stop-and-wait: at most one unacked batch per peer and channel
 CREATE UNIQUE INDEX hs_batch_one_open ON hs_batch (peer, channel)
@@ -218,6 +219,16 @@ CREATE TABLE hs_applied_batch (      -- kept by the RECEIVING side
   batch_id    uuid NOT NULL,
   applied_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (peer, batch_id)
+);
+
+CREATE TABLE hs_peer_position (      -- kept by the RECEIVING side (migration 00013)
+  peer          text NOT NULL,       -- sender node_id ('hub' on an agent)
+  channel       text NOT NULL,
+  epoch         bigint NOT NULL,     -- epoch of the last batch applied
+  applied_to_no bigint NOT NULL,     -- its to_no
+  last_batch_id uuid NOT NULL,
+  updated_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (peer, channel)
 );
 
 CREATE TABLE hs_conflict_log (
@@ -260,7 +271,8 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 - Outbox rows and the `hs_txn` registration commit in the same transaction as the application change; a rolled-back change or savepoint leaves neither behind.
 - On one node, a lower commit number always means an earlier commit, and a reader that sees commit number K also sees every lower number that was not aborted (section 5).
 - A batch contains whole transactions. `hs_batch` stores the commit-number range, not the rows; resending it returns the same rows.
-- `hs_cursor.acked_no` only moves forward, and only after the peer has acked a batch.
+- `hs_cursor.acked_no` only moves forward, and only after the peer has acked a batch, except through the deliberate resets that bump `hs_cursor.epoch` (admin rewind, node reload and its snapshot load, operator batch skip).
+- A receiver applies the batches of one sender and channel in range order: within an epoch a batch whose `from_no` is below the `to_no` it already applied is refused with `bad_batch` (see "Position guard" in section 8).
 - An outbox partition is dropped only when every transaction in it is acked by every store peer holding the purge floor for its channel (section 5) and no transaction that started on that day is still open.
 
 ## 4. Capture
@@ -705,11 +717,12 @@ D-037 adds agent-side call measurements over a 5 minute rolling window: `push_me
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2,"epoch":1}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
 
+- `epoch` (a non-negative integer) is the sender's `hs_cursor.epoch` when the batch was cut; 0 means unguarded (section 8, "Position guard").
 - `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
 - When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
@@ -773,6 +786,17 @@ COMMIT;
 - The `hs_applied_batch` insert and the data changes commit together, so a crash between commit and ack is safe: the retry finds the batch id and replies `duplicate`.
 - Deletes run before upserts, children before parents, so `ON DELETE CASCADE` only reaches rows the batch also deletes. Foreign keys are checked at commit, against the final state.
 - The applier role gets `work_mem = 64MB` so collapsing a 30,000-row batch stays in memory.
+
+### Position guard
+
+Dedup by `batch_id` does not stop a sender that was restored from a backup (or a hub restored by PITR): it re-cuts old commit ranges under new batch ids, and the receiver would re-apply stale rows over newer data. Each receiver therefore keeps one `hs_peer_position(peer, channel, epoch, applied_to_no)` row and checks every batch with a header `epoch` above 0, in the apply transaction right after the duplicate test (a redelivery of an applied batch stays `duplicate`):
+
+- The first batch from a peer and channel is accepted and sets the position.
+- A higher `epoch` is accepted and resets the position (a deliberate rewind or reload).
+- The same `epoch` is accepted when `from_no >= applied_to_no`. A gap is allowed: commit numbers are global across channels, so a channel's batches skip numbers.
+- A lower `epoch`, or the same `epoch` with `from_no < applied_to_no` (a re-cut or partially overlapping range), is refused with `bad_batch`, counted in `hubsync_rows_rejected_total{channel,reason="position_mismatch"}`, and leaves nothing applied. The agent marks the batch failed and the operator resets the sender (`hubsync admin rewind --local` on a spoke, `admin node reload` on the hub).
+
+The sender's `hs_cursor.epoch` starts at 1 and moves to `hs_next_epoch()` (a microsecond timestamp, always above the previous value) on every deliberate reset: `admin rewind` and `admin rewind --local` (every cursor of the peer), the snapshot load finish, and `admin batch skip`. `admin node reload` and spoke removal delete the receiver's `hs_peer_position` rows for the node. Dead-letter replay builds a header with epoch 0 and is not guarded.
 
 ### Hub-side validation on push
 

@@ -328,6 +328,7 @@ func (s *Server) streamPullBatch(
 		ToNo:          b.ToNo,
 		TxnCount:      txns,
 		RowCount:      rows,
+		Epoch:         b.Epoch,
 	}
 	if err := encr.WriteHeader(hdr); err != nil {
 		abort("write header", err)

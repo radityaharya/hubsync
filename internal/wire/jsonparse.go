@@ -30,6 +30,7 @@ const (
 	keyOp
 	keyPK
 	keyRow
+	keyEpoch
 )
 
 const (
@@ -54,6 +55,7 @@ var knownKeys = [...]knownKey{
 	{"to_no", keyToNo},
 	{"txn_count", keyTxnCount},
 	{"row_count", keyRowCount},
+	{"epoch", keyEpoch},
 	{"c", keyC},
 	{"seq", keySeq},
 	{"origin", keyOrigin},

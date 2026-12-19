@@ -33,6 +33,7 @@ var (
 	txSetupSQL                = sqlfs.Must("apply_tx_setup.sql")
 	deferConstraintsSQL       = sqlfs.Must("apply_defer_constraints.sql")
 	insertAppliedSQL          = sqlfs.Must("apply_insert_applied.sql")
+	advancePositionSQL        = sqlfs.Must("apply_position_advance.sql")
 	analyzeStageSQL           = sqlfs.Must("apply_analyze_stage.sql")
 	declareCursorSQL          = sqlfs.Must("apply_declare_cursor.sql")
 	fetchCursorSQL            = sqlfs.Must("apply_fetch_cursor.sql")
@@ -350,6 +351,22 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 		if tag.RowsAffected() == 0 {
 			return errDuplicateBatch
+		}
+
+		// Position guard (spec section 8): a batch must continue from the range
+		// already applied under its epoch. Epoch 0 is unguarded (dead-letter
+		// replay and hand-built headers). Checked after the duplicate test so
+		// a redelivery of an applied batch stays a Duplicate.
+		if h.Epoch > 0 {
+			tag, err := tx.Exec(ctx, advancePositionSQL, peer, h.Channel, h.Epoch, h.FromNo, h.ToNo, h.BatchID)
+			if err != nil {
+				return fmt.Errorf("apply: advance position: %w", err)
+			}
+			if tag.RowsAffected() == 0 {
+				rejectReason, rejectRows = ReasonPositionMismatch, int64(max(h.RowCount, 1))
+				return fmt.Errorf("%w: batch %s (epoch %d, from_no %d) does not continue the range already applied from %s on channel %s; the sender was restored or its cursor moved back without an epoch bump (run admin rewind --local on the sender, or admin reload on the hub)",
+					wire.ErrBadBatch, h.BatchID, h.Epoch, h.FromNo, peer, h.Channel)
+			}
 		}
 
 		// Read hs_meta.config_version once per batch so live admin apply changes

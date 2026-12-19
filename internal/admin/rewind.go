@@ -26,6 +26,7 @@ var (
 	adminRewindCursorsSQL       = sqlfs.Must("admin_rewind_cursors.sql")
 	adminRewindTxnsSQL          = sqlfs.Must("admin_rewind_txns.sql")
 	adminRewindDeleteBatchesSQL = sqlfs.Must("admin_rewind_delete_batches.sql")
+	adminRewindBumpEpochSQL     = sqlfs.Must("admin_rewind_bump_epoch.sql")
 	adminRewindSetCursorSQL     = sqlfs.Must("admin_rewind_set_cursor.sql")
 )
 
@@ -178,6 +179,13 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 				res.Truncated = true
 				res.TruncatedChannels = append(res.TruncatedChannels, ch)
 			}
+		}
+		// A rewind is the operator saying "this peer may see ranges again": a
+		// cursor that did not move still re-cuts old ranges when this node was
+		// itself restored, so every cursor of the peer gets a new epoch and the
+		// peer's position guard accepts the re-send.
+		if _, err := tx.Exec(ctx, adminRewindBumpEpochSQL, node); err != nil {
+			return fmt.Errorf("bump epochs: %w", err)
 		}
 		// Report cursors whose entire outbox history is gone when the target day
 		// partition is no longer attached, without moving them below zero.

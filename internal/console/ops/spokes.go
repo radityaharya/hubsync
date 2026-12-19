@@ -29,6 +29,7 @@ var (
 	deleteCursorsSQL      = sqlfs.Must("console_ops_delete_cursors.sql")
 	deleteBatchesSQL      = sqlfs.Must("console_ops_delete_batches.sql")
 	deleteAppliedBatchSQL = sqlfs.Must("console_ops_delete_applied_batches.sql")
+	deletePositionsSQL    = sqlfs.Must("console_ops_delete_positions.sql")
 )
 
 // Environment variable names read by internal/config (see collectEnvTargets).
@@ -445,6 +446,9 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		}
 		if _, err := tx.Exec(ctx, deleteAppliedBatchSQL, id); err != nil {
 			return fmt.Errorf("delete hs_applied_batch: %w", err)
+		}
+		if _, err := tx.Exec(ctx, deletePositionsSQL, id); err != nil {
+			return fmt.Errorf("delete hs_peer_position: %w", err)
 		}
 		for _, key := range []string{
 			nodeMetaKey(id),
