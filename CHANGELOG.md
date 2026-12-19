@@ -252,6 +252,11 @@ First public version.
   than one spelling: staged changes are grouped by the decoded key, not its
   text. The fast path used to update the row once per spelling and keep an
   arbitrary one of them, where the sequential path keeps the last change.
+- The epoch floor a rewind or a failover fence sets is now above every epoch the
+  sender has handed out, open batches and both floors included. It was derived
+  from the clock and the cursors only, so an open batch whose epoch was ahead of
+  the clock (a clock stepped back) stayed at or above the floor and was not
+  moved, and the receiver refused it as a re-cut range.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.

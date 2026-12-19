@@ -530,6 +530,36 @@ func rewindLocalReadRows(t *testing.T, pool *pgxpool.Pool) []string {
 	return out
 }
 
+// An open batch can already carry an epoch above what the clock now yields (a
+// clock stepped back, or a bump in the same microsecond). The rewind floor must
+// still end above it, or the receiver refuses the re-served batch.
+func TestRewindLocal_FloorClearsAnOpenBatchEpochAboveTheClock(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	rewindLocalAddSpokeSelf(t, pool, "store1")
+	rewindLocalExec(t, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`)
+
+	day := rewindLocalDay(t, pool).AddDate(0, 0, -1)
+	base := day.Add(1 * time.Hour)
+	for i := 1; i <= 3; i++ {
+		rewindLocalSeedTxn(t, ctx, pool, "trading", int64(i), i, base.Add(time.Duration(i)*time.Minute))
+	}
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	b, err := cutter.Next(ctx, "hub", "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next: %v %v", b, err)
+	}
+	future := rewindLocalQueryInt(t, pool, `SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint + 3600000000`)
+	rewindLocalExec(t, pool, `UPDATE hs_batch SET epoch = $2 WHERE batch_id = $1`, b.ID, future)
+
+	if _, err := admin.RewindLocal(ctx, pool, base.Add(30*time.Minute), "tester"); err != nil {
+		t.Fatalf("RewindLocal: %v", err)
+	}
+	if got := rewindLocalQueryInt(t, pool, `SELECT epoch FROM hs_batch WHERE batch_id = $1`, b.ID); got <= future {
+		t.Fatalf("open batch epoch = %d after rewind, want > %d (the receiver refuses a batch that did not move up)", got, future)
+	}
+}
+
 // A rewind moves unacked batches and channels without a cursor row into the
 // new epoch too, so the hub does not refuse them as a re-cut range.
 func TestRewindLocal_BumpsOpenBatchesAndCursorlessChannels(t *testing.T) {
