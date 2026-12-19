@@ -90,11 +90,13 @@ func (i *Insight) failingSince(ctx context.Context) *time.Time {
 	return since
 }
 
+const maxFailedBatches = 1000
+
 func (i *Insight) failedBatches(ctx context.Context) []failedBatch {
 	if i.pool == nil {
 		return nil
 	}
-	rows, err := i.pool.Query(ctx, sqlFailedBatches)
+	rows, err := i.pool.Query(ctx, sqlFailedBatches, maxFailedBatches)
 	if err != nil {
 		i.queryWarn("failed_batches", err)
 		return nil

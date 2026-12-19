@@ -71,6 +71,16 @@ A later protocol extension can add those remaining gauges to `/v1/hello`; until 
 
 Chart history (lag series, rates, failing/behind counts, config-version annotations) is kept in memory by the hub's insight sampler: every 15 seconds, 15-second resolution for the last 6 hours and 1-minute resolution for the last 7 days. It restarts empty with the hub process and is not written to PostgreSQL, so after a restart the UI marks `history_since` as the first sample it holds. Durable per-node and batch state comes from the hub database and is not affected by a restart.
 
+## Response bounds
+
+The console caps its reads of tables that grow with history so a large fleet or a long outage cannot let one request consume the admin database pool or produce an unbounded JSON response:
+
+- Errors returns the newest 200 dead letters and the newest 1000 failed batches (newest first); Overview also groups at most the newest 1000 failed batches.
+- Spoke detail returns at most the newest 200 event lines. The event query reads only batches that can produce an event (a failed batch, or an acked batch with attempts above zero) and at most the newest 200 of those; healthy acked batches and older history stay out of the request.
+- Conflicts is already keyset-paginated (200 rows maximum per request, default 50) and the Spokes list is capped at 500 rows per page (default 50).
+
+Older dead letters and failed batches are not deleted; use `hubsync admin deadletter list` / `show` and SQL against `hs_dead_letter` / `hs_batch` to inspect them.
+
 ## SPA build
 
 The web app source lives in `web/`; `make web` runs `scripts/build-web.sh` (`npm ci && npm run build`) and copies `web/dist` into `internal/console/webui/dist`, which the Go binary embeds. `make build` runs the web build only when `web/` exists, so a checkout without the web app still compiles and `/console/` answers 200 with the built-in "Hubsync console is not built. Run scripts/build-web.sh" page; the Dockerfile builds the web stage when `web/package.json` exists and otherwise keeps the fallback page. Use `make docs-check` after changing CLI commands or docs.

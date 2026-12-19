@@ -56,6 +56,15 @@ First public version.
   history, matching the Spokes page filter/counts. Before, only the Spokes page
   counted paced as behind, so Overview could report 0 behind and no worst
   spoke while the Spokes page showed paced spokes under behind.
+- Console reads of growing history tables are bounded. The Errors view returns
+  the newest 200 dead letters and newest 1000 failed batches, Overview groups
+  at most the newest 1000 failed batches, and a spoke detail event log reads
+  only batches that can produce an event (failed, or acked after at least one
+  attempt), at most the newest 200, returning at most 200 newest events.
+  Before, every dead letter, every current failed batch and every batch a
+  spoke ever had (including healthy acked ones inside the outbox retention
+  window) were loaded for one request, so the admin pool and response size grew
+  without bound with history.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory
