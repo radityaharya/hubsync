@@ -214,6 +214,9 @@ First public version.
 - Database pools recycle connections after 1 hour (5 minutes of jitter), close
   them after 15 idle minutes, health-check every 30 seconds, and use a 10 second
   connect timeout unless the DSN sets `connect_timeout`.
+- The fast apply path reads the staged rows twice per batch (one profile scan and
+  one column-name scan) instead of five probes per table, so validation cost no
+  longer grows with the number of tables in the batch.
 
 ### Known limitations
 

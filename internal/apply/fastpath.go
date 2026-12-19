@@ -16,12 +16,9 @@ import (
 )
 
 var (
-	tablesInStageSQL  = sqlfs.Must("apply_tables_in_stage.sql")
-	invalidOpSQL      = sqlfs.Must("apply_invalid_op.sql")
-	invalidObjectSQL  = sqlfs.Must("apply_invalid_object.sql")
-	unknownColumnsSQL = sqlfs.Must("apply_unknown_columns.sql")
-	keysetsSQL        = sqlfs.Must("apply_keysets.sql")
-	stageHasDeleteSQL = sqlfs.Must("apply_stage_has_delete.sql")
+	tablesInStageSQL = sqlfs.Must("apply_tables_in_stage.sql")
+	stageProfileSQL  = sqlfs.Must("apply_stage_profile.sql")
+	stageKeysSQL     = sqlfs.Must("apply_stage_keys.sql")
 )
 
 // applyStagedBatch chooses the fast path per table (set-based collapse) and
@@ -62,6 +59,10 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		lwwInsertSQL   string
 		lwwConflictSQL string
 	}
+	profiles, stagedKeys, err := stageProfiles(ctx, tx)
+	if err != nil {
+		return "", tally, err
+	}
 	var fastPlans []fastPlan
 	needSequential := false
 	for _, name := range tables {
@@ -69,17 +70,15 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		if err != nil {
 			return "", tally, err
 		}
-		if err := validateStagedTable(ctx, tx, meta, name); err != nil {
+		prof := profiles[name]
+		if prof == nil {
+			prof = &stageProfile{}
+		}
+		if err := validateStagedTable(meta, name, prof, stagedKeys[name]); err != nil {
 			return "", tally, err
 		}
-		keys, keySets, err := stagedKeySets(ctx, tx, name)
-		if err != nil {
-			return "", tally, err
-		}
-		var hasDelete bool
-		if err := tx.QueryRow(ctx, stageHasDeleteSQL, name).Scan(&hasDelete); err != nil {
-			return "", tally, fmt.Errorf("apply: check staged deletes: %w", err)
-		}
+		keys, keySets := prof.keys, prof.keySets
+		hasDelete := prof.hasDelete
 		if meta.LWW {
 			if hasDelete {
 				pk, err := stagedDeletePK(ctx, tx, name)
@@ -238,89 +237,93 @@ func stagedTables(ctx context.Context, tx pgx.Tx) ([]string, error) {
 	return tables, nil
 }
 
-func validateStagedTable(ctx context.Context, tx pgx.Tx, meta *tableMeta, tableName string) error {
-	var invalidObject bool
-	if err := tx.QueryRow(ctx, invalidObjectSQL, tableName).Scan(&invalidObject); err != nil {
-		return fmt.Errorf("apply: validate staged rows: %w", err)
-	}
-	if invalidObject {
-		return fmt.Errorf("%w: table %s: invalid row object", wire.ErrBadBatch, tableName)
-	}
-
-	localCols := make([]string, 0, len(meta.localSet))
-	for c := range meta.localSet {
-		localCols = append(localCols, c)
-	}
-	rows, err := tx.Query(ctx, unknownColumnsSQL, tableName, localCols)
-	if err != nil {
-		return fmt.Errorf("apply: validate staged columns: %w", err)
-	}
-	if rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			rows.Close()
-			return fmt.Errorf("apply: scan staged column: %w", err)
-		}
-		rows.Close()
-		return fmt.Errorf("%w: table %s: unknown column %q", wire.ErrSchemaMismatch, tableName, k)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("apply: validate staged columns: %w", err)
-	}
-	rows.Close()
-
-	opRows, err := tx.Query(ctx, invalidOpSQL, tableName)
-	if err != nil {
-		return fmt.Errorf("apply: validate staged ops: %w", err)
-	}
-	if opRows.Next() {
-		var op string
-		if err := opRows.Scan(&op); err != nil {
-			opRows.Close()
-			return fmt.Errorf("apply: scan staged op: %w", err)
-		}
-		opRows.Close()
-		return fmt.Errorf("%w: invalid op %q", wire.ErrBadBatch, op)
-	}
-	if err := opRows.Err(); err != nil {
-		opRows.Close()
-		return fmt.Errorf("apply: validate staged ops: %w", err)
-	}
-	opRows.Close()
-	return nil
+// stageProfile is what one scan of hs_stage says about a table's staged rows.
+type stageProfile struct {
+	invalidObject bool
+	invalidOp     string
+	hasDelete     bool
+	keySets       int      // distinct key sets among non-delete rows: 0, 1, or 2 meaning two or more
+	keys          []string // the key set when keySets == 1
 }
 
-// stagedKeySets returns the union of keys of row_data for non-delete rows and
-// the number of distinct key sets in the table's staged rows (0, 1, or 2
-// meaning two or more).
-func stagedKeySets(ctx context.Context, tx pgx.Tx, tableName string) ([]string, int, error) {
-	rows, err := tx.Query(ctx, keysetsSQL, tableName)
+// stageProfiles reads the profile and the distinct column keys of every staged
+// table in two scans of hs_stage, however many tables the batch touches.
+func stageProfiles(ctx context.Context, tx pgx.Tx) (map[string]*stageProfile, map[string][]string, error) {
+	rows, err := tx.Query(ctx, stageProfileSQL)
 	if err != nil {
-		return nil, 0, fmt.Errorf("apply: read staged keysets: %w", err)
+		return nil, nil, fmt.Errorf("apply: profile staged rows: %w", err)
 	}
-	defer rows.Close()
-	var keys []string
-	count := 0
+	profiles := make(map[string]*stageProfile)
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, 0, fmt.Errorf("apply: scan staged keyset: %w", err)
+		var (
+			name   string
+			op     *string
+			count  int
+			keyset *string
+			p      stageProfile
+		)
+		if err := rows.Scan(&name, &p.invalidObject, &op, &p.hasDelete, &count, &keyset); err != nil {
+			rows.Close()
+			return nil, nil, fmt.Errorf("apply: scan staged profile: %w", err)
 		}
-		if count == 0 {
-			if err := json.Unmarshal([]byte(raw), &keys); err != nil {
-				return nil, 0, fmt.Errorf("apply: decode staged keyset: %w", err)
+		if op != nil {
+			p.invalidOp = *op
+		}
+		p.keySets = count
+		if count == 1 && keyset != nil {
+			if err := json.Unmarshal([]byte(*keyset), &p.keys); err != nil {
+				rows.Close()
+				return nil, nil, fmt.Errorf("apply: decode staged keyset: %w", err)
 			}
 		}
-		count++
+		profiles[name] = &p
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("apply: read staged keysets: %w", err)
+		return nil, nil, fmt.Errorf("apply: profile staged rows: %w", err)
 	}
-	if count > 1 {
-		return nil, count, nil
+
+	keyRows, err := tx.Query(ctx, stageKeysSQL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("apply: read staged columns: %w", err)
 	}
-	return keys, count, nil
+	defer keyRows.Close()
+	staged := make(map[string][]string)
+	for keyRows.Next() {
+		var name, k string
+		if err := keyRows.Scan(&name, &k); err != nil {
+			return nil, nil, fmt.Errorf("apply: scan staged column: %w", err)
+		}
+		staged[name] = append(staged[name], k)
+	}
+	if err := keyRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("apply: read staged columns: %w", err)
+	}
+	return profiles, staged, nil
+}
+
+// validateStagedTable reports the first problem in a table's staged rows, in
+// the order the per-table probes used to run: a malformed row object, an
+// unknown column (smallest name first), an invalid op.
+func validateStagedTable(meta *tableMeta, tableName string, prof *stageProfile, stagedKeys []string) error {
+	if prof.invalidObject {
+		return fmt.Errorf("%w: table %s: invalid row object", wire.ErrBadBatch, tableName)
+	}
+	unknown := ""
+	for _, k := range stagedKeys {
+		if _, ok := meta.localSet[k]; ok {
+			continue
+		}
+		if unknown == "" || k < unknown {
+			unknown = k
+		}
+	}
+	if unknown != "" {
+		return fmt.Errorf("%w: table %s: unknown column %q", wire.ErrSchemaMismatch, tableName, unknown)
+	}
+	if prof.invalidOp != "" {
+		return fmt.Errorf("%w: invalid op %q", wire.ErrBadBatch, prof.invalidOp)
+	}
+	return nil
 }
 
 func writableForKeys(meta *tableMeta, keys []string) []string {
