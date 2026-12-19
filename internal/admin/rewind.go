@@ -109,8 +109,8 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		crows.Close()
 
 		type channelCandidate struct {
-			channel           string
-			targetCommit      int64
+			channel           *string
+			targetCommit      *int64
 			oldestCommit      *int64
 			oldestStarted     *time.Time
 			targetDayRetained bool
@@ -135,9 +135,24 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 		}
 		trows.Close()
 
+		var targetDayRetained bool
+		seen := make(map[string]bool, len(candidates))
 		for _, cand := range candidates {
-			from := cursors[cand.channel]
-			target := cand.targetCommit - 1
+			targetDayRetained = cand.targetDayRetained
+			if cand.channel == nil {
+				continue
+			}
+			ch := *cand.channel
+			seen[ch] = true
+			if cand.targetCommit == nil {
+				if cand.oldestCommit == nil && !cand.targetDayRetained && cursors[ch] > 0 {
+					res.Truncated = true
+					res.TruncatedChannels = append(res.TruncatedChannels, ch)
+				}
+				continue
+			}
+			from := cursors[ch]
+			target := *cand.targetCommit - 1
 			truncated := false
 			if cand.oldestStarted != nil && cand.oldestStarted.After(toUTC) &&
 				!cand.targetDayRetained && cand.oldestCommit != nil {
@@ -148,21 +163,30 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 			}
 			moved := false
 			if target < from {
-				if _, err := tx.Exec(ctx, adminRewindSetCursorSQL, node, cand.channel, target, now); err != nil {
-					return fmt.Errorf("set cursor for channel %s: %w", cand.channel, err)
+				if _, err := tx.Exec(ctx, adminRewindSetCursorSQL, node, ch, target, now); err != nil {
+					return fmt.Errorf("set cursor for channel %s: %w", ch, err)
 				}
-				res.Channels[cand.channel] = RewindChannel{From: from, To: target}
+				res.Channels[ch] = RewindChannel{From: from, To: target}
 				moved = true
 			}
-			tag, err := tx.Exec(ctx, adminRewindDeleteBatchesSQL, node, cand.channel, cand.targetCommit)
+			tag, err := tx.Exec(ctx, adminRewindDeleteBatchesSQL, node, ch, *cand.targetCommit)
 			if err != nil {
-				return fmt.Errorf("delete hs_batch for channel %s: %w", cand.channel, err)
+				return fmt.Errorf("delete hs_batch for channel %s: %w", ch, err)
 			}
 			res.BatchesReset += int(tag.RowsAffected())
 			if truncated && moved {
 				res.Truncated = true
-				res.TruncatedChannels = append(res.TruncatedChannels, cand.channel)
+				res.TruncatedChannels = append(res.TruncatedChannels, ch)
 			}
+		}
+		// Report cursors whose entire outbox history is gone when the target day
+		// partition is no longer attached, without moving them below zero.
+		for ch, ackedNo := range cursors {
+			if seen[ch] || ackedNo <= 0 || targetDayRetained {
+				continue
+			}
+			res.Truncated = true
+			res.TruncatedChannels = append(res.TruncatedChannels, ch)
 		}
 		return nil
 	})

@@ -129,6 +129,10 @@ func RewindLocal(ctx context.Context, pool *pgxpool.Pool, to time.Time, by strin
 				return fmt.Errorf("read rewind transactions for channel %s: %w", c.channel, err)
 			}
 			if targetCommit == nil {
+				if oldestCommit == nil && !targetDayRetained && c.ackedNo > 0 {
+					res.Truncated = true
+					res.TruncatedChannels = append(res.TruncatedChannels, c.channel)
+				}
 				continue
 			}
 

@@ -136,10 +136,19 @@ func writeRewindWarnings(w io.Writer, res admin.RewindResult) error {
 	}
 	sort.Strings(channels)
 	for _, channel := range channels {
-		if _, err := fmt.Fprintf(w,
-			"warning: channel %s: some rows to re-send were already purged; "+
-				"the cursor was placed at the oldest retained transaction. "+
-				"Run `hubsync admin backfill --table T` for the older rows.\n", channel); err != nil {
+		var msg string
+		if _, moved := res.Channels[channel]; moved {
+			msg = fmt.Sprintf(
+				"warning: channel %s: some rows to re-send were already purged; "+
+					"the cursor was placed at the oldest retained transaction. "+
+					"Run `hubsync admin backfill --table T` for the older rows.\n", channel)
+		} else {
+			msg = fmt.Sprintf(
+				"warning: channel %s: outbox history for --to was already purged; "+
+					"the cursor was left unchanged because no retained transaction exists. "+
+					"Run `hubsync admin backfill --table T` for the older rows.\n", channel)
+		}
+		if _, err := io.WriteString(w, msg); err != nil {
 			return fmt.Errorf("admin rewind: write warning: %w", err)
 		}
 	}

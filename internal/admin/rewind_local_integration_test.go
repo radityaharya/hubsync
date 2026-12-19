@@ -271,6 +271,63 @@ func TestRewindLocal_TruncatedWarning(t *testing.T) {
 	}
 }
 
+func TestRewindLocal_TruncatedWhenAllChannelHistoryPurged(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	rewindLocalAddSpokeSelf(t, pool, "store1")
+	for _, ch := range []string{"trading", "unused"} {
+		rewindLocalExec(t, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ($1, 1)`, ch)
+	}
+
+	today := rewindLocalDay(t, pool)
+	oldDay := today.AddDate(0, 0, -5)
+	idleDay := today.AddDate(0, 0, -2)
+
+	rewindLocalSeedTxn(t, ctx, pool, "trading", 1, 1, oldDay.Add(10*time.Hour))
+	rewindLocalSeedTxn(t, ctx, pool, "trading", 2, 2, oldDay.Add(11*time.Hour))
+	rewindLocalDrain(t, ctx, pool, "trading")
+	if got := rewindCursor(t, ctx, pool, "hub", "trading"); got != 2 {
+		t.Fatalf("cursor before rewind = %d, want 2", got)
+	}
+	rewindLocalExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('hub', 'unused', 0)`)
+
+	suffix := oldDay.Format("20060102")
+	rewindLocalExec(t, pool, fmt.Sprintf(`ALTER TABLE hs_txn DETACH PARTITION public.%s`, "hs_txn_"+suffix))
+	rewindLocalExec(t, pool, fmt.Sprintf(`ALTER TABLE hs_outbox DETACH PARTITION public.%s`, "hs_outbox_"+suffix))
+	rewindLocalExec(t, pool, "DROP TABLE public."+"hs_txn_"+suffix)
+	rewindLocalExec(t, pool, "DROP TABLE public."+"hs_outbox_"+suffix)
+
+	res, err := admin.RewindLocal(ctx, pool, oldDay.Add(12*time.Hour), "tester")
+	if err != nil {
+		t.Fatalf("RewindLocal (all history purged): %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("Truncated = false, want true when all channel history was purged")
+	}
+	if !reflect.DeepEqual(res.TruncatedChannels, []string{"trading"}) {
+		t.Fatalf("TruncatedChannels = %v, want [trading]", res.TruncatedChannels)
+	}
+	if len(res.Channels) != 0 || res.BatchesReset != 0 {
+		t.Fatalf("Channels=%+v BatchesReset=%d, want no cursor movement or batch reset", res.Channels, res.BatchesReset)
+	}
+	if got := rewindCursor(t, ctx, pool, "hub", "trading"); got != 2 {
+		t.Fatalf("trading cursor = %d, want unchanged 2", got)
+	}
+	if got := rewindCursor(t, ctx, pool, "hub", "unused"); got != 0 {
+		t.Fatalf("unused cursor = %d, want unchanged 0", got)
+	}
+
+	// Negative control: idle day whose partition IS still attached.
+	rewindLocalExec(t, pool, `SELECT hs_ensure_partitions($1::date, 1)`, idleDay)
+	idleRes, err := admin.RewindLocal(ctx, pool, idleDay.Add(12*time.Hour), "tester")
+	if err != nil {
+		t.Fatalf("RewindLocal (idle retained day): %v", err)
+	}
+	if idleRes.Truncated || len(idleRes.TruncatedChannels) != 0 || len(idleRes.Channels) != 0 {
+		t.Fatalf("idle day RewindLocal = %+v, want not truncated and no changes", idleRes)
+	}
+}
+
 // ---- End-to-end hub restore with the in-process harness ----
 
 const rewindLocalDDL = `CREATE TABLE public.rewind_local_sale (

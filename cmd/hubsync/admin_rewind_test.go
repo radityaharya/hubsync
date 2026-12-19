@@ -186,6 +186,20 @@ func TestAdminRewindCmd_TruncatedWarning(t *testing.T) {
 	}
 
 	buf.Reset()
+	fullyPurged := admin.RewindResult{
+		Channels:          map[string]admin.RewindChannel{},
+		Truncated:         true,
+		TruncatedChannels: []string{"trading"},
+	}
+	if err := writeRewindWarnings(&buf, fullyPurged); err != nil {
+		t.Fatalf("writeRewindWarnings fully purged: %v", err)
+	}
+	out = buf.String()
+	if !strings.Contains(out, "trading") || !strings.Contains(out, "admin backfill") || !strings.Contains(out, "left unchanged") {
+		t.Fatalf("fully purged warning = %q, want channel, unchanged cursor notice, and admin backfill guidance", out)
+	}
+
+	buf.Reset()
 	if err := writeRewindWarnings(&buf, admin.RewindResult{}); err != nil {
 		t.Fatalf("writeRewindWarnings empty: %v", err)
 	}
