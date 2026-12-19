@@ -414,13 +414,16 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		if _, err := tx.Exec(ctx, deleteAppliedBatchSQL, id); err != nil {
 			return fmt.Errorf("delete hs_applied_batch: %w", err)
 		}
-		if _, err := tx.Exec(ctx, metaDeleteSQL, nodeMetaKey(id)); err != nil {
-			return fmt.Errorf("delete node metadata: %w", err)
-		}
-		if _, err := tx.Exec(ctx, metaDeleteSQL, tokenauth.PrevKey(id)); err != nil {
-			return fmt.Errorf("delete previous token entry: %w", err)
-		}
-		for _, key := range []string{tokenauth.RotatedKey(id), tokenauth.LastUsedKey(id)} {
+		for _, key := range []string{
+			nodeMetaKey(id),
+			tokenauth.PrevKey(id),
+			tokenauth.RotatedKey(id),
+			tokenauth.LastUsedKey(id),
+			"telemetry:" + id,
+			"agent_version:" + id,
+			"push_error:" + id,
+			"push_skipped:" + id,
+		} {
 			if _, err := tx.Exec(ctx, metaDeleteSQL, key); err != nil {
 				return fmt.Errorf("delete %s: %w", key, err)
 			}

@@ -167,3 +167,43 @@ func TestResumeSpoke_CursorBehindOldestRetainedSetsNeedsLoad(t *testing.T) {
 		t.Fatalf("status after resume with cursor gap = %q, want needs_load", status)
 	}
 }
+
+func TestRemoveSpoke_DeletesAllNodeScopedMetaKeys(t *testing.T) {
+	f := newFixture(t, ops.Options{})
+	ctx := context.Background()
+	for _, id := range []string{"store-rm", "store-keep"} {
+		if _, err := f.ops.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: id}, ""); err != nil {
+			t.Fatalf("CreateSpoke(%s): %v", id, err)
+		}
+		for _, k := range []string{
+			"telemetry:" + id,
+			"agent_version:" + id,
+			"push_error:" + id,
+			"push_skipped:" + id,
+		} {
+			if _, err := f.pool.Exec(ctx, `INSERT INTO hs_meta (key, value) VALUES ($1, '{}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, k); err != nil {
+				t.Fatalf("seed %s: %v", k, err)
+			}
+		}
+	}
+	if err := f.ops.PauseSpoke(ctx, "bob", "store-rm"); err != nil {
+		t.Fatalf("PauseSpoke: %v", err)
+	}
+	if err := f.ops.RemoveSpoke(ctx, "bob", "store-rm", true); err != nil {
+		t.Fatalf("RemoveSpoke: %v", err)
+	}
+	var leftover int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-rm'`).Scan(&leftover); err != nil {
+		t.Fatalf("count leftover meta: %v", err)
+	}
+	if leftover != 0 {
+		t.Fatalf("leftover hs_meta keys for removed spoke = %d, want 0", leftover)
+	}
+	var kept int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-keep'`).Scan(&kept); err != nil {
+		t.Fatalf("count kept meta: %v", err)
+	}
+	if kept < 4 {
+		t.Fatalf("kept hs_meta keys for store-keep = %d, want >= 4", kept)
+	}
+}
