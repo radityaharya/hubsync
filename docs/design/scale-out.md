@@ -81,7 +81,7 @@ Non-goals:
      there is no write sharding and a single standby is the HA target
      (`docs/spec.md:947`).
    - Relay tables are copied into the hub outbox per batch and registered with
-     `hs_register` (`sql/apply_relay_insert.sql`,
+     `hs_register` (`relay.go`,
      `sql/apply_relay_register.sql`), so the hub transaction also updates
      `hs_txn`/`hs_outbox` and takes the hub commit ticket. Relay fan-out later
      reads those rows once per destination spoke via the router/outbox cut

@@ -93,9 +93,10 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 	incExpr := `coalesce((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(i.inc_row) AS e WHERE e.key = ANY(ARRAY['odd id', 'site', 'it''s']::text[]) AND i.row_data ? e.key), '{}'::jsonb)`
 	wants := []string{
 		`INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)`,
-		`SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq`,
-		`WHERE table_name = $1`,
-		`ORDER BY ` + lwwWinnerOrder, // greatest version per key, not the last row (D-028.2)
+		`SELECT DISTINCT ON (k."odd id", k."site") s.origin, s.table_name, s.op, s.pk, s.row_data, s.commit_no, s.seq`,
+		`LATERAL jsonb_populate_record(NULL::"app"."odd table", s.pk) k`,
+		`s.table_name = $1`,
+		`ORDER BY ` + m.stageCollapse().lwwOrder(), // greatest version per key, not the last row (D-028.2)
 		`SELECT l.origin, l.table_name, l.op, l.pk, l.row_data, l.commit_no, l.seq,`,
 		`LATERAL jsonb_populate_record(NULL::"app"."odd table", l.row_data) r`,
 		`r."odd id" AS k0, r."site" AS k1`,

@@ -219,10 +219,6 @@ func lwwDeleteError(tableName, pk string) error {
 	return fmt.Errorf("%w: LWW table %s: hard delete for pk %s", wire.ErrApplyFailed, tableName, pk)
 }
 
-// lwwWinnerOrder orders the staged rows of an LWW table whose key text is
-// canonical; see stageCollapse.lwwOrder for the rule and for other tables.
-var lwwWinnerOrder = plainCollapse.lwwOrder()
-
 func (m *tableMeta) lwwCachedSQL(key string, build func() string) string {
 	m.fastMu.RLock()
 	q := m.fast[key]

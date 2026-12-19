@@ -48,7 +48,6 @@ const storeNodeGroup = "store"
 var (
 	relayTableChannelSQL = sqlfs.Must("apply_relay_table_channel.sql")
 	relayRoutesSQL       = sqlfs.Must("apply_relay_routes.sql")
-	relayInsertSQL       = sqlfs.Must("apply_relay_insert.sql")
 	relayStreamSQL       = sqlfs.Must("apply_relay_stream.sql")
 	relayRegisterSQL     = sqlfs.Must("apply_relay_register.sql")
 	relayMaxTxnRowsSQL   = sqlfs.Must("apply_relay_max_txn_rows.sql")
@@ -136,12 +135,13 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx, cfgVer string) ([]r
 		if meta.channel == "" {
 			return nil, fmt.Errorf("apply: relay table %s has no channel", name)
 		}
-		stmt := string(relayInsertSQL)
-		if meta.LWW {
+		var stmt string
+		switch {
+		case meta.LWW:
 			stmt = buildLWWRelaySQL(meta)
-		} else if meta.secondaryConstraint {
+		case meta.secondaryConstraint:
 			stmt = relayStreamSQL
-		} else if meta.pkTyped {
+		default:
 			stmt = buildRelaySQL(meta)
 		}
 		tag, err := tx.Exec(ctx, stmt, name, meta.channel)

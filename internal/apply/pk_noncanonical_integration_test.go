@@ -10,17 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/apply"
-	sqlfs "hubsync/sql"
 )
-
-func pkTextUnstable(t *testing.T, pool *pgxpool.Pool, schema, table string) bool {
-	t.Helper()
-	var unstable bool
-	if err := pool.QueryRow(context.Background(), sqlfs.Must("apply_pk_text_unstable.sql"), schema, table).Scan(&unstable); err != nil {
-		t.Fatalf("apply_pk_text_unstable(%s.%s): %v", schema, table, err)
-	}
-	return unstable
-}
 
 // createNDCollation creates a case-insensitive non-deterministic ICU collation
 // in schema app. Skips only when this PostgreSQL build lacks ICU support.
@@ -34,85 +24,6 @@ func createNDCollation(t *testing.T, pool *pgxpool.Pool) {
 			t.Skipf("PostgreSQL build lacks ICU support: %v", err)
 		}
 		t.Fatalf("create non-deterministic ICU collation: %v", err)
-	}
-}
-
-func TestPKTextUnstable_CatalogClassification(t *testing.T) {
-	pool := setupDB(t)
-	mustExec(t, pool, `CREATE DOMAIN app.d_int_inner AS int4`)
-	mustExec(t, pool, `CREATE DOMAIN app.d_int_outer AS app.d_int_inner`)
-	mustExec(t, pool, `CREATE DOMAIN app.d_num_inner AS numeric`)
-	mustExec(t, pool, `CREATE DOMAIN app.d_num_outer AS app.d_num_inner`)
-	mustExec(t, pool, `CREATE TYPE app.pair AS (a int, b int)`)
-	mustExec(t, pool, `CREATE TYPE app.kind AS ENUM ('a', 'b')`)
-	mustExec(t, pool, `CREATE DOMAIN app.d_kind AS app.kind`)
-
-	cases := []struct {
-		name string
-		ddl  string
-		want bool
-	}{
-		// Canonical pg_catalog PK types stay false (zero-overhead pk::text grouping).
-		{"int2", `CREATE TABLE app.pk_i2 (k int2 PRIMARY KEY, v text)`, false},
-		{"int4", `CREATE TABLE app.pk_i4 (k int4 PRIMARY KEY, v text)`, false},
-		{"bigint", `CREATE TABLE app.pk_i8 (k bigint PRIMARY KEY, v text)`, false},
-		{"oid", `CREATE TABLE app.pk_oid (k oid PRIMARY KEY, v text)`, false},
-		{"uuid", `CREATE TABLE app.pk_uuid (k uuid PRIMARY KEY, v text)`, false},
-		{"bool", `CREATE TABLE app.pk_bool (k bool PRIMARY KEY, v text)`, false},
-		{"date", `CREATE TABLE app.pk_date (k date PRIMARY KEY, v text)`, false},
-		{"text_det", `CREATE TABLE app.pk_text (k text PRIMARY KEY, v text)`, false},
-		{"varchar_det", `CREATE TABLE app.pk_varchar (k varchar(32) PRIMARY KEY, v text)`, false},
-		{"domain_chain_int", `CREATE TABLE app.pk_dint (k app.d_int_outer PRIMARY KEY, v text)`, false},
-		{"bigint_include_numeric", `CREATE TABLE app.pk_inc_num (k bigint, extra numeric, PRIMARY KEY (k) INCLUDE (extra))`, false},
-
-		// Previously covered unstable types stay true.
-		{"timestamp", `CREATE TABLE app.pk_ts (k timestamp PRIMARY KEY, v text)`, true},
-		{"timestamptz", `CREATE TABLE app.pk_tstz (k timestamptz PRIMARY KEY, v text)`, true},
-		{"float4", `CREATE TABLE app.pk_f4 (k float4 PRIMARY KEY, v text)`, true},
-		{"float8", `CREATE TABLE app.pk_f8 (k float8 PRIMARY KEY, v text)`, true},
-		{"money", `CREATE TABLE app.pk_money (k money PRIMARY KEY, v text)`, true},
-
-		// Newly covered unstable / non-canonical types must return true.
-		{"numeric", `CREATE TABLE app.pk_num (k numeric PRIMARY KEY, v text)`, true},
-		{"interval", `CREATE TABLE app.pk_iv (k interval PRIMARY KEY, v text)`, true},
-		{"bytea", `CREATE TABLE app.pk_ba (k bytea PRIMARY KEY, v text)`, true},
-		{"bpchar", `CREATE TABLE app.pk_bp (k bpchar PRIMARY KEY, v text)`, true},
-		{"bpchar_n", `CREATE TABLE app.pk_bpn (k char(3) PRIMARY KEY, v text)`, true},
-		{"timetz", `CREATE TABLE app.pk_ttz (k timetz PRIMARY KEY, v text)`, true},
-		{"numrange", `CREATE TABLE app.pk_nr (k numrange PRIMARY KEY, v text)`, true},
-		{"nummultirange", `CREATE TABLE app.pk_nmr (k nummultirange PRIMARY KEY, v text)`, true},
-		{"numeric_array", `CREATE TABLE app.pk_narr (k numeric[] PRIMARY KEY, v text)`, true},
-		{"timestamptz_array", `CREATE TABLE app.pk_tarr (k timestamptz[] PRIMARY KEY, v text)`, true},
-		{"composite", `CREATE TABLE app.pk_comp (k app.pair PRIMARY KEY, v text)`, true},
-		{"non_pg_catalog_enum", `CREATE TABLE app.pk_enum (k app.kind PRIMARY KEY, v text)`, true},
-		{"domain_chain_numeric", `CREATE TABLE app.pk_dnum (k app.d_num_outer PRIMARY KEY, v text)`, true},
-		{"domain_over_non_pg_catalog", `CREATE TABLE app.pk_dkind (k app.d_kind PRIMARY KEY, v text)`, true},
-		{"composite_pk_mixed", `CREATE TABLE app.pk_mix (id bigint, n numeric, PRIMARY KEY (id, n))`, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			mustExec(t, pool, tc.ddl)
-			// Extract table name after "CREATE TABLE app.".
-			rest := strings.TrimPrefix(tc.ddl, "CREATE TABLE app.")
-			tbl := rest[:strings.IndexByte(rest, ' ')]
-			if got := pkTextUnstable(t, pool, "app", tbl); got != tc.want {
-				t.Fatalf("apply_pk_text_unstable(app.%s) = %v, want %v", tbl, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestPKTextUnstable_NonDeterministicCollation(t *testing.T) {
-	pool := setupDB(t)
-	createNDCollation(t, pool)
-	mustExec(t, pool, `CREATE TABLE app.pk_nd (k text COLLATE app.nd_ci PRIMARY KEY, v text)`)
-	if got := pkTextUnstable(t, pool, "app", "pk_nd"); !got {
-		t.Fatalf("apply_pk_text_unstable(app.pk_nd) = false, want true for non-deterministic collation")
-	}
-	mustExec(t, pool, `CREATE TABLE app.pk_det_c (k text COLLATE "C" PRIMARY KEY, v text)`)
-	if got := pkTextUnstable(t, pool, "app", "pk_det_c"); got {
-		t.Fatalf("apply_pk_text_unstable(app.pk_det_c) = true, want false for deterministic C collation")
 	}
 }
 

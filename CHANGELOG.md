@@ -194,6 +194,14 @@ First public version.
 
 ### Behaviour worth knowing
 
+- The apply collapse groups every table by the decoded key columns, not only
+  tables whose key type was known to spell one value several ways. With the
+  `UPDATE ... FROM` split, an `int` key spelled `1` in one change and `"1"` in
+  another left either row behind (the join keeps the first match), and a delete
+  spelled `"1"` missed an insert spelled `1`, so the fast path resurrected the
+  row. The sequential path was always right. Cost: about 50 ms of a 100k-row
+  batch in a local SQL measurement. `apply_pk_text_unstable.sql` is gone.
+
 - The agent waits up to 10 minutes for the hub's response header so large
   batches queued behind other spokes can land.
 - `POST /v1/ack` accepts `result: "failed"` so a poison hub-to-spoke batch

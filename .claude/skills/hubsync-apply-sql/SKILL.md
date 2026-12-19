@@ -15,11 +15,11 @@ Receiving side, `internal/apply`:
 | Fast path (set based, collapse last change per key) | `fastpath.go` (`buildFastUpsertSQL`, `buildFastDeleteSQL`) |
 | Sequential path (reference semantics, row by row) | `apply.go` (`applySequentialWithTally`, `upsertSQL`, `deleteSQL`) |
 | Last-write-wins | `lww.go` (`lwwWinnerOrder`, upsert, conflict log) |
-| Relay (hub copies rows for other stores) | `relay.go`, `sql/apply_relay_insert.sql` |
+| Relay (hub copies rows for other stores) | `relay.go` |
 | Dead letters (bisection of a bad transaction) | `deadletter.go`, `sql/apply_deadletter_*.sql` |
 | Value fidelity (`to_jsonb` is not exact for some types) | `fidelity.go` |
 
-Per-table statements are Go strings built from `tableMeta`; fixed ones are `sql/*.sql`. A rule such as "group staged rows by primary key" appears in several of them (`DISTINCT ON (pk)` in fastpath.go, lww.go twice, relay.go, `apply_relay_insert.sql`, and `DISTINCT pk` in the fast delete). Grep for the shape, not for one file: `rg 'DISTINCT ON|DISTINCT pk|ORDER BY pk' internal sql`.
+Per-table statements are Go strings built from `tableMeta`; fixed ones are `sql/*.sql`. A rule such as "group staged rows by primary key" appears in several of them (`stageCollapse` in collapse.go, used by fastpath.go, lww.go and relay.go, and `DISTINCT pk` in the fast delete). Grep for the shape, not for one file: `rg 'DISTINCT ON|DISTINCT pk|ORDER BY pk' internal sql`.
 
 ## Rules
 

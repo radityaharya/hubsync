@@ -5,27 +5,21 @@ import "strings"
 // stageCollapse describes how the collapse statements (fast upsert, LWW upsert
 // and conflict log, relay) pick one staged row per primary key.
 //
-// hs_stage.pk is jsonb, so grouping by it compares the key's text. For most key
-// types the text is canonical. For a timestamptz the same instant is spelled
-// "...T00:00:00+00:00" in a UTC session and "...T01:00:00+01:00" in another, so
-// two spellings of one key looked like two keys: a later delete missed the row
-// an earlier insert wrote, and an insert plus an update of the same key made one
-// statement update a row twice (21000). The sequential path compares decoded
-// column values and was always right. For a table whose key type has no single
-// text form the collapse therefore groups by the decoded key columns.
+// hs_stage.pk is jsonb, so grouping by it compares the key's text, and one key
+// can have several spellings: a timestamptz as "...T00:00:00+00:00" or
+// "...T01:00:00+01:00", an int as 1 or "1", a numeric as 1.0 or 1.00. Two
+// spellings looked like two keys: a later delete missed the row an earlier
+// insert wrote, an insert plus an update made one statement touch a row twice
+// (21000), and UPDATE ... FROM kept whichever of two rows the join met first.
+// The sequential path compares decoded column values and was always right, so
+// every table groups by the decoded key columns.
 type stageCollapse struct {
-	from string // FROM clause, hs_stage possibly with a lateral decode of pk
-	q    string // qualifier for hs_stage columns: "" or "s."
-	key  string // grouping expression: pk, or the decoded key columns
+	from string // FROM clause, hs_stage with a lateral decode of pk
+	q    string // qualifier for hs_stage columns: "s."
+	key  string // grouping expression: the decoded key columns
 }
 
-// plainCollapse is the collapse for tables whose key text is canonical.
-var plainCollapse = stageCollapse{from: "hs_stage", key: "pk"}
-
 func (m *tableMeta) stageCollapse() stageCollapse {
-	if !m.pkTyped {
-		return plainCollapse
-	}
 	cols := make([]string, len(m.pkQuoted))
 	for i, q := range m.pkQuoted {
 		cols[i] = "k." + q
@@ -73,8 +67,7 @@ func (c stageCollapse) lwwLastPerKey(cols ...string) string {
 		" FROM " + c.from + " WHERE " + c.q + "table_name = $1 ORDER BY " + c.lwwOrder()
 }
 
-// buildRelaySQL is the relay insert of a non-LWW table whose key text is not
-// canonical; tables with a canonical key use sql/apply_relay_insert.sql.
+// buildRelaySQL is the relay insert of a non-LWW table.
 func buildRelaySQL(m *tableMeta) string {
 	sc := m.stageCollapse()
 	return "INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)\n" +
