@@ -25,11 +25,11 @@ var (
 	// ErrTombstoneNotHub is returned when purge-tombstones runs on a spoke.
 	ErrTombstoneNotHub = errors.New("admin: lww purge-tombstones requires the hub database")
 
-	adminLWWTablesSQL       = sqlfs.Must("admin_lww_tables.sql")
-	adminLWWDeleteCommitSQL = sqlfs.Must("admin_lww_delete_commit.sql")
-	adminLWWPeerCursorsSQL  = sqlfs.Must("admin_lww_peer_cursors.sql")
-	adminLWWApplyingOnSQL   = sqlfs.Must("admin_lww_applying_on.sql")
-	adminLWWIdentitySQL     = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminLWWTablesSQL      = sqlfs.Must("admin_lww_tables.sql")
+	adminLWWPeerCursorsSQL = sqlfs.Must("admin_lww_peer_cursors.sql")
+	adminLWWApplyingOnSQL  = sqlfs.Must("admin_lww_applying_on.sql")
+	adminLWWIdentitySQL    = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminLWWPinStringsSQL  = sqlfs.Must("admin_lww_pin_strings.sql")
 )
 
 // defaultMaxOutboxAge mirrors the hub.max_outbox_age default when the caller
@@ -110,6 +110,10 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		res = PurgeTombstonesResult{Refusals: make(map[string]int)}
 
+		if _, err := tx.Exec(ctx, adminLWWPinStringsSQL); err != nil {
+			return fmt.Errorf("pin standard_conforming_strings: %w", err)
+		}
+
 		var localNode string
 		var hasHubNode, hasHubCursor bool
 		if err := tx.QueryRow(ctx, adminLWWIdentitySQL).
@@ -168,6 +172,10 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 
 		var safe []tombstoneCandidate
 		for _, tbl := range tables {
+			deleteCommitSQL, err := buildTombstoneDeleteCommitSQL(tbl)
+			if err != nil {
+				return fmt.Errorf("build deletion-commit proof for %s: %w", tbl.name, err)
+			}
 			candidates, err := loadTombstoneCandidates(ctx, tx, tbl, cutoff)
 			if err != nil {
 				return err
@@ -175,7 +183,7 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 			for _, cand := range candidates {
 				res.Scanned++
 				var commitNo *int64
-				if err := tx.QueryRow(ctx, adminLWWDeleteCommitSQL,
+				if err := tx.QueryRow(ctx, deleteCommitSQL,
 					cand.table.name, cand.pk, cand.updatedAt, cand.updatedBy).Scan(&commitNo); err != nil {
 					return fmt.Errorf("find deletion commit for %s: %w", cand.table.name, err)
 				}
@@ -260,6 +268,41 @@ func loadLWWTableRefs(ctx context.Context, tx pgx.Tx) ([]lwwTableRef, error) {
 		return nil, fmt.Errorf("read LWW tables: %w", err)
 	}
 	return out, nil
+}
+
+// buildTombstoneDeleteCommitSQL finds the latest hub commit that carried a
+// tombstone's deletion. The candidate pk is rendered in the admin session's
+// TimeZone while the retained outbox pk was rendered when captured, so
+// timestamptz (and other non-canonical text) keys cannot be compared as JSON
+// text; decode both sides to the table's primary-key column types instead,
+// keeping JSON-null jsonb keys as the JSON null literal via apply.PKColExpr.
+func buildTombstoneDeleteCommitSQL(tbl lwwTableRef) (string, error) {
+	if len(tbl.pkCols) == 0 {
+		return "", errors.New("table has no primary key columns")
+	}
+	quoted := pgx.Identifier{tbl.schema, tbl.table}.Sanitize()
+	matches := make([]string, 0, len(tbl.pkCols))
+	for _, col := range tbl.pkCols {
+		matches = append(matches, fmt.Sprintf("%s = %s",
+			apply.PKColExpr("r_outbox", col, "o.pk"),
+			apply.PKColExpr("r_candidate", col, "$2::jsonb")))
+	}
+	return fmt.Sprintf(`WITH proof AS MATERIALIZED (
+  SELECT o.pk, o.day, o.txid, o.channel
+    FROM hs_outbox o
+   WHERE o.table_name = $1
+     AND o.row_data->>'deleted_at' IS NOT NULL
+     AND (o.row_data->>'updated_at')::timestamptz = $3::timestamptz
+     AND o.row_data->>'updated_by' = $4
+)
+SELECT max(t.commit_no)::bigint
+  FROM proof o
+  JOIN hs_txn t ON t.day = o.day AND t.txid = o.txid AND t.channel = o.channel
+ CROSS JOIN jsonb_populate_record(NULL::%s, o.pk) AS r_outbox
+ CROSS JOIN jsonb_populate_record(NULL::%s, $2::jsonb) AS r_candidate
+ WHERE %s
+   AND t.commit_no IS NOT NULL`,
+		quoted, quoted, strings.Join(matches, " AND ")), nil
 }
 
 func buildTombstoneCandidatesSQL(tbl lwwTableRef) string {

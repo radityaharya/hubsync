@@ -85,6 +85,16 @@ First public version.
   write or insert could commit between the unlocked read and the upsert, and
   the accepted row overwrote it with an older fresh version: the local row's
   LWW version moved backwards and diverged from the relayed accepted row.
+- `admin lww purge-tombstones` proves a retained deletion commit by decoding
+  both the live tombstone candidate's primary key and the outbox `pk` to the
+  table's primary-key column values (`jsonb_populate_record`, preserving a
+  JSON-null `jsonb` key) instead of comparing `jsonb` text. Before, a
+  `timestamptz` primary key rendered by the admin session in a different
+  `TimeZone`/offset than the capturing session did not equal the outbox `pk`,
+  so a provable tombstone was refused as `delete_commit_not_retained`. The
+  purge transaction also pins `standard_conforming_strings = on` so quoted
+  primary-key column names in the generated proof and delete statements parse
+  the same regardless of session or role defaults.
 - The snapshot load `X-Columns-JSON` header is pure ASCII: DEL, control and
   non-ASCII characters (including surrogate pairs above U+FFFF) are `\uXXXX`
   escaped, so valid PostgreSQL column names with those characters no longer

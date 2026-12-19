@@ -213,6 +213,11 @@ every node (spec §8 "Conflict policy by table class"):
   the deletion commit; a stale peer below the watermark is excluded because
   the delivery-gap check forces a load before incremental rows resume. Without
   `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
+  The deletion-commit proof decodes the candidate and outbox primary keys to
+  the table's column values rather than comparing `jsonb` text, so a
+  `timestamptz` key captured in another session `TimeZone` or offset still
+  matches; the purge transaction also pins `standard_conforming_strings = on`
+  so quoted key column names stay literal under any session default.
 - Hard-deleting a tombstone discards the version fence for that key. The
   cursor check covers hub delivery, not a store's local `store->hub` outbox: a
   stale or offline store, or one about to reload (the reload drains pending
