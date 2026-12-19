@@ -500,7 +500,7 @@ func TestApplyingGuardRoleCheck(t *testing.T) {
 }
 
 // TestMigration00009_UpgradesExistingTriggers simulates an old install with
-// installed capture triggers and an existing node_id: down/up of 00015, 00014, 00013, 00012, 00011, 00010 and 00009 leaves
+// installed capture triggers and an existing node_id: down/up of 00016, 00015, 00014, 00013, 00012, 00011, 00010 and 00009 leaves
 // the old install's applying_role fallback (missing key) but upgrades every
 // existing trigger to ENABLE ALWAYS.
 func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
@@ -521,7 +521,7 @@ func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 	if err := inst.Install(ctx, "public.items_stmt"); err != nil {
 		t.Fatalf("Install statement: %v", err)
 	}
-	for _, v := range []string{"00015", "00014", "00013", "00012", "00011", "00010", "00009"} {
+	for _, v := range []string{"00016", "00015", "00014", "00013", "00012", "00011", "00010", "00009"} {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down %s: %v", v, err)
 		}
@@ -536,7 +536,7 @@ func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 		t.Fatalf("hs_no_truncate tgenabled after down = %q, want O", state)
 	}
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
-		t.Fatalf("migrate up 00009 to 00015: %v", err)
+		t.Fatalf("migrate up 00009 to 00016: %v", err)
 	}
 	var notAlways int
 	if err := pool.QueryRow(ctx, `

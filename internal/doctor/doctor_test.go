@@ -1170,8 +1170,8 @@ func TestDoctor_RunDatabaseUnavailableStillChecksAgent(t *testing.T) {
 }
 
 func TestDoctor_BinaryMigrationVersion(t *testing.T) {
-	if got := BinaryMigrationVersion(); got != 15 {
-		t.Errorf("BinaryMigrationVersion = %d, want 15", got)
+	if got := BinaryMigrationVersion(); got != 16 {
+		t.Errorf("BinaryMigrationVersion = %d, want 16", got)
 	}
 }
 

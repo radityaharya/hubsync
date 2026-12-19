@@ -76,8 +76,8 @@ func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up to head: %v", err)
 	}
-	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 15 {
-		t.Fatalf("schema version after upgrade = %d, %v; want 15", v, err)
+	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 16 {
+		t.Fatalf("schema version after upgrade = %d, %v; want 16", v, err)
 	}
 	if got := mustQueryString(t, ctx, pool, `SELECT value FROM hs_meta WHERE key = 'purge_watermark'`); got != "1" {
 		t.Fatalf("purge_watermark sentinel after upgrade = %q, want 1", got)
@@ -218,8 +218,8 @@ func TestUpgrade_PurgeWatermarkSeedAvoidsInterleavedFalseGap(t *testing.T) {
 	if got := mustQueryString(t, ctx, pool, `SELECT status FROM hs_node WHERE node_id = 'store1'`); got != "active" {
 		t.Fatalf("node status = %q, want active", got)
 	}
-	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 15 {
-		t.Fatalf("schema version after upgrade = %d, %v; want 15", v, err)
+	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 16 {
+		t.Fatalf("schema version after upgrade = %d, %v; want 16", v, err)
 	}
 	if got := mustQueryString(t, ctx, pool, `SELECT value FROM hs_meta WHERE key = 'purge_watermark'`); got != "1" {
 		t.Fatalf("purge_watermark sentinel = %q, want 1", got)

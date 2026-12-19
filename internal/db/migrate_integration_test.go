@@ -205,7 +205,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
 	assertSchema(t, pool)
 	var currentRole, applyingRole string
 	if err := pool.QueryRow(ctx, `SELECT current_user`).Scan(&currentRole); err != nil {
@@ -232,7 +232,7 @@ func TestMigrate_UpDownUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
 	assertSchema(t, pool)
 }
 
@@ -247,19 +247,21 @@ func TestMigrate_UpTwiceNoop(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
 	assertSchema(t, pool)
-	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 15`, 1)
+	assertCount(t, pool, `SELECT count(*) FROM goose_db_version WHERE version_id = 16`, 1)
 }
 
 // TestMigrate_DownOneStep: down rolls back one migration, up reapplies it.
-// 00015 is a no-op down (seeded watermarks are retained); 00014 restores the original hs_ensure_partitions table order; 00013
-// restores the pre-delete-fidelity hs_capture_row; 00012 drops
-// hs_txn.byte_count and the byte-counting functions; 00011 restores the
-// table-reading hs_applying; 00010 restores the non-monotonic hs_touch; 00009
-// restores ordinary trigger firing; 00008 drops owner_id/owner_key; 00007
-// restores the pre-fidelity hs_capture_row and drops the hs_fx_* functions;
-// 00006 restores the old hs_capture_row; 00005 drops hs_txn.started_at.
+// 00016 restores the migration 00011 hs_applying_refresh definitions; 00015 is
+// a no-op down (seeded watermarks are retained); 00014 restores the original
+// hs_ensure_partitions table order; 00013 restores the pre-delete-fidelity
+// hs_capture_row; 00012 drops hs_txn.byte_count and the byte-counting
+// functions; 00011 restores the table-reading hs_applying; 00010 restores the
+// non-monotonic hs_touch; 00009 restores ordinary trigger firing; 00008 drops
+// owner_id/owner_key; 00007 restores the pre-fidelity hs_capture_row and
+// replaces the hs_fx_* functions with no-op compatibility stubs; 00006
+// restores the old hs_capture_row; 00005 drops hs_txn.started_at.
 func TestMigrate_DownOneStep(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewDB(t)
@@ -267,6 +269,10 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down (00016): %v", err)
+	}
+	assertVersion(t, pool, 15)
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down (00015): %v", err)
 	}
@@ -343,12 +349,19 @@ func TestMigrate_DownOneStep(t *testing.T) {
 		t.Fatalf("migrate down (00007): %v", err)
 	}
 	assertVersion(t, pool, 6)
-	var hasFX bool
-	if err := pool.QueryRow(ctx, `SELECT to_regproc('public.hs_fx_key') IS NOT NULL`).Scan(&hasFX); err != nil {
-		t.Fatalf("hs_fx_key query after down: %v", err)
+	var hasFXText, hasFXKey, hasFXHas bool
+	if err := pool.QueryRow(ctx, `
+		SELECT to_regprocedure('public.hs_fx_text(anyelement)') IS NOT NULL,
+		       to_regprocedure('public.hs_fx_key()') IS NOT NULL,
+		       public.hs_fx_has('public.hs_txn'::regclass)`).
+		Scan(&hasFXText, &hasFXKey, &hasFXHas); err != nil {
+		t.Fatalf("hs_fx compatibility query after down: %v", err)
 	}
-	if hasFX {
-		t.Errorf("hs_fx_key still exists after rolling back 00007")
+	if hasFXText {
+		t.Error("hs_fx_text still exists after rolling back 00007")
+	}
+	if !hasFXKey || hasFXHas {
+		t.Errorf("hs_fx compatibility stubs after down: key=%v has=%v, want key=true has=false", hasFXKey, hasFXHas)
 	}
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down (second): %v", err)
@@ -389,7 +402,7 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}
-	assertVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
 	assertSchema(t, pool)
 	if err := pool.QueryRow(ctx, `
 		SELECT position('hs_fx_merge(OLD, jo)' in prosrc) > 0
@@ -584,7 +597,7 @@ func TestMigrate_F002_StartedAt(t *testing.T) {
 	if err := db.Migrate(ctx, base, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 11; i++ { // 00015, 00014, 00013, 00012, 00011, 00010, 00009, 00008, 00007, 00006, then 00005
+	for i := 0; i < 12; i++ { // 00016, 00015, 00014, 00013, 00012, 00011, 00010, 00009, 00008, 00007, 00006, then 00005
 		if err := db.Migrate(ctx, base, "down"); err != nil {
 			t.Fatalf("migrate down to 00004: %v", err)
 		}
@@ -657,7 +670,7 @@ END $$;`, sqlLiteral("store1"))); err != nil {
 		t.Fatalf("migrate up to 00005: %v", err)
 	}
 	after := time.Now().UTC()
-	assertVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
 
 	// Existing rows survive; their started_at is the migration time.
 	var postTxid string
@@ -770,19 +783,19 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 15)
-	assertMetaSchemaVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
+	assertMetaSchemaVersion(t, pool, 16)
 
 	// up again is a no-op and stays correct.
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up (second): %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 15)
+	assertMetaSchemaVersion(t, pool, 16)
 
 	mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('node_id', 'store1')`)
 
 	// down lowers it, one step at a time.
-	for _, want := range []int64{14, 13, 12, 11, 10, 9, 8, 7, 6, 5} {
+	for _, want := range []int64{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5} {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}
@@ -794,15 +807,15 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up after down: %v", err)
 	}
-	assertVersion(t, pool, 15)
-	assertMetaSchemaVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
+	assertMetaSchemaVersion(t, pool, 16)
 
 	// A stale value (init at v4, then a binary that never synced the meta).
 	mustExec(t, pool, `UPDATE hs_meta SET value = '4' WHERE key = 'schema_version'`)
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up with stale meta: %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 15)
+	assertMetaSchemaVersion(t, pool, 16)
 
 	var node string
 	if err := pool.QueryRow(ctx, `SELECT value FROM hs_meta WHERE key = 'node_id'`).Scan(&node); err != nil || node != "store1" {
@@ -817,7 +830,7 @@ func TestUPG4_MigrateKeepsSchemaVersionMeta(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up after reset: %v", err)
 	}
-	assertMetaSchemaVersion(t, pool, 15)
+	assertMetaSchemaVersion(t, pool, 16)
 }
 
 // TestUPG4_InitAtV4ThenUp: a database initialised at goose version 4
@@ -829,7 +842,7 @@ func TestUPG4_InitAtV4ThenUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	for i := 0; i < 11; i++ {
+	for i := 0; i < 12; i++ {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down: %v", err)
 		}
@@ -842,8 +855,8 @@ func TestUPG4_InitAtV4ThenUp(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	assertVersion(t, pool, 15)
-	assertMetaSchemaVersion(t, pool, 15)
+	assertVersion(t, pool, 16)
+	assertMetaSchemaVersion(t, pool, 16)
 }
 
 // assertApplyingRoleChecked checks that hs_applying() honours
@@ -884,7 +897,7 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
 			t.Fatalf("migrate up: %v", err)
 		}
-		assertVersion(t, pool, 15)
+		assertVersion(t, pool, 16)
 		assertCount(t, pool, `SELECT count(*) FROM hs_meta WHERE key LIKE 'purge_watermark%'`, 0)
 	})
 
@@ -892,6 +905,9 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		pool := testutil.NewDB(t)
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
 			t.Fatalf("migrate up: %v", err)
+		}
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down 00016: %v", err)
 		}
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down to 14: %v", err)
@@ -920,9 +936,9 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		}
 
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
-			t.Fatalf("migrate up to 15: %v", err)
+			t.Fatalf("migrate up: %v", err)
 		}
-		assertVersion(t, pool, 15)
+		assertVersion(t, pool, 16)
 		want := map[string]string{
 			"purge_watermark":         "1",
 			"purge_watermark:trading": "5", // min cursor 5, global cap 6-1 = 5
@@ -942,6 +958,10 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		// no-op and re-up sees the sentinel and does not reseed.
 		mustExec(t, pool, `UPDATE hs_meta SET value = '7' WHERE key = 'purge_watermark:trading'`)
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down 00016: %v", err)
+		}
+		assertVersion(t, pool, 15)
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down 00015: %v", err)
 		}
 		assertVersion(t, pool, 14)
@@ -951,7 +971,7 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
 			t.Fatalf("migrate up again: %v", err)
 		}
-		assertVersion(t, pool, 15)
+		assertVersion(t, pool, 16)
 		if got := metaValue(t, pool, "purge_watermark:trading"); got != "7" {
 			t.Fatalf("purge_watermark:trading after re-up = %q, want 7", got)
 		}
@@ -963,11 +983,14 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 			t.Fatalf("migrate up: %v", err)
 		}
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down 00016: %v", err)
+		}
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down to 14: %v", err)
 		}
 		mustExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('p1', 'empty', 8)`)
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
-			t.Fatalf("migrate up to 15: %v", err)
+			t.Fatalf("migrate up: %v", err)
 		}
 		if got := metaValue(t, pool, "purge_watermark:empty"); got != "8" {
 			t.Fatalf("purge_watermark:empty = %q, want 8", got)
@@ -980,6 +1003,9 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 			t.Fatalf("migrate up: %v", err)
 		}
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down 00016: %v", err)
+		}
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down to 14: %v", err)
 		}
 		mustExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
@@ -987,13 +1013,240 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		mustExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
 			('p1', 'trading', 10), ('p1', 'catalog', 10)`)
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
-			t.Fatalf("migrate up to 15: %v", err)
+			t.Fatalf("migrate up: %v", err)
 		}
 		if got := metaValue(t, pool, "purge_watermark:trading"); got != "42" {
 			t.Fatalf("purge_watermark:trading = %q, want existing 42", got)
 		}
 		assertCount(t, pool, `SELECT count(*) FROM hs_meta WHERE key = 'purge_watermark:catalog'`, 0)
 	})
+}
+
+// TestMigrate_ApplyingRefreshHardened covers migration 00016: the SECURITY
+// DEFINER refresh and its hs_meta trigger use a fixed safe search_path and
+// schema-qualified objects, so a hostile session search_path cannot shadow
+// hs_meta or the generated hs_applying function.
+func TestMigrate_ApplyingRefreshHardened(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	var currentRole string
+	if err := pool.QueryRow(ctx, `SELECT current_user`).Scan(&currentRole); err != nil {
+		t.Fatalf("current_user: %v", err)
+	}
+
+	var prosecdef bool
+	var proconfig []string
+	var prosrc, owner string
+	if err := pool.QueryRow(ctx, `
+		SELECT p.prosecdef, coalesce(p.proconfig, ARRAY[]::text[]), p.prosrc,
+		       pg_get_userbyid(p.proowner)
+		  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname = 'public' AND p.proname = 'hs_applying_refresh' AND p.pronargs = 0`).
+		Scan(&prosecdef, &proconfig, &prosrc, &owner); err != nil {
+		t.Fatalf("read hs_applying_refresh: %v", err)
+	}
+	if !prosecdef {
+		t.Error("hs_applying_refresh is not SECURITY DEFINER")
+	}
+	if owner != currentRole {
+		t.Errorf("hs_applying_refresh owner = %q, want current user %q", owner, currentRole)
+	}
+	if !containsString(proconfig, "search_path=pg_catalog, pg_temp") {
+		t.Errorf("hs_applying_refresh proconfig = %v, want search_path=pg_catalog, pg_temp", proconfig)
+	}
+	for _, want := range []string{"public.hs_meta", "public.hs_applying"} {
+		if !strings.Contains(prosrc, want) {
+			t.Errorf("hs_applying_refresh body does not qualify %s:\n%s", want, prosrc)
+		}
+	}
+
+	var trigConfig []string
+	var trigSrc string
+	if err := pool.QueryRow(ctx, `
+		SELECT coalesce(p.proconfig, ARRAY[]::text[]), p.prosrc
+		  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname = 'public' AND p.proname = 'hs_meta_applying_role_changed' AND p.pronargs = 0`).
+		Scan(&trigConfig, &trigSrc); err != nil {
+		t.Fatalf("read hs_meta_applying_role_changed: %v", err)
+	}
+	if !containsString(trigConfig, "search_path=pg_catalog, pg_temp") {
+		t.Errorf("hs_meta_applying_role_changed proconfig = %v, want search_path=pg_catalog, pg_temp", trigConfig)
+	}
+	if !strings.Contains(trigSrc, "public.hs_applying_refresh") {
+		t.Errorf("hs_meta_applying_role_changed body does not qualify public.hs_applying_refresh:\n%s", trigSrc)
+	}
+
+	// A hostile search_path with a shadow hs_meta must not influence the
+	// regenerated hs_applying() function.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, q := range []string{
+		`CREATE SCHEMA hs_shadow`,
+		`CREATE TABLE hs_shadow.hs_meta (key text PRIMARY KEY, value text NOT NULL)`,
+	} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hs_shadow.hs_meta VALUES ('applying_role', $1)`, currentRole); err != nil {
+		t.Fatalf("seed shadow hs_meta: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('search_path', 'hs_shadow, public', true)`); err != nil {
+		t.Fatalf("set hostile search_path: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE public.hs_meta SET value = 'someone_else' WHERE key = 'applying_role'`); err != nil {
+		t.Fatalf("update applying_role: %v", err)
+	}
+	var applied bool
+	if err := tx.QueryRow(ctx, `SELECT set_config('hubsync.applying', 'on', true) = 'on' AND public.hs_applying()`).Scan(&applied); err != nil {
+		t.Fatalf("call hs_applying under hostile search_path: %v", err)
+	}
+	if applied {
+		t.Error("hs_applying() read the shadow hs_meta after refresh under hostile search_path")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback hostile search_path tx: %v", err)
+	}
+
+	// 00016 Down/Up round-trips without losing the hardening on re-up.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00016: %v", err)
+	}
+	assertVersion(t, pool, 15)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up 00016: %v", err)
+	}
+	assertVersion(t, pool, 16)
+	var reConfig []string
+	if err := pool.QueryRow(ctx, `
+		SELECT coalesce(p.proconfig, ARRAY[]::text[])
+		  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname = 'public' AND p.proname = 'hs_applying_refresh' AND p.pronargs = 0`).
+		Scan(&reConfig); err != nil {
+		t.Fatalf("read hs_applying_refresh after re-up: %v", err)
+	}
+	if !containsString(reConfig, "search_path=pg_catalog, pg_temp") {
+		t.Errorf("hs_applying_refresh proconfig after re-up = %v, want hardened search_path", reConfig)
+	}
+}
+
+func containsString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestMigrate_DownBelow00007KeepsStatementCaptureWorking: rolling back past
+// migration 00007 drops the fidelity helpers, but statement-mode trigger
+// functions generated by newer releases still reference hs_fx_has,
+// hs_fx_marker and hs_fx_key. Down must leave those functions compatible (as
+// no-op pre-fidelity stubs) so statement-mode writes keep working until the
+// binary's old capture install regenerates them, and re-applying 00007 must
+// restore the real helpers.
+func TestMigrate_DownBelow00007KeepsStatementCaptureWorking(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.NewDB(t)
+	if err := db.Migrate(ctx, base, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	if _, err := base.Exec(ctx, fmt.Sprintf(`
+DO $$
+BEGIN
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.node_id = %%L', current_database(), %s);
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.max_txn_rows = %%L', current_database(), '500000');
+  EXECUTE format('ALTER DATABASE %%I SET hubsync.cross_channel = %%L', current_database(), 'reject');
+END $$;`, sqlLiteral("store1"))); err != nil {
+		t.Fatalf("alter database settings: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, testutil.DSN(t, base))
+	if err != nil {
+		t.Fatalf("new pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+
+	mustExec(t, pool, `CREATE TABLE public.items_stmt (
+		id int PRIMARY KEY, f8 float8, j jsonb, note text NOT NULL)`)
+	mustExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('demo')`)
+	mustExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.items_stmt', 'demo', 'statement', ARRAY['id'])`)
+	if err := admin.NewCaptureInstaller(pool).Install(ctx, "public.items_stmt"); err != nil {
+		t.Fatalf("capture install: %v", err)
+	}
+
+	for {
+		v, err := db.MigrationVersion(ctx, pool)
+		if err != nil {
+			t.Fatalf("MigrationVersion: %v", err)
+		}
+		if v <= 6 {
+			break
+		}
+		if err := db.Migrate(ctx, pool, "down"); err != nil {
+			t.Fatalf("migrate down from %d: %v", v, err)
+		}
+	}
+	assertVersion(t, pool, 6)
+
+	// Statement triggers must still capture inserts, updates and deletes with
+	// the pre-fidelity plain to_jsonb images.
+	if _, err := pool.Exec(ctx, `INSERT INTO public.items_stmt VALUES (1, '-0'::float8, 'null'::jsonb, 'a')`); err != nil {
+		t.Fatalf("statement insert after rolling back below 00007: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.items_stmt SET note = 'b' WHERE id = 1`); err != nil {
+		t.Fatalf("statement update after rolling back below 00007: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.items_stmt WHERE id = 1`); err != nil {
+		t.Fatalf("statement delete after rolling back below 00007: %v", err)
+	}
+	var ops int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.items_stmt'`).Scan(&ops); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if ops != 3 {
+		t.Errorf("statement capture outbox rows below 00007 = %d, want 3", ops)
+	}
+	var keyed int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM hs_outbox
+		 WHERE table_name = 'public.items_stmt'
+		   AND row_data ? 'hubsync.row_text.v1.____________________________________________________'`).Scan(&keyed); err != nil {
+		t.Fatalf("count fidelity markers: %v", err)
+	}
+	if keyed != 0 {
+		t.Errorf("statement capture below 00007 wrote %d fidelity-marked rows, want plain pre-fidelity images", keyed)
+	}
+
+	// Re-applying 00007 replaces the compatibility stubs with the real
+	// helpers and statement-mode delete fidelity works again.
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatalf("migrate up again: %v", err)
+	}
+	assertVersion(t, pool, 16)
+	mustExec(t, pool, `DELETE FROM hs_outbox`)
+	if _, err := pool.Exec(ctx, `INSERT INTO public.items_stmt VALUES (2, '-0'::float8, 'null'::jsonb, 'c')`); err != nil {
+		t.Fatalf("insert after re-up: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM public.items_stmt WHERE id = 2`); err != nil {
+		t.Fatalf("delete after re-up: %v", err)
+	}
+	var del string
+	if err := pool.QueryRow(ctx, `
+		SELECT row_data::text FROM hs_outbox
+		 WHERE table_name = 'public.items_stmt' AND op = 'D'`).Scan(&del); err != nil {
+		t.Fatalf("read delete row_data after re-up: %v", err)
+	}
+	if !strings.Contains(del, `"f8": "-0"`) || !strings.Contains(del, `hubsync.row_text.v1.`) {
+		t.Errorf("delete row_data after re-up lacks fidelity: %s", del)
+	}
 }
 
 func metaValue(t *testing.T, pool *pgxpool.Pool, key string) string {
@@ -1063,8 +1316,8 @@ func TestMigrationVersion_DoesNotCreateTable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MigrationVersion: %v", err)
 		}
-		if v != 15 {
-			t.Fatalf("MigrationVersion = %d, want 15", v)
+		if v != 16 {
+			t.Fatalf("MigrationVersion = %d, want 16", v)
 		}
 	})
 }
