@@ -525,6 +525,36 @@ func TestM2Explain_TableFilterQueryTokenBoundaries(t *testing.T) {
 	}
 }
 
+// A legal identifier may itself contain placeholder text such as {{filter}},
+// and must be substituted in one pass so the filter is not inserted inside the
+// quoted table identifier and the WHERE placeholder is not left behind.
+func TestM2Explain_TableFilterQueryDoesNotRescanIdentifiers(t *testing.T) {
+	q, err := tableFilterExplainQuery("public.x{{filter}}y",
+		`o.row_data->>'store_id' = :target`)
+	if err != nil {
+		t.Fatalf("tableFilterExplainQuery: %v", err)
+	}
+	if !strings.Contains(q, `"public"."x{{filter}}y"`) {
+		t.Errorf("tableFilterExplainQuery corrupted table identifier: %q", q)
+	}
+	if !strings.Contains(q, "WHERE (o.row_data->>'store_id' = $1::text)") {
+		t.Errorf("tableFilterExplainQuery lost filter placeholder: %q", q)
+	}
+	if strings.Contains(q, "WHERE ({{filter}})") {
+		t.Errorf("tableFilterExplainQuery left placeholder behind: %q", q)
+	}
+
+	// Placeholder text in a filter literal must stay literal too.
+	q, err = tableFilterExplainQuery("public.plain",
+		`o.op = '{{table}}' AND o.row_data->>'store_id' = :target`)
+	if err != nil {
+		t.Fatalf("tableFilterExplainQuery filter placeholder: %v", err)
+	}
+	if !strings.Contains(q, `"public"."plain"`) || !strings.Contains(q, `o.op = '{{table}}'`) {
+		t.Errorf("tableFilterExplainQuery rewrote filter literal: %q", q)
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return strings.Contains(s, sub)
 }

@@ -299,6 +299,52 @@ routes:
 	}})
 }
 
+// A legal table name may contain the {{filter}} placeholder text. The
+// seq-scan warning path builds a per-table EXPLAIN query; it must substitute
+// the table and filter in one pass so the table name is not rewritten into a
+// syntax error reported as filter_invalid_sql.
+func TestM2Explain_TableFilterPlaceholderInTableName(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public."x{{filter}}y" (id int PRIMARY KEY, store_id text NOT NULL)`)
+	plancheckExec(t, pool, `INSERT INTO public."x{{filter}}y" (id, store_id)
+		SELECT g, 'store-' || (g % 10) FROM generate_series(1, 100001) AS g`)
+	plancheckExec(t, pool, `ANALYZE public."x{{filter}}y"`)
+
+	f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  "public.x{{filter}}y":
+    channel: c
+routes:
+  - tables: ["public.x{{filter}}y"]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = :target"
+`))
+	if err != nil {
+		t.Fatalf("syncconf.Parse: %v", err)
+	}
+	problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+	if err != nil {
+		t.Fatalf("CheckDesired: %v", err)
+	}
+	assertProblems(t, problems, []wantProblem{{
+		severity: admin.SeverityWarning,
+		code:     "filter_seq_scan_warning",
+		table:    "public.x{{filter}}y",
+		contains: []string{"route filter on public.x{{filter}}y has no supporting index (store_id)"},
+	}})
+
+	res, err := admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+	if err != nil {
+		t.Fatalf("Apply with warning: %v", err)
+	}
+	if res.ConfigVersion != 1 {
+		t.Errorf("ConfigVersion = %d, want 1", res.ConfigVersion)
+	}
+}
+
 func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 	ctx := context.Background()
 

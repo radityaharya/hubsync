@@ -540,10 +540,12 @@ func tableFilterExplainQuery(table, filter string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("plan explain: filter for %s: %w", table, err)
 	}
-	query := strings.Replace(adminPlanExplainTableFilterSQL, "{{table}}",
-		pgx.Identifier{schema, name}.Sanitize(), 1)
-	query = strings.Replace(query, planFilterPlaceholder, rewritten, 1)
-	return query, nil
+	// Single pass: a legal table name may itself contain placeholder text such
+	// as {{filter}}, and must not be rewritten by a later replacement.
+	return strings.NewReplacer(
+		"{{table}}", pgx.Identifier{schema, name}.Sanitize(),
+		planFilterPlaceholder, rewritten,
+	).Replace(adminPlanExplainTableFilterSQL), nil
 }
 
 func bindTargetParameter(expr string) (string, error) {

@@ -280,6 +280,11 @@ First public version.
   growing and `admin batch retry` could no longer find it as `failed`). It now
   returns `blocked` without touching the batch until an operator runs
   `admin batch retry` or `admin batch skip`, matching the hub pull path.
+- `admin plan` keeps legal table names intact in the per-table filter
+  `EXPLAIN`: the quoted table identifier and the filter expression are
+  substituted in one pass, so a table whose name contains placeholder-like
+  text such as `{{filter}}` no longer has the filter inserted inside its
+  identifier and is not falsely rejected with `filter_invalid_sql`.
 
 ### Upgrade notes
 
