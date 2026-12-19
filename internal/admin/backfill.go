@@ -243,7 +243,9 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 		return BackfillResult{}, fmt.Errorf("admin: backfill %s: drop cursor: %w", key, err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.WithoutCancel(ctx), adminBackfillDropCursorSQL)
+		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(dropCtx, adminBackfillDropCursorSQL)
 	}()
 	if _, err := conn.Exec(ctx, createCursorSQL); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

@@ -160,8 +160,8 @@ const maxErrorBody = 64 << 10
 const plainToTLSMarker = "Client sent an HTTP request to an HTTPS server"
 
 // DecodeError turns a non-2xx HTTP response into an *Error with the matching
-// sentinel Kind. Unknown codes map to ErrUnavailable for 5xx and ErrBadBatch
-// for 4xx.
+// sentinel Kind. Unknown codes map to ErrUnavailable (except HTTP 413, which
+// maps to ErrTooLarge).
 func DecodeError(resp *http.Response) error {
 	if resp == nil {
 		return Errorf(ErrUnavailable, 0, "unavailable")
