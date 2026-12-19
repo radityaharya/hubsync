@@ -812,6 +812,12 @@ func (a *Applier) runSetup(ctx context.Context, tx pgx.Tx, setup *pgx.Batch, pee
 	if err := br.QueryRow().Scan(&ver); err != nil {
 		return "", fmt.Errorf("apply: read config version: %w", err)
 	}
+	// Close reports a failure after the last result (a lost connection, a
+	// cancelled context); the transaction is unusable then, so say so here
+	// instead of failing on the next statement.
+	if err := br.Close(); err != nil {
+		return "", fmt.Errorf("apply: finish setup: %w", err)
+	}
 	return ver, nil
 }
 
