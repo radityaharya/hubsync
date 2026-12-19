@@ -236,6 +236,10 @@ First public version.
   The checks still run in the same order on the same results. On the local
   container a warm two-row batch went from 12.9 ms to about 10.3 ms (two runs
   each); large batches are unaffected, since this removes a fixed cost per batch.
+- The fast path reads the staged table list, the per-table profile and the
+  distinct column keys as one pipelined batch instead of three round trips. A
+  warm two-row batch went from a mean of 10.3 ms to 8.8 ms on the local
+  container (three runs each, 300 batches per run).
 - A hub push waits up to 2 s for a free apply slot, and the auth lookup waits up
   to 2 s for a control slot, before answering `429 channel_busy`. A burst of 100
   spokes on 16 workers used to be turned away with a 1 to 2 s `retry_after_s`

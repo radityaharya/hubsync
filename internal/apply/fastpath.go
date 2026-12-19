@@ -32,22 +32,26 @@ var (
 // later transaction (D-028.1).
 func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff time.Time, cfgVer string) (string, *conflictTally, error) {
 	tally := newConflictTally()
-	tables, err := stagedTables(ctx, tx)
-	if err != nil {
-		return "", tally, err
-	}
-	if len(tables) == 0 {
-		if a.forceSequential {
+	if a.forceSequential {
+		tables, err := stagedTables(ctx, tx)
+		if err != nil {
+			return "", tally, err
+		}
+		if len(tables) == 0 {
 			return "sequential", tally, nil
 		}
-		return "fast", tally, nil
-	}
-	if a.forceSequential {
 		if err := a.applySequentialWithTally(ctx, tx, tables, tally, futureCutoff, cfgVer); err != nil {
 			return "", tally, err
 		}
 		tally.markSequential(tables...)
 		return "sequential", tally, nil
+	}
+	tables, profiles, stagedKeys, err := readStaged(ctx, tx)
+	if err != nil {
+		return "", tally, err
+	}
+	if len(tables) == 0 {
+		return "fast", tally, nil
 	}
 
 	type fastPlan struct {
@@ -58,10 +62,6 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		lww            bool
 		lwwInsertSQL   string
 		lwwConflictSQL string
-	}
-	profiles, stagedKeys, err := stageProfiles(ctx, tx)
-	if err != nil {
-		return "", tally, err
 	}
 	var fastPlans []fastPlan
 	needSequential := false
@@ -222,6 +222,10 @@ func stagedTables(ctx context.Context, tx pgx.Tx) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("apply: list staged tables: %w", err)
 	}
+	return scanStagedTables(rows)
+}
+
+func scanStagedTables(rows pgx.Rows) ([]string, error) {
 	defer rows.Close()
 	var tables []string
 	for rows.Next() {
@@ -246,13 +250,50 @@ type stageProfile struct {
 	keys          []string // the key set when keySets == 1
 }
 
-// stageProfiles reads the profile and the distinct column keys of every staged
-// table in two scans of hs_stage, however many tables the batch touches.
-func stageProfiles(ctx context.Context, tx pgx.Tx) (map[string]*stageProfile, map[string][]string, error) {
-	rows, err := tx.Query(ctx, stageProfileSQL)
+// readStaged lists the staged tables, their profiles and their distinct column
+// keys: three scans of hs_stage sent as one pipelined batch, however many tables
+// the batch touches. The results are read in the order the statements were
+// queued.
+func readStaged(ctx context.Context, tx pgx.Tx) ([]string, map[string]*stageProfile, map[string][]string, error) {
+	var b pgx.Batch
+	b.Queue(tablesInStageSQL)
+	b.Queue(stageProfileSQL)
+	b.Queue(stageKeysSQL)
+	br := tx.SendBatch(ctx, &b)
+	defer func() { _ = br.Close() }()
+
+	rows, err := br.Query()
 	if err != nil {
-		return nil, nil, fmt.Errorf("apply: profile staged rows: %w", err)
+		return nil, nil, nil, fmt.Errorf("apply: list staged tables: %w", err)
 	}
+	tables, err := scanStagedTables(rows)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	rows, err = br.Query()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("apply: profile staged rows: %w", err)
+	}
+	profiles, err := scanStageProfiles(rows)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	rows, err = br.Query()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("apply: read staged columns: %w", err)
+	}
+	staged, err := scanStageKeys(rows)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := br.Close(); err != nil {
+		return nil, nil, nil, fmt.Errorf("apply: read staged rows: %w", err)
+	}
+	return tables, profiles, staged, nil
+}
+
+func scanStageProfiles(rows pgx.Rows) (map[string]*stageProfile, error) {
+	defer rows.Close()
 	profiles := make(map[string]*stageProfile)
 	for rows.Next() {
 		var (
@@ -263,8 +304,7 @@ func stageProfiles(ctx context.Context, tx pgx.Tx) (map[string]*stageProfile, ma
 			p      stageProfile
 		)
 		if err := rows.Scan(&name, &p.invalidObject, &op, &p.hasDelete, &count, &keyset); err != nil {
-			rows.Close()
-			return nil, nil, fmt.Errorf("apply: scan staged profile: %w", err)
+			return nil, fmt.Errorf("apply: scan staged profile: %w", err)
 		}
 		if op != nil {
 			p.invalidOp = *op
@@ -272,33 +312,31 @@ func stageProfiles(ctx context.Context, tx pgx.Tx) (map[string]*stageProfile, ma
 		p.keySets = count
 		if count == 1 && keyset != nil {
 			if err := json.Unmarshal([]byte(*keyset), &p.keys); err != nil {
-				rows.Close()
-				return nil, nil, fmt.Errorf("apply: decode staged keyset: %w", err)
+				return nil, fmt.Errorf("apply: decode staged keyset: %w", err)
 			}
 		}
 		profiles[name] = &p
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("apply: profile staged rows: %w", err)
+		return nil, fmt.Errorf("apply: profile staged rows: %w", err)
 	}
+	return profiles, nil
+}
 
-	keyRows, err := tx.Query(ctx, stageKeysSQL)
-	if err != nil {
-		return nil, nil, fmt.Errorf("apply: read staged columns: %w", err)
-	}
-	defer keyRows.Close()
+func scanStageKeys(rows pgx.Rows) (map[string][]string, error) {
+	defer rows.Close()
 	staged := make(map[string][]string)
-	for keyRows.Next() {
+	for rows.Next() {
 		var name, k string
-		if err := keyRows.Scan(&name, &k); err != nil {
-			return nil, nil, fmt.Errorf("apply: scan staged column: %w", err)
+		if err := rows.Scan(&name, &k); err != nil {
+			return nil, fmt.Errorf("apply: scan staged column: %w", err)
 		}
 		staged[name] = append(staged[name], k)
 	}
-	if err := keyRows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("apply: read staged columns: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("apply: read staged columns: %w", err)
 	}
-	return profiles, staged, nil
+	return staged, nil
 }
 
 // validateStagedTable reports the first problem in a table's staged rows, in
