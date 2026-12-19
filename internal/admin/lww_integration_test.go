@@ -364,3 +364,32 @@ func TestPurgeTombstones_RefusesSpokeAndInvalidRetention(t *testing.T) {
 		t.Fatalf("empty hub purge = (%+v, %v), want no-op", res, err)
 	}
 }
+
+func TestPurgeTombstones_RefusesNonApplyingRole(t *testing.T) {
+	ctx := context.Background()
+	pool := setupLWWPurgeDB(t, "hub")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+
+	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES ('hub', 'hub', 'active'), ('store1', 'store', 'active')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', 'shared', 5)`)
+	lwwInsertTombstone(t, ctx, pool, "c1", oldDeleted, oldDeleted, "store1")
+	lwwSeedDeleteTxn(t, ctx, pool, 5, "c1", oldDeleted, oldDeleted, "store1")
+	outboxBefore := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox`)
+
+	lwwPurgeExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('applying_role', 'other_role')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	_, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+	})
+	if !errors.Is(err, admin.ErrNotApplyingRole) {
+		t.Fatalf("PurgeTombstones err = %v, want ErrNotApplyingRole", err)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer WHERE customer_id = 'c1'`); got != 1 {
+		t.Fatalf("c1 deleted despite non-applying role")
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox`); got != outboxBefore {
+		t.Fatalf("hs_outbox count = %d, want %d", got, outboxBefore)
+	}
+}

@@ -200,6 +200,9 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 		if _, err := tx.Exec(ctx, adminLWWApplyingOnSQL); err != nil {
 			return fmt.Errorf("set applying on: %w", err)
 		}
+		if err := requireApplyingRole(ctx, tx); err != nil {
+			return err
+		}
 		for _, cand := range safe {
 			stmt, err := buildTombstoneDeleteSQL(cand.table)
 			if err != nil {

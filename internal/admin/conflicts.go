@@ -31,6 +31,9 @@ var (
 	// ErrConflictAcceptRace is returned when accepting a conflict keeps losing a
 	// concurrent row race across all bounded retry attempts.
 	ErrConflictAcceptRace = errors.New("admin: conflict target row changed concurrently")
+	// ErrNotApplyingRole is returned when an admin operation that relies on
+	// hubsync.applying = 'on' runs as a database role other than hs_meta.applying_role.
+	ErrNotApplyingRole = errors.New("admin: database role is not hs_meta.applying_role")
 
 	adminConflictListSQL         = sqlfs.Must("admin_conflict_list.sql")
 	adminConflictGetSQL          = sqlfs.Must("admin_conflict_get.sql")
@@ -39,7 +42,21 @@ var (
 	adminConflictColumnsSQL      = sqlfs.Must("admin_conflict_table_columns.sql")
 	adminConflictEmitSQL         = sqlfs.Must("admin_conflict_emit.sql")
 	adminIdentitySQL             = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminCheckApplyingRoleSQL    = sqlfs.Must("admin_check_applying_role.sql")
 )
+
+func requireApplyingRole(ctx context.Context, tx pgx.Tx) error {
+	var applying bool
+	var curRole, wantRole string
+	if err := tx.QueryRow(ctx, adminCheckApplyingRoleSQL).Scan(&applying, &curRole, &wantRole); err != nil {
+		return fmt.Errorf("check hs_applying(): %w", err)
+	}
+	if !applying {
+		return fmt.Errorf("%w: current_user %q does not match hs_meta.applying_role %q (connect as %q or re-run admin init)",
+			ErrNotApplyingRole, curRole, wantRole, wantRole)
+	}
+	return nil
+}
 
 // ConflictRow is one hs_conflict_log row with resolution metadata.
 type ConflictRow struct {
@@ -220,6 +237,9 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 		}
 		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
 			return fmt.Errorf("set applying on: %w", err)
+		}
+		if err := requireApplyingRole(ctx, tx); err != nil {
+			return err
 		}
 
 		var hasCurrent bool

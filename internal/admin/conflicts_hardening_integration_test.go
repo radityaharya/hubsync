@@ -357,3 +357,36 @@ func TestConflicts_AcceptBoundedRetryError(t *testing.T) {
 		})
 	}
 }
+
+func TestConflicts_AcceptRefusesNonApplyingRole(t *testing.T) {
+	ctx := context.Background()
+	pool := setupConflictDB(t)
+	id := seedConflict(t, pool, "local_won", "incoming")
+	lwwPurgeExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES ('applying_role', 'other_role')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+
+	clk := &clock.Fake{T: time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC)}
+	err := admin.AcceptConflict(ctx, pool, id, "alice", clk)
+	if !errors.Is(err, admin.ErrNotApplyingRole) {
+		t.Fatalf("AcceptConflict err = %v, want ErrNotApplyingRole", err)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.customer`); got != 0 {
+		t.Fatalf("customer rows after refused accept = %d, want 0", got)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM hs_outbox WHERE table_name = 'public.customer'`); got != 0 {
+		t.Fatalf("outbox rows after refused accept = %d, want 0", got)
+	}
+	after, err := admin.GetConflict(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("GetConflict: %v", err)
+	}
+	if after.Resolution != nil {
+		t.Fatalf("conflict resolution after refused accept = %v, want nil", *after.Resolution)
+	}
+
+	// Old-install fallback (missing hs_meta.applying_role) remains allowed.
+	lwwPurgeExec(t, pool, `DELETE FROM hs_meta WHERE key = 'applying_role'`)
+	if err := admin.AcceptConflict(ctx, pool, id, "alice", clk); err != nil {
+		t.Fatalf("AcceptConflict without applying_role: %v", err)
+	}
+}
