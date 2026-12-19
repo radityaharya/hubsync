@@ -139,14 +139,14 @@ func TestAdminPlanExplainParsingHelpers(t *testing.T) {
 }
 
 func TestAdminPlanExplainSQLRewriting(t *testing.T) {
-	bound, err := bindTargetParameter(`o.row_data->>'store_id' = :target AND o.op = 'I'`)
+	bound, hasTarget, err := bindTargetParameter(`o.row_data->>'store_id' = :target AND o.op = 'I'`)
 	if err != nil {
 		t.Fatalf("bindTargetParameter: %v", err)
 	}
-	if bound != `o.row_data->>'store_id' = $1::text AND o.op = 'I'` {
-		t.Errorf("bindTargetParameter = %q", bound)
+	if !hasTarget || bound != `o.row_data->>'store_id' = $1::text AND o.op = 'I'` {
+		t.Errorf("bindTargetParameter = (%q, %v)", bound, hasTarget)
 	}
-	if _, err := bindTargetParameter(`o.row_data->>'store_id' = :bogus`); err == nil ||
+	if _, _, err := bindTargetParameter(`o.row_data->>'store_id' = :bogus`); err == nil ||
 		!strings.Contains(err.Error(), "only :target") {
 		t.Errorf("bindTargetParameter unsupported err = %v", err)
 	}
@@ -173,17 +173,17 @@ func TestAdminPlanExplainSQLRewriting(t *testing.T) {
 		t.Error("outboxExplainQuery without $4 = nil error, want error")
 	}
 
-	tq, err := tableFilterExplainQuery("public.Price", `o.row_data->>'store_id' = :target`)
+	tq, hasTarget, err := tableFilterExplainQuery("public.Price", `o.row_data->>'store_id' = :target`)
 	if err != nil {
 		t.Fatalf("tableFilterExplainQuery: %v", err)
 	}
-	if !strings.Contains(tq, `"public"."Price"`) || !strings.Contains(tq, "$1::text") {
-		t.Errorf("tableFilterExplainQuery = %q", tq)
+	if !hasTarget || !strings.Contains(tq, `"public"."Price"`) || !strings.Contains(tq, "$1::text") {
+		t.Errorf("tableFilterExplainQuery = (%q, %v)", tq, hasTarget)
 	}
-	if _, err := tableFilterExplainQuery("a.b.c", `o.op = 'I'`); err == nil {
+	if _, _, err := tableFilterExplainQuery("a.b.c", `o.op = 'I'`); err == nil {
 		t.Error("tableFilterExplainQuery bad table = nil error, want error")
 	}
-	if _, err := tableFilterExplainQuery("public.price", `o.op = :bogus`); err == nil {
+	if _, _, err := tableFilterExplainQuery("public.price", `o.op = :bogus`); err == nil {
 		t.Error("tableFilterExplainQuery bad param = nil error, want error")
 	}
 }

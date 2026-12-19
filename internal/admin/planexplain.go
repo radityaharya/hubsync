@@ -352,11 +352,15 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
-			appQuery, err := tableFilterExplainQuery(r.Table, r.Filter)
+			appQuery, hasTarget, err := tableFilterExplainQuery(r.Table, r.Filter)
 			if err != nil {
 				return nil, err
 			}
-			appRaw, err := store.explain(ctx, appQuery, planCheckTarget)
+			var appArgs []any
+			if hasTarget {
+				appArgs = []any{planCheckTarget}
+			}
+			appRaw, err := store.explain(ctx, appQuery, appArgs...)
 			if err != nil {
 				var pgErr *pgconn.PgError
 				if errors.As(err, &pgErr) {
@@ -531,41 +535,43 @@ func replaceTargetParam(sql string) (string, bool) {
 	return b.String(), found
 }
 
-func tableFilterExplainQuery(table, filter string) (string, error) {
+func tableFilterExplainQuery(table, filter string) (string, bool, error) {
 	schema, name, err := parseTableName(table)
 	if err != nil {
-		return "", fmt.Errorf("plan explain: table %q: %w", table, err)
+		return "", false, fmt.Errorf("plan explain: table %q: %w", table, err)
 	}
-	rewritten, err := bindTargetParameter(filter)
+	rewritten, hasTarget, err := bindTargetParameter(filter)
 	if err != nil {
-		return "", fmt.Errorf("plan explain: filter for %s: %w", table, err)
+		return "", false, fmt.Errorf("plan explain: filter for %s: %w", table, err)
 	}
 	query := strings.Replace(adminPlanExplainTableFilterSQL, "{{table}}",
 		pgx.Identifier{schema, name}.Sanitize(), 1)
 	query = strings.Replace(query, planFilterPlaceholder, rewritten, 1)
-	return query, nil
+	return query, hasTarget, nil
 }
 
-func bindTargetParameter(expr string) (string, error) {
+func bindTargetParameter(expr string) (string, bool, error) {
 	toks, err := syncconf.FilterTokens(expr)
 	if err != nil {
-		return "", fmt.Errorf("invalid filter: %w", err)
+		return "", false, fmt.Errorf("invalid filter: %w", err)
 	}
 	var b strings.Builder
 	last := 0
+	hasTarget := false
 	for _, tok := range toks {
 		if tok.Kind != "param" {
 			continue
 		}
 		if tok.Val != "target" {
-			return "", fmt.Errorf("unsupported filter parameter :%s", tok.Val)
+			return "", false, fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
 		b.WriteString(expr[last:tok.Start])
 		b.WriteString("$1::text")
 		last = tok.End
+		hasTarget = true
 	}
 	b.WriteString(expr[last:])
-	return b.String(), nil
+	return b.String(), hasTarget, nil
 }
 
 func referencedFilterColumns(expr string) ([]string, error) {

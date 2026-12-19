@@ -279,6 +279,30 @@ func TestM2Explain_FilterUnknownColumn(t *testing.T) {
 	}
 }
 
+func TestM2Explain_TableFilterNoTargetPassesZeroArgs(t *testing.T) {
+	d := explainRouteDesired("public.price", "hub", "store", `o.row_data->>'active' = 'true'`, false)
+	store := &fakeExplainStore{
+		columns: map[string][]tableColumn{
+			"public.price": {{Name: "active", Type: "boolean", NotNull: true}},
+		},
+		stats: map[string]tableStat{
+			"public.price": {RelTuples: 200000},
+		},
+	}
+	if _, err := checkPlanExplainWith(context.Background(), store, d, explainRelations("public.price")); err != nil {
+		t.Fatalf("checkPlanExplainWith: %v", err)
+	}
+	if len(store.explainCalls) != 2 {
+		t.Fatalf("explainCalls = %d, want 2 (outbox + table)", len(store.explainCalls))
+	}
+	if got := len(store.explainCalls[0].args); got != 1 {
+		t.Fatalf("outbox EXPLAIN args = %d, want 1", got)
+	}
+	if got := len(store.explainCalls[1].args); got != 0 {
+		t.Fatalf("table EXPLAIN args without :target = %d, want 0 (query=%s)", got, store.explainCalls[1].query)
+	}
+}
+
 func TestM2Explain_FilterSeqScanWarning(t *testing.T) {
 	const resultPlan = `[{"Plan":{"Node Type":"Result"}}]`
 	seqPlan := func(relation string) string {
