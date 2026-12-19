@@ -225,6 +225,9 @@ First public version.
   the deliberate re-send legal.
   The hub sends `epoch` only to agents that announce it (`X-Hubsync-Features`),
   so agents of the previous release keep pulling during a rolling upgrade.
+- A hub push in flight while `admin node reload` runs can no longer commit after
+  it and restore the position row the reload deleted: the apply transaction
+  share-locks the node's `hs_node` row and re-reads its status.
 - A pulled batch the position guard refuses is reported to the hub as failed, so
   it no longer stays `sent` and is re-streamed forever.
 - A snapshot load on a spoke clears the position it remembered for the hub, so

@@ -3,8 +3,10 @@
 package apply_test
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -94,5 +96,54 @@ func TestApply_PositionGuard(t *testing.T) {
 	mustApply(body, apply.Applied)
 	if got := mustCount(t, pool, `SELECT applied_to_no FROM hs_peer_position WHERE peer = $1 AND channel = 'trading'`, testPeer); got != 8 {
 		t.Fatalf("epoch 0 batch moved the position to %d", got)
+	}
+}
+
+// A hub push that is mid-apply when admin node reload runs must not write the
+// position row back after the reload deleted it. The apply holds a key-share
+// lock on the node row, so the reload (FOR UPDATE) waits for it; once the
+// node is needs_load a following batch is refused.
+func TestApply_ReloadWaitsForInFlightHubApply(t *testing.T) {
+	pool := unroutedSetup(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	addStoreToHubRoute(t, pool, "app.items")
+	a := enforcingApplier(t, pool, false, nil)
+	ctx := context.Background()
+
+	// Hold the lock a concurrent reload would take, and flip the status as it
+	// would. An apply started now has to wait for it and then see needs_load.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hs_node WHERE node_id = $1 FOR UPDATE`, testPeer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE hs_node SET status = 'needs_load' WHERE node_id = $1`, testPeer); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		body := positionBatch(t, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e80"), 100, 0, 5, "1")
+		_, err := applyBatch(t, a, body)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("apply finished while the reload held the node row: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = <-done
+	if !errors.Is(err, wire.ErrReloadRequired) {
+		t.Fatalf("apply after reload = %v, want reload_required", err)
+	}
+	if n := mustCount(t, pool, `SELECT count(*) FROM hs_peer_position`); n != 0 {
+		t.Fatalf("hs_peer_position rows = %d after refused push, want 0", n)
 	}
 }

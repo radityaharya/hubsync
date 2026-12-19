@@ -34,6 +34,7 @@ var (
 	deferConstraintsSQL       = sqlfs.Must("apply_defer_constraints.sql")
 	insertAppliedSQL          = sqlfs.Must("apply_insert_applied.sql")
 	advancePositionSQL        = sqlfs.Must("apply_position_advance.sql")
+	lockPeerNodeSQL           = sqlfs.Must("apply_lock_peer_node.sql")
 	analyzeStageSQL           = sqlfs.Must("apply_analyze_stage.sql")
 	declareCursorSQL          = sqlfs.Must("apply_declare_cursor.sql")
 	fetchCursorSQL            = sqlfs.Must("apply_fetch_cursor.sql")
@@ -343,6 +344,22 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		}
 		if _, err := tx.Exec(ctx, deferConstraintsSQL); err != nil {
 			return fmt.Errorf("apply: defer constraints: %w", err)
+		}
+
+		// Hub only: hold the pushing node's hs_node row until commit so a
+		// concurrent admin node reload cannot interleave with this batch, and
+		// refuse the batch if the node is no longer active.
+		if a.enforceRoutes {
+			var status string
+			switch err := tx.QueryRow(ctx, lockPeerNodeSQL, peer).Scan(&status); {
+			case errors.Is(err, pgx.ErrNoRows):
+			case err != nil:
+				return fmt.Errorf("apply: lock node: %w", err)
+			case status == "needs_load" || status == "loading":
+				return wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pushing")
+			case status == "blocked" || status == "disabled":
+				return wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
+			}
 		}
 
 		tag, err := tx.Exec(ctx, insertAppliedSQL, peer, h.BatchID)
