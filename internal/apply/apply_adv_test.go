@@ -48,14 +48,16 @@ func TestAdvSQLBuilders_QuoteEveryIdentifier(t *testing.T) {
 	m := reservedMeta()
 	cols := m.writable
 	stmts := map[string]string{
-		"fast upsert":      buildFastUpsertSQL(m, cols),
-		"fast delete":      m.fastDeleteSQL,
-		"seq delete":       m.deleteSQL,
-		"lww fast upsert":  buildLWWUpsertSQL(m, cols, true),
-		"lww seq upsert":   buildLWWUpsertSQL(m, cols, false),
-		"lww conflict":     buildLWWConflictFastSQL(m),
-		"lww conflict row": buildLWWConflictRowSQL(m),
-		"lww relay":        buildLWWRelaySQL(m),
+		"fast upsert":          buildFastUpsertSQL(m, cols),
+		"fast delete":          m.fastDeleteSQL,
+		"seq delete":           m.deleteSQL,
+		"lww fast upsert":      buildLWWUpsertSQL(m, cols, true),
+		"lww seq upsert":       buildLWWUpsertSQL(m, cols, false),
+		"lww fast insert only": buildLWWInsertOnlySQL(m, cols, true),
+		"lww seq insert only":  buildLWWInsertOnlySQL(m, cols, false),
+		"lww conflict":         buildLWWConflictFastSQL(m),
+		"lww conflict row":     buildLWWConflictRowSQL(m),
+		"lww relay":            buildLWWRelaySQL(m),
 	}
 	for name, s := range stmts {
 		t.Run(name, func(t *testing.T) {
@@ -462,10 +464,12 @@ func TestAdvOverridingSystemValue_StatementShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	stmts := map[string]string{
-		"sequential":     up,
-		"fast":           buildFastUpsertSQL(m, m.writable),
-		"lww fast":       buildLWWUpsertSQL(m, m.writable, true),
-		"lww sequential": buildLWWUpsertSQL(m, m.writable, false),
+		"sequential":           up,
+		"fast":                 buildFastUpsertSQL(m, m.writable),
+		"lww fast":             buildLWWUpsertSQL(m, m.writable, true),
+		"lww sequential":       buildLWWUpsertSQL(m, m.writable, false),
+		"lww fast insert only": buildLWWInsertOnlySQL(m, m.writable, true),
+		"lww seq insert only":  buildLWWInsertOnlySQL(m, m.writable, false),
 	}
 	for name, s := range stmts {
 		if !strings.Contains(s, `("id", "n", "v") OVERRIDING SYSTEM VALUE SELECT`) {

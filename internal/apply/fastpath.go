@@ -59,6 +59,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		deleteSQL      string
 		hasDelete      bool
 		lww            bool
+		lwwInsertSQL   string
 		lwwConflictSQL string
 	}
 	var fastPlans []fastPlan
@@ -99,6 +100,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 			continue
 		}
 		var upsertSQL string
+		var lwwInsertSQL string
 		var lwwConflictSQL string
 		if keySets == 1 {
 			cols := writableForKeys(meta, keys)
@@ -106,6 +108,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 				return "", tally, fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
 			}
 			if meta.LWW {
+				lwwInsertSQL = meta.lwwInsertOnlySQL(cols, true)
 				upsertSQL = meta.lwwUpsertSQL(cols, true)
 				lwwConflictSQL = meta.lwwConflictFastSQL()
 			} else {
@@ -118,6 +121,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 			deleteSQL:      meta.fastDeleteSQL,
 			hasDelete:      hasDelete,
 			lww:            meta.LWW,
+			lwwInsertSQL:   lwwInsertSQL,
 			lwwConflictSQL: lwwConflictSQL,
 		})
 	}
@@ -147,19 +151,37 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 	}
 	for _, fp := range fastPlans {
 		if fp.lww {
+			if fp.upsertSQL == "" {
+				continue
+			}
+			// Insert brand-new keys first and record their (tableoid, ctid) in
+			// hs_lww_ins so concurrent inserters block on the unique index lock
+			// and then see the committed winner in logLWWConflictsFast, while
+			// rows inserted by this batch are skipped.
+			if _, err := tx.Exec(ctx, lwwClearInsSQL); err != nil {
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+			}
+			var stagedCount, insertedCount int64
+			if err := tx.QueryRow(ctx, fp.lwwInsertSQL, fp.name).Scan(&stagedCount, &insertedCount); err != nil {
+				if isFastConflict(err) {
+					return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
+				}
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+			}
+			if insertedCount == stagedCount {
+				continue
+			}
 			if err := logLWWConflictsFast(ctx, tx, fp.name, fp.lwwConflictSQL, tally); err != nil {
 				if isFastConflict(err) {
 					return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 				}
 				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
-			if fp.upsertSQL != "" {
-				if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
-					if isFastConflict(err) {
-						return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
-					}
-					return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
+			if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
+				if isFastConflict(err) {
+					return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 				}
+				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
 			continue
 		}

@@ -283,6 +283,7 @@ func (a *Applier) setPath(path string) {
 type stagedRow struct {
 	commitNo  int64
 	seq       int64
+	origin    string
 	tableName string
 	op        string
 	pk        string
@@ -597,7 +598,7 @@ func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, table
 		chunk := make([]stagedRow, 0, 1000)
 		for rows.Next() {
 			var r stagedRow
-			if err := rows.Scan(&r.commitNo, &r.seq, &r.tableName, &r.op, &r.pk, &r.rowData); err != nil {
+			if err := rows.Scan(&r.commitNo, &r.seq, &r.origin, &r.tableName, &r.op, &r.pk, &r.rowData); err != nil {
 				rows.Close()
 				return fmt.Errorf("apply: scan staged row: %w", err)
 			}
@@ -646,8 +647,21 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *c
 		if err := validateLWWIncomingRow(r.tableName, rowKeys); err != nil {
 			return err
 		}
+		// Insert brand-new keys first so concurrent inserters block on the
+		// unique index lock and then observe the committed winner below.
+		insertStmt, err := meta.lwwRowInsertOnlySQL(rowKeys)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, insertStmt, r.rowData)
+		if err != nil {
+			return fmt.Errorf("apply: table %s: %w", r.tableName, err)
+		}
+		if tag.RowsAffected() == 1 {
+			return nil
+		}
 		conflictStmt := meta.lwwConflictRowSQL()
-		if err := logLWWConflictRow(ctx, tx, r.tableName, conflictStmt, r.commitNo, r.seq, r.pk, r.rowData, tally); err != nil {
+		if err := logLWWConflictRow(ctx, tx, r.tableName, conflictStmt, r.origin, r.pk, r.rowData, tally); err != nil {
 			return fmt.Errorf("apply: table %s: %w", r.tableName, err)
 		}
 		upsertStmt, err := meta.lwwRowUpsertSQL(rowKeys)

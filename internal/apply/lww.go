@@ -21,6 +21,7 @@ var (
 	lwwMissingColumnsSQL = sqlfs.Must("apply_lww_missing_columns.sql")
 	lwwDeletePKSQL       = sqlfs.Must("apply_lww_delete_pk.sql")
 	lwwFutureRowsSQL     = sqlfs.Must("apply_lww_future_rows.sql")
+	lwwClearInsSQL       = sqlfs.Must("apply_lww_clear_ins.sql")
 )
 
 // ErrFutureTimestamp is the distinct classification for an LWW row whose
@@ -243,6 +244,30 @@ func (m *tableMeta) lwwCachedSQL(key string, build func() string) string {
 	return q
 }
 
+func (m *tableMeta) lwwInsertOnlySQL(cols []string, fast bool) string {
+	prefix := "lww-ins-seq\x00"
+	if fast {
+		prefix = "lww-ins-fast\x00"
+	}
+	key := prefix + strings.Join(cols, "\x00")
+	return m.lwwCachedSQL(key, func() string {
+		return buildLWWInsertOnlySQL(m, cols, fast)
+	})
+}
+
+func (m *tableMeta) lwwRowInsertOnlySQL(present map[string]json.RawMessage) (string, error) {
+	cols := make([]string, 0, len(m.writable))
+	for _, c := range m.writable {
+		if _, ok := present[c]; ok {
+			cols = append(cols, c)
+		}
+	}
+	if len(cols) == 0 {
+		return "", fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
+	}
+	return m.lwwInsertOnlySQL(cols, false), nil
+}
+
 func (m *tableMeta) lwwUpsertSQL(cols []string, fast bool) string {
 	prefix := "lww-seq\x00"
 	if fast {
@@ -277,6 +302,39 @@ func (m *tableMeta) lwwConflictRowSQL() string {
 	return m.lwwCachedSQL("lww-conflict-row", func() string {
 		return buildLWWConflictRowSQL(m)
 	})
+}
+
+func buildLWWInsertOnlySQL(m *tableMeta, cols []string, fast bool) string {
+	quotedCols := make([]string, len(cols))
+	selectExprs := make([]string, len(cols))
+	for i, c := range cols {
+		quotedCols[i] = pgx.Identifier{c}.Sanitize()
+		selectExprs[i] = fidelityLWWColExpr(c, fast)
+	}
+	if fast {
+		return fmt.Sprintf(
+			"WITH last AS (SELECT row_data, commit_no, seq FROM (%s) l WHERE l.op <> 'D'), "+
+				"ins AS (INSERT INTO %s (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) DO NOTHING RETURNING tableoid, ctid), "+
+				"saved AS (INSERT INTO hs_lww_ins (rel, tid) SELECT tableoid, ctid FROM ins) "+
+				"SELECT (SELECT count(*) FROM last), (SELECT count(*) FROM ins)",
+			m.stageCollapse().lwwLastPerKey("op", "row_data", "commit_no", "seq"),
+			m.quoted,
+			strings.Join(quotedCols, ", "),
+			m.overridingClause(cols),
+			strings.Join(selectExprs, ", "),
+			m.quoted,
+			strings.Join(m.pkQuoted, ", "),
+		)
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO NOTHING",
+		m.quoted,
+		strings.Join(quotedCols, ", "),
+		m.overridingClause(cols),
+		strings.Join(selectExprs, ", "),
+		m.quoted,
+		strings.Join(m.pkQuoted, ", "),
+	)
 }
 
 func buildLWWUpsertSQL(m *tableMeta, cols []string, fast bool) string {
@@ -322,12 +380,18 @@ func buildLWWUpsertSQL(m *tableMeta, cols []string, fast bool) string {
 	return b.String()
 }
 
-func lwwConflictInsertTail(m *tableMeta) string {
+func lwwConflictInsertTail(m *tableMeta, excludeInserted bool) string {
 	left := make([]string, len(m.pkQuoted))
 	right := make([]string, len(m.pkQuoted))
 	for i, q := range m.pkQuoted {
 		left[i] = "t." + q
 		right[i] = fmt.Sprintf("i.k%d", i)
+	}
+	exclude := ""
+	if excludeInserted {
+		// Skip rows this batch just inserted via ON CONFLICT DO NOTHING so
+		// DEFAULT or GENERATED columns never produce phantom conflicts.
+		exclude = "\n   WHERE NOT EXISTS (SELECT 1 FROM hs_lww_ins x WHERE x.rel = t.tableoid AND x.tid = t.ctid)"
 	}
 	// updated_by compares as text in COLLATE "C" (unsigned byte order) so every
 	// node agrees on ties regardless of database locale; a tie keeps the local
@@ -346,7 +410,7 @@ loc AS MATERIALIZED (
   SELECT i.pk, i.origin, i.row_data, i.inc_row, i.updated_at AS i_at, i.updated_by AS i_by,
          to_jsonb(t) AS local_row, t.updated_at AS l_at, t.updated_by AS l_by
     FROM inc i
-    JOIN %s AS t ON (%s) = (%s)
+    JOIN %s AS t ON (%s) = (%s)%s
      FOR UPDATE OF t
 )
 INSERT INTO hs_conflict_log (table_name, pk, origin, decision, local_row, incoming)
@@ -357,7 +421,7 @@ SELECT $1, pk, origin,
   FROM loc
  WHERE inc_row IS DISTINCT FROM local_row
 RETURNING decision`,
-		m.quoted, strings.Join(left, ", "), strings.Join(right, ", "))
+		m.quoted, strings.Join(left, ", "), strings.Join(right, ", "), exclude)
 }
 
 func buildLWWConflictFastSQL(m *tableMeta) string {
@@ -372,7 +436,7 @@ func buildLWWConflictFastSQL(m *tableMeta) string {
 			"SELECT l.pk, l.origin, l.row_data, r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s "+
 			"FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r"+
 			")",
-		strings.Join(keySelects, ", "), m.quoted) + lwwConflictInsertTail(m)
+		strings.Join(keySelects, ", "), m.quoted) + lwwConflictInsertTail(m, true)
 }
 
 func buildLWWConflictRowSQL(m *tableMeta) string {
@@ -380,18 +444,14 @@ func buildLWWConflictRowSQL(m *tableMeta) string {
 	for i, q := range m.pkQuoted {
 		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
 	}
-	// The sequential cursor does not carry origin, so read it from the staged
-	// row by its unique (table_name, commit_no, seq, pk) key in this statement.
+	// origin comes directly from the sequential cursor (hs_apply_cursor) as $2.
 	return fmt.Sprintf(
-		"WITH origin_row AS ("+
-			"SELECT origin FROM hs_stage "+
-			"WHERE table_name = $1 AND commit_no = $2 AND seq = $3 AND pk = $4::jsonb LIMIT 1"+
-			"), inc AS ("+
-			"SELECT $4::jsonb AS pk, o.origin AS origin, $5::jsonb AS row_data, "+
+		"WITH inc AS ("+
+			"SELECT $3::jsonb AS pk, $2::text AS origin, $4::jsonb AS row_data, "+
 			"r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s "+
-			"FROM origin_row o, jsonb_populate_record(NULL::%s, $5::jsonb) AS r"+
+			"FROM jsonb_populate_record(NULL::%s, $4::jsonb) AS r"+
 			")",
-		strings.Join(keySelects, ", "), m.quoted) + lwwConflictInsertTail(m)
+		strings.Join(keySelects, ", "), m.quoted) + lwwConflictInsertTail(m, false)
 }
 
 func logLWWConflictsFast(ctx context.Context, tx pgx.Tx, tableName, stmt string, tally *conflictTally) error {
@@ -410,8 +470,8 @@ func logLWWConflictsFast(ctx context.Context, tx pgx.Tx, tableName, stmt string,
 	return rows.Err()
 }
 
-func logLWWConflictRow(ctx context.Context, tx pgx.Tx, tableName, stmt string, commitNo, seq int64, pk, rowData string, tally *conflictTally) error {
-	rows, err := tx.Query(ctx, stmt, tableName, commitNo, seq, pk, rowData)
+func logLWWConflictRow(ctx context.Context, tx pgx.Tx, tableName, stmt, origin, pk, rowData string, tally *conflictTally) error {
+	rows, err := tx.Query(ctx, stmt, tableName, origin, pk, rowData)
 	if err != nil {
 		return err
 	}
