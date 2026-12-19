@@ -34,12 +34,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	// nodes still read it: they need the config to bootstrap.
 	status, haveStatus := nodeStatusFromContext(r.Context())
 	if !haveStatus && s.lookup != nil {
-		if _, readStatus, err := s.controlLookup().TokenHash(r.Context(), nodeID); err == nil {
-			status = readStatus
-		} else if wireStatus, _ := wire.Status(err); wireStatus == http.StatusTooManyRequests {
-			wire.WriteError(w, err)
+		_, readStatus, lookupErr := s.controlLookup().TokenHash(r.Context(), nodeID)
+		if lookupErr != nil {
+			wire.WriteError(w, pushLookupError(lookupErr))
 			return
 		}
+		status = readStatus
 	}
 	if status == "blocked" || status == "disabled" {
 		wire.WriteError(w, wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked"))

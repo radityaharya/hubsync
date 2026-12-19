@@ -100,7 +100,10 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(maxDuration))
-	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	defer func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 
 	// Spool and validate the body before taking an admission slot: a slow or
 	// hostile upload costs bounded memory/disk under deadlines, never an apply

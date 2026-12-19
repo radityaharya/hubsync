@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -8,6 +9,10 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"hubsync/internal/wire"
 )
 
 func TestHubConfig_SinceParsing(t *testing.T) {
@@ -75,5 +80,40 @@ func TestResolveLWWMaxFutureSkew(t *testing.T) {
 	neg := -time.Second
 	if _, err := resolveLWWMaxFutureSkew(&neg); err == nil || errors.Is(err, nil) {
 		t.Fatal("negative skew accepted, want validation error")
+	}
+}
+
+type errNodeLookup struct{ err error }
+
+func (l errNodeLookup) TokenHash(context.Context, string) ([]byte, string, error) {
+	return nil, "", l.err
+}
+
+func TestHubConfig_FailsClosedOnStatusLookupError(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+	}{
+		{"missing node", pgx.ErrNoRows, http.StatusUnauthorized},
+		{"busy", wire.Errorf(wire.ErrChannelBusy, time.Second, "busy"), http.StatusTooManyRequests},
+		{"canceled", context.Canceled, http.StatusServiceUnavailable},
+		{"db error", errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{
+				nodeID: "hub",
+				log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+				lookup: errNodeLookup{err: tc.err},
+			}
+			req := httptest.NewRequest(http.MethodGet, "/v1/config?since=0", nil)
+			req = req.WithContext(context.WithValue(req.Context(), nodeContextKey{}, "store1"))
+			rec := httptest.NewRecorder()
+			s.handleConfig(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
 	}
 }
