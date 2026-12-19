@@ -25,7 +25,7 @@ Hubsync syncs PostgreSQL between a hub and many spokes (stores) with an outbox, 
 | `internal/sim` | Deterministic simulation and the soak driver |
 | `internal/admin`, `internal/verify` | Plan/apply of `sync.yaml`, drift checks |
 | `sql/*.sql` | Embedded SQL, loaded with `sqlfs.Must("name.sql")` |
-| `migrations/` | Numbered schema migrations (`00011_...sql`) |
+| `migrations/` | Numbered schema migrations (`00013_...sql`) |
 | `test/` | Cross-package suites, among them `bench`, `chaos`, `ha`, `restore`, `smoke`, `security`, `tlscheck`, `upgrade` |
 | `docs/` | `spec.md`, runbooks, design notes (proposals), generated CLI reference |
 

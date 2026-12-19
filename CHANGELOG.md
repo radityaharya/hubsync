@@ -211,6 +211,41 @@ First public version.
   rejected.
 - The agent refuses to follow an `https` to `http` redirect, so the bearer
   token is never resent in plaintext.
+- Database pools recycle connections after 1 hour (5 minutes of jitter), close
+  them after 15 idle minutes, health-check every 30 seconds, and use a 10 second
+  connect timeout unless the DSN sets `connect_timeout`.
+- The fast apply path reads the staged rows twice per batch (one profile scan and
+  one column-name scan) instead of five probes per table, so validation cost no
+  longer grows with the number of tables in the batch.
+- A receiver refuses a batch that re-sends a range it already applied under the
+  same sender epoch (`bad_batch`, reason `position_mismatch`), so a spoke or hub
+  restored from a backup can no longer overwrite newer rows with a stale re-cut
+  range. Admin rewind, node reload and operator skip bump the sender's cursor
+  epoch (migration 00013, `hs_peer_position`, header field `epoch`), which makes
+  the deliberate re-send legal.
+  The hub sends `epoch` only to agents that announce it (`X-Hubsync-Features`),
+  so agents of the previous release keep pulling during a rolling upgrade.
+- A hub push in flight while `admin node reload` runs can no longer commit after
+  it and restore the position row the reload deleted: the apply transaction
+  share-locks the node's `hs_node` row and re-reads its status.
+- A pulled batch the position guard refuses is reported to the hub as failed, so
+  it no longer stays `sent` and is re-streamed forever.
+- A snapshot load on a spoke clears the position it remembered for the hub, so
+  batches of the rebuilt cursor are not refused after a reload.
+- `admin rewind` and `admin rewind --local` also move unacked batches and
+  channels without a cursor row into the new epoch.
+- The batch cutter now honours the channel's `max_bytes` (default 32 MiB),
+  measured from the stored jsonb sizes of the candidate transactions, so a
+  channel of large rows no longer builds batches near the body cap. The NDJSON
+  line limit is 8 MiB, because a 1 MiB row full of control characters expands
+  about 6x in its text form and was refused on every retry at 4 MiB.
+- The batch cutter measures `max_bytes` by the text length of each row (what
+  goes on the wire), not the stored jsonb size: TOAST compresses repetitive rows
+  to a fraction of that, so a batch could exceed the cap many times over.
+- `hubsync hub` records the WAL timeline in `hs_meta` and, on the first start
+  after a standby promotion, moves every send cursor to a new epoch so spokes
+  accept commit ranges the promoted standby numbered below ones they already
+  applied (asynchronous failover).
 
 ### Known limitations
 

@@ -24,6 +24,7 @@ var (
 	adminReloadNodeStatusSQL = sqlfs.Must("admin_reload_node_status.sql")
 	adminReloadDeleteCursSQL = sqlfs.Must("admin_reload_delete_cursors.sql")
 	adminReloadDeleteBatcSQL = sqlfs.Must("admin_reload_delete_batches.sql")
+	adminReloadDeletePosSQL  = sqlfs.Must("admin_reload_delete_positions.sql")
 )
 
 // ReloadNode forces a node back to needs_load on the hub so its next /hello
@@ -64,6 +65,11 @@ func ReloadNode(ctx context.Context, pool *pgxpool.Pool, node string) error {
 		}
 		if _, err := tx.Exec(ctx, adminReloadDeleteBatcSQL, node); err != nil {
 			return fmt.Errorf("delete unacked batches: %w", err)
+		}
+		// Forget what was applied from the node: after a restore the node's
+		// re-pushed history is deliberate (spec section 8, position guard).
+		if _, err := tx.Exec(ctx, adminReloadDeletePosSQL, node); err != nil {
+			return fmt.Errorf("delete peer positions: %w", err)
 		}
 		return nil
 	})

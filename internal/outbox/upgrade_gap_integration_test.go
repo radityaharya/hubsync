@@ -74,8 +74,8 @@ func TestUpgrade_FromSchema7_GapCheckWithoutPurgeWatermark(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatalf("migrate up to head: %v", err)
 	}
-	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 11 {
-		t.Fatalf("schema version after upgrade = %d, %v; want 11", v, err)
+	if v, err := db.MigrationVersion(ctx, pool); err != nil || v != 13 {
+		t.Fatalf("schema version after upgrade = %d, %v; want 13", v, err)
 	}
 	if n := mustQueryInt(t, ctx, pool, `SELECT count(*) FROM hs_meta WHERE key LIKE 'purge_watermark%'`); n != 0 {
 		t.Fatalf("purge_watermark keys after upgrade = %d, want 0 (fallback path)", n)

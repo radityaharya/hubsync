@@ -26,6 +26,9 @@ var (
 	adminRewindCursorsSQL       = sqlfs.Must("admin_rewind_cursors.sql")
 	adminRewindTxnsSQL          = sqlfs.Must("admin_rewind_txns.sql")
 	adminRewindDeleteBatchesSQL = sqlfs.Must("admin_rewind_delete_batches.sql")
+	adminRewindBumpEpochSQL     = sqlfs.Must("admin_rewind_bump_epoch.sql")
+	adminRewindBumpFloorSQL     = sqlfs.Must("admin_rewind_bump_floor.sql")
+	adminRewindBumpBatchesSQL   = sqlfs.Must("admin_rewind_bump_batches.sql")
 	adminRewindSetCursorSQL     = sqlfs.Must("admin_rewind_set_cursor.sql")
 )
 
@@ -179,6 +182,13 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 				res.TruncatedChannels = append(res.TruncatedChannels, ch)
 			}
 		}
+		// A rewind is the operator saying "this peer may see ranges again": a
+		// cursor that did not move still re-cuts old ranges when this node was
+		// itself restored, so every cursor of the peer gets a new epoch and the
+		// peer's position guard accepts the re-send.
+		if err := bumpPeerEpochs(ctx, tx, node); err != nil {
+			return err
+		}
 		// Report cursors whose entire outbox history is gone when the target day
 		// partition is no longer attached, without moving them below zero.
 		for ch, ackedNo := range cursors {
@@ -203,4 +213,22 @@ func Rewind(ctx context.Context, pool *pgxpool.Pool, node string, to time.Time, 
 	)
 	logaudit.Log(ctx, slog.Default(), by, "rewind.node", node, "to", toUTC.Format(time.RFC3339))
 	return res, nil
+}
+
+// bumpPeerEpochs moves everything the sender will send to peer into a new
+// epoch: its cursors, its unacked batches (re-served under their old ids, so a
+// receiver that already applied one still answers duplicate) and the per-peer
+// floor that batches of a channel without a cursor row take.
+func bumpPeerEpochs(ctx context.Context, tx pgx.Tx, peer string) error {
+	if _, err := tx.Exec(ctx, adminRewindBumpEpochSQL, peer); err != nil {
+		return fmt.Errorf("bump epochs: %w", err)
+	}
+	var floor int64
+	if err := tx.QueryRow(ctx, adminRewindBumpFloorSQL, peer).Scan(&floor); err != nil {
+		return fmt.Errorf("bump epoch floor: %w", err)
+	}
+	if _, err := tx.Exec(ctx, adminRewindBumpBatchesSQL, peer, floor); err != nil {
+		return fmt.Errorf("bump open batch epochs: %w", err)
+	}
+	return nil
 }

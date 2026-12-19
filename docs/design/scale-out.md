@@ -96,7 +96,7 @@ Non-goals:
      (one commit per batch, spec §5), but many small spoke batches or hub
      writes hit the ceiling. Hub apply throughput must be measured as both
      rows/s and commits/s.
-   - `max_bytes` is documented but not implemented in the batch cutter: only
+   - (Implemented since: the cutter now honours `max_bytes`; the text below describes the earlier state.) `max_bytes` was documented but not implemented in the batch cutter: only
      `max_rows` bounds a batch (`internal/outbox/cutter.go:4-7`, `:195-215`,
      `sql/outbox_cut_candidates.sql`). Wide rows or large JSON leave byte-size
      behavior and memory/network cost unpredictable.

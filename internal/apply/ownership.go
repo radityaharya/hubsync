@@ -6,6 +6,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"hubsync/internal/wire"
+
 	sqlfs "hubsync/sql"
 )
 
@@ -13,7 +15,15 @@ import (
 const (
 	ReasonOriginMismatch = "origin_mismatch"
 	ReasonOwnerViolation = "owner_violation"
+	// ReasonPositionMismatch counts one batch (at least one row) refused by the
+	// position guard: it re-sends a range the receiver already applied.
+	ReasonPositionMismatch = "position_mismatch"
 )
+
+// ErrPositionMismatch is returned for a batch the position guard refused. It
+// wraps wire.ErrBadBatch, so a receiver that maps bad_batch keeps working, and
+// lets the agent report the refusal to the hub as a failed batch.
+var ErrPositionMismatch = fmt.Errorf("%w: position mismatch", wire.ErrBadBatch)
 
 var (
 	checkOriginSQL = sqlfs.Must("apply_check_origin.sql")

@@ -1067,3 +1067,30 @@ func TestTLOAD_SnapshotReleasedOnFinishAndTTL(t *testing.T) {
 		t.Fatalf("idempotent finish of first load status = %d, want 200", code)
 	}
 }
+
+// A snapshot load discards the position remembered for the hub's earlier
+// batches, so batches of the rebuilt cursor are not refused as a re-cut range.
+func TestTLOAD_LoadClearsHubPosition(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	setupLoadSchema(t, hubPool)
+	setupLoadSchema(t, spokePool)
+	registerLoadConfig(t, hubPool)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	loadExec(t, spokePool, `INSERT INTO hs_peer_position (peer, channel, epoch, applied_to_no, last_batch_id)
+		VALUES ('hub', 'catalog', 5, 500, gen_random_uuid())`)
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var n int
+	if err := spokePool.QueryRow(ctx, `SELECT count(*) FROM hs_peer_position WHERE peer = 'hub'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("hub positions after load = %d, want 0", n)
+	}
+}

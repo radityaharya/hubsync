@@ -529,3 +529,47 @@ func rewindLocalReadRows(t *testing.T, pool *pgxpool.Pool) []string {
 	sort.Strings(out)
 	return out
 }
+
+// A rewind moves unacked batches and channels without a cursor row into the
+// new epoch too, so the hub does not refuse them as a re-cut range.
+func TestRewindLocal_BumpsOpenBatchesAndCursorlessChannels(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	rewindLocalAddSpokeSelf(t, pool, "store1")
+	rewindLocalExec(t, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1), ('other', 1)`)
+
+	day := rewindLocalDay(t, pool).AddDate(0, 0, -1)
+	base := day.Add(1 * time.Hour)
+	for i := 1; i <= 3; i++ {
+		rewindLocalSeedTxn(t, ctx, pool, "trading", int64(i), i, base.Add(time.Duration(i)*time.Minute))
+	}
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	// Cut one batch and leave it unacked, so it stays open.
+	b, err := cutter.Next(ctx, "hub", "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next: %v %v", b, err)
+	}
+	before := rewindLocalQueryInt(t, pool, `SELECT epoch FROM hs_batch WHERE batch_id = $1`, b.ID)
+
+	if _, err := admin.RewindLocal(ctx, pool, base.Add(30*time.Minute), "tester"); err != nil {
+		t.Fatalf("RewindLocal: %v", err)
+	}
+	floor := rewindLocalQueryInt(t, pool, `SELECT value::bigint FROM hs_meta WHERE key = 'epoch_floor:hub'`)
+	if floor <= before {
+		t.Fatalf("floor = %d, want > batch epoch before %d", floor, before)
+	}
+	if n := rewindLocalQueryInt(t, pool,
+		`SELECT count(*) FROM hs_batch WHERE peer = 'hub' AND status IN ('ready','sent','failed') AND epoch < $1`, floor); n != 0 {
+		t.Fatalf("%d open batch(es) still below the floor %d", n, floor)
+	}
+
+	// A channel with no cursor row takes the floor for its first batch.
+	rewindLocalSeedTxn(t, ctx, pool, "other", 10, 10, base.Add(40*time.Minute))
+	nb, err := cutter.Next(ctx, "hub", "other")
+	if err != nil || nb == nil {
+		t.Fatalf("Next(other): %v %v", nb, err)
+	}
+	if got := rewindLocalQueryInt(t, pool, `SELECT epoch FROM hs_batch WHERE batch_id = $1`, nb.ID); got < floor {
+		t.Fatalf("batch on a cursor-less channel epoch = %d, want >= floor %d", got, floor)
+	}
+}

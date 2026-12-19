@@ -1279,6 +1279,67 @@ func TestNext_MaxRowsBoundary(t *testing.T) {
 	}
 }
 
+// TestNext_MaxBytesBoundary checks that a batch stops at the channel's
+// max_bytes even when max_rows is far away, always takes the first transaction
+// however large, and still drains every row exactly once.
+func TestNext_MaxBytesBoundary(t *testing.T) {
+	pool, ctx := setup(t)
+	big := strings.Repeat("x", 1500)
+	for i := 1; i <= 6; i++ {
+		insertOne(t, ctx, pool, i, big)
+	}
+	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows, max_bytes) VALUES ($1, 20000, 4000)`, testChannel)
+	c := outbox.New(outbox.Options{Pool: pool})
+
+	var txns []int
+	for {
+		b, err := c.Next(ctx, "hub", testChannel)
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if b == nil {
+			break
+		}
+		txns = append(txns, b.TxnCount)
+		if err := c.Ack(ctx, b.ID); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+	}
+	// ~1.6 KB per row against a 4000 byte cap: two rows fit, the third crosses.
+	if len(txns) != 3 || txns[0] != 2 || txns[1] != 2 || txns[2] != 2 {
+		t.Fatalf("txn counts per batch = %v, want [2 2 2]", txns)
+	}
+
+	// A single transaction larger than max_bytes is still taken whole.
+	mustExec(t, ctx, pool, `UPDATE hs_channel SET max_bytes = 1024 WHERE channel = $1`, testChannel)
+	insertOne(t, ctx, pool, 7, big)
+	b, err := c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil || b.TxnCount != 1 {
+		t.Fatalf("oversized txn batch = (%+v, %v), want one txn", b, err)
+	}
+}
+
+// max_bytes counts the wire size of a row, not its TOAST-compressed size: rows
+// that compress to a few hundred bytes still split into batches of their real
+// size.
+func TestNext_MaxBytesCountsUncompressedSize(t *testing.T) {
+	pool, ctx := setup(t)
+	big := strings.Repeat("abcdefgh", 2500) // 20 KB of text, compresses to well under 1 KB
+	for i := 1; i <= 6; i++ {
+		insertOne(t, ctx, pool, i, big)
+	}
+	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows, max_bytes) VALUES ($1, 20000, 50000)`, testChannel)
+	c := outbox.New(outbox.Options{Pool: pool})
+	b, err := c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("Next: %v %v", b, err)
+	}
+	// 20 KB per row against 50000: two rows fit, the third crosses.
+	if b.TxnCount != 2 {
+		t.Fatalf("txns in first batch = %d, want 2 (stored size would have allowed all 6)", b.TxnCount)
+	}
+}
+
 // TestNew_CustomOptions checks injected IDs, Clock and Routing defaults are
 // wired into New.
 func TestNew_CustomOptions(t *testing.T) {

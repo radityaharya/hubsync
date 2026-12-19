@@ -2,9 +2,10 @@
 // stream described in spec section 5.
 //
 // M1 notes:
-//   - max_bytes is approximated by row counts: a batch is bounded by the
-//     channel's max_rows (default 20000 when the channel has no hs_channel
-//     row); per-row byte sizes are not measured yet.
+//   - A batch is bounded by the channel's max_rows (default 20000 when the
+//     channel has no hs_channel row) and max_bytes (default 32 MiB), measured
+//     as stored jsonb size plus framing. Both are soft: the first transaction
+//     is always taken.
 //   - Next may return a batch whose routed content is empty (Stream returns 0);
 //     callers may Ack such a batch without sending it.
 //   - The Routing predicate SQL is appended after the fixed $1..$3 arguments
@@ -33,6 +34,7 @@ import (
 
 const (
 	defaultMaxRows        = int64(20000)
+	defaultMaxBytes       = int64(32 << 20)
 	defaultMaxAttempt int = 10
 	maxLastErrorRunes     = 1000
 
@@ -140,6 +142,7 @@ type Batch struct {
 	Channel  string
 	FromNo   int64
 	ToNo     int64
+	Epoch    int64 // cursor epoch the batch was cut under (migration 00013)
 	TxnCount int
 	RowCount int
 	Status   string
@@ -271,7 +274,7 @@ func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, e
 	var b Batch
 	err := c.pool.QueryRow(ctx, sqlOpenBatch, peer, channel).Scan(
 		&b.ID, &b.Peer, &b.Channel, &b.FromNo, &b.ToNo,
-		&b.TxnCount, &b.RowCount, &b.Status, &b.Attempts,
+		&b.TxnCount, &b.RowCount, &b.Status, &b.Attempts, &b.Epoch,
 	)
 	if err != nil {
 		return nil, err
@@ -295,24 +298,27 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 
 		var ackedNo, lastNo, lastRows int64
 		var g GapInfo
-		maxRows := defaultMaxRows
+		maxRows, maxBytes := defaultMaxRows, defaultMaxBytes
 		count := 0
 		for rows.Next() {
-			var chMaxRows, commitNo, rowsSoFar *int64
-			if err := rows.Scan(&ackedNo, &chMaxRows,
+			var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
+			if err := rows.Scan(&ackedNo, &chMaxRows, &chMaxBytes,
 				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
-				&commitNo, &rowsSoFar); err != nil {
+				&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
 			g.AckedNo = ackedNo
 			if chMaxRows != nil {
 				maxRows = *chMaxRows
 			}
+			if chMaxBytes != nil {
+				maxBytes = *chMaxBytes
+			}
 			if commitNo == nil { // no candidate after the cursor
 				break
 			}
 			// Always take at least the first transaction, however large.
-			if count > 0 && *rowsSoFar > maxRows {
+			if count > 0 && (*rowsSoFar > maxRows || (bytesSoFar != nil && *bytesSoFar > maxBytes)) {
 				break
 			}
 			lastNo = *commitNo
@@ -348,10 +354,10 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 			Status:   "ready",
 			Attempts: 0,
 		}
-		if _, err := tx.Exec(ctx, sqlInsertBatch,
+		if err := tx.QueryRow(ctx, sqlInsertBatch,
 			rec.ID, rec.Peer, rec.Channel, rec.FromNo, rec.ToNo,
 			rec.TxnCount, rec.RowCount, c.clk.Now(),
-		); err != nil {
+		).Scan(&rec.Epoch); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "hs_batch_one_open" {
 				return errBatchConflict

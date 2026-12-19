@@ -521,7 +521,7 @@ func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 	if err := inst.Install(ctx, "public.items_stmt"); err != nil {
 		t.Fatalf("Install statement: %v", err)
 	}
-	for _, v := range []string{"00011", "00010", "00009"} {
+	for _, v := range []string{"00013", "00012", "00011", "00010", "00009"} {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down %s: %v", v, err)
 		}
@@ -536,7 +536,7 @@ func TestMigration00009_UpgradesExistingTriggers(t *testing.T) {
 		t.Fatalf("hs_no_truncate tgenabled after down = %q, want O", state)
 	}
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
-		t.Fatalf("migrate up 00009 to 00011: %v", err)
+		t.Fatalf("migrate up 00009 to 00013: %v", err)
 	}
 	var notAlways int
 	if err := pool.QueryRow(ctx, `

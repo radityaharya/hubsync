@@ -16,6 +16,7 @@ FROM (VALUES
   ('hs_cursor'),
   ('hs_batch'),
   ('hs_applied_batch'),
+  ('hs_peer_position'),
   ('hs_conflict_log'),
   ('hs_dead_letter')
 ) AS t(name)

@@ -896,6 +896,28 @@ func TestTAPPLY5_PullApplyFailedSendsFailedAckSanitised(t *testing.T) {
 	}
 }
 
+// A batch the position guard refused is reported to the hub as failed, so the
+// hub batch leaves "sent" instead of being re-streamed forever.
+func TestPullPositionMismatchSendsFailedAck(t *testing.T) {
+	hub := newPullTestHub(t, wire.EncZstd)
+	hdr := pullHeader("trading", 0, 1)
+	hub.addBatch(t, hdr, pullRowsFor(0, 1))
+	hub.mu.Lock()
+	hub.ackResult = "failed"
+	hub.mu.Unlock()
+	ap := newFakePullApplier(&pullEvents{})
+	ap.setErr(fmt.Errorf("%w: batch %s does not continue the applied range", apply.ErrPositionMismatch, hdr.BatchID))
+	a := newPullUnitAgent(t, hub.URL(), ap)
+
+	if _, err := a.PullChannel(context.Background(), "trading"); err == nil {
+		t.Fatal("PullChannel error = nil, want failed ack error")
+	}
+	attempts := hub.attempts()
+	if len(attempts) != 1 || attempts[0].Result != "failed" || attempts[0].BatchID != hdr.BatchID.String() {
+		t.Fatalf("ack attempts = %+v, want one failed ack for %s", attempts, hdr.BatchID)
+	}
+}
+
 func TestTAPPLY5_PullNoFailedAckForOtherErrors(t *testing.T) {
 	cases := []struct {
 		name string

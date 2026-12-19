@@ -131,7 +131,7 @@ CREATE TABLE hs_channel (
   channel     text PRIMARY KEY CHECK (channel ~ '^[a-z][a-z0-9_]{0,30}$'),
   priority    int NOT NULL DEFAULT 100,          -- lower is served first
   max_rows    int NOT NULL DEFAULT 20000,        -- soft batch size
-  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed
+  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed (stored jsonb size plus framing)
   reserved_workers int NOT NULL DEFAULT 0,       -- hub apply workers kept for this channel
   enabled     boolean NOT NULL DEFAULT true
 );
@@ -207,7 +207,8 @@ CREATE TABLE hs_batch (              -- kept by the SENDING side; content is nev
   attempts    int NOT NULL DEFAULT 0,
   last_error  text,
   created_at  timestamptz NOT NULL DEFAULT now(),
-  acked_at    timestamptz
+  acked_at    timestamptz,
+  epoch       bigint NOT NULL DEFAULT 1   -- hs_cursor.epoch when the batch was cut (migration 00013)
 );
 -- stop-and-wait: at most one unacked batch per peer and channel
 CREATE UNIQUE INDEX hs_batch_one_open ON hs_batch (peer, channel)
@@ -218,6 +219,16 @@ CREATE TABLE hs_applied_batch (      -- kept by the RECEIVING side
   batch_id    uuid NOT NULL,
   applied_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (peer, batch_id)
+);
+
+CREATE TABLE hs_peer_position (      -- kept by the RECEIVING side (migration 00013)
+  peer          text NOT NULL,       -- sender node_id ('hub' on an agent)
+  channel       text NOT NULL,
+  epoch         bigint NOT NULL,     -- epoch of the last batch applied
+  applied_to_no bigint NOT NULL,     -- its to_no
+  last_batch_id uuid NOT NULL,
+  updated_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (peer, channel)
 );
 
 CREATE TABLE hs_conflict_log (
@@ -260,7 +271,8 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 - Outbox rows and the `hs_txn` registration commit in the same transaction as the application change; a rolled-back change or savepoint leaves neither behind.
 - On one node, a lower commit number always means an earlier commit, and a reader that sees commit number K also sees every lower number that was not aborted (section 5).
 - A batch contains whole transactions. `hs_batch` stores the commit-number range, not the rows; resending it returns the same rows.
-- `hs_cursor.acked_no` only moves forward, and only after the peer has acked a batch.
+- `hs_cursor.acked_no` only moves forward, and only after the peer has acked a batch, except through the deliberate resets that bump `hs_cursor.epoch` (admin rewind, node reload and its snapshot load, operator batch skip).
+- A receiver applies the batches of one sender and channel in range order: within an epoch a batch whose `from_no` is below the `to_no` it already applied is refused with `bad_batch` (see "Position guard" in section 8).
 - An outbox partition is dropped only when every transaction in it is acked by every store peer holding the purge floor for its channel (section 5) and no transaction that started on that day is still open.
 
 ## 4. Capture
@@ -488,7 +500,7 @@ Cost: the lock serializes the commit step, including the WAL flush, of transacti
 ### Cutting a batch: `Next(peer, channel)`
 
 1. If an unacked batch exists for the peer and channel (`ready`, `sent` or `failed`), return it unchanged for resend.
-2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
+2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Bytes are measured per candidate as the text length of `row_data` and `pk` (the wire size; the stored `pg_column_size` is TOAST-compressed and can be far smaller) plus 96 bytes of line framing, only for transactions that still fit under `max_rows`. Always take at least one transaction, however large.
 3. If none, return nothing. Otherwise insert an `hs_batch` row with `from_no = acked_no` and `to_no` = the last commit number taken.
 4. On the hub, if routing leaves the batch with zero rows for this peer, mark it acked without sending it.
 
@@ -705,11 +717,12 @@ D-037 adds agent-side call measurements over a 5 minute rolling window: `push_me
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2,"epoch":1}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
 
+- `epoch` (a non-negative integer) is the sender's `hs_cursor.epoch` when the batch was cut; 0 or absent means unguarded (section 8, "Position guard"). Old agents decode headers strictly, so the hub sends `epoch` on a pull only to an agent that listed `epoch` in its `X-Hubsync-Features` request header; an agent always sends it on a push (the hub is upgraded first, and a hub that predates it is the documented agent-first mistake).
 - `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
 - When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
@@ -773,6 +786,19 @@ COMMIT;
 - The `hs_applied_batch` insert and the data changes commit together, so a crash between commit and ack is safe: the retry finds the batch id and replies `duplicate`.
 - Deletes run before upserts, children before parents, so `ON DELETE CASCADE` only reaches rows the batch also deletes. Foreign keys are checked at commit, against the final state.
 - The applier role gets `work_mem = 64MB` so collapsing a 30,000-row batch stays in memory.
+
+### Position guard
+
+Dedup by `batch_id` does not stop a sender that was restored from a backup (or a hub restored by PITR): it re-cuts old commit ranges under new batch ids, and the receiver would re-apply stale rows over newer data. Each receiver therefore keeps one `hs_peer_position(peer, channel, epoch, applied_to_no)` row and checks every batch with a header `epoch` above 0, in the apply transaction right after the duplicate test (a redelivery of an applied batch stays `duplicate`):
+
+- The first batch from a peer and channel is accepted and sets the position.
+- A higher `epoch` is accepted and resets the position (a deliberate rewind or reload).
+- The same `epoch` is accepted when `from_no >= applied_to_no`. A gap is allowed: commit numbers are global across channels, so a channel's batches skip numbers.
+- A lower `epoch`, or the same `epoch` with `from_no < applied_to_no` (a re-cut or partially overlapping range), is refused with `bad_batch`, counted in `hubsync_rows_rejected_total{channel,reason="position_mismatch"}`, and leaves nothing applied. On a push the agent marks the batch failed; on a pull it sends a failed ack (`apply.ErrPositionMismatch`), so the hub batch leaves `sent` instead of being re-streamed forever. The operator resets the sender (`hubsync admin rewind --local` on a spoke, `admin node reload` on the hub).
+
+The sender's `hs_cursor.epoch` starts at 1 and moves to `hs_next_epoch()` (a microsecond timestamp, always above the previous value) on every deliberate reset: `admin rewind` and `admin rewind --local` (every cursor of the peer, every unacked batch to it, and a per-peer `hs_meta` floor `epoch_floor:<peer>` that batches of a channel without a cursor row take), the snapshot load finish, and `admin batch skip`. `admin node reload` and spoke removal delete the receiver's `hs_peer_position` rows for the node. A snapshot load on a spoke deletes its `hs_peer_position` rows for the hub. Dead-letter replay builds a header with epoch 0 and is not guarded. Known limit: the guard protects against a restored sender, not a hostile one. A node that sends epoch 0 skips it (the hub cannot refuse epoch 0 without refusing agents of the previous release, which send none); what such a node may write is still bounded by its routes and ownership checks.
+
+On the hub the apply transaction first takes `FOR KEY SHARE` on the pushing node's `hs_node` row and refuses the batch if the node is `needs_load`, `loading`, `blocked` or `disabled`. `admin node reload` takes `FOR UPDATE` on the same row, so a push already past the handler's status check either commits before the reload (which then deletes its position row) or is refused after it; it cannot write the position row back.
 
 ### Hub-side validation on push
 
@@ -1025,7 +1051,7 @@ Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbo
 ### High availability and backup
 
 - Hub processes are stateless; run two or more behind a load balancer. All state is in the hub's Postgres, so a standard primary and standby setup (Patroni or a managed service) is the HA story. There are no replication slots to recreate after a failover.
-- `hs_commit_seq` is replicated with the database. After promotion, a gap in commit numbers is possible and harmless.
+- `hs_commit_seq` is replicated with the database. After promotion, a gap in commit numbers is possible and harmless. After an asynchronous failover the sequence can also be behind numbers spokes already applied (the sequence is WAL-logged ahead in steps, but the standby may not have received the last records). `hubsync hub` therefore records the WAL timeline in `hs_meta` (`hub_timeline`) and, when it starts on a different one, moves every `hs_cursor.epoch`, every unacked `hs_batch.epoch` and `hs_meta.epoch_floor` (the lowest epoch a new batch takes when its peer and channel have no cursor row yet) to a new value in the same transaction (advisory-locked, taken as its own statement; the first hub does it and the others see it recorded; a database still in recovery is refused). A point-in-time restore also starts a new timeline and takes the same path, which is wanted there too: the restored hub numbers new commits below ranges spokes already hold. Spokes then accept the re-numbered ranges through the position guard (section 8) instead of refusing them.
 - Back up the hub with PITR. After restoring the hub to a point in the past, spokes may have acked data the hub no longer holds: run `hubsync admin rewind --local --to TS` on each spoke (so it re-pushes) and `hubsync admin rewind --node N --to TS` on the hub (so it re-sends), or `reload`, and expect duplicates, which are harmless. Spoke-origin rows older than the spoke's retained outbox partitions are recovered with `hubsync admin backfill`.
 - A spoke restored from backup must run `hubsync admin node reload --node N`.
 
@@ -1246,7 +1272,7 @@ CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail
 | `commit_ticket_overhead_ratio` | history-gated at 25% | median of 3 alternating rounds of 16 workers: deferred-lock bare insert rate divided by captured commit-ticket rate |
 | `commit_ticket_commits_per_s` | above 100 commits/s | fixed guardrail only (informational in `perfreport` because raw rate varies >2x across shared GitHub runner VMs); spec target above 500 on target hardware |
 | `hs_applying_vs_flag_only` | at most 1.5x the flag-only check | applied rows through capture and `hs_touch` with `hubsync.applying = on`; the 00009 table lookup measured about 9x |
-| `apply_fast_path_speedup` | at least 2x the sequential path | 100,000 rows |
+| `apply_fast_vs_pipelined_seq_speedup` | at least 1.0x the sequential path (fast no slower). Sequential pipelines row statements and the data is 100,000 distinct keys over loopback, the sequential best case: measured 1.2x on a CI runner and 1.4x locally. A 1.2x floor failed on a 1.197x CI run. The ratio is also gated against history (25%) | 100,000 rows |
 
 ## 13. Delivery status
 

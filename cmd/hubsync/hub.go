@@ -241,6 +241,11 @@ func serveHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, ls *
 	if _, err := pool.Exec(ctx, insertNodeSQL, "hub", "hub", nil, "active"); err != nil {
 		return fmt.Errorf("hub: ensure self node row: %w", err)
 	}
+	if bumped, err := hub.FenceFailover(ctx, pool); err != nil {
+		return err
+	} else if bumped {
+		logger.Warn("hub: database is on a new WAL timeline (standby promoted); send cursors moved to a new epoch so spokes accept re-cut ranges")
+	}
 	if err := applyOnRowError(ctx, pool, cfg, logger); err != nil {
 		return err
 	}

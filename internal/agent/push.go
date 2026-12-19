@@ -547,6 +547,7 @@ func (a *Agent) writeBatchBody(ctx context.Context, w io.Writer, channel string,
 		ToNo:          b.ToNo,
 		TxnCount:      txns,
 		RowCount:      rows,
+		Epoch:         b.Epoch,
 	}
 	if err := enc.WriteHeader(hdr); err != nil {
 		return err

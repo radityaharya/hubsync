@@ -296,6 +296,8 @@ func validateHeader(h *Header) error {
 		return errors.New("txn_count must be at least 1")
 	case h.RowCount < 0:
 		return errors.New("row_count is negative")
+	case h.Epoch < 0:
+		return errors.New("epoch is negative")
 	}
 	return nil
 }
@@ -387,6 +389,12 @@ func setHeaderField(h *Header, key string, raw []byte) error {
 			return errors.New("txn_count out of range")
 		}
 		h.TxnCount = int(v)
+	case "epoch":
+		v, err := parseJSONInt64Value(raw)
+		if err != nil {
+			return err
+		}
+		h.Epoch = v
 	case "row_count":
 		v, err := parseJSONInt64Value(raw)
 		if err != nil {

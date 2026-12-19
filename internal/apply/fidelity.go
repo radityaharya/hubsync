@@ -12,7 +12,7 @@
 //
 // On apply the marker key must not be treated as an unknown column or as a
 // column of its own. sql/apply_columns.sql reports it as a non-writable
-// pseudo-column, sql/apply_keysets.sql removes it from the key set, and every
+// pseudo-column, sql/apply_stage_profile.sql removes it from the key set, and every
 // generated upsert passes each column through hs_fx_col(), which returns the
 // marker's jsonb value for a marked scalar jsonb column and the populated
 // value otherwise. This works on the fast and sequential paths and for LWW
