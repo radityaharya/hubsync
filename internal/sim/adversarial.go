@@ -57,8 +57,14 @@ func GenerateHostilePlan(w *World, rounds int) HostilePlan {
 	var plan HostilePlan
 	for round := 0; round < rounds; round++ {
 		for _, action := range actions {
+			if action == HostileForgeOrigin && spokes < 2 {
+				continue
+			}
 			node := w.Rand.IntN(spokes)
-			forged := (node + 1 + w.Rand.IntN(spokes-1)) % spokes
+			forged := node
+			if spokes >= 2 {
+				forged = (node + 1 + w.Rand.IntN(spokes-1)) % spokes
+			}
 			target := (node + w.Rand.IntN(spokes)) % spokes
 			table := "public.customer"
 			if action == HostileNonOwnedTable {

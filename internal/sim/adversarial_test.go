@@ -46,6 +46,18 @@ func TestSim_HostilePlanDeterministicAndComplete(t *testing.T) {
 	if len(GenerateHostilePlan(NewWorld(Config{Seed: 1, Spokes: -1}), 1).Ops) != 0 {
 		t.Fatal("degenerate hostile plan should be empty")
 	}
+	one := GenerateHostilePlan(NewWorld(Config{Seed: 7, Spokes: 1}), 2)
+	if len(one.Ops) != 10 {
+		t.Fatalf("single-spoke hostile ops = %d, want 10 (forge_origin skipped)", len(one.Ops))
+	}
+	for _, op := range one.Ops {
+		if op.Kind == HostileForgeOrigin {
+			t.Fatalf("single-spoke hostile plan included forge_origin: %+v", op)
+		}
+		if op.Node != 0 || op.TargetNode != 0 {
+			t.Fatalf("single-spoke hostile op out of range: %+v", op)
+		}
+	}
 }
 
 func TestSim_LifecycleStepsDeterministicAndCover(t *testing.T) {
