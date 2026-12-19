@@ -46,41 +46,100 @@ func NewRouter(pool *pgxpool.Pool) *Router {
 }
 
 // Refresh reloads hs_node every call and hs_route/hs_table only when
-// hs_meta.config_version moved (or on the first call).
+// hs_meta.config_version moved (or on the first call). Database reads run
+// without holding r.mu so concurrent Predicate calls do not stall on I/O, and
+// full reloads run inside one REPEATABLE READ READ ONLY transaction so
+// config_version, hs_node, hs_route, and hs_table come from a single snapshot.
 func (r *Router) Refresh(ctx context.Context) error {
 	if r.pool == nil {
 		return errors.New("route: refresh: nil pool")
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 
-	// config_version and hs_node come back in one statement
-	// (sql/route_refresh.sql): Refresh runs on every pull.
-	version, nodes, err := loadVersionAndNodes(ctx, r.pool)
+	r.mu.RLock()
+	loaded := r.loaded
+	r.mu.RUnlock()
+
+	if loaded {
+		// Fast path: config_version and hs_node come back in one statement
+		// (sql/route_refresh.sql): Refresh runs on every pull.
+		version, nodes, err := loadVersionAndNodes(ctx, r.pool)
+		if err != nil {
+			return err
+		}
+
+		r.mu.Lock()
+		if r.loaded && version <= r.configVersion {
+			if version == r.configVersion {
+				r.nodeGroup = nodes
+			}
+			r.mu.Unlock()
+			return nil
+		}
+		r.mu.Unlock()
+	}
+
+	snap, err := loadSnapshot(ctx, r.pool)
 	if err != nil {
 		return err
 	}
 
-	reload := !r.loaded || version != r.configVersion
-	routes := r.routes
-	tableChannel := r.tableChannel
-	if reload {
-		routes, err = loadRoutes(ctx, r.pool)
-		if err != nil {
-			return err
-		}
-		tableChannel, err = loadTables(ctx, r.pool)
-		if err != nil {
-			return err
-		}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loaded && snap.version < r.configVersion {
+		return nil
 	}
-
-	r.routes = routes
-	r.tableChannel = tableChannel
-	r.nodeGroup = nodes
-	r.configVersion = version
+	if r.loaded && snap.version == r.configVersion {
+		// Another refresh already installed this config_version; keep the
+		// fresh node map without replacing routes/tableChannel or regressing
+		// a newer snapshot.
+		r.nodeGroup = snap.nodes
+		return nil
+	}
+	r.routes = snap.routes
+	r.tableChannel = snap.tableChannel
+	r.nodeGroup = snap.nodes
+	r.configVersion = snap.version
 	r.loaded = true
 	return nil
+}
+
+type snapshot struct {
+	version      int64
+	nodes        map[string]string
+	routes       []Rule
+	tableChannel map[string]string
+}
+
+func loadSnapshot(ctx context.Context, pool *pgxpool.Pool) (snapshot, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return snapshot{}, fmt.Errorf("route: begin snapshot: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
+
+	version, nodes, err := loadVersionAndNodes(ctx, tx)
+	if err != nil {
+		return snapshot{}, err
+	}
+	routes, err := loadRoutes(ctx, tx)
+	if err != nil {
+		return snapshot{}, err
+	}
+	tableChannel, err := loadTables(ctx, tx)
+	if err != nil {
+		return snapshot{}, err
+	}
+	return snapshot{
+		version:      version,
+		nodes:        nodes,
+		routes:       routes,
+		tableChannel: tableChannel,
+	}, nil
 }
 
 // Predicate implements outbox.Predicate. peer is the target node id.

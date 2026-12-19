@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -486,5 +488,352 @@ func TestTROUTE_RefreshEmptyAndSingleStatement(t *testing.T) {
 	}
 	if _, _, err := router.Predicate("store9", "catalog"); err != nil {
 		t.Fatalf("Predicate(store9): %v", err)
+	}
+}
+
+func waitForBlockedQuery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, querySubstr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var blocked bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity
+				WHERE datname = current_database()
+				  AND pid <> pg_backend_pid()
+				  AND wait_event_type = 'Lock'
+				  AND query LIKE '%' || $1 || '%'
+			)`, querySubstr).Scan(&blocked)
+		if err != nil {
+			t.Fatalf("poll pg_stat_activity for %q: %v", querySubstr, err)
+		}
+		if blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for query containing %q to block on a lock", querySubstr)
+}
+
+func assertPredicateResponsive(t *testing.T, router *route.Router, peer, channel string) {
+	t.Helper()
+	type predResult struct {
+		sql string
+		err error
+	}
+	ch := make(chan predResult, 1)
+	go func() {
+		sqlText, _, err := router.Predicate(peer, channel)
+		ch <- predResult{sql: sqlText, err: err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("Predicate(%s, %s) during blocked Refresh: %v", peer, channel, res.err)
+		}
+		if res.sql == "" {
+			t.Fatalf("Predicate(%s, %s) returned empty SQL", peer, channel)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Predicate(%s, %s) blocked while Refresh was waiting on DB I/O", peer, channel)
+	}
+}
+
+// TestTROUTE_PredicateNotBlockedDuringRefresh proves Router.Refresh never holds
+// its mutex across DB I/O on either the fast path or the transactional slow path.
+func TestTROUTE_PredicateNotBlockedDuringRefresh(t *testing.T) {
+	pool, ctx := newCatalogHub(t)
+	execSQL(t, ctx, pool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.product', 'hub', 'store', NULL)`)
+
+	router := route.NewRouter(pool)
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("initial Refresh: %v", err)
+	}
+
+	// Fast path: block loadVersionAndNodes on hs_node.
+	t.Run("fast_path", func(t *testing.T) {
+		blocker, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin blocker: %v", err)
+		}
+		defer func() { _ = blocker.Rollback(ctx) }()
+		if _, err := blocker.Exec(ctx, `LOCK TABLE hs_node IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatalf("lock hs_node: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- router.Refresh(ctx)
+		}()
+
+		waitForBlockedQuery(t, ctx, pool, "hs_node")
+		assertPredicateResponsive(t, router, "store1", "catalog")
+
+		if err := blocker.Rollback(ctx); err != nil {
+			t.Fatalf("rollback blocker: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("Refresh after unlock: %v", err)
+		}
+	})
+
+	// Slow path: bump config_version so the fast path completes and the
+	// REPEATABLE READ reload blocks on hs_route.
+	t.Run("slow_path", func(t *testing.T) {
+		execSQL(t, ctx, pool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+
+		blocker, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin blocker: %v", err)
+		}
+		defer func() { _ = blocker.Rollback(ctx) }()
+		if _, err := blocker.Exec(ctx, `LOCK TABLE hs_route IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatalf("lock hs_route: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- router.Refresh(ctx)
+		}()
+
+		waitForBlockedQuery(t, ctx, pool, "hs_route")
+		assertPredicateResponsive(t, router, "store1", "catalog")
+
+		if err := blocker.Rollback(ctx); err != nil {
+			t.Fatalf("rollback blocker: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("Refresh after unlock: %v", err)
+		}
+	})
+}
+
+// TestTROUTE_RefreshSnapshotIsolation proves loadVersionAndNodes, loadRoutes,
+// and loadTables execute in one REPEATABLE READ snapshot so a concurrent config
+// commit cannot produce a torn hs_route/hs_table pair.
+func TestTROUTE_RefreshSnapshotIsolation(t *testing.T) {
+	pool, ctx := newCatalogHub(t)
+	execSQL(t, ctx, pool, `INSERT INTO hs_channel (channel) VALUES ('ch1'), ('ch2')`)
+	execSQL(t, ctx, pool, `UPDATE hs_table SET channel = 'ch1' WHERE table_name = 'public.product'`)
+	execSQL(t, ctx, pool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+		('public.product', 'hub', 'store', NULL)`)
+
+	router := route.NewRouter(pool)
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("initial Refresh: %v", err)
+	}
+
+	// Bump config_version to 1 so the next Refresh enters loadSnapshot.
+	execSQL(t, ctx, pool, `INSERT INTO hs_meta (key, value) VALUES ('config_version', '1')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+
+	// Stage v2 while holding ACCESS EXCLUSIVE on hs_table: move public.product
+	// from ch1 to ch2 and remove its route. Neither v1 nor v2 routes
+	// public.product on ch2, so only a torn read can produce it there.
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin blocker: %v", err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	for _, stmt := range []string{
+		`LOCK TABLE hs_table IN ACCESS EXCLUSIVE MODE`,
+		`UPDATE hs_table SET channel = 'ch2' WHERE table_name = 'public.product'`,
+		`DELETE FROM hs_route WHERE table_name = 'public.product'`,
+		`UPDATE hs_meta SET value = '2' WHERE key = 'config_version'`,
+	} {
+		if _, err := blocker.Exec(ctx, stmt); err != nil {
+			t.Fatalf("blocker exec %q: %v", stmt, err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- router.Refresh(ctx)
+	}()
+
+	waitForBlockedQuery(t, ctx, pool, "hs_table")
+
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatalf("commit v2: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Refresh during commit: %v", err)
+	}
+
+	predCh1, _, err := router.Predicate("store1", "ch1")
+	if err != nil {
+		t.Fatalf("Predicate(ch1) after v1 snapshot: %v", err)
+	}
+	predCh2, _, err := router.Predicate("store1", "ch2")
+	if err != nil {
+		t.Fatalf("Predicate(ch2) after v1 snapshot: %v", err)
+	}
+	if !strings.Contains(predCh1, "public.product") || predCh2 != "AND false" {
+		t.Fatalf("observed torn or unexpected snapshot: ch1=%q ch2=%q (want public.product on ch1, AND false on ch2)", predCh1, predCh2)
+	}
+
+	// Next Refresh advances cleanly to v2.
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh to v2: %v", err)
+	}
+	predCh1, _, err = router.Predicate("store1", "ch1")
+	if err != nil {
+		t.Fatalf("Predicate(ch1) after v2: %v", err)
+	}
+	predCh2, _, err = router.Predicate("store1", "ch2")
+	if err != nil {
+		t.Fatalf("Predicate(ch2) after v2: %v", err)
+	}
+	if predCh1 != "AND false" || predCh2 != "AND false" {
+		t.Fatalf("after v2 Refresh: ch1=%q ch2=%q, want AND false for both", predCh1, predCh2)
+	}
+}
+
+// TestTROUTE_ConcurrentRefreshAndMutations hammers Refresh and Predicate under
+// -race while atomic config_version bumps add matched table+route pairs.
+func TestTROUTE_ConcurrentRefreshAndMutations(t *testing.T) {
+	pool, ctx := newCatalogHub(t)
+	const numPairs = 25
+	for k := 1; k <= numPairs; k++ {
+		execSQL(t, ctx, pool, `INSERT INTO hs_channel (channel) VALUES ($1)`, fmt.Sprintf("pair_%d", k))
+	}
+
+	router := route.NewRouter(pool)
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("initial Refresh: %v", err)
+	}
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 32)
+	var wg sync.WaitGroup
+
+	// Readers check that each pair is all-or-nothing and never regresses once seen.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seen := make([]bool, numPairs+1)
+			maxSeen := 0
+			for {
+				for k := numPairs; k >= 1; k-- {
+					tableA := fmt.Sprintf("public.pair_a_%d", k)
+					tableB := fmt.Sprintf("public.pair_b_%d", k)
+					pred, _, err := router.Predicate("store1", fmt.Sprintf("pair_%d", k))
+					if err != nil {
+						errCh <- fmt.Errorf("Predicate(pair_%d): %w", k, err)
+						return
+					}
+					hasA := strings.Contains(pred, tableA)
+					hasB := strings.Contains(pred, tableB)
+					if hasA != hasB {
+						errCh <- fmt.Errorf("torn pair_%d predicate: %q", k, pred)
+						return
+					}
+					if seen[k] && !hasA {
+						errCh <- fmt.Errorf("regression: pair_%d disappeared (pred=%q)", k, pred)
+						return
+					}
+					if maxSeen > k && !hasA {
+						errCh <- fmt.Errorf("regression/gap: pair_%d missing after pair_%d seen (pred=%q)", k, maxSeen, pred)
+						return
+					}
+					if hasA {
+						seen[k] = true
+						if k > maxSeen {
+							maxSeen = k
+						}
+					}
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+	}
+
+	// Concurrent refreshers contend with each other and with the writer.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if err := router.Refresh(ctx); err != nil {
+					errCh <- fmt.Errorf("Refresh: %w", err)
+					return
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+	}
+
+	// Writer commits atomic config_version bumps with matched table+route pairs.
+	var writerErr error
+	for k := 1; k <= numPairs; k++ {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			writerErr = fmt.Errorf("begin v%d: %w", k, err)
+			break
+		}
+		tableA := fmt.Sprintf("public.pair_a_%d", k)
+		tableB := fmt.Sprintf("public.pair_b_%d", k)
+		channel := fmt.Sprintf("pair_%d", k)
+		if _, err := tx.Exec(ctx, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
+			($1, $3, 'row', ARRAY['id']),
+			($2, $3, 'row', ARRAY['id'])`, tableA, tableB, channel); err != nil {
+			_ = tx.Rollback(ctx)
+			writerErr = fmt.Errorf("insert hs_table v%d: %w", k, err)
+			break
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
+			($1, 'hub', 'store', NULL),
+			($2, 'hub', 'store', NULL)`, tableA, tableB); err != nil {
+			_ = tx.Rollback(ctx)
+			writerErr = fmt.Errorf("insert hs_route v%d: %w", k, err)
+			break
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO hs_meta (key, value) VALUES ('config_version', $1)
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, fmt.Sprintf("%d", k)); err != nil {
+			_ = tx.Rollback(ctx)
+			writerErr = fmt.Errorf("bump config_version v%d: %w", k, err)
+			break
+		}
+		if err := tx.Commit(ctx); err != nil {
+			writerErr = fmt.Errorf("commit v%d: %w", k, err)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	close(stop)
+	wg.Wait()
+	close(errCh)
+
+	if writerErr != nil {
+		t.Fatal(writerErr)
+	}
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if err := router.Refresh(ctx); err != nil {
+		t.Fatalf("final Refresh: %v", err)
+	}
+	for k := 1; k <= numPairs; k++ {
+		pred, _, err := router.Predicate("store1", fmt.Sprintf("pair_%d", k))
+		if err != nil {
+			t.Fatalf("final Predicate(pair_%d): %v", k, err)
+		}
+		if !strings.Contains(pred, fmt.Sprintf("public.pair_a_%d", k)) || !strings.Contains(pred, fmt.Sprintf("public.pair_b_%d", k)) {
+			t.Fatalf("final pair_%d missing from predicate: %q", k, pred)
+		}
 	}
 }
