@@ -1319,6 +1319,27 @@ func TestNext_MaxBytesBoundary(t *testing.T) {
 	}
 }
 
+// max_bytes counts the wire size of a row, not its TOAST-compressed size: rows
+// that compress to a few hundred bytes still split into batches of their real
+// size.
+func TestNext_MaxBytesCountsUncompressedSize(t *testing.T) {
+	pool, ctx := setup(t)
+	big := strings.Repeat("abcdefgh", 2500) // 20 KB of text, compresses to well under 1 KB
+	for i := 1; i <= 6; i++ {
+		insertOne(t, ctx, pool, i, big)
+	}
+	mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows, max_bytes) VALUES ($1, 20000, 50000)`, testChannel)
+	c := outbox.New(outbox.Options{Pool: pool})
+	b, err := c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("Next: %v %v", b, err)
+	}
+	// 20 KB per row against 50000: two rows fit, the third crosses.
+	if b.TxnCount != 2 {
+		t.Fatalf("txns in first batch = %d, want 2 (stored size would have allowed all 6)", b.TxnCount)
+	}
+}
+
 // TestNew_CustomOptions checks injected IDs, Clock and Routing defaults are
 // wired into New.
 func TestNew_CustomOptions(t *testing.T) {

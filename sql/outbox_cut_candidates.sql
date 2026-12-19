@@ -2,8 +2,9 @@
 -- max_rows and max_bytes (NULL when the channel has no hs_channel row), the
 -- gap-check inputs (oldest retained commit_no and purge watermark), and the
 -- candidate transactions after the cursor with their running row and byte
--- totals. Bytes are the stored jsonb sizes plus 96 bytes of line framing per
--- row; only transactions that can still fit under max_rows are measured, so
+-- totals. Bytes are the text length of the jsonb (what goes on the wire; the
+-- stored size is TOAST-compressed and can be 70x smaller) plus 96 bytes of line
+-- framing per row; only transactions that can still fit under max_rows are measured, so
 -- the extra outbox read is bounded by one batch.
 -- $1 peer, $2 channel. Every output row repeats the cursor, max_rows and gap
 -- inputs; when there is no candidate a single row with NULL commit_no is
@@ -53,7 +54,7 @@ sized AS (
          sum(b.bytes) OVER (ORDER BY c.commit_no) AS bytes_so_far
   FROM cand c CROSS JOIN ch
   LEFT JOIN LATERAL (
-    SELECT sum(pg_column_size(o.row_data) + pg_column_size(o.pk) + 96)::bigint AS bytes
+    SELECT sum(octet_length(o.row_data::text) + octet_length(o.pk::text) + 96)::bigint AS bytes
       FROM hs_outbox o
      WHERE o.day = c.day AND o.txid = c.txid AND o.channel = $2
        AND c.rows_so_far - c.row_count < coalesce(ch.max_rows, 20000)

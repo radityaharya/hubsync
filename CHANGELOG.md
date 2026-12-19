@@ -236,6 +236,9 @@ First public version.
   channel of large rows no longer builds batches near the body cap. The NDJSON
   line limit is 8 MiB, because a 1 MiB row full of control characters expands
   about 6x in its text form and was refused on every retry at 4 MiB.
+- The batch cutter measures `max_bytes` by the text length of each row (what
+  goes on the wire), not the stored jsonb size: TOAST compresses repetitive rows
+  to a fraction of that, so a batch could exceed the cap many times over.
 - `hubsync hub` records the WAL timeline in `hs_meta` and, on the first start
   after a standby promotion, moves every send cursor to a new epoch so spokes
   accept commit ranges the promoted standby numbered below ones they already

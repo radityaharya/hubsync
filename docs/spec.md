@@ -500,7 +500,7 @@ Cost: the lock serializes the commit step, including the WAL flush, of transacti
 ### Cutting a batch: `Next(peer, channel)`
 
 1. If an unacked batch exists for the peer and channel (`ready`, `sent` or `failed`), return it unchanged for resend.
-2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Bytes are measured per candidate as the stored `pg_column_size` of `row_data` and `pk` plus 96 bytes of line framing, only for transactions that still fit under `max_rows`. Always take at least one transaction, however large.
+2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Bytes are measured per candidate as the text length of `row_data` and `pk` (the wire size; the stored `pg_column_size` is TOAST-compressed and can be far smaller) plus 96 bytes of line framing, only for transactions that still fit under `max_rows`. Always take at least one transaction, however large.
 3. If none, return nothing. Otherwise insert an `hs_batch` row with `from_no = acked_no` and `to_no` = the last commit number taken.
 4. On the hub, if routing leaves the batch with zero rows for this peer, mark it acked without sending it.
 
