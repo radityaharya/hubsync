@@ -278,16 +278,22 @@ First public version.
   masked purged history on this channel, so `Next` cut and `Ack` advanced past
   transactions that were lost; a cursor at zero or absent still uses the
   global oldest, and channels with `purge_watermark:<channel>` are unchanged.
-- Migration `00015_purge_watermark_seed.sql` seeds the `purge_watermark`
-  sentinel and conservative per-channel watermarks from existing sender
-  cursors when upgrading a database that has cursors but no watermark. Before,
-  a caught-up cursor on one channel could look behind its oldest retained
-  commit after a legacy janitor dropped an older day without a watermark and
-  another channel interleaved lower commit numbers, forcing a false
-  `needs_load`/reload; the seed never exceeds an existing cursor or the
-  globally oldest retained commit minus one, leaves fresh databases unseeded
-  until the first exact purge, and records pre-upgrade gaps as unrecoverable
-  until a later purge raises the watermark (spec §5, `docs/runbooks/upgrade.md`,
+- Migration `00015_purge_watermark_seed.sql` (unreleased, edited before
+  release) seeds the `purge_watermark` sentinel and a per-channel high-water
+  baseline from existing sender cursors when upgrading a database that has
+  cursors but no watermark: the highest `acked_no` for the channel over all
+  peer states, capped at the globally oldest retained `commit_no` minus one and
+  at zero. Before, a caught-up cursor on one channel could look behind its
+  oldest retained commit after a legacy janitor dropped an older day without a
+  watermark and another channel interleaved lower commit numbers, forcing a
+  false `needs_load`/reload; seeding from the lowest cursor instead let stale,
+  disabled or abandoned zero cursors drive the baseline to zero and silently
+  skip purged history on resume. Low cursors below a caught-up peer now gap,
+  caught-up peers do not; fresh databases with no cursors stay unseeded until
+  the first exact purge, and an all-behind channel is not detectable until a
+  later purge raises the watermark. A rollback to a binary whose janitor does
+  not maintain watermarks can leave stale keys; clear them or reload affected
+  peers before roll-forward (`docs/runbooks/upgrade.md`, spec §5,
   `docs/runbooks/node-lifecycle.md`).
 
 - Partition creation no longer deadlocks with capture. `hs_ensure_partitions`
@@ -343,10 +349,16 @@ First public version.
 
 - **Purge watermark seed.** Migration `00015_purge_watermark_seed.sql` writes
   `hs_meta` keys `purge_watermark` and `purge_watermark:<channel>` when an
-  upgraded database has cursors but never recorded a purge watermark. Binaries
-  before the purge-watermark feature ignore these keys; releases from schema 7
-  onward read them, and the seeded values are conservative baselines at or
-  below every existing cursor, so rolling back does not require removing them.
+  upgraded database has cursors but never recorded a purge watermark, as a
+  per-channel high-water baseline (highest cursor, capped at global oldest
+  retained minus one). Binaries before the purge-watermark feature ignore
+  these keys; releases from schema 7 onward read them and may flag peers below
+  the seeded watermark as `needs_load`, which is the safe direction. If you
+  roll back to a binary whose janitor does not update these keys while purging
+  and then roll forward, the stored watermarks can under-report purges made
+  during the rollback: clear the sentinel and channel keys (returning to the
+  conservative retained-history check) or reload affected peers before
+  resuming incremental delivery. See `docs/runbooks/upgrade.md`.
 - **Applying refresh hardening.** Migration `00016_applying_refresh_search_path.sql`
   replaces only the definitions of `hs_applying_refresh()` and
   `hs_meta_applying_role_changed()` with a fixed safe `search_path` and

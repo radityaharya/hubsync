@@ -91,8 +91,9 @@ type GapInfo struct {
 // Gapped reports whether the cursor sits behind purged history. When the
 // purge_watermark sentinel exists, the per-channel watermark is authoritative:
 // any purged transaction for the channel above acked_no is a gap. Migration
-// 00015 seeds the sentinel and conservative per-channel watermarks from
-// existing cursors on upgrade, so normal upgraded databases take this path.
+// 00015 seeds the sentinel and per-channel high-water watermarks from existing
+// cursors on upgrade (highest cursor, capped at global oldest retained - 1),
+// so stale/disabled/abandoned low cursors gap while caught-up peers do not.
 // Only a fresh database before its first purge (no sentinel) or manually
 // damaged metadata reaches the fallback: an advanced cursor (acked_no > 0)
 // compares acked_no+1 with the channel's oldest retained commit_no so a lower

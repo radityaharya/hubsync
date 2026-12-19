@@ -178,15 +178,19 @@ behind purged history:
   channel in `hs_meta` (`purge_watermark:<channel>` plus the
   `purge_watermark` sentinel). A cursor below that watermark is a gap.
 - Migration `00015_purge_watermark_seed.sql` seeds the sentinel and a
-  conservative per-channel watermark from existing cursors when upgrading a
-  database that has cursors but no watermark: the lowest `acked_no` among all
-  cursor rows for the channel, capped below the globally oldest retained
-  `commit_no` and at zero. This keeps a caught-up peer from false-gapping after
-  an old legacy purge when another channel interleaves lower commit numbers.
-  Pre-upgrade purged history cannot be distinguished from sparse commit
-  numbers at upgrade, so an already-behind cursor is not flagged until a later
-  purge raises the watermark. Fresh databases with no cursors are not seeded;
-  their first purge records exact watermarks.
+  per-channel high-water baseline from existing cursors when upgrading a
+  database that has cursors but no watermark: the highest `acked_no` among all
+  cursor rows for the channel (all peer states count), capped at the globally
+  oldest retained `commit_no` minus one and at zero. Peers below it, including
+  stale, disabled, blocked and abandoned zero cursors, are behind purged
+  history and must load before resuming; a caught-up high cursor is not
+  false-gapped when another channel interleaves lower commit numbers. A channel
+  with no cursor rows gets no key (zero), fresh databases with no cursors are
+  not seeded, and an all-behind channel has no higher cursor to reveal it until
+  a later purge raises the watermark. A rollback to a binary whose janitor does
+  not maintain these keys can leave stale watermarks on roll-forward; clear the
+  keys or reload affected peers before resuming incremental delivery (see the
+  upgrade runbook).
 - Before any watermark exists (fresh database before its first purge or
   manually deleted metadata), an advanced cursor (`acked_no > 0`) compares
   `acked_no + 1` with the channel's oldest retained `commit_no`, so a lower

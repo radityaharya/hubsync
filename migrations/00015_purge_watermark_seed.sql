@@ -6,13 +6,14 @@
 -- retained commit after interleaved commits on another channel and force an
 -- unnecessary reload; the no-watermark fallback cannot tell the two apart.
 --
--- The seed is a conservative lower bound on the purged history: it never
--- exceeds the lowest existing cursor for the channel and stays below the
--- globally oldest retained commit_no, so it cannot flag an existing cursor,
--- a newly loaded cursor, or a rewind clamped to retained history. Pre-upgrade
--- gaps are not recoverable from cursors alone and stay undetected until a
--- later purge records an exact watermark. Fresh databases with no cursors are
--- left unseeded; the first janitor purge records exact watermarks there.
+-- The seed is a per-channel high-water baseline: the highest existing cursor
+-- for the channel, capped at the globally oldest retained commit_no - 1 (so
+-- it never exceeds purged history and stays above any rewind clamp or newly
+-- loaded cursor), and at zero. Cursors below it are behind purged history,
+-- including stale, disabled or abandoned zero cursors; an abandoned low
+-- cursor must not lower the baseline for caught-up peers. Fresh databases
+-- with no cursors are left unseeded; the first janitor purge records exact
+-- watermarks there.
 WITH seed AS (
   SELECT NOT EXISTS (SELECT 1 FROM hs_meta WHERE key = 'purge_watermark') AS missing,
          EXISTS (SELECT 1 FROM hs_cursor) AS has_cursor
@@ -23,7 +24,7 @@ oldest AS (
    WHERE commit_no IS NOT NULL
 ),
 cursors AS (
-  SELECT channel, min(acked_no)::bigint AS acked_no
+  SELECT channel, max(acked_no)::bigint AS acked_no
     FROM hs_cursor
    GROUP BY channel
 )

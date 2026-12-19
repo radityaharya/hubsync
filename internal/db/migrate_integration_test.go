@@ -886,8 +886,8 @@ func assertApplyingRoleChecked(t *testing.T, pool *pgxpool.Pool) {
 
 // TestMigrate_00015SeedsPurgeWatermarkFromCursors covers migration
 // 00015_purge_watermark_seed.sql: a fresh database has no watermark keys; an
-// upgrade with cursors and no sentinel seeds the sentinel and a conservative
-// per-channel watermark (lowest cursor, capped at global oldest retained - 1);
+// upgrade with cursors and no sentinel seeds the sentinel and a per-channel
+// high-water baseline (highest cursor, capped at global oldest retained - 1);
 // an existing sentinel is left untouched.
 func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 	ctx := context.Background()
@@ -915,14 +915,15 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		assertVersion(t, pool, 14)
 		mustExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
 			('p1', 'trading', 5), ('p2', 'trading', 9),
-			('p1', 'catalog', 0), ('p2', 'catalog', 7),
+			('p1', 'stale_zero', 0), ('p2', 'stale_zero', 12),
+			('p1', 'catalog', 0), ('p2', 'catalog', 0),
 			('p1', 'paused', 50), ('p2', 'paused', 3),
 			('p1', 'capped', 100)`)
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			t.Fatalf("begin seed hs_txn: %v", err)
 		}
-		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', '6', true)`); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', '20', true)`); err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatalf("set seed commit_no: %v", err)
 		}
@@ -940,11 +941,12 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		}
 		assertVersion(t, pool, 16)
 		want := map[string]string{
-			"purge_watermark":         "1",
-			"purge_watermark:trading": "5", // min cursor 5, global cap 6-1 = 5
-			"purge_watermark:catalog": "0", // low cursor anchors even below cap
-			"purge_watermark:paused":  "3", // all peers count, including disabled
-			"purge_watermark:capped":  "5", // 100 capped at global oldest 6 - 1
+			"purge_watermark":            "1",
+			"purge_watermark:trading":    "9",  // max cursor 9, cap 20-1 = 19
+			"purge_watermark:stale_zero": "12", // abandoned 0 does not lower the seed
+			"purge_watermark:catalog":    "0",  // all cursors zero
+			"purge_watermark:paused":     "19", // max 50 capped at oldest 20 - 1
+			"purge_watermark:capped":     "19", // 100 capped at oldest 20 - 1
 		}
 		assertCount(t, pool, `SELECT count(*) FROM hs_meta WHERE key LIKE 'purge_watermark%'`, len(want))
 		for key, value := range want {
@@ -988,7 +990,8 @@ func TestMigrate_00015SeedsPurgeWatermarkFromCursors(t *testing.T) {
 		if err := db.Migrate(ctx, pool, "down"); err != nil {
 			t.Fatalf("migrate down to 14: %v", err)
 		}
-		mustExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('p1', 'empty', 8)`)
+		mustExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES
+			('p1', 'empty', 2), ('p2', 'empty', 8)`)
 		if err := db.Migrate(ctx, pool, "up"); err != nil {
 			t.Fatalf("migrate up: %v", err)
 		}

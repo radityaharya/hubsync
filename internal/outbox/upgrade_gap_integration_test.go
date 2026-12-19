@@ -21,11 +21,12 @@ import (
 // to schema 7 (the release before the lifecycle, ownership, capture and LWW
 // hardening), creates two days of outbox history and peer cursors, purges the
 // older day the way the previous janitor did (no purge_watermark keys), then
-// migrates to the newest schema. Migration 00015 seeds the sentinel and the
-// channel watermark from existing cursors without flagging any existing peer:
-// pre-upgrade purged history cannot be told apart from sparse commit numbers,
-// so it is not recoverable at upgrade. A later exact purge watermark above a
-// cursor is still caught.
+// migrates to the newest schema. Migration 00015 seeds the channel watermark
+// from the highest existing cursor capped at global oldest retained - 1, so
+// peers below that high-water mark are caught as behind purged history while
+// the caught-up peer continues. A fresh peer with no cursor also needs a load
+// once a channel watermark above zero exists. A later exact purge watermark
+// above a cursor is still caught.
 func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 	ctx := context.Background()
 	pool := testutil.NewDB(t)
@@ -82,10 +83,10 @@ func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 	if got := mustQueryString(t, ctx, pool, `SELECT value FROM hs_meta WHERE key = 'purge_watermark'`); got != "1" {
 		t.Fatalf("purge_watermark sentinel after upgrade = %q, want 1", got)
 	}
-	// Lowest cursor is behind's 0; it anchors the conservative seed so no
-	// existing peer is marked gapped at upgrade.
-	if got := mustQueryString(t, ctx, pool, `SELECT value FROM hs_meta WHERE key = 'purge_watermark:' || $1`, testChannel); got != "0" {
-		t.Fatalf("seeded purge_watermark:%s = %q, want 0", testChannel, got)
+	// Highest cursor is caught_up's 2, capped at global oldest retained 3 - 1;
+	// behind (0), paused_behind (1) and a peer with no cursor are below it.
+	if got := mustQueryString(t, ctx, pool, `SELECT value FROM hs_meta WHERE key = 'purge_watermark:' || $1`, testChannel); got != "2" {
+		t.Fatalf("seeded purge_watermark:%s = %q, want 2", testChannel, got)
 	}
 	if got := mustQueryString(t, ctx, pool, `SELECT owner_id FROM hs_node WHERE node_id = 'behind'`); got != "behind" {
 		t.Fatalf("owner_id backfilled by 00008 = %q, want node_id", got)
@@ -93,13 +94,14 @@ func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 
 	c := outbox.New(outbox.Options{Pool: pool})
 	for _, tc := range []struct {
-		peer string
-		from int64
+		peer    string
+		wantGap bool
+		from    int64
 	}{
-		{peer: "behind", from: 0},
-		{peer: "paused_behind", from: 1},
+		{peer: "behind", wantGap: true},
+		{peer: "paused_behind", wantGap: true},
 		{peer: "caught_up", from: 2},
-		{peer: "fresh", from: 0},
+		{peer: "fresh", wantGap: true},
 	} {
 		t.Run(tc.peer, func(t *testing.T) {
 			if tc.peer == "paused_behind" {
@@ -107,6 +109,15 @@ func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 				mustExec(t, ctx, pool, `UPDATE hs_node SET status = 'active' WHERE node_id = $1`, tc.peer)
 			}
 			b, err := c.Next(ctx, tc.peer, testChannel)
+			if tc.wantGap {
+				if b != nil || !errors.Is(err, outbox.ErrDeliveryGap) {
+					t.Fatalf("Next = (%+v, %v), want ErrDeliveryGap", b, err)
+				}
+				if got := mustQueryString(t, ctx, pool, `SELECT status FROM hs_node WHERE node_id = $1`, tc.peer); got != "needs_load" {
+					t.Fatalf("status after gap = %q, want needs_load", got)
+				}
+				return
+			}
 			if err != nil || b == nil {
 				t.Fatalf("Next = (%+v, %v), want a batch", b, err)
 			}
@@ -117,7 +128,7 @@ func TestUpgrade_FromSchema7_SeedsPurgeWatermarkFromCursors(t *testing.T) {
 	}
 
 	// A purge after the upgrade records an exact watermark; cursors below it
-	// are then refused even though they already have open batches.
+	// are then refused even though caught_up already has an open batch.
 	mustExec(t, ctx, pool, `UPDATE hs_meta SET value = '3' WHERE key = 'purge_watermark:' || $1`, testChannel)
 	for _, peer := range []string{"behind", "paused_behind", "caught_up", "fresh"} {
 		b, err := c.Next(ctx, peer, testChannel)
