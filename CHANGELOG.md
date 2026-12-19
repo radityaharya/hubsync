@@ -344,6 +344,13 @@ First public version.
   them; `00007` Up uses `CREATE OR REPLACE FUNCTION` and restores the real
   helpers on re-up. Before, the first statement-mode write after rolling back
   to schema 6 failed with `function hs_fx_has(regclass) does not exist`.
+- `admin plan` warns (`unique_secondary`) about plain secondary unique
+  indexes, including partial unique indexes (`CREATE UNIQUE INDEX`), in
+  addition to unique and exclusion constraints
+  (`sql/admin_plancheck_unique.sql`). The applier already takes the sequential
+  path for any non-primary unique index; before, a table whose only secondary
+  uniqueness came from a unique index got no plan warning. Backing indexes of
+  unique and exclusion constraints are not reported twice.
 
 ### Upgrade notes
 
