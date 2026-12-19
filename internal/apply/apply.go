@@ -30,21 +30,22 @@ import (
 )
 
 var (
-	txSetupSQL             = sqlfs.Must("apply_tx_setup.sql")
-	deferConstraintsSQL    = sqlfs.Must("apply_defer_constraints.sql")
-	insertAppliedSQL       = sqlfs.Must("apply_insert_applied.sql")
-	analyzeStageSQL        = sqlfs.Must("apply_analyze_stage.sql")
-	declareCursorSQL       = sqlfs.Must("apply_declare_cursor.sql")
-	fetchCursorSQL         = sqlfs.Must("apply_fetch_cursor.sql")
-	tableRegisteredSQL     = sqlfs.Must("apply_table_registered.sql")
-	pkColsSQL              = sqlfs.Must("apply_pk_cols.sql")
-	pkTextUnstableSQL      = sqlfs.Must("apply_pk_text_unstable.sql")
-	columnsSQL             = sqlfs.Must("apply_columns.sql")
-	secondarySQL           = sqlfs.Must("apply_secondary_constraint.sql")
-	savepointSQL           = sqlfs.Must("apply_savepoint.sql")
-	rollbackSavepointSQL   = sqlfs.Must("apply_rollback_savepoint.sql")
-	setSequentialTablesSQL = sqlfs.Must("apply_set_sequential_tables.sql")
-	configVersionSQL       = sqlfs.Must("apply_config_version.sql")
+	txSetupSQL                = sqlfs.Must("apply_tx_setup.sql")
+	deferConstraintsSQL       = sqlfs.Must("apply_defer_constraints.sql")
+	insertAppliedSQL          = sqlfs.Must("apply_insert_applied.sql")
+	analyzeStageSQL           = sqlfs.Must("apply_analyze_stage.sql")
+	declareCursorSQL          = sqlfs.Must("apply_declare_cursor.sql")
+	fetchCursorSQL            = sqlfs.Must("apply_fetch_cursor.sql")
+	tableRegisteredSQL        = sqlfs.Must("apply_table_registered.sql")
+	pkColsSQL                 = sqlfs.Must("apply_pk_cols.sql")
+	pkTextUnstableSQL         = sqlfs.Must("apply_pk_text_unstable.sql")
+	columnsSQL                = sqlfs.Must("apply_columns.sql")
+	secondarySQL              = sqlfs.Must("apply_secondary_constraint.sql")
+	incomingFKDeleteActionSQL = sqlfs.Must("apply_incoming_fk_delete_action.sql")
+	savepointSQL              = sqlfs.Must("apply_savepoint.sql")
+	rollbackSavepointSQL      = sqlfs.Must("apply_rollback_savepoint.sql")
+	setSequentialTablesSQL    = sqlfs.Must("apply_set_sequential_tables.sql")
+	configVersionSQL          = sqlfs.Must("apply_config_version.sql")
 )
 
 const (
@@ -289,23 +290,24 @@ type stagedRow struct {
 }
 
 type tableMeta struct {
-	schema              string
-	table               string
-	quoted              string // sanitized schema.table
-	channel             string // hs_table.channel
-	pkCols              []string
-	pkQuoted            []string
-	pkSet               map[string]struct{}
-	pkTyped             bool // a key column's jsonb text is not canonical: collapse by decoded value (collapse.go)
-	localSet            map[string]struct{}
-	writable            []string            // attnum order, excluding generated and dropped
-	identityAlways      map[string]struct{} // GENERATED ALWAYS AS IDENTITY columns: inserted with OVERRIDING SYSTEM VALUE
-	upsertBase          string              // everything before the conflict action
-	deleteSQL           string
-	fastDeleteSQL       string
-	secondaryConstraint bool
-	LWW                 bool // any enabled hs_route for this table has lww = true
-	Relay               bool // an enabled store->store hs_route exists for this table
+	schema                 string
+	table                  string
+	quoted                 string // sanitized schema.table
+	channel                string // hs_table.channel
+	pkCols                 []string
+	pkQuoted               []string
+	pkSet                  map[string]struct{}
+	pkTyped                bool // a key column's jsonb text is not canonical: collapse by decoded value (collapse.go)
+	localSet               map[string]struct{}
+	writable               []string            // attnum order, excluding generated and dropped
+	identityAlways         map[string]struct{} // GENERATED ALWAYS AS IDENTITY columns: inserted with OVERRIDING SYSTEM VALUE
+	upsertBase             string              // everything before the conflict action
+	deleteSQL              string
+	fastDeleteSQL          string
+	secondaryConstraint    bool
+	incomingFKDeleteAction bool
+	LWW                    bool // any enabled hs_route for this table has lww = true
+	Relay                  bool // an enabled store->store hs_route exists for this table
 
 	fastMu sync.RWMutex
 	fast   map[string]string // column-set signature -> upsert SQL
@@ -842,6 +844,11 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		return nil, fmt.Errorf("apply: read constraints %s: %w", tableName, err)
 	}
 
+	var incomingFKDeleteAction bool
+	if err := tx.QueryRow(ctx, incomingFKDeleteActionSQL, schema, table).Scan(&incomingFKDeleteAction); err != nil {
+		return nil, fmt.Errorf("apply: read incoming FK constraints %s: %w", tableName, err)
+	}
+
 	var pkTyped bool
 	if err := tx.QueryRow(ctx, pkTextUnstableSQL, schema, table).Scan(&pkTyped); err != nil {
 		return nil, fmt.Errorf("apply: read primary key types %s: %w", tableName, err)
@@ -858,21 +865,22 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 	}
 
 	m := &tableMeta{
-		schema:              schema,
-		table:               table,
-		quoted:              pgx.Identifier{schema, table}.Sanitize(),
-		channel:             channel,
-		pkCols:              pkCols,
-		pkQuoted:            make([]string, len(pkCols)),
-		pkSet:               make(map[string]struct{}, len(pkCols)),
-		pkTyped:             pkTyped,
-		localSet:            localSet,
-		writable:            writable,
-		identityAlways:      identitySet,
-		secondaryConstraint: secondary,
-		LWW:                 lww,
-		Relay:               isRelay,
-		fast:                make(map[string]string),
+		schema:                 schema,
+		table:                  table,
+		quoted:                 pgx.Identifier{schema, table}.Sanitize(),
+		channel:                channel,
+		pkCols:                 pkCols,
+		pkQuoted:               make([]string, len(pkCols)),
+		pkSet:                  make(map[string]struct{}, len(pkCols)),
+		pkTyped:                pkTyped,
+		localSet:               localSet,
+		writable:               writable,
+		identityAlways:         identitySet,
+		secondaryConstraint:    secondary,
+		incomingFKDeleteAction: incomingFKDeleteAction,
+		LWW:                    lww,
+		Relay:                  isRelay,
+		fast:                   make(map[string]string),
 	}
 	for i, c := range pkCols {
 		m.pkQuoted[i] = pgx.Identifier{c}.Sanitize()

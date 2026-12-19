@@ -65,8 +65,11 @@ func TestApplyHelpers_ValidationAndErrors(t *testing.T) {
 	if !isFastConflict(fmt.Errorf("wrap: %w", &pgconn.PgError{Code: "23P01"})) {
 		t.Fatal("isFastConflict(wrapped 23P01) = false, want true")
 	}
-	if isFastConflict(&pgconn.PgError{Code: "23503"}) {
-		t.Fatal("isFastConflict(23503) = true, want false")
+	if !isFastConflict(&pgconn.PgError{Code: "23503"}) {
+		t.Fatal("isFastConflict(23503) = false, want true")
+	}
+	if isFastConflict(&pgconn.PgError{Code: "23514"}) {
+		t.Fatal("isFastConflict(23514) = true, want false")
 	}
 
 	a, err := New(Options{Pool: &pgxpool.Pool{}})

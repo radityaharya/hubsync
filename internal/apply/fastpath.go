@@ -26,11 +26,13 @@ var (
 
 // applyStagedBatch chooses the fast path per table (set-based collapse) and
 // falls back to the sequential path for tables with a secondary unique or
-// exclusion constraint, or when key sets differ between rows of a table in
-// the same batch. If any table needs the sequential path the WHOLE batch is
-// applied sequentially, all tables in commit order: a sequential parent's
-// replayed DELETE would otherwise cascade away rows that a fast child table
-// wrote for a later transaction (D-028.1).
+// exclusion constraint, tables with deletes that have incoming immediate FK
+// delete actions (CASCADE, SET NULL, SET DEFAULT, RESTRICT, or non-deferrable
+// NO ACTION), or when key sets differ between rows of a table in the same
+// batch. If any table needs the sequential path the WHOLE batch is applied
+// sequentially, all tables in commit order: a sequential parent's replayed
+// DELETE would otherwise cascade away rows that a fast child table wrote for a
+// later transaction (D-028.1).
 func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff time.Time, cfgVer string) (string, *conflictTally, error) {
 	tally := newConflictTally()
 	tables, err := stagedTables(ctx, tx)
@@ -92,7 +94,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 				return "", tally, err
 			}
 		}
-		if meta.secondaryConstraint || keySets > 1 {
+		if meta.secondaryConstraint || keySets > 1 || (hasDelete && meta.incomingFKDeleteAction) {
 			needSequential = true
 			continue
 		}
@@ -191,7 +193,7 @@ func isFastConflict(err error) bool {
 	if !errors.As(err, &pgErr) {
 		return false
 	}
-	return pgErr.Code == "23505" || pgErr.Code == "23P01"
+	return pgErr.Code == "23505" || pgErr.Code == "23P01" || pgErr.Code == "23503"
 }
 
 func stagedTables(ctx context.Context, tx pgx.Tx) ([]string, error) {

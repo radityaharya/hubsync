@@ -816,7 +816,8 @@ The column list is cached per table from `pg_attribute`, excluding generated and
 Rows are applied one statement per row, in commit-number and `seq` order, exactly as the origin wrote them. The applier uses it:
 
 - always for tables with a unique constraint, a unique index (including a partial unique index) or an exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
-- for the whole batch, once, when the fast path raises `unique_violation` or `exclusion_violation`: roll back, then retry the batch on the sequential path in a new transaction.
+- when a batch deletes from a table that has an incoming foreign key whose delete action fires immediately (`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, or non-deferrable `NO ACTION`), because running all deletes before all upserts cannot defer those actions (insert/update-only batches and deletes on leaf tables stay on the fast path);
+- for the whole batch, once, when the fast path raises `unique_violation` (`23505`), `exclusion_violation` (`23P01`) or `foreign_key_violation` (`23503`): roll back to the savepoint, then retry the batch on the sequential path in the same transaction (a genuinely invalid foreign key still fails identically on sequential replay and dead-letters when configured).
 
 If any table in a batch needs the sequential path, the whole batch (all tables) is applied sequentially in commit order. Mixing the paths is not allowed: a sequential parent's replayed `DELETE` could cascade away rows that a fast child table wrote for a later transaction.
 
