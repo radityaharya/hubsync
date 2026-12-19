@@ -292,6 +292,16 @@ First public version.
   substituted in one pass, so a table whose name contains placeholder-like
   text such as `{{filter}}` no longer has the filter inserted inside its
   identifier and is not falsely rejected with `filter_invalid_sql`.
+- `admin plan` warns (`unique_secondary`) about secondary exclusion
+  constraints as well as unique constraints, naming the constraint kind,
+  because the applier takes the sequential path for both
+  (`sql/admin_plancheck_unique.sql`). Before, a secondary exclusion constraint
+  was omitted from the warning.
+- `admin plan`'s route-filter unknown-column check now follows
+  `o.row_data`/`o.pk` through enclosing parentheses and casts (including
+  `CAST(... AS ...)`) before a JSON key operator, so a filter such as
+  `(o.row_data)->>'missing'` is rejected with `filter_unknown_column` instead
+  of bypassing the check.
 
 ### Upgrade notes
 

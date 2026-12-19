@@ -191,6 +191,59 @@ routes:
 			t.Errorf("config_version after refused apply = %d, want 0", v)
 		}
 	})
+
+	t.Run("parenthesized unknown column is rejected", func(t *testing.T) {
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.orders:
+    channel: c
+routes:
+  - tables: [public.orders]
+    flows: [hub->store]
+    filter: "(o.row_data)->>'store_id' = :target"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired: %v", err)
+		}
+		assertProblems(t, problems, []wantProblem{{
+			severity: admin.SeverityError,
+			code:     "filter_unknown_column",
+			table:    "public.orders",
+			contains: []string{"store_id"},
+		}})
+		_, err = admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+		if !errors.Is(err, admin.ErrPlanErrors) {
+			t.Fatalf("Apply error = %v, want errors.Is(err, admin.ErrPlanErrors)", err)
+		}
+	})
+
+	t.Run("parenthesized known column is clean", func(t *testing.T) {
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.good:
+    channel: c
+routes:
+  - tables: [public.good]
+    flows: [hub->store]
+    filter: "((o.row_data))->>'store_id' = :target"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired: %v", err)
+		}
+		assertProblems(t, problems, nil)
+	})
 }
 
 func explainBigConfig(table string) *syncconf.File {
