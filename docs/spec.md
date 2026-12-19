@@ -694,6 +694,7 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 - Each node has a random 256-bit API token. The hub stores only its SHA-256 (`hs_node.token_hash`).
 - Requests carry `Authorization: Bearer <token>` and `X-Node-Id: <node_id>`. The hub rejects a token used with another node id.
+- Failed authentications are charged to a per-IP and a per-(IP, node id) token bucket after token verification fails. Checking both buckets and consuming one token from each is one atomic step, so a concurrent burst of wrong-token requests cannot all pass the check before any failure is recorded; a valid current or grace token never consults the buckets.
 - Optional agent mTLS: with `hub.tls_client_ca_file` set, the hub also requires a client certificate whose CN, DNS SAN or URI SAN equals the node id (`docs/runbooks/tls.md`). The bearer token is required either way.
 - `hubsync admin node token rotate --node N` issues a new token; the old one stays valid for `token_grace` (default 24 h). `--token-file PATH` preflights the destination before committing the new hash and writes the plaintext with mode `0400` (atomic sibling replacement, keeping symlinks and existing owner/group).
 

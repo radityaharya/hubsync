@@ -39,6 +39,7 @@ First public version.
   `--confirm`: a stale, offline or reloading store can still push such a write
   (including through the reload drain before its snapshot) and resurrect the
   deleted row (spec §8, `docs/integration.md`).
+- Hub failed-auth rate limiting is atomic: the per-IP and per-(IP, node id) failure budgets are checked and one token is consumed from each in one critical section. Before, a concurrent burst of wrong-token requests could all observe a non-empty bucket before any of them recorded its failure, so every request in the burst reached the node lookup and got `401` instead of `429 channel_busy` once its budget was spent. Valid current or grace tokens still never consult the failure buckets.
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
   (no row contents are logged).
 - Operations: janitor (partition creation, default-partition repair, purge),
