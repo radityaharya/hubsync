@@ -99,6 +99,41 @@ func TestApply_PositionGuard(t *testing.T) {
 	}
 }
 
+// Once the 30-day retention purge has removed a batch's hs_applied_batch row,
+// the batch id no longer dedupes. A late redelivery of the same batch must then
+// be stopped by the position guard, and must not change any row.
+func TestApply_RedeliveryAfterAppliedBatchPurge(t *testing.T) {
+	pool := setupDB(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	a := newApplier(t, pool)
+
+	first := positionBatch(t, batchID1, 100, 0, 5, "1")
+	if res, err := applyBatch(t, a, first); err != nil || res != apply.Applied {
+		t.Fatalf("first apply = %q, %v", res, err)
+	}
+	if res, err := applyBatch(t, a, positionBatch(t, batchID2, 100, 5, 9, "2")); err != nil || res != apply.Applied {
+		t.Fatalf("second apply = %q, %v", res, err)
+	}
+	mustExec(t, pool, `UPDATE app.items SET name = 'edited' WHERE id = 1`)
+	mustExec(t, pool, `DELETE FROM hs_applied_batch`)
+
+	_, err := applyBatch(t, a, first)
+	if !errors.Is(err, apply.ErrPositionMismatch) {
+		t.Fatalf("redelivery after purge: err = %v, want ErrPositionMismatch", err)
+	}
+	var name string
+	if err := pool.QueryRow(context.Background(), `SELECT name FROM app.items WHERE id = 1`).Scan(&name); err != nil || name != "edited" {
+		t.Fatalf("row 1 name = %q, %v; the redelivery overwrote a later edit", name, err)
+	}
+	if n := mustCount(t, pool, `SELECT count(*) FROM hs_applied_batch`); n != 0 {
+		t.Fatalf("hs_applied_batch rows = %d after rejected redelivery, want 0", n)
+	}
+	if got := mustCount(t, pool, `SELECT applied_to_no FROM hs_peer_position WHERE peer = $1 AND channel = 'trading'`, testPeer); got != 9 {
+		t.Fatalf("applied_to_no = %d, want 9", got)
+	}
+}
+
 // A hub push that is mid-apply when admin node reload runs must not write the
 // position row back after the reload deleted it. The apply holds a key-share
 // lock on the node row, so the reload (FOR UPDATE) waits for it; once the
