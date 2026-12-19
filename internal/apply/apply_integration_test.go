@@ -870,10 +870,10 @@ func TestApply_ConcurrentFastPathBatchesOnSharedKeys(t *testing.T) {
 		for i := 0; i < nKeys; i++ {
 			// Batch 0 ascending, batch 1 descending, the rest strided.
 			var id int
-			switch {
-			case b == 0:
+			switch b {
+			case 0:
 				id = i + 1
-			case b == 1:
+			case 1:
 				id = nKeys - i
 			default:
 				id = (i*(2*b+1))%nKeys + 1
