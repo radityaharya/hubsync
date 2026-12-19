@@ -11,12 +11,12 @@ DROP TRIGGER IF EXISTS "hs_cap_upd" ON "pub lic"."t; DROP TABLE x; --";
 DROP TRIGGER IF EXISTS "hs_cap_del" ON "pub lic"."t; DROP TABLE x; --";
 
 CREATE TRIGGER "hs_cap_row" AFTER INSERT OR UPDATE OR DELETE ON "pub lic"."t; DROP TABLE x; --"
-  FOR EACH ROW EXECUTE FUNCTION hs_capture_row('trading', 'col''; DROP TABLE x; --');
+  FOR EACH ROW EXECUTE FUNCTION public.hs_capture_row('trading', 'col''; DROP TABLE x; --');
 
 ALTER TABLE "pub lic"."t; DROP TABLE x; --" ENABLE ALWAYS TRIGGER "hs_cap_row";
 
 -- NoTruncate
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "pub lic"."t; DROP TABLE x; --";
 CREATE TRIGGER "hs_no_truncate" BEFORE TRUNCATE ON "pub lic"."t; DROP TABLE x; --"
-  FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+  FOR EACH STATEMENT EXECUTE FUNCTION public.hs_block_truncate();
 ALTER TABLE "pub lic"."t; DROP TABLE x; --" ENABLE ALWAYS TRIGGER "hs_no_truncate";

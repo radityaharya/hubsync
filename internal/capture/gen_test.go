@@ -100,8 +100,8 @@ func TestTCAP4_StatementFunctionsUseRowCompareAndDisableJIT(t *testing.T) {
 		t.Fatalf("Functions = %d, want 3", len(script.Functions))
 	}
 	for i, fn := range script.Functions {
-		if !strings.Contains(fn, "LANGUAGE plpgsql SET jit = off AS $$") {
-			t.Errorf("Functions[%d] lacks function-level SET jit = off:\n%s", i, fn)
+		if !strings.Contains(fn, "LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$") {
+			t.Errorf("Functions[%d] lacks function-level SET jit = off / standard_conforming_strings = on / safe search_path:\n%s", i, fn)
 		}
 		if strings.Contains(fn, "enable_mergejoin") {
 			t.Errorf("Functions[%d] sets enable_mergejoin, which F-003 did not approve", i)
@@ -144,8 +144,8 @@ func TestTCAP4_StatementUpdateFunctionCanKeepJSONBCompare(t *testing.T) {
 	if strings.Contains(upd, "ROW(hs__n.*) IS DISTINCT FROM ROW(hs__o.*)") {
 		t.Errorf("UPDATE function uses the row comparison despite JSONCompare:\n%s", upd)
 	}
-	if !strings.Contains(upd, "LANGUAGE plpgsql SET jit = off AS $$") {
-		t.Errorf("UPDATE function lacks function-level SET jit = off:\n%s", upd)
+	if !strings.Contains(upd, "LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$") {
+		t.Errorf("UPDATE function lacks function-level SET options:\n%s", upd)
 	}
 }
 
@@ -202,12 +202,9 @@ func TestTCAP7_StatementModeStocktakeLineMatchesSpecReference(t *testing.T) {
 //     the unquoted identifiers in the reference;
 //   - CREATE OR REPLACE FUNCTION becomes CREATE FUNCTION, because the reference
 //     shows initial creation while generated functions are reinstalled
-//     idempotently with CREATE OR REPLACE;
-//   - the function-level SET jit = off option added by F-003 is dropped, because
-//     the reference predates F-003.
+//     idempotently with CREATE OR REPLACE.
 func normalizeSQL(s string) string {
 	s = strings.ReplaceAll(s, "CREATE OR REPLACE FUNCTION", "CREATE FUNCTION")
-	s = strings.ReplaceAll(s, " LANGUAGE plpgsql SET jit = off AS $$", " LANGUAGE plpgsql AS $$")
 	s = strings.ReplaceAll(s, `"`, "")
 	return strings.Join(strings.Fields(s), " ")
 }
@@ -553,14 +550,20 @@ func TestCaptureGen_InstallScriptShape(t *testing.T) {
 				if !strings.HasPrefix(fn, "CREATE OR REPLACE FUNCTION ") {
 					t.Errorf("Functions[%d] is not CREATE OR REPLACE FUNCTION: %q", i, fn)
 				}
-				if !strings.Contains(fn, "IF hs_applying() THEN RETURN NULL; END IF;") {
-					t.Errorf("Functions[%d] lacks role-aware applying guard", i)
+				if !strings.Contains(fn, "IF public.hs_applying() THEN RETURN NULL; END IF;") {
+					t.Errorf("Functions[%d] lacks qualified role-aware applying guard", i)
 				}
 				if strings.Contains(fn, "current_setting('hubsync.applying', true)") {
-					t.Errorf("Functions[%d] checks hubsync.applying directly instead of hs_applying()", i)
+					t.Errorf("Functions[%d] checks hubsync.applying directly instead of public.hs_applying()", i)
 				}
-				if strings.Count(fn, "hs_register(") != 1 || !strings.Contains(fn, "IF hs__cnt > 0 THEN") {
-					t.Errorf("Functions[%d] does not call hs_register only when cnt > 0", i)
+				if strings.Count(fn, "public.hs_register(") != 1 || !strings.Contains(fn, "IF hs__cnt > 0 THEN") {
+					t.Errorf("Functions[%d] does not call public.hs_register only when cnt > 0", i)
+				}
+				if !strings.Contains(fn, "INSERT INTO public.hs_outbox ") {
+					t.Errorf("Functions[%d] does not qualify public.hs_outbox", i)
+				}
+				if !strings.Contains(fn, "SET standard_conforming_strings = on") {
+					t.Errorf("Functions[%d] lacks function-level SET standard_conforming_strings = on", i)
 				}
 				if !strings.Contains(fn, "current_setting('hubsync.node_id')") {
 					t.Errorf("Functions[%d] lacks node_id origin", i)
@@ -651,9 +654,9 @@ func TestCaptureGen_RemoveFunctionsForOrphan(t *testing.T) {
 	tbl := Table{Schema: "select", Name: "Mixed Case"}
 	stmts := RemoveFunctions(tbl)
 	want := []string{
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_ins"();`,
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_upd"();`,
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_del"();`,
+		`DROP FUNCTION IF EXISTS public."hs_cap_select.Mixed Case_ins"();`,
+		`DROP FUNCTION IF EXISTS public."hs_cap_select.Mixed Case_upd"();`,
+		`DROP FUNCTION IF EXISTS public."hs_cap_select.Mixed Case_del"();`,
 	}
 	if len(stmts) != len(want) {
 		t.Fatalf("RemoveFunctions statements = %d, want %d: %v", len(stmts), len(want), stmts)

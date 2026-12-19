@@ -621,8 +621,21 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
+	if version != 17 {
+		t.Errorf("migration version = %d, want 17", version)
+	}
+	functionsExist(true)
+
+	// 00017 (capture search_path hardening) reverts next and keeps everything else.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00017: %v", err)
+	}
+	version, err = db.MigrationVersion(ctx, pool)
+	if err != nil {
+		t.Fatalf("MigrationVersion after down 00017: %v", err)
+	}
 	if version != 16 {
-		t.Errorf("migration version = %d, want 16", version)
+		t.Errorf("migration version after down 00017 = %d, want 16", version)
 	}
 	functionsExist(true)
 
@@ -719,8 +732,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 16 {
-		t.Errorf("migration version after re-up = %d, want 16", version)
+	if version != 17 {
+		t.Errorf("migration version after re-up = %d, want 17", version)
 	}
 	functionsExist(true)
 }

@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 16 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 17 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -273,70 +273,70 @@ Capture runs inside the application's own transaction in one of two modes, chose
 -- enforces the row limit, accumulates row and captured-image byte counts, and
 -- enforces the cross-channel policy. Older generated statement-mode functions
 -- still call the 2-argument legacy signature, which records 0 bytes.
-CREATE FUNCTION hs_register(p_channel text, p_rows bigint, p_bytes bigint) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION hs_register(p_channel text, p_rows bigint, p_bytes bigint) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-  chans   text   := coalesce(current_setting('hubsync.txn_channels', true), '');
+  chans   text   := coalesce(pg_catalog.current_setting('hubsync.txn_channels', true), '');
   rows_k  text   := 'hubsync.rows_' || p_channel;
   bytes_k text   := 'hubsync.bytes_' || p_channel;
-  total   bigint := coalesce(nullif(current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
+  total   bigint := coalesce(nullif(pg_catalog.current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
 BEGIN
-  IF total > current_setting('hubsync.max_txn_rows')::bigint THEN
+  IF total > pg_catalog.current_setting('hubsync.max_txn_rows')::bigint THEN
     RAISE EXCEPTION 'hubsync: transaction captures more than % rows; commit in smaller chunks',
-      current_setting('hubsync.max_txn_rows');
+      pg_catalog.current_setting('hubsync.max_txn_rows');
   END IF;
-  PERFORM set_config('hubsync.txn_rows', total::text, true);
-  PERFORM set_config(rows_k,
-    (coalesce(nullif(current_setting(rows_k, true), ''), '0')::bigint + p_rows)::text, true);
-  PERFORM set_config(bytes_k,
-    (coalesce(nullif(current_setting(bytes_k, true), ''), '0')::bigint + p_bytes)::text, true);
-  IF NOT (p_channel = ANY (string_to_array(chans, ','))) THEN
-    IF chans <> '' AND current_setting('hubsync.cross_channel') = 'reject' THEN
+  PERFORM pg_catalog.set_config('hubsync.txn_rows', total::text, true);
+  PERFORM pg_catalog.set_config(rows_k,
+    (coalesce(nullif(pg_catalog.current_setting(rows_k, true), ''), '0')::bigint + p_rows)::text, true);
+  PERFORM pg_catalog.set_config(bytes_k,
+    (coalesce(nullif(pg_catalog.current_setting(bytes_k, true), ''), '0')::bigint + p_bytes)::text, true);
+  IF NOT (p_channel = ANY (pg_catalog.string_to_array(chans, ','))) THEN
+    IF chans <> '' AND pg_catalog.current_setting('hubsync.cross_channel') = 'reject' THEN
       RAISE EXCEPTION 'hubsync: one transaction may not write channels % and %', chans, p_channel;
     END IF;
-    PERFORM set_config('hubsync.txn_channels', ltrim(chans || ',' || p_channel, ','), true);
-    INSERT INTO hs_txn (channel) VALUES (p_channel);     -- its commit ticket fires at commit
+    PERFORM pg_catalog.set_config('hubsync.txn_channels', pg_catalog.ltrim(chans || ',' || p_channel, ','), true);
+    INSERT INTO public.hs_txn (channel) VALUES (p_channel);     -- its commit ticket fires at commit
   END IF;
 END $$;
 
 -- Row mode. TG_ARGV[0] = channel; TG_ARGV[1..] = primary key column names.
 -- Migration 00007 adds hs_fx_marker/hs_fx_merge so values that to_jsonb cannot
 -- represent (float -0, an XML declaration, jsonb null) keep their exact form.
-CREATE FUNCTION hs_capture_row() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION hs_capture_row() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   ch  text := TG_ARGV[0];
-  org text := current_setting('hubsync.node_id');
+  org text := pg_catalog.current_setting('hubsync.node_id');
   tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
   jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; sz bigint; old_sz bigint; i int;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
-  IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
-  IF TG_OP <> 'INSERT' THEN jo := to_jsonb(OLD); END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
+  IF TG_OP <> 'DELETE' THEN jn := pg_catalog.to_jsonb(NEW); END IF;
+  IF TG_OP <> 'INSERT' THEN jo := pg_catalog.to_jsonb(OLD); END IF;
   IF TG_OP = 'UPDATE' AND jo = jn
-     AND hs_fx_marker(OLD, jo) IS NOT DISTINCT FROM hs_fx_marker(NEW, jn) THEN RETURN NULL; END IF;  -- no-op update
-  sz := pg_column_size(coalesce(jn, jo));
+     AND public.hs_fx_marker(OLD, jo) IS NOT DISTINCT FROM public.hs_fx_marker(NEW, jn) THEN RETURN NULL; END IF;  -- no-op update
+  sz := pg_catalog.pg_column_size(coalesce(jn, jo));
   IF sz > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', tbl;
   END IF;
   FOR i IN 1 .. TG_NARGS - 1 LOOP
-    IF jn IS NOT NULL THEN new_pk := new_pk || jsonb_build_object(TG_ARGV[i], jn -> TG_ARGV[i]); END IF;
-    IF jo IS NOT NULL THEN old_pk := old_pk || jsonb_build_object(TG_ARGV[i], jo -> TG_ARGV[i]); END IF;
+    IF jn IS NOT NULL THEN new_pk := new_pk || pg_catalog.jsonb_build_object(TG_ARGV[i], jn -> TG_ARGV[i]); END IF;
+    IF jo IS NOT NULL THEN old_pk := old_pk || pg_catalog.jsonb_build_object(TG_ARGV[i], jo -> TG_ARGV[i]); END IF;
   END LOOP;
-  IF TG_OP <> 'DELETE' THEN jn := hs_fx_merge(NEW, jn); END IF;
+  IF TG_OP <> 'DELETE' THEN jn := public.hs_fx_merge(NEW, jn); END IF;
   IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
-    old_sz := pg_column_size(jo);
-    jo := hs_fx_merge(OLD, jo);
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    old_sz := pg_catalog.pg_column_size(jo);
+    jo := public.hs_fx_merge(OLD, jo);
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
-    PERFORM hs_register(ch, 2, sz + old_sz);
+    PERFORM public.hs_register(ch, 2, sz + old_sz);
   ELSIF TG_OP = 'DELETE' THEN
-    jo := hs_fx_merge(OLD, jo);
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    jo := public.hs_fx_merge(OLD, jo);
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo);
-    PERFORM hs_register(ch, 1, sz);
+    PERFORM public.hs_register(ch, 1, sz);
   ELSE
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-    VALUES (ch, org, tbl, left(TG_OP, 1), new_pk, jn);
-    PERFORM hs_register(ch, 1, sz);
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
+    VALUES (ch, org, tbl, pg_catalog.left(TG_OP, 1), new_pk, jn);
+    PERFORM public.hs_register(ch, 1, sz);
   END IF;
   RETURN NULL;
 END $$;
@@ -350,15 +350,15 @@ END $$;
 -- a safe btree equality operator); otherwise ROW(hs__n.*) IS DISTINCT FROM
 -- ROW(hs__o.*). hs_fx_has/hs_fx_marker/hs_fx_key/hs_fx_text and hs_fx_col come
 -- from migration 00007.
-CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
-    FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
+    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(public.hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    FROM new_rows hs__n, LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT public.hs_fx_has('public.stocktake_line'::regclass)) THEN public.hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
   ), hs__ins AS (
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'I', hs__src.hs__pk, hs__src.hs__row
     FROM hs__src
     RETURNING 1
@@ -369,27 +369,27 @@ BEGIN
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM public.hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 
-CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
                SELECT 1 FROM new_rows hs__n
                WHERE (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no) = (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no))) THEN
     RAISE EXCEPTION 'hubsync: primary key of public.stocktake_line cannot change in statement mode';
   END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
+    SELECT jsonb_build_object('store_id', hs__n.store_id, 'stocktake_id', hs__n.stocktake_id, 'line_no', hs__n.line_no) AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(public.hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
     FROM new_rows hs__n
     JOIN old_rows hs__o ON (hs__o.store_id, hs__o.stocktake_id, hs__o.line_no) = (hs__n.store_id, hs__n.stocktake_id, hs__n.line_no),
-    LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
-    WHERE (hs__j.hs__j0 IS DISTINCT FROM to_jsonb(hs__o.*) OR hs__j.hs__m IS DISTINCT FROM (CASE WHEN (SELECT hs_fx_has('public.stocktake_line'::regclass)) THEN hs_fx_marker(hs__o.*::public.stocktake_line, to_jsonb(hs__o.*)) END))
+    LATERAL (SELECT to_jsonb(hs__n.*) AS hs__j0, CASE WHEN (SELECT public.hs_fx_has('public.stocktake_line'::regclass)) THEN public.hs_fx_marker(hs__n.*::public.stocktake_line, to_jsonb(hs__n.*)) END AS hs__m) hs__j
+    WHERE (hs__j.hs__j0 IS DISTINCT FROM to_jsonb(hs__o.*) OR hs__j.hs__m IS DISTINCT FROM (CASE WHEN (SELECT public.hs_fx_has('public.stocktake_line'::regclass)) THEN public.hs_fx_marker(hs__o.*::public.stocktake_line, to_jsonb(hs__o.*)) END))
   ), hs__ins AS (
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'stocktake', current_setting('hubsync.node_id'), 'public.stocktake_line', 'U', hs__src.hs__pk, hs__src.hs__row
     FROM hs__src
     RETURNING 1
@@ -400,7 +400,7 @@ BEGIN
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM public.hs_register('stocktake', hs__cnt, hs__bytes); END IF;
   RETURN NULL;
 END $$;
 -- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'; it applies
@@ -408,26 +408,26 @@ END $$;
 
 -- PostgreSQL allows transition tables only on single-event triggers, so one trigger per event.
 CREATE TRIGGER hs_cap_ins AFTER INSERT ON public.stocktake_line
-  REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_ins();
+  REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION public.hs_cap_stocktake_line_ins();
 CREATE TRIGGER hs_cap_upd AFTER UPDATE ON public.stocktake_line
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_upd();
+  FOR EACH STATEMENT EXECUTE FUNCTION public.hs_cap_stocktake_line_upd();
 CREATE TRIGGER hs_cap_del AFTER DELETE ON public.stocktake_line
-  REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION hs_cap_stocktake_line_del();
+  REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.hs_cap_stocktake_line_del();
 ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_ins;
 ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_upd;
 ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_cap_del;
 
 -- Both modes: block TRUNCATE outside the loader.
-CREATE FUNCTION hs_block_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.hs_block_truncate() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF NOT hs_applying() THEN
+  IF NOT public.hs_applying() THEN
     RAISE EXCEPTION 'hubsync: TRUNCATE is not allowed on synced table %', TG_TABLE_NAME;
   END IF;
   RETURN NULL;
 END $$;
 CREATE TRIGGER hs_no_truncate BEFORE TRUNCATE ON public.stocktake_line
-  FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();
+  FOR EACH STATEMENT EXECUTE FUNCTION public.hs_block_truncate();
 ALTER TABLE public.stocktake_line ENABLE ALWAYS TRIGGER hs_no_truncate;
 ```
 
@@ -435,10 +435,11 @@ This is a reference implementation. It must pass the capture tests in section 12
 
 ### Behaviour that must hold
 
-- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). The recorded role is compiled into `hs_applying()` itself, a one-line SQL function the planner inlines, so the check reads no table per row; a trigger on `hs_meta` regenerates it whenever `applying_role` changes (migration 00011); migration 00016 pins a safe `search_path` on the SECURITY DEFINER refresh and trigger wrapper and qualifies `public.hs_meta` / `public.hs_applying`. The role is deliberately not cached in a session setting, which any client could set. Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
+- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). The recorded role is compiled into `hs_applying()` itself, a one-line SQL function the planner inlines, so the check reads no table per row; a trigger on `hs_meta` regenerates it whenever `applying_role` changes (migration 00011); migration 00016 pins a safe `search_path` on the SECURITY DEFINER refresh and trigger wrapper and qualifies `public.hs_meta` / `public.hs_applying`; migration 00017 qualifies `pg_catalog.current_setting` and `OPERATOR(pg_catalog.=)` in its generated SQL body so a caller search_path cannot shadow them. The role is deliberately not cached in a session setting, which any client could set. Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
+- Shared capture trigger functions pin `search_path = pg_catalog, pg_temp` and schema-qualify control objects (`public.hs_outbox`, `public.hs_txn`, `public.hs_commit_seq`, `public.hs_applying()`, `public.hs_register(...)` and the fidelity/touch helpers) so a temp table or hostile schema in the application session cannot divert an outbox write, replace the applying check or call another function (migration 00017). Generated statement-mode functions live in `public`, pin `search_path = pg_catalog, public, pg_temp` (pg_catalog first and no caller schema, so rollback to older shared helpers still resolves public while builtins and operators stay protected), qualify those objects and carry `SET standard_conforming_strings = on` next to `SET jit = off`, because their dollar-quoted bodies embed column, table and channel string literals that are parsed on first execution in the writing session; row-mode trigger arguments are parsed at `CREATE TRIGGER` time. `hubsync admin capture install --all` regenerates per-table functions.
 - Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it. The same replacements and marker apply to `DELETE` row_data and to the delete half of a row-mode key-changing update, so a deleted row's image matches its insert/update image. Rolling back below migration 00007 keeps `hs_fx_key()`, `hs_fx_has(regclass)` and `hs_fx_marker(anyelement,jsonb)` as no-op pre-fidelity compatibility stubs (`hs_fx_has` false, `hs_fx_marker` NULL) so statement-mode trigger functions generated by newer releases keep capturing plain `to_jsonb` rows until an old binary's `capture install` regenerates them; re-applying 00007 replaces the stubs with the real helpers.
 - Statement mode needs three triggers per table and an immutable primary key. Transition tables are not allowed on individual partitions or with column lists, so partitioned application tables are out of scope (section 1).
 - `capture install` drops every capture trigger name (`hs_cap_row`, `hs_cap_ins`, `hs_cap_upd`, `hs_cap_del`) before creating the triggers for the table's current mode, and `capture remove` drops all of them, so changing `hs_table.capture_mode` never leaves both modes' triggers active on the same table. `capture remove` also drops the generated statement-mode functions and touch triggers; if the table is no longer registered in `hs_table` but the relation still exists, it removes whatever capture triggers, generated functions and touch triggers remain as orphans.
@@ -832,7 +833,7 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
 
 `hs_stage.pk` is jsonb, so `DISTINCT ON (pk)` compares the key's text. That is one key per value for most types, but not for a primary-key column whose text differs between sessions or nodes: `timestamp`, `timestamptz`, `float4`, `float8`, `money` and `json`, also behind a domain (the same list as the `pk_type_not_canonical` warning, D-035). The same `timestamptz` instant can arrive as `...T00:00:00+00:00` and as `...T01:00:00+01:00`. For a table with such a key column the collapse groups by the decoded key columns instead: `DISTINCT ON (k.col, ...)` over `LATERAL jsonb_populate_record(NULL::<table>, s.pk) k`, in the fast upsert, the LWW upsert and conflict log, and both relay statements that collapse per key. Tables with any other key keep grouping by `pk`, which costs nothing extra. The delete step already compares decoded values. The sequential path always compared decoded values, so both paths agree on spelled-differently keys.
 
-For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. On a DELETE row, `row_data` is used by route filters, origin checks and relay, not by the upsert, so a marker key there is accepted and skipped; deletes match rows by `pk`. Batches without the marker key apply unchanged. Primary keys are decoded the same way from `pk`: primary-key columns are `NOT NULL`, so a JSON null in `pk` for a `jsonb` key column is the JSON null literal rather than SQL NULL (deletes, the LWW conflict-log and relay key joins, `admin conflicts accept` and `admin lww purge-tombstones` all match it as that value). The apply transaction pins `standard_conforming_strings = on`, as do the admin conflict-accept, backfill, purge-tombstones, capture-install/remove and plan filter-EXPLAIN transactions, the outbox cutter's batch cut, count/content read and ack transactions, and the console spoke-detail batch lookup, so generated column-name and routing-predicate string literals keep backslashes literal regardless of session, role or database defaults.
+For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. On a DELETE row, `row_data` is used by route filters, origin checks and relay, not by the upsert, so a marker key there is accepted and skipped; deletes match rows by `pk`. Batches without the marker key apply unchanged. Primary keys are decoded the same way from `pk`: primary-key columns are `NOT NULL`, so a JSON null in `pk` for a `jsonb` key column is the JSON null literal rather than SQL NULL (deletes, the LWW conflict-log and relay key joins, `admin conflicts accept` and `admin lww purge-tombstones` all match it as that value). The apply transaction pins `standard_conforming_strings = on`, as do the admin conflict-accept, backfill, purge-tombstones, capture-install/remove and plan filter-EXPLAIN transactions, the outbox cutter's batch cut, count/content read and ack transactions, and the console spoke-detail batch lookup, so generated column-name and routing-predicate string literals keep backslashes literal regardless of session, role or database defaults. Generated statement-mode capture functions carry `SET standard_conforming_strings = on` themselves because their dollar-quoted bodies are parsed on first execution in the writing session; row-mode trigger arguments are parsed at `CREATE TRIGGER` time.
 
 The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. `GENERATED ALWAYS AS IDENTITY` columns are not excluded: the origin's value is data, so an `INSERT` that lists one uses `OVERRIDING SYSTEM VALUE` on both paths, and an existing row keeps its local identity value on conflict. `GENERATED ALWAYS AS (expr) STORED` columns stay excluded. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
 
@@ -994,7 +995,7 @@ The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
 Console reads of growing history tables are bounded so one request cannot scale with the table: the Errors view returns at most the newest 200 dead letters and newest 1000 failed batches, Overview groups at most the newest 1000 failed batches, and a spoke detail event log returns at most the newest 200 events read from at most the newest 200 batches that can produce one (failed, or acked after at least one attempt), ordered by event time (`COALESCE(acked_at, created_at)` for acked batches and `created_at` for failed ones) so an old-created, recently acked batch is not dropped. When more failed batches exist than the 1000 cap, Errors and Overview set `failed_batches_truncated: true`; Errors group `count` and `first` then only cover the newest 1000, and Overview omits the uncovered-spoke "without a failed batch record" item because that spoke's batch may be older than the cap. Older dead letters and failed batches remain in PostgreSQL and are available through the admin CLI.
 
-Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed. Migration 00016 hardens that SECURITY DEFINER refresh path with a fixed `search_path` and schema-qualified objects.
+Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed. Migration 00016 hardens that SECURITY DEFINER refresh path with a fixed `search_path` and schema-qualified objects; migration 00017 pins `search_path = pg_catalog, pg_temp` on the capture/touch/commit helper trigger functions, schema-qualifies their control objects, and qualifies `hs_applying()`'s builtins and operator.
 
 ### PostgreSQL settings
 
@@ -1304,6 +1305,7 @@ The M4 gate is a 72-hour soak with 20 simulated spokes, nightly stocktakes and r
 | LWW convergence: monotonic `hs_touch`, hub relays its winner back to a losing sender, future-timestamp guard | migration 00010, `internal/apply/relay.go` |
 | Applier role check without a per-row table read | migration 00011 |
 | Applying refresh/trigger search_path and schema qualification hardening | migration 00016 |
+| Capture trigger search_path/temp table hardening and generated statement string mode | migration 00017 |
 | Push ingress spools under deadlines before taking an apply slot; per-class request pools; failed-auth limiter | `internal/hub/push.go`, `pools.go`, `ratelimit.go` |
 | Paused and blocked peers hold the purge floor while online and are excluded once offline past `max_outbox_age`; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `sql/janitor_purge_mark_offline.sql`, `internal/outbox/cutter.go` |
 | CI split into 12 parallel integration jobs; performance tracked against `main` history | section 12, `.github/workflows/` |

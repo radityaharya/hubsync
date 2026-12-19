@@ -94,6 +94,9 @@ func assertStatementFunctionsDisableJIT(t testing.TB, pool *pgxpool.Pool, schema
 		if !strings.Contains(def, "SET jit TO 'off'") && !strings.Contains(def, "SET jit = off") {
 			t.Errorf("%s.%s %s function lacks SET jit = off:\n%s", schema, table, suffix, def)
 		}
+		if !strings.Contains(def, "SET standard_conforming_strings TO 'on'") && !strings.Contains(def, "SET standard_conforming_strings = on") {
+			t.Errorf("%s.%s %s function lacks SET standard_conforming_strings = on:\n%s", schema, table, suffix, def)
+		}
 	}
 }
 

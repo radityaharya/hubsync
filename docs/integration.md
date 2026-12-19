@@ -218,7 +218,11 @@ every node (spec §8 "Conflict policy by table class"):
   and so do the outbox cutter transactions used by hub incremental pull
   (cut, batch count/content read, ack) and the console spoke-detail batch
   lookup, so generated column-name and routing-predicate string literals
-  keep backslashes literal under a session, role or database default of off.
+  keep backslashes literal under a session, role or database default of off. `admin capture install`/`remove` also pin it for the DDL they execute:
+  row-mode trigger arguments are parsed at `CREATE TRIGGER` time, while
+  each generated statement-mode capture function carries
+  `SET standard_conforming_strings = on` itself because its dollar-quoted
+  body is parsed on first execution in the writing session.
   Old soft-deleted rows are
   hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every

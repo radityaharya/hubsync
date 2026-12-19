@@ -1,2 +1,2 @@
 CREATE TRIGGER %s BEFORE DELETE ON %s
-  FOR EACH ROW EXECUTE FUNCTION hs_block_lww_delete();
+  FOR EACH ROW EXECUTE FUNCTION public.hs_block_lww_delete();

@@ -256,7 +256,10 @@ BEGIN
        AND p.pronargs = 0
   LOOP
     IF position('hs_applying()' in r.def) > 0 THEN
-      EXECUTE replace(r.def, 'hs_applying()',
+      EXECUTE replace(
+        replace(r.def, 'public.hs_applying()',
+          'coalesce(current_setting(''hubsync.applying'', true), '''') = ''on'''),
+        'hs_applying()',
         'coalesce(current_setting(''hubsync.applying'', true), '''') = ''on''');
     END IF;
   END LOOP;

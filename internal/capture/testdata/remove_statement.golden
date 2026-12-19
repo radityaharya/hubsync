@@ -4,9 +4,9 @@ DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_cap_del" ON "public"."stocktake_line";
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."stocktake_line";
-DROP FUNCTION IF EXISTS "hs_cap_stocktake_line_ins"();
-DROP FUNCTION IF EXISTS "hs_cap_stocktake_line_upd"();
-DROP FUNCTION IF EXISTS "hs_cap_stocktake_line_del"();
+DROP FUNCTION IF EXISTS public."hs_cap_stocktake_line_ins"();
+DROP FUNCTION IF EXISTS public."hs_cap_stocktake_line_upd"();
+DROP FUNCTION IF EXISTS public."hs_cap_stocktake_line_del"();
 
 -- ExpectedTriggerNames
 hs_cap_del

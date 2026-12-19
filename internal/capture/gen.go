@@ -167,7 +167,7 @@ func Remove(t Table) []string {
 func RemoveFunctions(t Table) []string {
 	var out []string
 	for _, suffix := range []string{"ins", "upd", "del"} {
-		out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS %s();", quoteIdent(FunctionName(t, suffix))))
+		out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS public.%s();", quoteIdent(FunctionName(t, suffix))))
 	}
 	return out
 }
@@ -270,18 +270,18 @@ func createRowTrigger(t Table) string {
 	for _, col := range t.PKCols {
 		args = append(args, sqlLiteral(col))
 	}
-	return fmt.Sprintf("CREATE TRIGGER %s AFTER INSERT OR UPDATE OR DELETE ON %s\n  FOR EACH ROW EXECUTE FUNCTION hs_capture_row(%s);",
+	return fmt.Sprintf("CREATE TRIGGER %s AFTER INSERT OR UPDATE OR DELETE ON %s\n  FOR EACH ROW EXECUTE FUNCTION public.hs_capture_row(%s);",
 		quoteIdent("hs_cap_row"), qualifiedTable(t), strings.Join(args, ", "))
 }
 
 func createStatementTrigger(t Table, name, event, referencing, suffix string) string {
-	return fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s\n  REFERENCING %s\n  FOR EACH STATEMENT EXECUTE FUNCTION %s();",
+	return fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s\n  REFERENCING %s\n  FOR EACH STATEMENT EXECUTE FUNCTION public.%s();",
 		quoteIdent(name), event, qualifiedTable(t), referencing, quoteIdent(FunctionName(t, suffix)))
 }
 
 func noTruncateSQL(t Table) string {
 	return dropTriggerSQL("hs_no_truncate", t) + "\n" +
-		fmt.Sprintf("CREATE TRIGGER %s BEFORE TRUNCATE ON %s\n  FOR EACH STATEMENT EXECUTE FUNCTION hs_block_truncate();",
+		fmt.Sprintf("CREATE TRIGGER %s BEFORE TRUNCATE ON %s\n  FOR EACH STATEMENT EXECUTE FUNCTION public.hs_block_truncate();",
 			quoteIdent("hs_no_truncate"), qualifiedTable(t)) + "\n" +
 		enableAlwaysSQL("hs_no_truncate", t)
 }
@@ -319,14 +319,14 @@ func GeneratorAliases() []string {
 // fxExpr is true when the table has a column whose to_jsonb form is lossy (see
 // migration 00007). It is a scalar subquery so PostgreSQL evaluates it once.
 func fxExpr(t Table) string {
-	return "(SELECT hs_fx_has(" + sqlLiteral(qualifiedTable(t)) + "::regclass))"
+	return "(SELECT public.hs_fx_has(" + sqlLiteral(qualifiedTable(t)) + "::regclass))"
 }
 
 // rowJSON is the lateral that computes the row payload once per row: j0 is
 // to_jsonb(alias.*), m the fidelity marker (NULL when the table has no such
 // column or the row round-trips).
 func rowJSON(t Table, alias, lat string) string {
-	return fmt.Sprintf("LATERAL (SELECT to_jsonb(%[1]s.*) AS %[3]sj0, CASE WHEN %[2]s THEN hs_fx_marker(%[1]s.*::%[5]s, to_jsonb(%[1]s.*)) END AS %[3]sm) %[4]s",
+	return fmt.Sprintf("LATERAL (SELECT to_jsonb(%[1]s.*) AS %[3]sj0, CASE WHEN %[2]s THEN public.hs_fx_marker(%[1]s.*::%[5]s, to_jsonb(%[1]s.*)) END AS %[3]sm) %[4]s",
 		alias, fxExpr(t), hsPrefix, lat, qualifiedTable(t))
 }
 
@@ -334,7 +334,7 @@ func rowJSON(t Table, alias, lat string) string {
 // merged into their columns, and only the scalar jsonb columns under the
 // marker key (the same shape hs_fx_merge gives row mode).
 func payload(lat string) string {
-	return fmt.Sprintf("CASE WHEN %[1]s.%[2]sm IS NULL THEN %[1]s.%[2]sj0 ELSE %[1]s.%[2]sj0 || (%[1]s.%[2]sm -> 'i') || CASE WHEN %[1]s.%[2]sm -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), %[1]s.%[2]sm -> 's') END END", lat, hsPrefix)
+	return fmt.Sprintf("CASE WHEN %[1]s.%[2]sm IS NULL THEN %[1]s.%[2]sj0 ELSE %[1]s.%[2]sj0 || (%[1]s.%[2]sm -> 'i') || CASE WHEN %[1]s.%[2]sm -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(public.hs_fx_key(), %[1]s.%[2]sm -> 's') END END", lat, hsPrefix)
 }
 
 func oversizeCheck(t Table) string {
@@ -345,15 +345,15 @@ func oversizeCheck(t Table) string {
 func statementInsertFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION public.%[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
     FROM new_rows %[2]s, %[3]s
   ), %[11]s AS (
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'I', %[10]s.%[7]spk, %[10]s.%[7]srow
     FROM %[10]s
     RETURNING 1
@@ -361,7 +361,7 @@ BEGIN
   SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
          (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
     INTO %[8]s, %[9]s, %[15]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
+%[14]s  IF %[8]s > 0 THEN PERFORM public.hs_register(%[12]s, %[8]s, %[15]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "ins")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
@@ -381,12 +381,12 @@ func statementUpdateFunction(t Table) string {
 	}
 	// A change that only the marker can see (0 to -0, jsonb null to SQL NULL, an
 	// XML declaration added) is still a change.
-	filter = fmt.Sprintf("(%s OR %s.%sm IS DISTINCT FROM (CASE WHEN %s THEN hs_fx_marker(%s.*::%s, to_jsonb(%s.*)) END))",
+	filter = fmt.Sprintf("(%s OR %s.%sm IS DISTINCT FROM (CASE WHEN %s THEN public.hs_fx_marker(%s.*::%s, to_jsonb(%s.*)) END))",
 		filter, aliasJ, hsPrefix, fxExpr(t), aliasOld, qualifiedTable(t), aliasOld)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION public.%[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE %[8]s bigint; %[9]s bigint; %[20]s bigint;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
                SELECT 1 FROM new_rows %[2]s
                WHERE %[16]s = %[17]s)) THEN
@@ -399,7 +399,7 @@ BEGIN
     %[3]s
     WHERE %[19]s
   ), %[11]s AS (
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'U', %[10]s.%[7]spk, %[10]s.%[7]srow
     FROM %[10]s
     RETURNING 1
@@ -407,7 +407,7 @@ BEGIN
   SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
          (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
     INTO %[8]s, %[9]s, %[20]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[20]s); END IF;
+%[14]s  IF %[8]s > 0 THEN PERFORM public.hs_register(%[12]s, %[8]s, %[20]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "upd")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
@@ -418,15 +418,15 @@ END $$;`,
 func statementDeleteFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
-	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
+	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION public.%[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off SET standard_conforming_strings = on SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
 BEGIN
-  IF hs_applying() THEN RETURN NULL; END IF;
+  IF public.hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
     SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
     FROM old_rows %[2]s, %[3]s
   ), %[11]s AS (
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+    INSERT INTO public.hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'D', %[10]s.%[7]spk, %[10]s.%[7]srow
     FROM %[10]s
     RETURNING 1
@@ -434,7 +434,7 @@ BEGIN
   SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
          (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
     INTO %[8]s, %[9]s, %[15]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
+%[14]s  IF %[8]s > 0 THEN PERFORM public.hs_register(%[12]s, %[8]s, %[15]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "del")), aliasOld, rowJSON(t, aliasOld, aliasJ), aliasJ,
