@@ -225,6 +225,11 @@ First public version.
   the deliberate re-send legal.
   The hub sends `epoch` only to agents that announce it (`X-Hubsync-Features`),
   so agents of the previous release keep pulling during a rolling upgrade.
+- The apply fast path writes a table's rows as one UPDATE of the existing keys
+  plus an INSERT of the keys the UPDATE did not return, in one statement, when
+  the batch carries every key column. `INSERT ... ON CONFLICT DO UPDATE` cost
+  about 3.4 s per 100k rows on postgres:18-alpine against 0.65 to 1.0 s for the
+  split; the 100k-row throughput test went from 24.9k to 78.9k rows/s locally.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.

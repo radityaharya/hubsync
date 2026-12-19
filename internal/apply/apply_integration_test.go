@@ -711,8 +711,13 @@ func TestApply_DeadlockIsUnavailable(t *testing.T) {
 	mustExec(t, pool, `CREATE TRIGGER hs_slow_update BEFORE UPDATE ON app.items
 		FOR EACH ROW EXECUTE FUNCTION app.hs_slow_update()`)
 
-	a1 := newApplier(t, pool)
-	a2 := newApplier(t, pool)
+	// The sequential path locks rows in commit order, so the two batches below
+	// lock ids 1 and 2 in opposite orders and deadlock every run. The fast
+	// path's UPDATE locks in the planner's join order, which is not fixed, so
+	// this test pins the sequential path to stay deterministic.
+	forceSeq := func(o *apply.Options) { o.ForceSequential = true }
+	a1 := newApplier(t, pool, forceSeq)
+	a2 := newApplier(t, pool, forceSeq)
 
 	body1 := encodeBatch(t, header(batchID1, 0, 2, 2, 2),
 		batchRow{c: 1, seq: 1, table: "app.items", op: "U", pk: `{"id":1}`, row: `{"id":1,"name":"a1"}`},

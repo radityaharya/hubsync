@@ -359,33 +359,92 @@ func (m *tableMeta) fastUpsertSQL(cols []string) string {
 	return q
 }
 
+// buildFastUpsertSQL writes the last staged row of every key. When the batch
+// carries every key column and some column can be updated it is an UPDATE of the
+// existing rows followed by an INSERT of the keys the UPDATE did not return, in
+// one statement: INSERT ... ON CONFLICT DO UPDATE costs about 5 times more per
+// row (a speculative insert and an index re-check for every row, 3 s against
+// 0.7 s per 100k rows on postgres:18-alpine). A row deleted or inserted by a
+// concurrent transaction in between is handled the same way as before: the
+// UPDATE does not return it, so it is inserted, and a concurrent insert of the
+// same key raises 23505, which sends the batch to the sequential path.
 func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 	quotedCols := make([]string, len(cols))
 	selectExprs := make([]string, len(cols))
 	setExprs := make([]string, 0, len(cols))
+	colIdx := make(map[string]int, len(cols))
 	for i, c := range cols {
 		q := pgx.Identifier{c}.Sanitize()
 		quotedCols[i] = q
 		selectExprs[i] = fidelityColExpr("r", c, "l.row_data")
+		colIdx[c] = i
 		if m.updatable(c) {
 			setExprs = append(setExprs, q+" = EXCLUDED."+q)
 		}
 	}
+	last := "WITH last AS (SELECT row_data, commit_no, seq FROM (" + m.stageCollapse().lastPerKey("op", "row_data", "commit_no", "seq") + ") l WHERE l.op <> 'D') "
+
+	pkIdx := make([]int, len(m.pkCols))
+	splittable := len(setExprs) > 0 && len(m.pkCols) > 0
+	for i, c := range m.pkCols {
+		j, ok := colIdx[c]
+		if !ok {
+			splittable = false
+			break
+		}
+		pkIdx[i] = j
+	}
+	if !splittable {
+		var b strings.Builder
+		b.WriteString(last)
+		fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
+			m.quoted,
+			strings.Join(quotedCols, ", "),
+			m.overridingClause(cols),
+			strings.Join(selectExprs, ", "),
+			m.quoted,
+			strings.Join(m.pkQuoted, ", "))
+		if len(setExprs) == 0 {
+			b.WriteString("DO NOTHING")
+		} else {
+			b.WriteString("DO UPDATE SET ")
+			b.WriteString(strings.Join(setExprs, ", "))
+		}
+		return b.String()
+	}
+
+	// The rows CTE names its columns hs_c<i>, so a table column called seq or
+	// commit_no cannot clash with the ordering columns.
+	rowCols := make([]string, len(cols))
+	xCols := make([]string, len(cols))
+	updSet := make([]string, 0, len(cols))
+	for i, c := range cols {
+		rowCols[i] = fmt.Sprintf("%s AS hs_c%d", selectExprs[i], i)
+		xCols[i] = fmt.Sprintf("x.hs_c%d", i)
+		if m.updatable(c) {
+			updSet = append(updSet, fmt.Sprintf("%s = x.hs_c%d", quotedCols[i], i))
+		}
+	}
+	join := make([]string, len(pkIdx))
+	ret := make([]string, len(pkIdx))
+	anti := make([]string, len(pkIdx))
+	for i, j := range pkIdx {
+		join[i] = fmt.Sprintf("t.%s = x.hs_c%d", quotedCols[j], j)
+		ret[i] = fmt.Sprintf("t.%s AS hs_k%d", quotedCols[j], i)
+		anti[i] = fmt.Sprintf("u.hs_k%d = x.hs_c%d", i, j)
+	}
 	var b strings.Builder
-	b.WriteString("WITH last AS (SELECT row_data, commit_no, seq FROM (" + m.stageCollapse().lastPerKey("op", "row_data", "commit_no", "seq") + ") l WHERE l.op <> 'D') ")
-	fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r ORDER BY l.commit_no, l.seq ON CONFLICT (%s) ",
+	b.WriteString(last[:len(last)-1])
+	fmt.Fprintf(&b, ", rows AS MATERIALIZED (SELECT l.commit_no, l.seq, %s FROM last l, jsonb_populate_record(NULL::%s, l.row_data) r)",
+		strings.Join(rowCols, ", "), m.quoted)
+	fmt.Fprintf(&b, ", upd AS (UPDATE %s AS t SET %s FROM rows x WHERE %s RETURNING %s) ",
+		m.quoted, strings.Join(updSet, ", "), strings.Join(join, " AND "), strings.Join(ret, ", "))
+	fmt.Fprintf(&b, "INSERT INTO %s (%s)%s SELECT %s FROM rows x WHERE NOT EXISTS (SELECT 1 FROM upd u WHERE %s) ORDER BY x.commit_no, x.seq",
 		m.quoted,
 		strings.Join(quotedCols, ", "),
 		m.overridingClause(cols),
-		strings.Join(selectExprs, ", "),
-		m.quoted,
-		strings.Join(m.pkQuoted, ", "))
-	if len(setExprs) == 0 {
-		b.WriteString("DO NOTHING")
-	} else {
-		b.WriteString("DO UPDATE SET ")
-		b.WriteString(strings.Join(setExprs, ", "))
-	}
+		strings.Join(xCols, ", "),
+		strings.Join(anti, " AND "))
 	return b.String()
 }
 
