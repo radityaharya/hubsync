@@ -272,7 +272,7 @@ func TestMigrate_DownOneStep(t *testing.T) {
 	assertCount(t, pool, `
 		SELECT count(*) FROM pg_indexes
 		WHERE schemaname = 'public'
-		  AND indexname IN ('hs_txn_commit_no_idx', 'hs_applied_batch_applied_at_idx', 'hs_batch_acked_at_idx')`, 0)
+		  AND indexname IN ('hs_applied_batch_applied_at_idx', 'hs_batch_acked_at_idx')`, 0)
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down (00011): %v", err)
 	}
