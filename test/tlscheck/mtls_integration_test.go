@@ -174,11 +174,9 @@ func TestMTLS_AgentSIGHUPAndHubClientCAReload(t *testing.T) {
 	renewed := clientRootA.issue(t, leafSpec{cn: "store1", client: true})
 	writeClientFiles(t, dir, "agent-client", renewed)
 	time.Sleep(300 * time.Millisecond)
-	if !strings.Contains(a.logText(), "tls_client_cert reloaded") {
-		// Not sent a signal yet: the file replacement alone changes nothing.
-		if strings.Contains(a.logText(), "tls_client_cert reloaded") {
-			t.Fatal("client cert reloaded without SIGHUP")
-		}
+	// Not sent a signal yet: the file replacement alone changes nothing.
+	if strings.Contains(a.logText(), "tls_client_cert reloaded") {
+		t.Fatal("client cert reloaded without SIGHUP")
 	}
 	if err := a.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
