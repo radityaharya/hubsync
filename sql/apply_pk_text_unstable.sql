@@ -2,15 +2,15 @@
 -- text can represent one equal key value in more than one spelling, also behind
 -- a chain of domains: non-pg_catalog types (e.g. citext, custom types),
 -- pg_catalog types whose formatting or equality is not canonical in text
--- (timestamp, timestamptz, float4, float8, money, json, numeric, interval,
--- bytea), composites/ranges/multiranges, arrays (typelem <> 0), and columns
+-- (timestamp, timestamptz, timetz, float4, float8, money, json, numeric,
+-- interval, bytea, bpchar: 'a' = 'a '), composites/ranges/multiranges, arrays (typelem <> 0), and columns
 -- with a non-deterministic collation. Apply groups staged rows by the decoded
 -- key columns for such tables, not by the key's text.
 SELECT coalesce(bool_or(
          b.typnamespace <> 'pg_catalog'::regnamespace
          OR b.typname IN (
-           'timestamp', 'timestamptz', 'float4', 'float8',
-           'money', 'json', 'numeric', 'interval', 'bytea'
+           'timestamp', 'timestamptz', 'timetz', 'float4', 'float8',
+           'money', 'json', 'numeric', 'interval', 'bytea', 'bpchar'
          )
          OR b.typtype IN ('c', 'r', 'm')
          OR b.typelem <> 0

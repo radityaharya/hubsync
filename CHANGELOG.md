@@ -247,6 +247,11 @@ First public version.
   admitted request used to clear the channel's priority marker for the rest), and
   a wait re-checks every 100 ms so an expired priority marker admits a request on
   an idle pool instead of holding it to its deadline.
+- A table keyed by `bpchar` (`char(n)` or unbounded `bpchar`, where `'a' = 'a '`)
+  or `timetz` is now treated like the other keys whose equal values have more
+  than one spelling: staged changes are grouped by the decoded key, not its
+  text. The fast path used to update the row once per spelling and keep an
+  arbitrary one of them, where the sequential path keeps the last change.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.
