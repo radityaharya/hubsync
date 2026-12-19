@@ -360,11 +360,11 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
-			appQuery, err := tableFilterExplainQuery(r.Table, r.Filter)
+			appQuery, appArgs, err := tableFilterExplainQueryArgs(r.Table, r.Filter)
 			if err != nil {
 				return nil, err
 			}
-			appRaw, err := store.explain(ctx, appQuery, planCheckTarget)
+			appRaw, err := store.explain(ctx, appQuery, appArgs...)
 			if err != nil {
 				var pgErr *pgconn.PgError
 				if errors.As(err, &pgErr) {
@@ -540,36 +540,56 @@ func replaceTargetParam(sql string) (string, bool) {
 }
 
 func tableFilterExplainQuery(table, filter string) (string, error) {
+	query, _, err := tableFilterExplainQueryArgs(table, filter)
+	return query, err
+}
+
+// tableFilterExplainQueryArgs returns the per-table filter EXPLAIN query and
+// the arguments it binds. The generated query has a $1 placeholder only when
+// the filter references :target; passing an argument for a no-:target filter
+// makes pgx reject the query before PostgreSQL runs it.
+func tableFilterExplainQueryArgs(table, filter string) (string, []any, error) {
 	schema, name, err := parseTableName(table)
 	if err != nil {
-		return "", fmt.Errorf("plan explain: table %q: %w", table, err)
+		return "", nil, fmt.Errorf("plan explain: table %q: %w", table, err)
 	}
-	rewritten, err := bindTargetParameter(filter)
+	rewritten, usesTarget, err := bindTargetParameterFound(filter)
 	if err != nil {
-		return "", fmt.Errorf("plan explain: filter for %s: %w", table, err)
+		return "", nil, fmt.Errorf("plan explain: filter for %s: %w", table, err)
 	}
 	// Single pass: a legal table name may itself contain placeholder text such
 	// as {{filter}}, and must not be rewritten by a later replacement.
-	return strings.NewReplacer(
+	query := strings.NewReplacer(
 		"{{table}}", pgx.Identifier{schema, name}.Sanitize(),
 		planFilterPlaceholder, rewritten,
-	).Replace(adminPlanExplainTableFilterSQL), nil
+	).Replace(adminPlanExplainTableFilterSQL)
+	if !usesTarget {
+		return query, nil, nil
+	}
+	return query, []any{planCheckTarget}, nil
 }
 
 func bindTargetParameter(expr string) (string, error) {
+	rewritten, _, err := bindTargetParameterFound(expr)
+	return rewritten, err
+}
+
+func bindTargetParameterFound(expr string) (string, bool, error) {
 	toks, err := syncconf.FilterTokens(expr)
 	if err != nil {
-		return "", fmt.Errorf("invalid filter: %w", err)
+		return "", false, fmt.Errorf("invalid filter: %w", err)
 	}
 	var b strings.Builder
 	last := 0
+	found := false
 	for _, tok := range toks {
 		if tok.Kind != "param" {
 			continue
 		}
 		if tok.Val != "target" {
-			return "", fmt.Errorf("unsupported filter parameter :%s", tok.Val)
+			return "", false, fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
+		found = true
 		b.WriteString(expr[last:tok.Start])
 		// Keep $1::text a token of its own, matching load.RewriteFilter and
 		// route.substituteTarget: "AND:target" must not become "AND$1" and
@@ -584,7 +604,7 @@ func bindTargetParameter(expr string) (string, error) {
 		last = tok.End
 	}
 	b.WriteString(expr[last:])
-	return b.String(), nil
+	return b.String(), found, nil
 }
 
 // filterParamGlues reports whether c directly next to a bound parameter

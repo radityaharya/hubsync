@@ -84,7 +84,9 @@ under `tables` with one channel and declared in `hs_table` by
 - **Filters.** Columns used in a route `filter_expr` are immutable after
   insert (spec §3, §6). `admin plan` rejects `;`, `--`, `/*` and expressions
   that fail `EXPLAIN` against the generated query, but it is not a sandbox
-  (spec §6; runbook [`sync-config.md`](runbooks/sync-config.md)).
+  (spec §6; runbook [`sync-config.md`](runbooks/sync-config.md)). A filter
+  without `:target` is validated by the per-table `EXPLAIN` with no bound
+  argument, so it still reaches the seq-scan warning check.
 - **Additive schema changes.** New columns must be nullable or have a
   `DEFAULT` (spec §3, §10 "Schema migrations").
 - **Limits.** A captured row may not exceed 1 MiB; one transaction may capture

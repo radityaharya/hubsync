@@ -352,6 +352,64 @@ routes:
 	}})
 }
 
+// A filter without :target has no $1 placeholder in the per-table EXPLAIN
+// query. On the large-table seq-scan-warning path, admin plan must execute that
+// EXPLAIN with no arguments instead of failing with "expected 0 arguments, got
+// 1"; a filter with :target must still bind the plan-check argument.
+func TestM2Explain_NoTargetFilterSeqScanWarning(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		table  string
+		filter string
+	}{
+		{
+			name:   "without target",
+			table:  "public.big_no_target",
+			filter: `o.row_data->>'store_id' = 'store-1'`,
+		},
+		{
+			name:   "with target",
+			table:  "public.big_with_target",
+			filter: `o.row_data->>'store_id' = :target`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testutil.NewMigratedDB(t, "hub")
+			plancheckExec(t, pool, `CREATE TABLE `+tc.table+` (id int PRIMARY KEY, store_id text NOT NULL)`)
+			plancheckExec(t, pool, `INSERT INTO `+tc.table+` (id, store_id)
+				SELECT g, 'store-' || (g % 10) FROM generate_series(1, 200000) AS g`)
+			plancheckExec(t, pool, `ANALYZE `+tc.table)
+
+			f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  ` + tc.table + `:
+    channel: c
+routes:
+  - tables: [` + tc.table + `]
+    flows: [hub->store]
+    filter: "` + tc.filter + `"
+`))
+			if err != nil {
+				t.Fatalf("syncconf.Parse: %v", err)
+			}
+			problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+			if err != nil {
+				t.Fatalf("CheckDesired: %v", err)
+			}
+			assertProblems(t, problems, []wantProblem{{
+				severity: admin.SeverityWarning,
+				code:     "filter_seq_scan_warning",
+				table:    tc.table,
+				contains: []string{"route filter on " + tc.table + " has no supporting index (store_id)"},
+			}})
+		})
+	}
+}
+
 // A legal table name may contain the {{filter}} placeholder text. The
 // seq-scan warning path builds a per-table EXPLAIN query; it must substitute
 // the table and filter in one pass so the table name is not rewritten into a

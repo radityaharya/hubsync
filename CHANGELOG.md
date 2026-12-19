@@ -147,6 +147,14 @@ First public version.
   the route excludes to stores (and made a valid filter literal ending in a
   backslash fail `EXPLAIN` as `filter_invalid_sql`); load, verify and the admin
   transactions already pinned it.
+- `admin plan`'s per-table filter `EXPLAIN` now passes the `plan-check`
+  argument only when the filter references `:target` and runs with no
+  arguments otherwise. Before, a route filter without `:target` on a large
+  table whose first filtered column had no supporting index failed `admin
+  plan` with `expected 0 arguments, got 1` instead of reporting the
+  `filter_seq_scan_warning`, because the generated per-table query had no `$1`
+  placeholder but was always called with one argument. Filters with `:target`
+  keep binding the argument.
 - `admin lww purge-tombstones` proves a retained deletion commit by decoding
   both the live tombstone candidate's primary key and the outbox `pk` to the
   table's primary-key column values (`jsonb_populate_record`, preserving a

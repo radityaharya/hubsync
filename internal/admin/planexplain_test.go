@@ -602,6 +602,67 @@ func TestM2Explain_TableFilterQueryDoesNotRescanIdentifiers(t *testing.T) {
 	}
 }
 
+// The per-table filter EXPLAIN only has a $1 placeholder when the filter uses
+// :target. Passing an argument to a query with no placeholder fails before
+// PostgreSQL runs it ("expected 0 arguments, got 1"); a no-:target filter on
+// the seq-scan-warning path must execute with no arguments.
+func TestM2Explain_TableFilterExplainArgsMatchPlaceholder(t *testing.T) {
+	const seqPlan = `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"price","Schema":"public"}}]`
+	const resultPlan = `[{"Plan":{"Node Type":"Result"}}]`
+	cases := []struct {
+		name     string
+		filter   string
+		wantArgs int
+	}{
+		{name: "without target", filter: `o.row_data->>'store_id' = 'store-1'`, wantArgs: 0},
+		{name: "with target", filter: `o.row_data->>'store_id' = :target`, wantArgs: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := explainRouteDesired("public.price", "hub", "store", tc.filter, false)
+			store := &fakeExplainStore{
+				columns: map[string][]tableColumn{
+					"public.price": {{Name: "store_id", Type: "text", NotNull: true}},
+				},
+				stats: map[string]tableStat{"public.price": {RelTuples: 200000}},
+				explainFn: func(_ context.Context, query string, args ...any) (string, error) {
+					if strings.Contains(query, "hs_outbox") {
+						return resultPlan, nil
+					}
+					if strings.Contains(query, "$1") {
+						if len(args) != 1 {
+							return "", errors.New("query with $1 needs one argument")
+						}
+					} else if len(args) != 0 {
+						return "", errors.New("expected 0 arguments, got 1")
+					}
+					return seqPlan, nil
+				},
+			}
+			problems, err := checkPlanExplainWith(context.Background(), store, d, explainRelations("public.price"))
+			if err != nil {
+				t.Fatalf("checkPlanExplainWith: %v", err)
+			}
+			if len(problems) != 1 || problems[0].Code != "filter_seq_scan_warning" {
+				t.Fatalf("problems = %+v, want one filter_seq_scan_warning", problems)
+			}
+			appCalls := 0
+			for _, c := range store.explainCalls {
+				if strings.Contains(c.query, "hs_outbox") {
+					continue
+				}
+				appCalls++
+				if len(c.args) != tc.wantArgs {
+					t.Errorf("application EXPLAIN args = %#v, want %d", c.args, tc.wantArgs)
+				}
+			}
+			if appCalls != 1 {
+				t.Fatalf("application EXPLAIN calls = %d, want 1", appCalls)
+			}
+		})
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return strings.Contains(s, sub)
 }
