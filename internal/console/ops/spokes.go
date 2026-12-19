@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ var (
 	nodeLockSQL           = sqlfs.Must("console_ops_node_lock.sql")
 	nodeStatusSQL         = sqlfs.Must("console_ops_node_status.sql")
 	cursorChannelsSQL     = sqlfs.Must("console_ops_cursor_channels.sql")
+	storeChannelsSQL      = sqlfs.Must("console_ops_store_channels.sql")
 	nodeDeleteSQL         = sqlfs.Must("console_ops_node_delete.sql")
 	metaDeleteSQL         = sqlfs.Must("console_ops_meta_delete.sql")
 	deleteCursorsSQL      = sqlfs.Must("console_ops_delete_cursors.sql")
@@ -262,9 +264,9 @@ func (o *Ops) PauseSpoke(ctx context.Context, actor, id string) error {
 }
 
 // ResumeSpoke leaves disabled through the node state machine: active when it
-// has cursors that still cover the retained outbox history, otherwise
-// needs_load so its next /hello loads. A cursor behind the oldest retained
-// commit_no (a gap) always selects needs_load.
+// has cursors and no delivery gap on any cursor channel or enabled store-routed
+// channel, otherwise needs_load so its next /hello loads. A gap behind purged
+// outbox history always selects needs_load.
 func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 	if err := o.check(); err != nil {
 		return err
@@ -303,27 +305,18 @@ func (o *Ops) ResumeSpoke(ctx context.Context, actor, id string) error {
 }
 
 func resumeTarget(ctx context.Context, tx pgx.Tx, id string) (nodestate.State, error) {
-	rows, err := tx.Query(ctx, cursorChannelsSQL, id)
+	cursorChannels, err := readChannels(ctx, tx, "hs_cursor", cursorChannelsSQL, id)
 	if err != nil {
-		return "", fmt.Errorf("read hs_cursor channels: %w", err)
+		return "", err
 	}
-	var channels []string
-	for rows.Next() {
-		var channel string
-		if err := rows.Scan(&channel); err != nil {
-			rows.Close()
-			return "", fmt.Errorf("scan hs_cursor channel: %w", err)
-		}
-		channels = append(channels, channel)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return "", fmt.Errorf("read hs_cursor channels: %w", err)
-	}
-	rows.Close()
-	if len(channels) == 0 {
+	if len(cursorChannels) == 0 {
 		return nodestate.NeedsLoad, nil
 	}
+	storeChannels, err := readChannels(ctx, tx, "store-routed", storeChannelsSQL)
+	if err != nil {
+		return "", err
+	}
+	channels := unionSorted(cursorChannels, storeChannels)
 	for _, channel := range channels {
 		gap, err := outbox.ReadGap(ctx, tx, id, channel)
 		if err != nil {
@@ -334,6 +327,45 @@ func resumeTarget(ctx context.Context, tx pgx.Tx, id string) (nodestate.State, e
 		}
 	}
 	return nodestate.Active, nil
+}
+
+func readChannels(ctx context.Context, tx pgx.Tx, kind, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read %s channels: %w", kind, err)
+	}
+	defer rows.Close()
+	var channels []string
+	for rows.Next() {
+		var channel string
+		if err := rows.Scan(&channel); err != nil {
+			return nil, fmt.Errorf("scan %s channel: %w", kind, err)
+		}
+		channels = append(channels, channel)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read %s channels: %w", kind, err)
+	}
+	return channels, nil
+}
+
+func unionSorted(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ReloadSpoke delegates to admin.ReloadNode.

@@ -207,3 +207,118 @@ func TestRemoveSpoke_DeletesAllNodeScopedMetaKeys(t *testing.T) {
 		t.Fatalf("kept hs_meta keys for store-keep = %d, want >= 4", kept)
 	}
 }
+
+func TestResumeSpoke_ChecksStoreRoutedChannelsWithoutCursor(t *testing.T) {
+	tests := []struct {
+		name           string
+		promoRoute     string // "store_enabled", "store_disabled", "hub_only"
+		promoWatermark string // "" means absent
+		wantStatus     string
+	}{
+		{
+			name:           "store_routed_purged_needs_load",
+			promoRoute:     "store_enabled",
+			promoWatermark: "5",
+			wantStatus:     "needs_load",
+		},
+		{
+			name:           "store_routed_watermark_absent_active",
+			promoRoute:     "store_enabled",
+			promoWatermark: "",
+			wantStatus:     "active",
+		},
+		{
+			name:           "store_routed_watermark_zero_active",
+			promoRoute:     "store_enabled",
+			promoWatermark: "0",
+			wantStatus:     "active",
+		},
+		{
+			name:           "disabled_store_route_purged_active",
+			promoRoute:     "store_disabled",
+			promoWatermark: "5",
+			wantStatus:     "active",
+		},
+		{
+			name:           "hub_only_route_purged_active",
+			promoRoute:     "hub_only",
+			promoWatermark: "5",
+			wantStatus:     "active",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, ops.Options{})
+			ctx := context.Background()
+			if _, err := f.ops.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: "store-1"}, ""); err != nil {
+				t.Fatalf("CreateSpoke: %v", err)
+			}
+			if _, err := f.pool.Exec(ctx, `
+				INSERT INTO hs_channel (channel) VALUES ('catalog'), ('promo')
+				ON CONFLICT (channel) DO NOTHING`); err != nil {
+				t.Fatalf("seed channels: %v", err)
+			}
+			if _, err := f.pool.Exec(ctx, `
+				INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+				VALUES ('public.items', 'catalog', 'row', ARRAY['id']),
+				       ('public.promos', 'promo', 'row', ARRAY['id'])`); err != nil {
+				t.Fatalf("seed tables: %v", err)
+			}
+			if _, err := f.pool.Exec(ctx, `
+				INSERT INTO hs_route (table_name, from_group, to_group, enabled)
+				VALUES ('public.items', 'hub', 'store', true)`); err != nil {
+				t.Fatalf("seed catalog route: %v", err)
+			}
+			switch tc.promoRoute {
+			case "store_enabled":
+				if _, err := f.pool.Exec(ctx, `
+					INSERT INTO hs_route (table_name, from_group, to_group, enabled)
+					VALUES ('public.promos', 'hub', 'store', true)`); err != nil {
+					t.Fatalf("seed promo route: %v", err)
+				}
+			case "store_disabled":
+				if _, err := f.pool.Exec(ctx, `
+					INSERT INTO hs_route (table_name, from_group, to_group, enabled)
+					VALUES ('public.promos', 'hub', 'store', false)`); err != nil {
+					t.Fatalf("seed promo route: %v", err)
+				}
+			case "hub_only":
+				if _, err := f.pool.Exec(ctx, `
+					INSERT INTO hs_route (table_name, from_group, to_group, enabled)
+					VALUES ('public.promos', 'store', 'hub', true)`); err != nil {
+					t.Fatalf("seed promo route: %v", err)
+				}
+			default:
+				t.Fatalf("unknown promoRoute %q", tc.promoRoute)
+			}
+			if _, err := f.pool.Exec(ctx, `
+				INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store-1', 'catalog', 10)`); err != nil {
+				t.Fatalf("seed cursor: %v", err)
+			}
+			if _, err := f.pool.Exec(ctx, `
+				INSERT INTO hs_meta (key, value) VALUES ('purge_watermark', '1')`); err != nil {
+				t.Fatalf("seed purge_watermark: %v", err)
+			}
+			if tc.promoWatermark != "" {
+				if _, err := f.pool.Exec(ctx, `
+					INSERT INTO hs_meta (key, value) VALUES ('purge_watermark:promo', $1)`, tc.promoWatermark); err != nil {
+					t.Fatalf("seed purge_watermark:promo: %v", err)
+				}
+			}
+			if err := f.ops.PauseSpoke(ctx, "bob", "store-1"); err != nil {
+				t.Fatalf("PauseSpoke: %v", err)
+			}
+			if err := f.ops.ResumeSpoke(ctx, "bob", "store-1"); err != nil {
+				t.Fatalf("ResumeSpoke: %v", err)
+			}
+			var status string
+			if err := f.pool.QueryRow(ctx, `SELECT status FROM hs_node WHERE node_id = 'store-1'`).Scan(&status); err != nil {
+				t.Fatalf("read status: %v", err)
+			}
+			if status != tc.wantStatus {
+				t.Fatalf("status after resume = %q, want %q", status, tc.wantStatus)
+			}
+		})
+	}
+}

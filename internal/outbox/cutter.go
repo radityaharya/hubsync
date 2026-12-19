@@ -46,9 +46,10 @@ var (
 	// ErrBatchNotFound is returned when a batch id does not exist.
 	ErrBatchNotFound = errors.New("outbox: batch not found")
 	// ErrDeliveryGap is returned (wrapped) when the cursor is behind outbox
-	// history that was already purged. The peer is marked needs_load so the
-	// hub can answer reload_required instead of cutting or acking an empty
-	// batch that would skip the missing transactions.
+	// history that was already purged. Active and loading peers are marked
+	// needs_load (disabled and blocked statuses are preserved) so the hub can
+	// answer reload_required instead of cutting or acking an empty batch that
+	// would skip the missing transactions.
 	ErrDeliveryGap = errors.New("outbox: delivery gap")
 
 	errBatchConflict = errors.New("outbox: open batch conflict")
