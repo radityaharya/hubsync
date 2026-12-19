@@ -712,6 +712,98 @@ func TestAcquireWait_ContextCancelStopsTheWait(t *testing.T) {
 	}
 }
 
+// One admitted trading waiter must not drop the priority protection of the
+// trading waiters still parked: a stocktake waiter may not take the slot that
+// the next release frees while a trading request is waiting for it.
+func TestAcquireWait_PriorityHeldWhileAHigherChannelStillWaits(t *testing.T) {
+	a, _, _ := newTestAdmission(t, 2, &clock.Fake{T: admissionTestTime(t)}, map[string]ChannelSettings{
+		"trading":   {Priority: 20},
+		"stocktake": {Priority: 90},
+	})
+	h1, ok1, _ := a.TryAcquire("s1", "stocktake")
+	h2, ok2, _ := a.TryAcquire("s2", "stocktake")
+	if !ok1 || !ok2 {
+		t.Fatal("could not fill the pool")
+	}
+
+	type result struct {
+		channel string
+		ok      bool
+	}
+	out := make(chan result, 3)
+	var releases sync.Map
+	wait := func(node, channel string) {
+		rel, ok, _ := a.AcquireWait(context.Background(), node, channel, 3*time.Second)
+		if ok {
+			releases.Store(node, rel)
+		}
+		out <- result{channel, ok}
+	}
+	parked := func(channel string, n int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			a.mu.Lock()
+			got := a.waiters[channel]
+			a.mu.Unlock()
+			if got == n {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("%s waiters never reached %d", channel, n)
+	}
+	go wait("t1", "trading")
+	go wait("t2", "trading")
+	parked("trading", 2)
+	go wait("s3", "stocktake")
+	parked("stocktake", 1)
+
+	// Two slots free up one after the other: both must go to trading.
+	h1()
+	if r := <-out; r.channel != "trading" || !r.ok {
+		t.Fatalf("first freed slot went to %+v, want a trading waiter", r)
+	}
+	h2()
+	if r := <-out; r.channel != "trading" || !r.ok {
+		t.Fatalf("second freed slot went to %+v, want the other trading waiter", r)
+	}
+	releases.Range(func(_, v any) bool { v.(func())(); return true })
+	if r := <-out; r.channel != "stocktake" || !r.ok {
+		t.Fatalf("stocktake waiter = %+v, want admitted once trading is done", r)
+	}
+}
+
+// A priority marker that expires while a request waits must not make it sleep
+// until its deadline on an idle pool: nothing releases a slot to wake it.
+func TestAcquireWait_ExpiredPriorityMarkerAdmitsOnAnIdlePool(t *testing.T) {
+	clk := &clock.Fake{T: admissionTestTime(t)}
+	a, _, _ := newTestAdmission(t, 2, clk, map[string]ChannelSettings{
+		"trading":   {Priority: 20},
+		"stocktake": {Priority: 90},
+	})
+	a.ensureSettings("stocktake")
+	a.mu.Lock()
+	a.waiting["trading"] = clk.Now().Add(150 * time.Millisecond)
+	a.mu.Unlock()
+
+	done := make(chan bool, 1)
+	go func() {
+		_, ok, _ := a.AcquireWait(context.Background(), "s1", "stocktake", 5*time.Second)
+		done <- ok
+	}()
+	time.Sleep(50 * time.Millisecond)
+	clk.Advance(time.Second)
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("AcquireWait rejected on an idle pool after the marker expired")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AcquireWait slept past the marker's expiry on an idle pool")
+	}
+}
+
 func admissionRegValue(t *testing.T, reg *prometheus.Registry, channel, result string) float64 {
 	t.Helper()
 	mfs, err := reg.Gather()

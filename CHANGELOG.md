@@ -242,7 +242,11 @@ First public version.
   while the workers sat idle: the local hub apply benchmark (30,000 rows) read
   2.4k to 4.8k rows/s with 260 to 370 rejected requests, and now reads 39k to
   45k rows/s with none. A push for a pair that already has one in flight is
-  still rejected at once.
+  still rejected at once. While a higher-priority channel has requests parked in
+  that wait, lower-priority channels no longer take the slots they free (one
+  admitted request used to clear the channel's priority marker for the rest), and
+  a wait re-checks every 100 ms so an expired priority marker admits a request on
+  an idle pool instead of holding it to its deadline.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.

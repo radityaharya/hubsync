@@ -49,6 +49,7 @@ const (
 	pairBusyRetry           = time.Second
 	poolBusyRetry           = 2 * time.Second
 	admissionMaxWait        = 2 * time.Second
+	admissionRecheck        = 100 * time.Millisecond
 	settingsRefreshInterval = 10 * time.Second
 	settingsLoadTimeout     = 5 * time.Second
 	unknownChannelPriority  = 1000
@@ -105,6 +106,10 @@ type Admission struct {
 	used    map[string]int
 	active  map[admissionPair]struct{}
 	waiting map[string]time.Time
+	// waiters counts the requests parked in AcquireWait per channel. A channel
+	// with parked requests keeps its priority over lower ones even after one of
+	// them was admitted and cleared its waiting marker.
+	waiters map[string]int
 	// changed is closed and replaced whenever a slot is released, so a request
 	// waiting for a slot wakes without polling.
 	changed chan struct{}
@@ -142,6 +147,7 @@ func NewAdmission(o AdmissionOptions) (*Admission, error) {
 		used:      map[string]int{},
 		active:    map[admissionPair]struct{}{},
 		waiting:   map[string]time.Time{},
+		waiters:   map[string]int{},
 	}
 	if o.Registry != nil {
 		counter := prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -200,6 +206,16 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 // one per wake-up.
 func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWait time.Duration) (release func(), ok bool, retryAfter time.Duration) {
 	deadline := a.clk.Now().Add(maxWait)
+	parked := false
+	defer func() {
+		if parked {
+			a.mu.Lock()
+			if a.waiters[channel]--; a.waiters[channel] <= 0 {
+				delete(a.waiters, channel)
+			}
+			a.mu.Unlock()
+		}
+	}()
 	for {
 		a.mu.Lock()
 		changed := a.changed
@@ -214,13 +230,19 @@ func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWa
 			a.noteResult(channel, admissionRejection(retryAfter))
 			return nil, false, retryAfter
 		}
-		timer := time.NewTimer(left)
+		if !parked {
+			parked = true
+			a.mu.Lock()
+			a.waiters[channel]++
+			a.mu.Unlock()
+		}
+		// A release wakes the wait, but a priority marker expiring or the pool
+		// growing does not, so the wait also re-checks every admissionRecheck.
+		timer := time.NewTimer(min(left, admissionRecheck))
 		select {
 		case <-changed:
 			timer.Stop()
 		case <-timer.C:
-			a.noteResult(channel, admissionRejection(retryAfter))
-			return nil, false, retryAfter
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, false, retryAfter
@@ -504,6 +526,11 @@ func (a *Admission) priorityLocked(channel string) int {
 
 func (a *Admission) higherPriorityWaitingLocked(channel string, priority int, now time.Time) bool {
 	blocked := false
+	for other, n := range a.waiters {
+		if n > 0 && other != channel && a.priorityLocked(other) < priority {
+			blocked = true
+		}
+	}
 	for other, expiry := range a.waiting {
 		if !now.Before(expiry) {
 			delete(a.waiting, other)
