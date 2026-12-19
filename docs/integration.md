@@ -210,9 +210,12 @@ every node (spec §8 "Conflict policy by table class"):
   greater after storage, and the retry loop is capped at three attempts with a
   clear error when the conflicting row remains unreadable (mismatched primary
   key or row-level security). The apply transaction and the admin conflict,
-  backfill, purge-tombstone and capture install/remove transactions pin
-  `standard_conforming_strings = on`, so generated column-name string literals
-  keep backslashes literal under a session, role or database default of off.
+  backfill, purge-tombstone, capture install/remove and plan filter-EXPLAIN
+  transactions pin `standard_conforming_strings = on`, and so do the outbox
+  cutter transactions used by hub incremental pull (cut, batch count/content
+  read, ack) and the console spoke-detail batch lookup, so generated
+  column-name and routing-predicate string literals keep backslashes literal
+  under a session, role or database default of off.
   Old soft-deleted rows are
   hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every

@@ -129,6 +129,16 @@ First public version.
   generated column-name string literals keep backslashes literal even when a
   session, role or database defaults it off; before, a legal identifier ending
   in a backslash caused a SQL syntax error on the accept and apply paths.
+- Hub incremental pull and `admin plan` filter `EXPLAIN` now pin
+  `standard_conforming_strings = on` as the first statement of their
+  transactions: the outbox cutter's batch cut, count/content read and ack
+  transactions, the console's spoke-detail batch lookup, and both plan
+  `EXPLAIN` transactions. Before, a hub role or database defaulting it off
+  made a route-filter literal such as `sku LIKE 'S\_01%'` parse as `S_01%`,
+  turning the escaped underscore into a wildcard and silently streaming rows
+  the route excludes to stores (and made a valid filter literal ending in a
+  backslash fail `EXPLAIN` as `filter_invalid_sql`); load, verify and the admin
+  transactions already pinned it.
 - `admin lww purge-tombstones` proves a retained deletion commit by decoding
   both the live tombstone candidate's primary key and the outbox `pk` to the
   table's primary-key column values (`jsonb_populate_record`, preserving a

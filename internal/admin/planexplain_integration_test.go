@@ -398,6 +398,84 @@ routes:
 	}
 }
 
+// TestM2Explain_StandardStringsOffBackslashFilter: the route-filter EXPLAIN
+// transactions embed table names and filter literals as SQL string literals. A
+// filter literal ending in a backslash is valid under
+// standard_conforming_strings=on but leaves the quote escaped under off, so
+// EXPLAIN reports a false filter_invalid_sql. The explain transaction must pin
+// standard_conforming_strings=on before running either generated query.
+func TestM2Explain_StandardStringsOffBackslashFilter(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("outbox and table filter explain", func(t *testing.T) {
+		base := testutil.NewMigratedDB(t, "hub")
+		plancheckExec(t, base, `CREATE TABLE public.explain_bs_small (id int PRIMARY KEY, store_id text NOT NULL, note text NOT NULL)`)
+		pool := conflictPoolWithStandardStringsOff(t, base)
+
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.explain_bs_small:
+    channel: c
+routes:
+  - tables: [public.explain_bs_small]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = :target AND o.row_data->>'note' = 'x\\'"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.Plan(ctx, pool, f)
+		if err != nil {
+			t.Fatalf("Plan with standard_conforming_strings=off: %v", err)
+		}
+		assertProblems(t, problems.Problems, nil)
+
+		res, err := admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+		if err != nil {
+			t.Fatalf("Apply with standard_conforming_strings=off: %v", err)
+		}
+		if res.ConfigVersion != 1 {
+			t.Errorf("ConfigVersion = %d, want 1", res.ConfigVersion)
+		}
+	})
+
+	t.Run("table filter seq scan warning", func(t *testing.T) {
+		base := testutil.NewMigratedDB(t, "hub")
+		plancheckExec(t, base, `CREATE TABLE public.explain_bs_big (id int PRIMARY KEY, store_id text NOT NULL, note text NOT NULL)`)
+		plancheckExec(t, base, `INSERT INTO public.explain_bs_big (id, store_id, note)
+			SELECT g, 'store-' || (g % 10), 'n' FROM generate_series(1, 200000) AS g`)
+		plancheckExec(t, base, `ANALYZE public.explain_bs_big`)
+		pool := conflictPoolWithStandardStringsOff(t, base)
+
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.explain_bs_big:
+    channel: c
+routes:
+  - tables: [public.explain_bs_big]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = :target AND o.row_data->>'note' = 'x\\'"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired with standard_conforming_strings=off: %v", err)
+		}
+		assertProblems(t, problems, []wantProblem{{
+			severity: admin.SeverityWarning,
+			code:     "filter_seq_scan_warning",
+			table:    "public.explain_bs_big",
+			contains: []string{"route filter on public.explain_bs_big has no supporting index (store_id, note)"},
+		}})
+	})
+}
+
 func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 	ctx := context.Background()
 

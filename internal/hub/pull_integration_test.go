@@ -34,7 +34,11 @@ type pullITEnv struct {
 
 func newPullITEnv(t *testing.T) *pullITEnv {
 	t.Helper()
-	h := testutil.StartHub(t)
+	return newPullITEnvOnHub(t, testutil.StartHub(t))
+}
+
+func newPullITEnvOnHub(t *testing.T, h *testutil.Hub) *pullITEnv {
+	t.Helper()
 	ctx := context.Background()
 	if err := admin.RegisterNodeWithToken(ctx, h.Pool, pullITNode1, "store", pullITToken1); err != nil {
 		t.Fatalf("register store1: %v", err)

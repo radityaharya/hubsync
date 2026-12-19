@@ -69,7 +69,21 @@ var (
 	sqlBatchStatus   = sqlfs.Must("outbox_batch_status.sql")
 	sqlDeliveryGap   = sqlfs.Must("outbox_delivery_gap.sql")
 	sqlMarkNeedsLoad = sqlfs.Must("outbox_mark_needs_load.sql")
+
+	sqlStandardStrings = sqlfs.Must("standard_conforming_strings_on.sql")
 )
+
+// pinStandardStrings runs sql/standard_conforming_strings_on.sql as the first
+// statement of a cutter transaction. The routing predicate embeds table names
+// and route-filter literals as single-quoted strings; SET LOCAL keeps
+// backslashes literal and stays scoped to this transaction (including
+// read-only ones).
+func pinStandardStrings(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, sqlStandardStrings); err != nil {
+		return fmt.Errorf("outbox: pin standard_conforming_strings: %w", err)
+	}
+	return nil
+}
 
 // QueryRower is the query surface needed by ReadGap; *pgxpool.Pool and
 // pgx.Tx implement it.
@@ -266,6 +280,9 @@ func (c *cutter) Next(ctx context.Context, peer, channel string) (*Batch, error)
 func (c *cutter) markGap(ctx context.Context, peer, channel string, gap GapInfo) error {
 	gerr := deliveryGapError(peer, channel, gap)
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := pinStandardStrings(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, sqlMarkNeedsLoad, peer); err != nil {
 			return fmt.Errorf("mark node needs_load: %w", err)
 		}
@@ -293,6 +310,9 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 	var out *Batch
 	var gap *GapInfo
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := pinStandardStrings(ctx, tx); err != nil {
+			return err
+		}
 		// One statement returns the cursor, max_rows, gap inputs and candidates
 		// (sql/outbox_cut_candidates.sql). The gap is re-checked in this same
 		// transaction so a concurrent purge or rewind cannot leave a batch that
@@ -408,6 +428,9 @@ func (c *cutter) Stream(ctx context.Context, b *Batch, w wire.RowWriter) (int, e
 	err = db.InTxOpts(ctx, c.pool,
 		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
+			if err := pinStandardStrings(ctx, tx); err != nil {
+				return err
+			}
 			rows, err := tx.Query(ctx, query, args...)
 			if err != nil {
 				return fmt.Errorf("outbox: content query: %w", err)
@@ -463,6 +486,9 @@ func (c *cutter) countRows(ctx context.Context, b *Batch) (int, error) {
 	err = db.InTxOpts(ctx, c.pool,
 		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
+			if err := pinStandardStrings(ctx, tx); err != nil {
+				return err
+			}
 			if err := tx.QueryRow(ctx, query, args...).Scan(&count); err != nil {
 				return fmt.Errorf("outbox: count query: %w", err)
 			}
@@ -506,6 +532,9 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 	var gap *GapInfo
 	var gapPeer, gapChannel string
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := pinStandardStrings(ctx, tx); err != nil {
+			return err
+		}
 		var peer, channel, status string
 		var toNo int64
 		var g GapInfo

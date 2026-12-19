@@ -153,6 +153,10 @@ func beginExplainTx(ctx context.Context, q pgxQuerier) (pgx.Tx, error) {
 		if err != nil {
 			return nil, fmt.Errorf("plan explain: begin read-only transaction: %w", err)
 		}
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+			return nil, fmt.Errorf("plan explain: pin standard_conforming_strings: %w", err)
+		}
 		if _, err := tx.Exec(ctx, adminPlanExplainTimeoutSQL); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 			return nil, fmt.Errorf("plan explain: set statement timeout: %w", err)
@@ -166,6 +170,10 @@ func beginExplainTx(ctx context.Context, q pgxQuerier) (pgx.Tx, error) {
 		tx, err := b.Begin(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("plan explain: begin nested transaction: %w", err)
+		}
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+			return nil, fmt.Errorf("plan explain: pin standard_conforming_strings: %w", err)
 		}
 		if _, err := tx.Exec(ctx, adminPlanExplainReadOnlySQL); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))

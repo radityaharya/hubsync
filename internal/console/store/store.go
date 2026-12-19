@@ -42,24 +42,25 @@ const (
 )
 
 var (
-	sqlMeta           = sqlfs.Must("console_store_meta.sql")
-	sqlNodes          = sqlfs.Must("console_store_nodes.sql")
-	sqlChannels       = sqlfs.Must("console_store_channels.sql")
-	sqlDirections     = sqlfs.Must("console_store_directions.sql")
-	sqlOpenBatches    = sqlfs.Must("console_store_open_batches.sql")
-	sqlCursors        = sqlfs.Must("console_store_cursors.sql")
-	sqlLag            = sqlfs.Must("console_store_lag.sql")
-	sqlBacklog        = sqlfs.Must("console_store_backlog.sql")
-	sqlPeerBatches    = sqlfs.Must("console_store_peer_batches.sql")
-	sqlQueuedBehind   = sqlfs.Must("console_store_queued_behind.sql")
-	sqlMetaValue      = sqlfs.Must("console_store_meta_value.sql")
-	sqlFailedBatches  = sqlfs.Must("console_store_failed_batches.sql")
-	sqlDeadLetters    = sqlfs.Must("console_store_dead_letters.sql")
-	sqlConflictsCount = sqlfs.Must("console_store_conflicts_count.sql")
-	sqlConflicts      = sqlfs.Must("console_store_conflicts.sql")
-	sqlPeerConflicts  = sqlfs.Must("console_store_peer_conflicts.sql")
-	sqlChangesToday   = sqlfs.Must("console_store_changes_today.sql")
-	sqlBatchContent   = sqlfs.Must("outbox_batch_content.sql")
+	sqlMeta            = sqlfs.Must("console_store_meta.sql")
+	sqlNodes           = sqlfs.Must("console_store_nodes.sql")
+	sqlChannels        = sqlfs.Must("console_store_channels.sql")
+	sqlDirections      = sqlfs.Must("console_store_directions.sql")
+	sqlOpenBatches     = sqlfs.Must("console_store_open_batches.sql")
+	sqlCursors         = sqlfs.Must("console_store_cursors.sql")
+	sqlLag             = sqlfs.Must("console_store_lag.sql")
+	sqlBacklog         = sqlfs.Must("console_store_backlog.sql")
+	sqlPeerBatches     = sqlfs.Must("console_store_peer_batches.sql")
+	sqlQueuedBehind    = sqlfs.Must("console_store_queued_behind.sql")
+	sqlMetaValue       = sqlfs.Must("console_store_meta_value.sql")
+	sqlFailedBatches   = sqlfs.Must("console_store_failed_batches.sql")
+	sqlDeadLetters     = sqlfs.Must("console_store_dead_letters.sql")
+	sqlConflictsCount  = sqlfs.Must("console_store_conflicts_count.sql")
+	sqlConflicts       = sqlfs.Must("console_store_conflicts.sql")
+	sqlPeerConflicts   = sqlfs.Must("console_store_peer_conflicts.sql")
+	sqlChangesToday    = sqlfs.Must("console_store_changes_today.sql")
+	sqlBatchContent    = sqlfs.Must("outbox_batch_content.sql")
+	sqlStandardStrings = sqlfs.Must("standard_conforming_strings_on.sql")
 )
 
 // Options configures a Store. Zero values select the defaults noted below.
@@ -1152,7 +1153,15 @@ func (s *Store) firstBatchRow(ctx context.Context, peer, channel string, fromNo,
 	args := make([]any, 0, 3+len(predArgs))
 	args = append(args, channel, fromNo, toNo)
 	args = append(args, predArgs...)
-	rows, err := s.pool.Query(ctx, query, args...)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", nil, fmt.Errorf("console/store: begin batch content read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, sqlStandardStrings); err != nil {
+		return "", nil, fmt.Errorf("console/store: pin standard_conforming_strings: %w", err)
+	}
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return "", nil, fmt.Errorf("console/store: read batch content: %w", err)
 	}
