@@ -52,14 +52,18 @@ run by default; pass --confirm to delete.`,
 				return fmt.Errorf("admin lww purge-tombstones: open database: %w", err)
 			}
 			defer pool.Close()
+			by := resolveBatchBy(byFlag, os.Getenv)
 			res, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
 				OlderThan:    olderThan,
 				Confirm:      confirm,
-				By:           resolveBatchBy(byFlag, os.Getenv),
+				By:           by,
 				MaxOutboxAge: cfg.Hub.MaxOutboxAge,
 			})
 			if err != nil {
 				return fmt.Errorf("admin lww purge-tombstones: %w", err)
+			}
+			if confirm {
+				auditCLI(cmd, by, "lww.purge_tombstones", "hub", "older_than", olderThan.String(), "deleted", res.Deleted, "refused", res.Refused)
 			}
 			return writePurgeTombstonesResult(cmd.OutOrStdout(), res, confirm)
 		},

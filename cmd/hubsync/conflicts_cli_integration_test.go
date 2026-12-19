@@ -83,12 +83,15 @@ func TestCLI_ConflictsAndDeadletterOps(t *testing.T) {
 	if !strings.Contains(out, `"name": "incoming"`) || !strings.Contains(errOut, "business data") {
 		t.Errorf("conflicts show --rows out=%q err=%q", out, errOut)
 	}
-	out, _, err = runCLI(t, cfg, newAdminConflictsAcceptCmd(), "1", "--by", "alice")
+	out, errOut, err = runCLI(t, cfg, newAdminConflictsAcceptCmd(), "1", "--by", "alice")
 	if err != nil {
 		t.Fatalf("conflicts accept: %v", err)
 	}
 	if !strings.Contains(out, "conflict 1 accepted") {
 		t.Errorf("conflicts accept output = %q", out)
+	}
+	if !strings.Contains(errOut, `"audit":true`) || !strings.Contains(errOut, `"action":"conflict.accept"`) {
+		t.Errorf("conflicts accept stderr missing audit event: %q", errOut)
 	}
 	var name, resolvedBy string
 	if err := pool.QueryRow(ctx, `SELECT name FROM public.customer WHERE customer_id = 'c1'`).Scan(&name); err != nil {
@@ -119,12 +122,15 @@ func TestCLI_ConflictsAndDeadletterOps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed dead letter: %v", err)
 	}
-	out, _, err = runCLI(t, cfg, newAdminDeadletterReplayCmd(), "1", "--by", "bob")
+	out, errOut, err = runCLI(t, cfg, newAdminDeadletterReplayCmd(), "1", "--by", "bob")
 	if err != nil {
 		t.Fatalf("deadletter replay: %v", err)
 	}
 	if !strings.Contains(out, "replayed") {
 		t.Errorf("deadletter replay output = %q", out)
+	}
+	if !strings.Contains(errOut, `"audit":true`) || !strings.Contains(errOut, `"action":"deadletter.replay"`) {
+		t.Errorf("deadletter replay stderr missing audit event: %q", errOut)
 	}
 	if err := pool.QueryRow(ctx, `SELECT resolved_by FROM hs_dead_letter WHERE id = $1`, dlID).Scan(&resolvedBy); err != nil {
 		t.Fatalf("read replay resolution: %v", err)
@@ -141,12 +147,15 @@ func TestCLI_ConflictsAndDeadletterOps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed dead letter 2: %v", err)
 	}
-	out, _, err = runCLI(t, cfg, newAdminDeadletterDiscardCmd(), "2", "--by", "carol")
+	out, errOut, err = runCLI(t, cfg, newAdminDeadletterDiscardCmd(), "2", "--by", "carol")
 	if err != nil {
 		t.Fatalf("deadletter discard: %v", err)
 	}
 	if !strings.Contains(out, "discarded") {
 		t.Errorf("deadletter discard output = %q", out)
+	}
+	if !strings.Contains(errOut, `"audit":true`) || !strings.Contains(errOut, `"action":"deadletter.discard"`) {
+		t.Errorf("deadletter discard stderr missing audit event: %q", errOut)
 	}
 	// Use a fixed clock-independent check: status recorded.
 	var status string

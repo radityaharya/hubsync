@@ -99,6 +99,7 @@ record the operator who accepted it.`,
 			if err := admin.AcceptConflict(cmd.Context(), ops.Pool, id, by, ops.Clock); err != nil {
 				return fmt.Errorf("admin conflicts accept: %w", err)
 			}
+			auditCLI(cmd, by, "conflict.accept", strconv.FormatInt(id, 10))
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "conflict %d accepted and re-emitted\n", id)
 			return err
 		},

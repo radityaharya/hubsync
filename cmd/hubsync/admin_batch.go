@@ -233,6 +233,7 @@ func newAdminDeadletterReplayCmd() *cobra.Command {
 			if err := admin.ReplayDeadLetterWithSkew(cmd.Context(), ops.Pool, id, by, ops.Clock, cfg.Hub.LWWMaxFutureSkew); err != nil {
 				return fmt.Errorf("admin deadletter replay: %w", err)
 			}
+			auditCLI(cmd, by, "deadletter.replay", strconv.FormatInt(id, 10))
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "dead letter %d replayed\n", id)
 			return err
 		},
@@ -261,6 +262,7 @@ func newAdminDeadletterDiscardCmd() *cobra.Command {
 			if err := admin.DiscardDeadLetter(cmd.Context(), ops.Pool, id, by, ops.Clock); err != nil {
 				return fmt.Errorf("admin deadletter discard: %w", err)
 			}
+			auditCLI(cmd, by, "deadletter.discard", strconv.FormatInt(id, 10))
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "dead letter %d discarded\n", id)
 			return err
 		},
