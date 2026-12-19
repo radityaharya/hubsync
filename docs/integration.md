@@ -202,7 +202,10 @@ every node (spec §8 "Conflict policy by table class"):
 - Operate on conflicts with `hubsync admin conflicts list`, `show ID` (add
   `--rows` only when business data is acceptable) and `accept ID --by USER`
   (re-emits the losing incoming row with a fresh version so it wins everywhere
-  and records the operator). Old soft-deleted rows are hard-deleted only by
+  and records the operator; it locks the local row read and retries a
+  version-guarded upsert against a concurrent insert, so its fresh version is
+  always newer than a concurrent local write). Old soft-deleted rows are
+  hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
   active peer's cursor, and every disabled/blocked peer still within
   `hub.max_outbox_age` or whose cursor is at or above the channel

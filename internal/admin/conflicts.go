@@ -125,7 +125,9 @@ func GetConflict(ctx context.Context, pool *pgxpool.Pool, id int64) (ConflictRow
 // AcceptConflict re-emits the conflict's losing incoming row with a fresh
 // last-write-wins version stamped by the local node, writes it into the local
 // table and the hub outbox, and records the operator. It runs only for a
-// local_won conflict whose incoming row lost.
+// local_won conflict whose incoming row lost. The local row read to compute
+// the fresh version is locked FOR UPDATE and the upsert is version-guarded,
+// so a concurrent local write/insert cannot be overwritten by an older stamp.
 func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string, clk clock.Clock) error {
 	if pool == nil {
 		return errors.New("admin: accept conflict: nil pool")
@@ -201,41 +203,6 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 		if err != nil {
 			return err
 		}
-		var curRaw string
-		hasCurrent := true
-		if err := tx.QueryRow(ctx, curSQL, string(c.PK)).Scan(&curRaw); errors.Is(err, pgx.ErrNoRows) {
-			hasCurrent = false
-		} else if err != nil {
-			return fmt.Errorf("read current row of %s: %w", c.TableName, err)
-		}
-
-		maxVersion := clk.Now().UTC()
-		for _, raw := range []json.RawMessage{c.Incoming, c.LocalRow} {
-			if t := jsonUpdatedAt(raw); t.After(maxVersion) {
-				maxVersion = t
-			}
-		}
-		if hasCurrent {
-			if t := jsonUpdatedAt([]byte(curRaw)); t.After(maxVersion) {
-				maxVersion = t
-			}
-		}
-		fresh := maxVersion.Add(time.Microsecond)
-		freshBytes, err := json.Marshal(fresh.UTC().Format(time.RFC3339Nano))
-		if err != nil {
-			return fmt.Errorf("encode fresh updated_at: %w", err)
-		}
-		freshBy, err := json.Marshal(localNode)
-		if err != nil {
-			return fmt.Errorf("encode fresh updated_by: %w", err)
-		}
-		incoming["updated_at"] = freshBytes
-		incoming["updated_by"] = freshBy
-		rowJSON, err := json.Marshal(incoming)
-		if err != nil {
-			return fmt.Errorf("encode accepted row: %w", err)
-		}
-
 		cols, err := loadConflictTableColumns(ctx, tx, schema, table)
 		if err != nil {
 			return err
@@ -247,28 +214,80 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
 			return fmt.Errorf("set applying on: %w", err)
 		}
-		if _, err := tx.Exec(ctx, upsertSQL, string(rowJSON)); err != nil {
-			return fmt.Errorf("upsert accepted row into %s: %w", c.TableName, err)
-		}
-		op := "I"
-		if hasCurrent {
-			op = "U"
-		}
-		var emittedBytes int64
-		if err := tx.QueryRow(ctx, adminConflictEmitSQL, channel, localNode, c.TableName, op, string(c.PK), string(rowJSON)).Scan(&emittedBytes); err != nil {
-			return fmt.Errorf("emit accepted row to outbox: %w", err)
-		}
-		if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, int64(1), emittedBytes); err != nil {
-			return fmt.Errorf("register accepted row: %w", err)
-		}
-		tag, err := tx.Exec(ctx, adminConflictResolveSQL, id, clk.Now().UTC(), by)
+		freshBy, err := json.Marshal(localNode)
 		if err != nil {
-			return fmt.Errorf("mark conflict accepted: %w", err)
+			return fmt.Errorf("encode fresh updated_by: %w", err)
 		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("%w: %d", ErrConflictAlreadyResolved, id)
+
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// FOR UPDATE locks the row whose version decides the fresh stamp, so a
+			// concurrent local write cannot be overwritten by an older version.
+			// A row inserted concurrently after a no-row read is caught by the
+			// upsert's version guard and retried here against the locked row.
+			var curRaw string
+			hasCurrent := true
+			if err := tx.QueryRow(ctx, curSQL, string(c.PK)).Scan(&curRaw); errors.Is(err, pgx.ErrNoRows) {
+				hasCurrent = false
+			} else if err != nil {
+				return fmt.Errorf("read current row of %s: %w", c.TableName, err)
+			}
+
+			maxVersion := clk.Now().UTC()
+			for _, raw := range []json.RawMessage{c.Incoming, c.LocalRow} {
+				if t := jsonUpdatedAt(raw); t.After(maxVersion) {
+					maxVersion = t
+				}
+			}
+			if hasCurrent {
+				if t := jsonUpdatedAt([]byte(curRaw)); t.After(maxVersion) {
+					maxVersion = t
+				}
+			}
+			fresh := maxVersion.Add(time.Microsecond)
+			freshBytes, err := json.Marshal(fresh.UTC().Format(time.RFC3339Nano))
+			if err != nil {
+				return fmt.Errorf("encode fresh updated_at: %w", err)
+			}
+			incoming["updated_at"] = freshBytes
+			incoming["updated_by"] = freshBy
+			rowJSON, err := json.Marshal(incoming)
+			if err != nil {
+				return fmt.Errorf("encode accepted row: %w", err)
+			}
+
+			rowTag, err := tx.Exec(ctx, upsertSQL, string(rowJSON))
+			if err != nil {
+				return fmt.Errorf("upsert accepted row into %s: %w", c.TableName, err)
+			}
+			if rowTag.RowsAffected() == 0 {
+				if !hasCurrent {
+					continue
+				}
+				return fmt.Errorf("upsert accepted row into %s: no row changed", c.TableName)
+			}
+			op := "I"
+			if hasCurrent {
+				op = "U"
+			}
+			var emittedBytes int64
+			if err := tx.QueryRow(ctx, adminConflictEmitSQL, channel, localNode, c.TableName, op, string(c.PK), string(rowJSON)).Scan(&emittedBytes); err != nil {
+				return fmt.Errorf("emit accepted row to outbox: %w", err)
+			}
+			if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, int64(1), emittedBytes); err != nil {
+				return fmt.Errorf("register accepted row: %w", err)
+			}
+			tag, err := tx.Exec(ctx, adminConflictResolveSQL, id, clk.Now().UTC(), by)
+			if err != nil {
+				return fmt.Errorf("mark conflict accepted: %w", err)
+			}
+			if tag.RowsAffected() == 0 {
+				return fmt.Errorf("%w: %d", ErrConflictAlreadyResolved, id)
+			}
+			return nil
 		}
-		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("admin: accept conflict: %w", err)
@@ -330,10 +349,13 @@ func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (stri
 		left = append(left, "t."+q)
 		right = append(right, apply.PKColExpr("r", col, "$1::jsonb"))
 	}
+	// Lock the row read to decide the fresh version: a concurrent local write
+	// committing after an unlocked read would be overwritten by a lower version.
 	return fmt.Sprintf(`SELECT to_jsonb(t)::text
   FROM %s AS t, jsonb_populate_record(NULL::%s, $1::jsonb) AS r
  WHERE (%s) = (%s)
- LIMIT 1`, quoted, quoted, joinSQL(left), joinSQL(right)), nil
+ LIMIT 1
+ FOR UPDATE OF t`, quoted, quoted, joinSQL(left), joinSQL(right)), nil
 }
 
 func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ identityAlways bool }, pkCols []string, present map[string]json.RawMessage) (string, error) {
@@ -377,13 +399,26 @@ func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ id
 	if override {
 		overrideSQL = " OVERRIDING SYSTEM VALUE"
 	}
+	// Guard the update on the LWW version so a concurrent insert that committed
+	// after a no-row read is not overwritten by an older fresh stamp; the caller
+	// retries against the now-locked row. References t.updated_at/by only when
+	// the table has those LWW columns.
+	guard := ""
+	_, hasAt := cols["updated_at"]
+	_, hasBy := cols["updated_by"]
+	switch {
+	case hasAt && hasBy:
+		guard = ` WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by COLLATE "C") > (t.updated_at, t.updated_by COLLATE "C")`
+	case hasAt:
+		guard = ` WHERE EXCLUDED.updated_at > t.updated_at`
+	}
 	var sqlText string
 	if len(set) == 0 {
-		sqlText = fmt.Sprintf(`INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO NOTHING`,
+		sqlText = fmt.Sprintf(`INSERT INTO %s AS t (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO NOTHING`,
 			quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ))
 	} else {
-		sqlText = fmt.Sprintf(`INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO UPDATE SET %s`,
-			quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ), joinSQL(set))
+		sqlText = fmt.Sprintf(`INSERT INTO %s AS t (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO UPDATE SET %s%s`,
+			quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ), joinSQL(set), guard)
 	}
 	return sqlText, nil
 }

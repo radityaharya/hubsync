@@ -79,6 +79,12 @@ First public version.
   delete matched no row and the LWW conflict/relay/admin paths silently found
   no row. The decode calls `hs_fx_col` only when the JSON key value is null,
   so ordinary key columns avoid the PL/pgSQL function.
+- `admin conflicts accept` locks the current local row (`FOR UPDATE`) before
+  reading its version and guards its upsert on `(updated_at, updated_by)`,
+  retrying against a row inserted concurrently. Before, a concurrent local
+  write or insert could commit between the unlocked read and the upsert, and
+  the accepted row overwrote it with an older fresh version: the local row's
+  LWW version moved backwards and diverged from the relayed accepted row.
 - The snapshot load `X-Columns-JSON` header is pure ASCII: DEL, control and
   non-ASCII characters (including surrogate pairs above U+FFFF) are `\uXXXX`
   escaped, so valid PostgreSQL column names with those characters no longer
