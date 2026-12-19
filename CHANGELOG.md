@@ -94,6 +94,13 @@ First public version.
   delete matched no row and the LWW conflict/relay/admin paths silently found
   no row. The decode calls `hs_fx_col` only when the JSON key value is null,
   so ordinary key columns avoid the PL/pgSQL function.
+- Environment overrides can switch between the two database URL forms:
+  `HUBSYNC_DATABASE_URL` replaces a `database_url_file` from the config file
+  (without reading that file), and `HUBSYNC_DATABASE_URL_FILE` replaces a
+  `database_url`. Before, the other form stayed set, so loading failed with
+  "exactly one of database_url and database_url_file is required" and the
+  environment could not override the file. Setting both forms in the
+  environment is still rejected.
 - Read-only CLI commands (`status`, `admin tables discover`, `admin plan`,
   `admin verify`, `admin capture verify`, `admin migrate status`, the admin
   list/show/check commands and a dry-run `admin lww purge-tombstones`) open
