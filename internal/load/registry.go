@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hubsync/internal/clock"
@@ -49,9 +50,28 @@ type Session struct {
 	IssuedAt  time.Time
 	ExpiresAt time.Time
 
-	rel      Releaser
-	once     sync.Once
-	finishMu sync.Mutex
+	rel          Releaser
+	once         sync.Once
+	finishMu     sync.Mutex
+	streamActive atomic.Bool
+}
+
+// TryAcquireStream reserves the single active table stream slot for this
+// session. The returned release function is idempotent and safe to call
+// concurrently.
+func (s *Session) TryAcquireStream() (release func(), ok bool) {
+	if s == nil {
+		return nil, false
+	}
+	if !s.streamActive.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.streamActive.Store(false)
+		})
+	}, true
 }
 
 func (s *Session) release(ctx context.Context) {

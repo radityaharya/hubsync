@@ -330,3 +330,73 @@ func TestTLOAD_NewRandomID(t *testing.T) {
 		t.Fatalf("id = %q, want 32 lowercase hex chars", id)
 	}
 }
+
+func TestTLOAD_Session_TryAcquireStream(t *testing.T) {
+	var nilSess *Session
+	if rel, ok := nilSess.TryAcquireStream(); ok || rel != nil {
+		t.Fatalf("nil session TryAcquireStream() = (rel!=nil:%t, %t), want (false, false)", rel != nil, ok)
+	}
+
+	s := &Session{ID: "load-1", NodeID: "store1"}
+	rel1, ok := s.TryAcquireStream()
+	if !ok || rel1 == nil {
+		t.Fatalf("first TryAcquireStream() failed")
+	}
+	if rel2, ok := s.TryAcquireStream(); ok || rel2 != nil {
+		t.Fatalf("second concurrent TryAcquireStream() = (rel!=nil:%t, %t), want (false, false)", rel2 != nil, ok)
+	}
+
+	rel1()
+	rel3, ok := s.TryAcquireStream()
+	if !ok || rel3 == nil {
+		t.Fatalf("TryAcquireStream() after release failed")
+	}
+	// Repeating rel1 must be a no-op and must not release rel3's slot.
+	rel1()
+	if rel4, ok := s.TryAcquireStream(); ok || rel4 != nil {
+		t.Fatalf("TryAcquireStream() succeeded after duplicate rel1(); got (rel!=nil:%t, %t)", rel4 != nil, ok)
+	}
+	rel3()
+	rel3()
+
+	// Concurrent stress test: at most one goroutine may hold the stream slot.
+	var (
+		mu       sync.Mutex
+		active   int
+		maxSeen  int
+		acquired int
+		wg       sync.WaitGroup
+	)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				rel, ok := s.TryAcquireStream()
+				if !ok {
+					continue
+				}
+				mu.Lock()
+				active++
+				acquired++
+				if active > maxSeen {
+					maxSeen = active
+				}
+				mu.Unlock()
+				time.Sleep(time.Microsecond)
+				mu.Lock()
+				active--
+				mu.Unlock()
+				rel()
+				rel()
+			}
+		}()
+	}
+	wg.Wait()
+	if maxSeen != 1 {
+		t.Fatalf("max concurrent stream holders = %d, want 1", maxSeen)
+	}
+	if acquired == 0 {
+		t.Fatal("expected at least one goroutine to acquire stream")
+	}
+}

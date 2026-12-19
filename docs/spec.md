@@ -897,7 +897,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 
 - A node in `needs_load` or `loading` neither pushes nor pulls batches. Its outbox keeps growing until the load finishes, bounded by `max_outbox_age`.
 - If a load is interrupted, the node stays `loading`; the next `/hello` restarts the load from step 2. The agent loads in one transaction, so the application never sees a partly loaded table.
-- During a load the hub keeps a snapshot transaction open. This holds back vacuum and partition drops but not sync, so `max_concurrent_loads` defaults to 2 and large loads are best scheduled off-peak.
+- During a load the hub keeps a snapshot transaction open. This holds back vacuum and partition drops but not sync, so `max_concurrent_loads` defaults to 2 and large loads are best scheduled off-peak. Each load session serves at most one `/v1/load/{table}` stream at a time (`429 channel_busy` for concurrent requests on the same `load_id`), bounded by the pull stream write watchdog (`hub.pull_min_bytes_per_sec`, `hub.pull_max_duration`) and the session's remaining TTL.
 
 ## 10. Operations
 
@@ -1003,7 +1003,7 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 | `hubsync_lww_future_rejected_total{table}` | counter | LWW rows rejected by the future timestamp guard |
 | `hubsync_clock_skew_seconds{peer}` | gauge | Peer clock minus hub clock |
 | `hubsync_purge_blocked_reason{reason}` | gauge | 1 for each reason currently retaining janitor partitions (for example `unacked`, `open_transaction`, `pg_stat_activity_incomplete`) |
-| `hubsync_stream_aborted_total{direction,reason}` | counter | Push/pull streams aborted by the deadline watchdog (`direction=push|pull`; `reason=slow|max_duration|error`) |
+| `hubsync_stream_aborted_total{direction,reason}` | counter | Push/pull/load streams aborted by the deadline watchdog (`direction=push|pull|load`; `reason=slow|max_duration|error`) |
 | `hubsync_db_pool_in_use{class}` | gauge | Hub DB request slots held, by class (`apply`, `pull`, `control`, `admin`) |
 | `hubsync_db_pool_limit{class}` | gauge | Hub DB request slot limit, by class |
 | `hubsync_db_pool_saturated_total{class}` | counter | Requests rejected because their DB request class was full |

@@ -393,7 +393,7 @@ func (s *Server) registerMetrics() error {
 
 	streamAborted := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "hubsync_stream_aborted_total",
-		Help: "Push/pull streams aborted by the hub stream deadline watchdog, by direction and reason.",
+		Help: "Push/pull/load streams aborted by the hub stream deadline watchdog, by direction and reason.",
 	}, []string{"direction", "reason"})
 	if err := s.registry.Register(streamAborted); err != nil {
 		var are prometheus.AlreadyRegisteredError

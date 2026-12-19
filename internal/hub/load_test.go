@@ -261,3 +261,201 @@ func TestTLOAD_BuildLoadCopySQL(t *testing.T) {
 		t.Fatal("buildLoadCopySQL accepted malicious filter")
 	}
 }
+
+func doLoadFinish(t *testing.T, h http.Handler, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/load/finish", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Node-Id", "store1")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestTLOAD_TableStreamBusyReturns429(t *testing.T) {
+	const token = "load-unit-token-0123456789abcdef"
+	s, sess := newLoadUnitServer(t)
+	releaseStream, ok := sess.TryAcquireStream()
+	if !ok {
+		t.Fatal("expected initial TryAcquireStream to succeed")
+	}
+	defer releaseStream()
+
+	rec := doLoadGet(t, s.Handler(), "/v1/load/public.product?snapshot="+url.QueryEscape(sess.Snapshot), token, sess.ID)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	if envl.Error.Code != "channel_busy" {
+		t.Errorf("code = %q, want channel_busy", envl.Error.Code)
+	}
+	if !strings.Contains(envl.Error.Message, "already in progress") {
+		t.Errorf("message = %q, want stream busy message", envl.Error.Message)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "5" {
+		t.Errorf("Retry-After = %q, want 5", got)
+	}
+	if got := s.pools.inUse(classPull); got != 0 {
+		t.Errorf("classPull inUse = %d, want 0", got)
+	}
+
+	// After releasing the stream slot, saturating classPull proves the handler
+	// now passes the per-session check and reaches classPull acquisition
+	// without leaking the stream slot.
+	releaseStream()
+	var held []func()
+	for {
+		rel, ok := s.pools.tryAcquire(classPull)
+		if !ok {
+			break
+		}
+		held = append(held, rel)
+	}
+	defer func() {
+		for _, rel := range held {
+			rel()
+		}
+	}()
+	rec2 := doLoadGet(t, s.Handler(), "/v1/load/public.product?snapshot="+url.QueryEscape(sess.Snapshot), token, sess.ID)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("status after release = %d, want 429: %s", rec2.Code, rec2.Body.String())
+	}
+	var envl2 wire.Envelope
+	if err := json.Unmarshal(rec2.Body.Bytes(), &envl2); err != nil {
+		t.Fatalf("decode envelope 2: %v", err)
+	}
+	if envl2.Error.Code != "channel_busy" || envl2.Error.Message != "hub busy" {
+		t.Fatalf("got %+v, want channel_busy / hub busy", envl2.Error)
+	}
+	// Stream slot must have been released when classPull was busy.
+	relCheck, ok := sess.TryAcquireStream()
+	if !ok {
+		t.Fatal("stream slot leaked after classPull saturation rejection")
+	}
+	relCheck()
+}
+
+func TestTLOAD_TableAndFinishValidateBeforePullPool(t *testing.T) {
+	const token = "load-unit-token-0123456789abcdef"
+	s, sess := newLoadUnitServer(t)
+
+	// Saturate all classPull slots so any handler that tries to acquire
+	// classPull before validating inputs fails with 429 "hub busy".
+	var held []func()
+	for {
+		rel, ok := s.pools.tryAcquire(classPull)
+		if !ok {
+			break
+		}
+		held = append(held, rel)
+	}
+	defer func() {
+		for _, rel := range held {
+			rel()
+		}
+	}()
+
+	getCases := []struct {
+		name     string
+		path     string
+		loadID   string
+		wantHTTP int
+		wantCode string
+	}{
+		{"missing load id", "/v1/load/public.product?snapshot=" + url.QueryEscape(sess.Snapshot), "", http.StatusBadRequest, "bad_batch"},
+		{"invalid snapshot", "/v1/load/public.product?snapshot=bad'", sess.ID, http.StatusBadRequest, "bad_batch"},
+		{"unknown load id", "/v1/load/public.product?snapshot=" + url.QueryEscape(sess.Snapshot), "missing", http.StatusConflict, "reload_required"},
+		{"mismatched snapshot", "/v1/load/public.product?snapshot=00000003-0000000B-1", sess.ID, http.StatusBadRequest, "bad_batch"},
+		{"unknown table", "/v1/load/public.price?snapshot=" + url.QueryEscape(sess.Snapshot), sess.ID, http.StatusNotFound, "not_found"},
+	}
+	for _, tc := range getCases {
+		t.Run("get/"+tc.name, func(t *testing.T) {
+			rec := doLoadGet(t, s.Handler(), tc.path, token, tc.loadID)
+			if rec.Code != tc.wantHTTP {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantHTTP, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode envelope: %v", err)
+			}
+			if envl.Error.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", envl.Error.Code, tc.wantCode)
+			}
+		})
+	}
+
+	finishCases := []struct {
+		name     string
+		body     string
+		wantHTTP int
+		wantCode string
+	}{
+		{"malformed json", "{not-json", http.StatusBadRequest, "bad_batch"},
+		{"missing load id", `{"load_id":""}`, http.StatusBadRequest, "bad_batch"},
+		{"body too large", `{"load_id":"` + strings.Repeat("a", maxLoadFinishBody) + `"}`, http.StatusRequestEntityTooLarge, "too_large"},
+	}
+	for _, tc := range finishCases {
+		t.Run("finish/"+tc.name, func(t *testing.T) {
+			rec := doLoadFinish(t, s.Handler(), token, tc.body)
+			if rec.Code != tc.wantHTTP {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantHTTP, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode envelope: %v", err)
+			}
+			if envl.Error.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", envl.Error.Code, tc.wantCode)
+			}
+		})
+	}
+
+	// Valid finish body still checks classPull and returns 429 "hub busy".
+	rec := doLoadFinish(t, s.Handler(), token, `{"load_id":"`+sess.ID+`"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("valid finish under saturated pool status = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	if envl.Error.Code != "channel_busy" || envl.Error.Message != "hub busy" {
+		t.Fatalf("got %+v, want channel_busy / hub busy", envl.Error)
+	}
+}
+
+func TestTLOAD_TableExpiredTTLReturns409WithoutPullPool(t *testing.T) {
+	const token = "load-unit-token-0123456789abcdef"
+	s, sess := newLoadUnitServer(t)
+	s.clock.(*clock.Fake).Advance(31 * time.Minute)
+
+	var held []func()
+	for {
+		rel, ok := s.pools.tryAcquire(classPull)
+		if !ok {
+			break
+		}
+		held = append(held, rel)
+	}
+	defer func() {
+		for _, rel := range held {
+			rel()
+		}
+	}()
+
+	rec := doLoadGet(t, s.Handler(), "/v1/load/public.product?snapshot="+url.QueryEscape(sess.Snapshot), token, sess.ID)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var envl wire.Envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	if envl.Error.Code != "reload_required" {
+		t.Fatalf("code = %q, want reload_required", envl.Error.Code)
+	}
+}

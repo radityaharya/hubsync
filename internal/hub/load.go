@@ -290,12 +290,6 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
-	releaseDB, ok := s.pools.tryAcquire(classPull)
-	if !ok {
-		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
-		return
-	}
-	defer releaseDB()
 	ctx := r.Context()
 
 	loadID := strings.TrimSpace(r.Header.Get("X-Load-Id"))
@@ -333,6 +327,34 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "unknown table"))
 		return
 	}
+	rem := sess.ExpiresAt.Sub(s.clock.Now())
+	if rem <= 0 {
+		wire.WriteError(w, wire.Errorf(wire.ErrReloadRequired, 0, "load session expired or unknown"))
+		return
+	}
+	releaseStream, ok := sess.TryAcquireStream()
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, loadBusyRetry, "load table stream already in progress"))
+		return
+	}
+	defer releaseStream()
+
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+
+	maxDur := s.pullMaxDuration
+	if maxDur <= 0 {
+		maxDur = defaultPullMaxDuration
+	}
+	if rem < maxDur {
+		maxDur = rem
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxDur)
+	defer cancel()
 
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -374,8 +396,10 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), s.compression)
-	cw, err := wire.NewCompressWriter(w, enc)
+	dw := newWriteWatchdog(w, time.Now(), maxDur, s.pullMinBytesPerSec)
+	cw, err := wire.NewCompressWriter(dw, enc)
 	if err != nil {
+		_ = dw.rc.SetWriteDeadline(time.Time{})
 		wire.WriteError(w, fmt.Errorf("hub: load table: compression: %w", err))
 		return
 	}
@@ -389,9 +413,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	// a stream truncated at a compression frame boundary cannot look complete.
 	w.Header().Set("Trailer", loadTrailerRows+", "+loadTrailerBytes)
 	w.WriteHeader(http.StatusOK)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	dw.Flush()
 
 	counted := &loadByteCounter{w: cw}
 	tag, copyErr := tx.Conn().PgConn().CopyTo(ctx, counted, copySQL)
@@ -399,6 +421,11 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		copyErr = cw.Close()
 	}
 	if copyErr != nil {
+		if reason := dw.abortReason(); reason != "" {
+			s.recordStreamAbort("load", reason)
+		} else {
+			s.recordStreamAbort("load", abortReasonError)
+		}
 		s.log.Warn("load table stream failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", copyErr)
 		// The response body is already streaming; abort the connection instead
 		// of ending the chunked body cleanly, so the agent cannot mistake a
@@ -407,6 +434,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(loadTrailerRows, strconv.FormatInt(tag.RowsAffected(), 10))
 	w.Header().Set(loadTrailerBytes, strconv.FormatInt(counted.n, 10))
+	_ = dw.rc.SetWriteDeadline(time.Time{})
 }
 
 const (
@@ -524,14 +552,6 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
-	releaseDB, ok := s.pools.tryAcquire(classPull)
-	if !ok {
-		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
-		return
-	}
-	defer releaseDB()
-	ctx := r.Context()
-
 	req, err := wire.DecodeLoadFinishRequest(http.MaxBytesReader(w, r.Body, maxLoadFinishBody))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -546,6 +566,14 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "load_id required"))
 		return
 	}
+
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+	ctx := r.Context()
 
 	err = s.loads.Finish(ctx, req.LoadID, nodeID, func(sess *load.Session) error {
 		txErr := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
