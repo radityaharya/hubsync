@@ -61,6 +61,7 @@ var (
 	sqlInsertBatch   = sqlfs.Must("outbox_insert_batch.sql")
 	sqlBatchContent  = sqlfs.Must("outbox_batch_content.sql")
 	sqlBatchCount    = sqlfs.Must("outbox_batch_count.sql")
+	sqlBatchCounts   = sqlfs.Must("outbox_batch_counts.sql")
 	sqlMarkSent      = sqlfs.Must("outbox_mark_sent.sql")
 	sqlBatchForAck   = sqlfs.Must("outbox_batch_for_ack.sql")
 	sqlMarkAcked     = sqlfs.Must("outbox_mark_acked.sql")
@@ -369,6 +370,107 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 	return out, nil
 }
 
+// StreamCounts holds post-routing row and transaction counts for a batch.
+type StreamCounts struct {
+	Rows int
+	Txns int
+}
+
+type atomicStreamer interface {
+	streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error
+}
+
+// SupportsStreamAtomic reports whether c implements atomic count+stream in a
+// single REPEATABLE READ transaction.
+func SupportsStreamAtomic(c Cutter) bool {
+	_, ok := c.(atomicStreamer)
+	return ok
+}
+
+// StreamAtomic counts and streams a batch inside one REPEATABLE READ,
+// read-only transaction using a single evaluation of the routing predicate.
+func StreamAtomic(ctx context.Context, c Cutter, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error {
+	s, ok := c.(atomicStreamer)
+	if !ok {
+		return errors.New("outbox: cutter does not support StreamAtomic")
+	}
+	return s.streamAtomic(ctx, b, fn)
+}
+
+func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error {
+	if b == nil {
+		return errors.New("outbox: stream atomic: nil batch")
+	}
+	if fn == nil {
+		return errors.New("outbox: stream atomic: nil callback")
+	}
+	predSQL, predArgs, err := c.routing(b.Peer, b.Channel)
+	if err != nil {
+		return fmt.Errorf("outbox: stream atomic predicate: %w", err)
+	}
+	countsQuery := withPredicate(sqlBatchCounts, predSQL)
+	contentQuery := withPredicate(sqlBatchContent, predSQL)
+	args := make([]any, 0, 3+len(predArgs))
+	args = append(args, b.Channel, b.FromNo, b.ToNo)
+	args = append(args, predArgs...)
+
+	return db.InTxOpts(ctx, c.pool,
+		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			var rowCount, txnCount int64
+			if err := tx.QueryRow(ctx, countsQuery, args...).Scan(&rowCount, &txnCount); err != nil {
+				return fmt.Errorf("outbox: counts query: %w", err)
+			}
+			closed := false
+			defer func() { closed = true }()
+			stream := func(w wire.RowWriter) (int, error) {
+				if closed {
+					return 0, errors.New("outbox: stream called after callback returned")
+				}
+				if w == nil {
+					return 0, errors.New("outbox: stream: nil row writer")
+				}
+				return streamBatchRows(ctx, tx, contentQuery, args, w)
+			}
+			return fn(StreamCounts{Rows: int(rowCount), Txns: int(txnCount)}, stream)
+		})
+}
+
+func streamBatchRows(ctx context.Context, tx pgx.Tx, query string, args []any, w wire.RowWriter) (int, error) {
+	written := 0
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("outbox: content query: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var commitNo, seq int64
+		var origin, tableName, op string
+		var pk, rowData []byte
+		if err := rows.Scan(&commitNo, &seq, &origin, &tableName, &op, &pk, &rowData); err != nil {
+			return written, fmt.Errorf("outbox: scan content row: %w", err)
+		}
+		row := wire.Row{
+			C:      commitNo,
+			Seq:    seq,
+			Origin: origin,
+			T:      tableName,
+			Op:     op,
+			PK:     json.RawMessage(pk),
+			Row:    json.RawMessage(rowData),
+		}
+		if err := w.WriteRow(&row); err != nil {
+			return written, fmt.Errorf("outbox: write row: %w", err)
+		}
+		written++
+	}
+	if err := rows.Err(); err != nil {
+		return written, fmt.Errorf("outbox: content rows: %w", err)
+	}
+	return written, nil
+}
+
 // Stream runs the batch content query in one REPEATABLE READ, read-only
 // transaction and writes each row to w without building the batch in memory.
 // It returns the number of rows written.
@@ -392,37 +494,9 @@ func (c *cutter) Stream(ctx context.Context, b *Batch, w wire.RowWriter) (int, e
 	err = db.InTxOpts(ctx, c.pool,
 		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, query, args...)
-			if err != nil {
-				return fmt.Errorf("outbox: content query: %w", err)
-			}
-			defer rows.Close()
-
-			for rows.Next() {
-				var commitNo, seq int64
-				var origin, tableName, op string
-				var pk, rowData []byte
-				if err := rows.Scan(&commitNo, &seq, &origin, &tableName, &op, &pk, &rowData); err != nil {
-					return fmt.Errorf("outbox: scan content row: %w", err)
-				}
-				row := wire.Row{
-					C:      commitNo,
-					Seq:    seq,
-					Origin: origin,
-					T:      tableName,
-					Op:     op,
-					PK:     json.RawMessage(pk),
-					Row:    json.RawMessage(rowData),
-				}
-				if err := w.WriteRow(&row); err != nil {
-					return fmt.Errorf("outbox: write row: %w", err)
-				}
-				written++
-			}
-			if err := rows.Err(); err != nil {
-				return fmt.Errorf("outbox: content rows: %w", err)
-			}
-			return nil
+			n, qerr := streamBatchRows(ctx, tx, query, args, w)
+			written = n
+			return qerr
 		})
 	if err != nil {
 		return written, err

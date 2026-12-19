@@ -233,21 +233,24 @@ func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err err
 			return false, fmt.Errorf("agent: push %s: batch %s blocked after %d attempts: %w",
 				channel, b.ID, b.Attempts, outbox.ErrBatchBlocked)
 		}
+		if outbox.SupportsStreamAtomic(a.push.outbox) {
+			empty, pushed, err := a.pushOneAtomic(ctx, channel, b)
+			if err != nil {
+				return false, err
+			}
+			if empty {
+				continue
+			}
+			return pushed, nil
+		}
 		rows, err := a.countBatchRows(ctx, b)
 		if err != nil {
 			return false, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, err)
 		}
 		if rows == 0 {
-			if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
-				return false, fmt.Errorf("agent: push %s: ack empty batch %s: %w", channel, b.ID, err)
+			if err := a.ackEmptyBatch(ctx, channel, b); err != nil {
+				return false, err
 			}
-			a.countBatchResult(channel, pushResultEmpty)
-			a.logger.Debug("empty batch acked",
-				logging.KeyNodeID, a.nodeID,
-				logging.KeyPeer, hubPeer,
-				logging.KeyBatchID, b.ID.String(),
-				logging.KeyChannel, channel,
-			)
 			continue
 		}
 		if err := a.push.outbox.MarkSent(ctx, b.ID); err != nil {
@@ -255,40 +258,184 @@ func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err err
 		}
 		res, sendErr := a.sendBatch(ctx, channel, b, rows)
 		if sendErr != nil {
-			a.countBatchResult(channel, res)
-			a.logger.Warn("push failed",
-				logging.KeyNodeID, a.nodeID,
-				logging.KeyPeer, hubPeer,
-				logging.KeyBatchID, b.ID.String(),
-				logging.KeyChannel, channel,
-				"result", string(res),
-				"error", sendErr,
-			)
+			a.recordPushFailure(channel, b, res, sendErr)
 			return false, sendErr
 		}
-		if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
-			a.countBatchResult(channel, pushResultRetry)
-			a.logger.Warn("push ack failed",
-				logging.KeyNodeID, a.nodeID,
-				logging.KeyPeer, hubPeer,
-				logging.KeyBatchID, b.ID.String(),
-				logging.KeyChannel, channel,
-				"error", err,
-			)
-			return false, fmt.Errorf("agent: push %s: ack batch %s: %w", channel, b.ID, err)
+		return a.ackPushedBatch(ctx, channel, b, rows)
+	}
+}
+
+type preparedPush struct {
+	counts outbox.StreamCounts
+	err    error
+}
+
+type writerStart struct {
+	pw            *io.PipeWriter
+	schemaVersion int64
+}
+
+var errPushAborted = errors.New("agent: push aborted before streaming")
+
+func (a *Agent) pushOneAtomic(ctx context.Context, channel string, b *outbox.Batch) (empty bool, sent bool, err error) {
+	prepared := make(chan preparedPush, 1)
+	startWriter := make(chan writerStart)
+	done := make(chan struct{})
+
+	var atomicErr error
+	go func() {
+		defer close(done)
+		sentPrepared := false
+		atomicErr = outbox.StreamAtomic(ctx, a.push.outbox, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+			prepared <- preparedPush{counts: counts}
+			sentPrepared = true
+			if counts.Rows == 0 {
+				return nil
+			}
+			ws, ok := <-startWriter
+			if !ok || ws.pw == nil {
+				return errPushAborted
+			}
+			werr := a.writeBatchBody(ctx, ws.pw, channel, b, counts.Rows, counts.Txns, ws.schemaVersion, stream)
+			if werr != nil {
+				_ = ws.pw.CloseWithError(werr)
+			} else {
+				_ = ws.pw.Close()
+			}
+			return werr
+		})
+		if !sentPrepared {
+			prepared <- preparedPush{err: atomicErr}
 		}
-		a.countBatchResult(channel, pushResultAcked)
-		a.push.rows.WithLabelValues(channel).Add(float64(rows))
-		a.addSentRows(int64(rows))
-		a.logger.Info("batch pushed",
+	}()
+
+	started := false
+	var abortOnce sync.Once
+	abortBeforeStart := func() {
+		abortOnce.Do(func() {
+			if !started {
+				close(startWriter)
+				<-done
+			}
+		})
+	}
+	defer abortBeforeStart()
+
+	p := <-prepared
+	if p.err != nil {
+		abortBeforeStart()
+		return false, false, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, p.err)
+	}
+	if p.counts.Rows == 0 {
+		// Wait for the goroutine to exit StreamAtomic so the REPEATABLE READ
+		// transaction closes before Ack runs.
+		started = true
+		<-done
+		if atomicErr != nil {
+			return false, false, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, atomicErr)
+		}
+		if err := a.ackEmptyBatch(ctx, channel, b); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+
+	if err := a.push.outbox.MarkSent(ctx, b.ID); err != nil {
+		return false, false, fmt.Errorf("agent: push %s: mark sent %s: %w", channel, b.ID, err)
+	}
+	schemaVersion, _, err := a.metaVersions(ctx)
+	if err != nil {
+		sendErr := fmt.Errorf("agent: push %s: read meta: %w", channel, err)
+		a.recordPushFailure(channel, b, pushResultRetry, sendErr)
+		return false, false, sendErr
+	}
+
+	pr, pw := io.Pipe()
+	req, err := a.newPushRequest(ctx, channel, pr)
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		sendErr := fmt.Errorf("agent: push %s: build request: %w", channel, err)
+		a.recordPushFailure(channel, b, pushResultRetry, sendErr)
+		return false, false, sendErr
+	}
+
+	// Once pw is handed to the streaming goroutine, it writes the header and
+	// rows, closes pw, and exits StreamAtomic immediately so the REPEATABLE
+	// READ tx closes before client.Do waits for the hub's response.
+	startWriter <- writerStart{pw: pw, schemaVersion: schemaVersion}
+	started = true
+
+	var finishOnce sync.Once
+	finish := func() error {
+		var bodyErr error
+		finishOnce.Do(func() {
+			_ = pr.CloseWithError(io.ErrClosedPipe)
+			<-done
+			bodyErr = atomicErr
+		})
+		return bodyErr
+	}
+	defer func() { _ = finish() }()
+
+	res, sendErr := a.doPushRequest(ctx, channel, b, req, finish)
+	if sendErr != nil {
+		a.recordPushFailure(channel, b, res, sendErr)
+		return false, false, sendErr
+	}
+	sent, err = a.ackPushedBatch(ctx, channel, b, p.counts.Rows)
+	return false, sent, err
+}
+
+func (a *Agent) ackEmptyBatch(ctx context.Context, channel string, b *outbox.Batch) error {
+	if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
+		return fmt.Errorf("agent: push %s: ack empty batch %s: %w", channel, b.ID, err)
+	}
+	a.countBatchResult(channel, pushResultEmpty)
+	a.logger.Debug("empty batch acked",
+		logging.KeyNodeID, a.nodeID,
+		logging.KeyPeer, hubPeer,
+		logging.KeyBatchID, b.ID.String(),
+		logging.KeyChannel, channel,
+	)
+	return nil
+}
+
+func (a *Agent) recordPushFailure(channel string, b *outbox.Batch, res pushResult, sendErr error) {
+	a.countBatchResult(channel, res)
+	a.logger.Warn("push failed",
+		logging.KeyNodeID, a.nodeID,
+		logging.KeyPeer, hubPeer,
+		logging.KeyBatchID, b.ID.String(),
+		logging.KeyChannel, channel,
+		"result", string(res),
+		"error", sendErr,
+	)
+}
+
+func (a *Agent) ackPushedBatch(ctx context.Context, channel string, b *outbox.Batch, rows int) (bool, error) {
+	if err := a.push.outbox.Ack(ctx, b.ID); err != nil {
+		a.countBatchResult(channel, pushResultRetry)
+		a.logger.Warn("push ack failed",
 			logging.KeyNodeID, a.nodeID,
 			logging.KeyPeer, hubPeer,
 			logging.KeyBatchID, b.ID.String(),
 			logging.KeyChannel, channel,
-			"rows", rows,
+			"error", err,
 		)
-		return true, nil
+		return false, fmt.Errorf("agent: push %s: ack batch %s: %w", channel, b.ID, err)
 	}
+	a.countBatchResult(channel, pushResultAcked)
+	a.push.rows.WithLabelValues(channel).Add(float64(rows))
+	a.addSentRows(int64(rows))
+	a.logger.Info("batch pushed",
+		logging.KeyNodeID, a.nodeID,
+		logging.KeyPeer, hubPeer,
+		logging.KeyBatchID, b.ID.String(),
+		logging.KeyChannel, channel,
+		"rows", rows,
+	)
+	return true, nil
 }
 
 func (a *Agent) countBatchResult(channel string, res pushResult) {
@@ -308,47 +455,21 @@ func (a *Agent) countBatchResult(channel string, res pushResult) {
 	}
 }
 
-func (a *Agent) sendBatch(ctx context.Context, channel string, b *outbox.Batch, rows int) (pushResult, error) {
-	schemaVersion, _, err := a.metaVersions(ctx)
-	if err != nil {
-		return pushResultRetry, fmt.Errorf("agent: push %s: read meta: %w", channel, err)
-	}
-
-	pr, pw := io.Pipe()
-	written := make(chan error, 1)
-	go func() {
-		werr := a.writeBatchBody(ctx, pw, channel, b, rows, schemaVersion)
-		if werr != nil {
-			_ = pw.CloseWithError(werr)
-		} else {
-			_ = pw.Close()
-		}
-		written <- werr
-	}()
-
-	var finishOnce sync.Once
-	finish := func() error {
-		var bodyErr error
-		finishOnce.Do(func() {
-			_ = pr.CloseWithError(io.ErrClosedPipe)
-			bodyErr = <-written
-		})
-		return bodyErr
-	}
-	defer func() { _ = finish() }()
-
+func (a *Agent) newPushRequest(ctx context.Context, channel string, body io.Reader) (*http.Request, error) {
 	reqURL := a.baseURL + "/v1/push?channel=" + url.QueryEscape(channel)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, body)
 	if err != nil {
-		_ = finish()
-		return pushResultRetry, fmt.Errorf("agent: push %s: build request: %w", channel, err)
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	req.Header.Set("X-Node-Id", a.nodeID)
 	req.Header.Set("Content-Type", "application/x-ndjson")
 	req.Header.Set("Content-Encoding", string(a.push.compression))
 	req.Header.Set("User-Agent", "hubsync/"+a.version)
+	return req, nil
+}
 
+func (a *Agent) doPushRequest(ctx context.Context, channel string, b *outbox.Batch, req *http.Request, finish func() error) (pushResult, error) {
 	resp, err := a.client.Do(req)
 	if err != nil {
 		a.recordHubFailure(err)
@@ -372,7 +493,46 @@ func (a *Agent) sendBatch(ctx context.Context, channel string, b *outbox.Batch, 
 	return a.handlePushError(ctx, channel, b, perr)
 }
 
-func (a *Agent) writeBatchBody(ctx context.Context, w io.Writer, channel string, b *outbox.Batch, rows int, schemaVersion int64) error {
+func (a *Agent) sendBatch(ctx context.Context, channel string, b *outbox.Batch, rows int) (pushResult, error) {
+	schemaVersion, _, err := a.metaVersions(ctx)
+	if err != nil {
+		return pushResultRetry, fmt.Errorf("agent: push %s: read meta: %w", channel, err)
+	}
+
+	pr, pw := io.Pipe()
+	written := make(chan error, 1)
+	go func() {
+		werr := a.writeBatchBody(ctx, pw, channel, b, rows, b.TxnCount, schemaVersion, func(rw wire.RowWriter) (int, error) {
+			return a.push.outbox.Stream(ctx, b, rw)
+		})
+		if werr != nil {
+			_ = pw.CloseWithError(werr)
+		} else {
+			_ = pw.Close()
+		}
+		written <- werr
+	}()
+
+	var finishOnce sync.Once
+	finish := func() error {
+		var bodyErr error
+		finishOnce.Do(func() {
+			_ = pr.CloseWithError(io.ErrClosedPipe)
+			bodyErr = <-written
+		})
+		return bodyErr
+	}
+	defer func() { _ = finish() }()
+
+	req, err := a.newPushRequest(ctx, channel, pr)
+	if err != nil {
+		_ = finish()
+		return pushResultRetry, fmt.Errorf("agent: push %s: build request: %w", channel, err)
+	}
+	return a.doPushRequest(ctx, channel, b, req, finish)
+}
+
+func (a *Agent) writeBatchBody(ctx context.Context, w io.Writer, channel string, b *outbox.Batch, rows, txns int, schemaVersion int64, stream func(wire.RowWriter) (int, error)) error {
 	cw, err := wire.NewCompressWriter(w, a.push.compression)
 	if err != nil {
 		return err
@@ -385,7 +545,7 @@ func (a *Agent) writeBatchBody(ctx context.Context, w io.Writer, channel string,
 		SchemaVersion: schemaVersion,
 		FromNo:        b.FromNo,
 		ToNo:          b.ToNo,
-		TxnCount:      b.TxnCount,
+		TxnCount:      txns,
 		RowCount:      rows,
 	}
 	if err := enc.WriteHeader(hdr); err != nil {
@@ -402,7 +562,7 @@ func (a *Agent) writeBatchBody(ctx context.Context, w io.Writer, channel string,
 			return err
 		}
 	}
-	n, err := a.push.outbox.Stream(ctx, b, enc)
+	n, err := stream(enc)
 	if err != nil {
 		return fmt.Errorf("agent: stream batch %s: %w", b.ID, err)
 	}

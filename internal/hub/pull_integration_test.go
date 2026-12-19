@@ -222,8 +222,8 @@ func TestPull_HubStreamsRoutedBatchAndAck(t *testing.T) {
 	if hdr1.SchemaVersion != 7 {
 		t.Errorf("header schema_version = %d, want 7", hdr1.SchemaVersion)
 	}
-	if hdr1.TxnCount != 3 || hdr1.RowCount != 4 {
-		t.Errorf("header txn_count=%d row_count=%d, want 3/4", hdr1.TxnCount, hdr1.RowCount)
+	if hdr1.TxnCount != 2 || hdr1.RowCount != 4 {
+		t.Errorf("header txn_count=%d row_count=%d, want 2/4", hdr1.TxnCount, hdr1.RowCount)
 	}
 	if len(rows1) != 4 {
 		t.Fatalf("store1 rows = %d, want 4", len(rows1))

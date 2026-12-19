@@ -173,6 +173,67 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if outbox.SupportsStreamAtomic(s.pullOutbox) {
+			empty := false
+			logged := false
+			streamed := false
+			err := outbox.StreamAtomic(ctx, s.pullOutbox, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+				if counts.Rows == 0 {
+					empty = true
+					return nil
+				}
+				schemaVersion, err := s.pullSchemaVersion(ctx)
+				if err != nil {
+					logged = true
+					s.log.Error("pull schema version read failed",
+						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
+						logging.KeyChannel, channel, "error", err)
+					return err
+				}
+				if err := s.pullOutbox.MarkSent(ctx, b.ID); err != nil {
+					logged = true
+					s.log.Error("pull mark sent failed",
+						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
+						logging.KeyChannel, channel, "error", err)
+					return err
+				}
+				streamed = true
+				s.streamPullBatch(w, r, nodeID, channel, b, counts.Rows, counts.Txns, schemaVersion, stream)
+				return nil
+			})
+			if err != nil {
+				if streamed {
+					s.recordStreamAbort("pull", abortReasonError)
+					s.log.Warn("pull stream failed after response started",
+						logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+						logging.KeyBatchID, b.ID.String(), logging.KeyChannel, channel,
+						"stage", "commit read tx", "error", err)
+					panic(http.ErrAbortHandler)
+				}
+				if !logged {
+					s.log.Error("pull count rows failed",
+						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
+						logging.KeyChannel, channel, "error", err)
+				}
+				wire.WriteError(w, pullWriteError(err))
+				return
+			}
+			if empty {
+				if err := s.pullOutbox.Ack(ctx, b.ID); err != nil {
+					s.log.Error("pull ack empty batch failed",
+						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
+						logging.KeyChannel, channel, "error", err)
+					wire.WriteError(w, pullWriteError(err))
+					return
+				}
+				s.log.Debug("empty routed batch acked",
+					logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+					logging.KeyBatchID, b.ID.String(), logging.KeyChannel, channel)
+				continue
+			}
+			return
+		}
+
 		rows, err := countPullRows(ctx, s.pullOutbox, b)
 		if err != nil {
 			s.log.Error("pull count rows failed",
@@ -211,7 +272,9 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		s.streamPullBatch(w, r, nodeID, channel, b, rows, schemaVersion)
+		s.streamPullBatch(w, r, nodeID, channel, b, rows, b.TxnCount, schemaVersion, func(rw wire.RowWriter) (int, error) {
+			return s.pullOutbox.Stream(ctx, b, rw)
+		})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -222,10 +285,10 @@ func (s *Server) streamPullBatch(
 	r *http.Request,
 	nodeID, channel string,
 	b *outbox.Batch,
-	rows int,
+	rows, txns int,
 	schemaVersion int64,
+	stream func(wire.RowWriter) (int, error),
 ) {
-	ctx := r.Context()
 	maxDur := s.pullMaxDuration
 	if maxDur <= 0 {
 		maxDur = defaultPullMaxDuration
@@ -261,7 +324,7 @@ func (s *Server) streamPullBatch(
 		SchemaVersion: schemaVersion,
 		FromNo:        b.FromNo,
 		ToNo:          b.ToNo,
-		TxnCount:      b.TxnCount,
+		TxnCount:      txns,
 		RowCount:      rows,
 	}
 	if err := encr.WriteHeader(hdr); err != nil {
@@ -277,7 +340,7 @@ func (s *Server) streamPullBatch(
 	}
 	dw.Flush()
 
-	n, err := s.pullOutbox.Stream(ctx, b, encr)
+	n, err := stream(encr)
 	if err != nil {
 		abort("stream rows", err)
 	}
