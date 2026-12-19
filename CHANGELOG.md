@@ -211,6 +211,9 @@ First public version.
   rejected.
 - The agent refuses to follow an `https` to `http` redirect, so the bearer
   token is never resent in plaintext.
+- Database pools recycle connections after 1 hour (5 minutes of jitter), close
+  them after 15 idle minutes, health-check every 30 seconds, and use a 10 second
+  connect timeout unless the DSN sets `connect_timeout`.
 
 ### Known limitations
 
