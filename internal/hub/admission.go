@@ -90,15 +90,15 @@ type Admission struct {
 	refreshMu sync.Mutex
 	mu        sync.Mutex
 
-	settings       map[string]ChannelSettings
-	loaded         bool
-	lastRefresh    time.Time
-	hasMissRefresh bool
+	settings        map[string]ChannelSettings
+	loaded          bool
+	lastRefresh     time.Time
+	hasMissRefresh  bool
 	lastMissRefresh time.Time
-	generation     uint64
-	reserved      map[string]int
-	sharedCap     int
-	warnedOversub bool
+	generation      uint64
+	reserved        map[string]int
+	sharedCap       int
+	warnedOversub   bool
 
 	inUse   int
 	used    map[string]int
