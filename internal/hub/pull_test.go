@@ -998,6 +998,80 @@ func TestTAPPLY5_HubAckFailedResult(t *testing.T) {
 	}
 }
 
+func TestTAPPLY5_HubAckAlreadyBlockedIsIdempotent(t *testing.T) {
+	cases := []struct {
+		name            string
+		maxAttempts     int
+		attempts        int
+		failErr         error
+		wantFailCalls   int
+		wantPullBlocked float64
+		wantSentFailed  float64
+	}{
+		{
+			name:          "default max attempts already blocked",
+			attempts:      defaultMaxAttempts + 1,
+			wantFailCalls: 0,
+		},
+		{
+			name:          "custom max attempts already blocked",
+			maxAttempts:   2,
+			attempts:      3,
+			wantFailCalls: 0,
+		},
+		{
+			name:            "custom max attempts at limit still calls Fail",
+			maxAttempts:     2,
+			attempts:        2,
+			failErr:         fmt.Errorf("attempts limit: %w", outbox.ErrBatchBlocked),
+			wantFailCalls:   1,
+			wantPullBlocked: 1,
+			wantSentFailed:  1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cutter := newFakePullOutbox()
+			cutter.failErr = tc.failErr
+			b := cutter.add(&fakePullBatch{
+				batch: &outbox.Batch{
+					ID: uuid.New(), Peer: pullTestNode, Channel: pullTestChan, FromNo: 0, ToNo: 1,
+					TxnCount: 1, RowCount: 1, Status: "failed", Attempts: tc.attempts,
+				},
+				rows: []wire.Row{pullTestRow(1)},
+			})
+			var mutate func(*Options)
+			if tc.maxAttempts > 0 {
+				maxAttempts := tc.maxAttempts
+				mutate = func(o *Options) { o.MaxAttempts = maxAttempts }
+			}
+			s, _ := newPullTestServerWithOptions(t, cutter, "active", mutate)
+			rec := doAck(s.Handler(), pullTestNode, pullTestToken,
+				fmt.Sprintf(`{"batch_id":%q,"result":"failed","error":"still failing"}`, b.ID))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			if got := ackResponseResult(t, rec); got != "blocked" {
+				t.Errorf("result = %q, want blocked", got)
+			}
+			cutter.mu.Lock()
+			failCalls := cutter.failCalls
+			cutter.mu.Unlock()
+			if failCalls != tc.wantFailCalls {
+				t.Errorf("Fail calls = %d, want %d", failCalls, tc.wantFailCalls)
+			}
+			if got := hubMetricValue(t, s.registry, "hubsync_pull_batches_total",
+				map[string]string{"channel": pullTestChan, "result": "blocked"}); got != tc.wantPullBlocked {
+				t.Errorf("hubsync_pull_batches_total{result=blocked} = %v, want %v", got, tc.wantPullBlocked)
+			}
+			if got := hubMetricValue(t, s.registry, "hubsync_batches_total",
+				map[string]string{"channel": pullTestChan, "direction": "sent", "result": "failed"}); got != tc.wantSentFailed {
+				t.Errorf("hubsync_batches_total{direction=sent,result=failed} = %v, want %v", got, tc.wantSentFailed)
+			}
+		})
+	}
+}
+
 func TestTAPPLY5_HubAckErrorFieldValidationAndSanitising(t *testing.T) {
 	long := strings.Repeat("é", 600)
 	cases := []struct {

@@ -168,11 +168,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		// serve nothing until an operator retries (resets attempts) or
 		// skips it. A failed batch within max_attempts is re-served so the
 		// agent can retry it.
-		maxAttempts := s.maxAttempts
-		if maxAttempts <= 0 {
-			maxAttempts = defaultMaxAttempts
-		}
-		if b.Status == "failed" && b.Attempts > maxAttempts {
+		if b.Status == "failed" && b.Attempts > s.pullMaxAttempts() {
 			s.warnPullBlocked(nodeID, channel, b)
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -433,6 +429,14 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 			s.writeAckResult(w, "ok")
 			return
 		}
+		if info.Status == "failed" && info.Attempts > s.pullMaxAttempts() {
+			s.log.Debug("failed ack for already blocked batch",
+				logging.KeyNodeID, nodeID, logging.KeyPeer, nodeID,
+				logging.KeyBatchID, id.String(), logging.KeyChannel, info.Channel,
+				"attempts", info.Attempts, "result", "blocked")
+			s.writeAckResult(w, "blocked")
+			return
+		}
 		// D-023: error text is truncated and stripped of control characters
 		// before it reaches outbox.Fail; it is never logged above DEBUG.
 		cause := errors.New(sanitizeAckError(req.Error))
@@ -492,6 +496,13 @@ func (s *Server) writeAckResult(w http.ResponseWriter, result string) {
 	if err := json.NewEncoder(w).Encode(ackResponse{Result: result}); err != nil {
 		s.log.Warn("write ack response failed", "error", err)
 	}
+}
+
+func (s *Server) pullMaxAttempts() int {
+	if s.maxAttempts <= 0 {
+		return defaultMaxAttempts
+	}
+	return s.maxAttempts
 }
 
 func (s *Server) countPullAck(channel, result string) {
