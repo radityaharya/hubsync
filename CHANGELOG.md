@@ -66,6 +66,13 @@ First public version.
   "exactly one of database_url and database_url_file is required" and the
   environment could not override the file. Setting both forms in the
   environment is still rejected.
+- Read-only CLI commands (`status`, `admin tables discover`, `admin plan`,
+  `admin verify`, `admin capture verify`, `admin migrate status`, the admin
+  list/show/check commands and a dry-run `admin lww purge-tombstones`) open
+  the database without creating the apply temp table `hs_stage`. Before, they
+  failed with `cannot execute CREATE TABLE in a read-only transaction` on a
+  read-only role or standby connection although they document that they only
+  read.
 - Apply treats a primary key whose JSON text differs between sessions
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its

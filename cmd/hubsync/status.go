@@ -48,7 +48,7 @@ func stdoutIsTTY() bool {
 }
 
 func fetchStatus(ctx context.Context, cfg *config.Config) (admin.StatusReport, error) {
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{MaxConns: 2})
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{MaxConns: 2, WithoutStage: true})
 	if err != nil {
 		return admin.StatusReport{}, fmt.Errorf("status: open database: %w", err)
 	}

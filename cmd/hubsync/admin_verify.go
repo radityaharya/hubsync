@@ -143,7 +143,7 @@ func runAdminVerify(cmd *cobra.Command, f verifyFlagValues) (int, error) {
 }
 
 func openVerifyPool(ctx context.Context, label, dsn string) (*pgxpool.Pool, error) {
-	pool, err := db.NewPool(ctx, dsn, db.PoolOptions{})
+	pool, err := db.NewPool(ctx, dsn, db.PoolOptions{WithoutStage: true})
 	if err != nil {
 		return nil, fmt.Errorf("admin verify: open %s database: %w", label, scrubDSN(err, dsn))
 	}

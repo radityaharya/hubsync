@@ -33,7 +33,7 @@ func newAdminConflictsListCmd() *cobra.Command {
 		Short: "List LWW conflicts, newest first",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ops, closeFn, err := openAdminBatchOps(cmd)
+			ops, closeFn, err := openAdminBatchOpsReadOnly(cmd)
 			if err != nil {
 				return fmt.Errorf("admin conflicts list: %w", err)
 			}
@@ -60,7 +60,7 @@ func newAdminConflictsShowCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("admin conflicts show: invalid id %q: %w", args[0], err)
 			}
-			ops, closeFn, err := openAdminBatchOps(cmd)
+			ops, closeFn, err := openAdminBatchOpsReadOnly(cmd)
 			if err != nil {
 				return fmt.Errorf("admin conflicts show: %w", err)
 			}
