@@ -173,18 +173,118 @@ func TestAdminPlanExplainSQLRewriting(t *testing.T) {
 		t.Error("outboxExplainQuery without $4 = nil error, want error")
 	}
 
-	tq, hasTarget, err := tableFilterExplainQuery("public.Price", `o.row_data->>'store_id' = :target`)
+	tq, hasTarget, err := tableFilterExplainQuery("public.Price", []string{"tenant_id", "store_id"}, `o.row_data->>'store_id' = :target`)
 	if err != nil {
 		t.Fatalf("tableFilterExplainQuery: %v", err)
 	}
-	if !hasTarget || !strings.Contains(tq, `"public"."Price"`) || !strings.Contains(tq, "$1::text") {
+	if !hasTarget || !strings.Contains(tq, `"public"."Price"`) || !strings.Contains(tq, "$1::text") ||
+		!strings.Contains(tq, `jsonb_build_object('tenant_id', t."tenant_id", 'store_id', t."store_id") AS pk`) {
 		t.Errorf("tableFilterExplainQuery = (%q, %v)", tq, hasTarget)
 	}
-	if _, _, err := tableFilterExplainQuery("a.b.c", `o.op = 'I'`); err == nil {
+	emptyPK, _, err := tableFilterExplainQuery("public.price", nil, `o.op = 'I'`)
+	if err != nil {
+		t.Fatalf("tableFilterExplainQuery empty pk: %v", err)
+	}
+	if !strings.Contains(emptyPK, `'{}'::jsonb AS pk`) {
+		t.Errorf("tableFilterExplainQuery empty pk = %q, want '{}'::jsonb AS pk", emptyPK)
+	}
+	quotedPK, _, err := tableFilterExplainQuery("public.price", []string{`it's`, `weird"col`, `odd id`}, `o.pk->>'it''s' = :target AND o.row_data->>'note' <> '{{pk_expr}}'`)
+	if err != nil {
+		t.Fatalf("tableFilterExplainQuery quoted pk: %v", err)
+	}
+	wantQuotedPK := `jsonb_build_object('it''s', t."it's", 'weird"col', t."weird""col", 'odd id', t."odd id") AS pk`
+	if !strings.Contains(quotedPK, wantQuotedPK) {
+		t.Errorf("tableFilterExplainQuery quoted pk = %q, want %q", quotedPK, wantQuotedPK)
+	}
+	if !strings.Contains(quotedPK, `'{{pk_expr}}'`) {
+		t.Errorf("tableFilterExplainQuery clobbered literal placeholder in filter: %q", quotedPK)
+	}
+	if _, _, err := tableFilterExplainQuery("a.b.c", nil, `o.op = 'I'`); err == nil {
 		t.Error("tableFilterExplainQuery bad table = nil error, want error")
 	}
-	if _, _, err := tableFilterExplainQuery("public.price", `o.op = :bogus`); err == nil {
+	if _, _, err := tableFilterExplainQuery("public.price", nil, `o.op = :bogus`); err == nil {
 		t.Error("tableFilterExplainQuery bad param = nil error, want error")
+	}
+}
+
+func TestPlanExplain_BindTargetParameterGlue(t *testing.T) {
+	cases := []struct {
+		name      string
+		expr      string
+		want      string
+		wantParam bool
+	}{
+		{
+			name:      "bare target",
+			expr:      `:target`,
+			want:      `$1::text`,
+			wantParam: true,
+		},
+		{
+			name:      "AND directly before target",
+			expr:      `o.row_data->>'a' = 'x' AND:target = 'y'`,
+			want:      `o.row_data->>'a' = 'x' AND $1::text = 'y'`,
+			wantParam: true,
+		},
+		{
+			name:      "digit directly before target",
+			expr:      `1:target`,
+			want:      `1 $1::text`,
+			wantParam: true,
+		},
+		{
+			name:      "single quote directly before target",
+			expr:      `'x':target`,
+			want:      `'x' $1::text`,
+			wantParam: true,
+		},
+		{
+			name:      "space around target stays single spaced",
+			expr:      `o.row_data->>'a' = :target AND o.op = 'I'`,
+			want:      `o.row_data->>'a' = $1::text AND o.op = 'I'`,
+			wantParam: true,
+		},
+		{
+			name:      "no target param",
+			expr:      `o.op = 'I'`,
+			want:      `o.op = 'I'`,
+			wantParam: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, hasTarget, err := bindTargetParameter(tc.expr)
+			if err != nil {
+				t.Fatalf("bindTargetParameter(%q): %v", tc.expr, err)
+			}
+			if hasTarget != tc.wantParam || got != tc.want {
+				t.Errorf("bindTargetParameter(%q) = (%q, %v), want (%q, %v)",
+					tc.expr, got, hasTarget, tc.want, tc.wantParam)
+			}
+		})
+	}
+
+	// syncconf.FilterTokens rejects '$' and non-ASCII outside literals, so
+	// verify the byte predicates directly for the full character classes.
+	for _, c := range []byte{'a', 'Z', '0', '9', '_', '.', '\'', '$', 0x80, 0xff} {
+		if !filterParamGluesBefore(c) {
+			t.Errorf("filterParamGluesBefore(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []byte{' ', '\t', '=', '(', ')', ',', '+'} {
+		if filterParamGluesBefore(c) {
+			t.Errorf("filterParamGluesBefore(%q) = true, want false", c)
+		}
+	}
+	for _, c := range []byte{'a', 'Z', '0', '9', '_', '$', 0x80, 0xff} {
+		if !filterParamGluesAfter(c) {
+			t.Errorf("filterParamGluesAfter(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []byte{' ', '\t', '=', '(', ')', '.', '\'', ',', '+'} {
+		if filterParamGluesAfter(c) {
+			t.Errorf("filterParamGluesAfter(%q) = true, want false", c)
+		}
 	}
 }
 

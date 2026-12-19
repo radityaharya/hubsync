@@ -298,6 +298,103 @@ func TestM2Explain_FilterSeqScanWarning(t *testing.T) {
 	}
 }
 
+func TestPlanExplain_CompositePKAndTargetGlue(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool, `CREATE TABLE public.big_comp_pk (
+		tenant_id text NOT NULL,
+		store_id text NOT NULL,
+		PRIMARY KEY (tenant_id, store_id)
+	)`)
+	plancheckExec(t, pool, `INSERT INTO public.big_comp_pk (tenant_id, store_id)
+		SELECT 'tenant-' || (g / 20000), 'store-' || (g % 20000)
+		FROM generate_series(1, 200000) AS g`)
+	plancheckExec(t, pool, `ANALYZE public.big_comp_pk`)
+
+	t.Run("composite pk non-leading column warns on seq scan", func(t *testing.T) {
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.big_comp_pk:
+    channel: c
+routes:
+  - tables: [public.big_comp_pk]
+    flows: [hub->store]
+    filter: "o.pk->>'store_id' = :target"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		plan, err := admin.Plan(ctx, pool, f)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		assertProblems(t, plan.Problems, []wantProblem{{
+			severity: admin.SeverityWarning,
+			code:     "filter_seq_scan_warning",
+			table:    "public.big_comp_pk",
+			contains: []string{"route filter on public.big_comp_pk has no supporting index (store_id); initial loads will scan the whole table"},
+		}})
+	})
+
+	t.Run("AND:target does not fail with filter_invalid_sql", func(t *testing.T) {
+		f, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.big_comp_pk:
+    channel: c
+routes:
+  - tables: [public.big_comp_pk]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = 's1' AND:target = 's1'"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		problems, err := admin.CheckDesired(ctx, pool, f.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired: %v", err)
+		}
+		for _, p := range problems {
+			if p.Code == "filter_invalid_sql" {
+				t.Fatalf("unexpected filter_invalid_sql problem: %+v", p)
+			}
+		}
+		// With the fixed plan-check target parameter ('plan-check'), PG folds
+		// $1::text = 's1' to false in a custom plan, so no seq scan warning is
+		// expected for that literal comparison.
+		assertProblems(t, problems, nil)
+
+		// Verify AND:target also succeeds when PG actually plans the table scan.
+		fScan, err := syncconf.Parse([]byte(`version: 1
+channels:
+  c: {}
+tables:
+  public.big_comp_pk:
+    channel: c
+routes:
+  - tables: [public.big_comp_pk]
+    flows: [hub->store]
+    filter: "o.row_data->>'store_id' = 's1' AND:target IS NOT NULL"
+`))
+		if err != nil {
+			t.Fatalf("syncconf.Parse: %v", err)
+		}
+		scanProblems, err := admin.CheckDesired(ctx, pool, fScan.Normalize())
+		if err != nil {
+			t.Fatalf("CheckDesired (scan): %v", err)
+		}
+		assertProblems(t, scanProblems, []wantProblem{{
+			severity: admin.SeverityWarning,
+			code:     "filter_seq_scan_warning",
+			table:    "public.big_comp_pk",
+			contains: []string{"store_id"},
+		}})
+	})
+}
+
 func TestM2Explain_FilterSeqScanWarning_Indexed(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "hub")
 	ctx := context.Background()

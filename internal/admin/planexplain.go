@@ -29,6 +29,7 @@ var (
 const (
 	planCheckTarget       = "plan-check"
 	seqScanRowThreshold   = 100000
+	planPKExprPlaceholder = "{{pk_expr}}"
 	planFilterPlaceholder = "{{filter}}"
 )
 
@@ -352,7 +353,7 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
-			appQuery, hasTarget, err := tableFilterExplainQuery(r.Table, r.Filter)
+			appQuery, hasTarget, err := tableFilterExplainQuery(r.Table, relations[routeKey].pkCols, r.Filter)
 			if err != nil {
 				return nil, err
 			}
@@ -535,7 +536,7 @@ func replaceTargetParam(sql string) (string, bool) {
 	return b.String(), found
 }
 
-func tableFilterExplainQuery(table, filter string) (string, bool, error) {
+func tableFilterExplainQuery(table string, pkCols []string, filter string) (string, bool, error) {
 	schema, name, err := parseTableName(table)
 	if err != nil {
 		return "", false, fmt.Errorf("plan explain: table %q: %w", table, err)
@@ -544,8 +545,20 @@ func tableFilterExplainQuery(table, filter string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("plan explain: filter for %s: %w", table, err)
 	}
+	pkExpr := "'{}'::jsonb"
+	if len(pkCols) > 0 {
+		parts := make([]string, 0, len(pkCols)*2)
+		for _, col := range pkCols {
+			parts = append(parts,
+				"'"+strings.ReplaceAll(col, "'", "''")+"'",
+				"t."+pgx.Identifier{col}.Sanitize(),
+			)
+		}
+		pkExpr = "jsonb_build_object(" + strings.Join(parts, ", ") + ")"
+	}
 	query := strings.Replace(adminPlanExplainTableFilterSQL, "{{table}}",
 		pgx.Identifier{schema, name}.Sanitize(), 1)
+	query = strings.Replace(query, planPKExprPlaceholder, pkExpr, 1)
 	query = strings.Replace(query, planFilterPlaceholder, rewritten, 1)
 	return query, hasTarget, nil
 }
@@ -566,12 +579,31 @@ func bindTargetParameter(expr string) (string, bool, error) {
 			return "", false, fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
 		b.WriteString(expr[last:tok.Start])
+		// Keep $1::text a token of its own: "AND:target" must not become
+		// "AND$1::text", "1:target" must not become "1$1::text", and any
+		// trailing identifier byte must not fuse into "text...".
+		if tok.Start > 0 && filterParamGluesBefore(expr[tok.Start-1]) {
+			b.WriteByte(' ')
+		}
 		b.WriteString("$1::text")
+		if tok.End < len(expr) && filterParamGluesAfter(expr[tok.End]) {
+			b.WriteByte(' ')
+		}
 		last = tok.End
 		hasTarget = true
 	}
 	b.WriteString(expr[last:])
 	return b.String(), hasTarget, nil
+}
+
+func filterParamGluesBefore(c byte) bool {
+	return c == '_' || c == '.' || c == '\'' || c == '$' || c >= 0x80 ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func filterParamGluesAfter(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func referencedFilterColumns(expr string) ([]string, error) {

@@ -515,6 +515,47 @@ func TestM2Explain_LWWColumnsMissing(t *testing.T) {
 	}
 }
 
+func TestPlanExplain_CompositePKPassedToTableQuery(t *testing.T) {
+	d := explainRouteDesired("public.items", "hub", "store", `o.pk->>'store_id' = :target`, false)
+	rels := map[string]relationInfo{
+		"public.items": {present: true, relkind: "r", pkCols: []string{"tenant_id", "store_id"}},
+	}
+	store := &fakeExplainStore{
+		columns: map[string][]tableColumn{
+			"public.items": {
+				{Name: "tenant_id", Type: "text", NotNull: true},
+				{Name: "store_id", Type: "text", NotNull: true},
+			},
+		},
+		stats: map[string]tableStat{
+			"public.items": {RelTuples: 200000, IndexFirstCols: []string{"tenant_id"}},
+		},
+		explainFn: func(_ context.Context, query string, _ ...any) (string, error) {
+			if strings.Contains(query, "hs_outbox") {
+				return `[{"Plan":{"Node Type":"Result"}}]`, nil
+			}
+			return `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"items","Schema":"public"}}]`, nil
+		},
+	}
+	problems, err := checkPlanExplainWith(context.Background(), store, d, rels)
+	if err != nil {
+		t.Fatalf("checkPlanExplainWith: %v", err)
+	}
+	if len(problems) != 1 || problems[0].Code != "filter_seq_scan_warning" {
+		t.Fatalf("problems = %+v, want one filter_seq_scan_warning", problems)
+	}
+	var appQuery string
+	for _, c := range store.explainCalls {
+		if !strings.Contains(c.query, "hs_outbox") {
+			appQuery = c.query
+		}
+	}
+	wantPK := `jsonb_build_object('tenant_id', t."tenant_id", 'store_id', t."store_id") AS pk`
+	if !strings.Contains(appQuery, wantPK) {
+		t.Errorf("application EXPLAIN query = %q, want %q", appQuery, wantPK)
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return strings.Contains(s, sub)
 }
