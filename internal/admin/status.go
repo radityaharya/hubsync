@@ -158,6 +158,11 @@ func buildStatus(now time.Time, hub StatusHub, rows []dto.SpokeRow, groups []dto
 	lastErr := make(map[string]string)
 	lastAt := make(map[string]time.Time)
 	for _, g := range groups {
+		// push_skipped is an accepted-push warning for unrouted rows, not a
+		// failure; never let it mask a spoke's real last error in status.
+		if g.Kind == "push_skipped" {
+			continue
+		}
 		for _, id := range g.Spokes {
 			if at, ok := lastAt[id]; ok && !g.Last.After(at) {
 				continue

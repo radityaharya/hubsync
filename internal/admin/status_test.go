@@ -125,6 +125,41 @@ func TestDX1_BuildStatus_LastErrorIsRedactedAndMatchedBySpoke(t *testing.T) {
 	}
 }
 
+func TestDX1_BuildStatus_IgnoresPushSkippedWarnings(t *testing.T) {
+	groups := []dto.ErrorGroup{
+		{
+			Kind:   "apply_failed",
+			Detail: "apply: 23514 check constraint failed",
+			Spokes: []string{"store-a"},
+			Last:   dxNow().Add(-2 * time.Minute),
+			Count:  1,
+		},
+		{
+			Kind:   "push_skipped",
+			Detail: "rows skipped: table has no enabled route to the hub (3 row(s))",
+			Spokes: []string{"store-a", "store-b"},
+			Last:   dxNow().Add(-10 * time.Second),
+			Count:  1,
+		},
+	}
+	rep := buildStatus(dxNow(), StatusHub{}, dxRows(), groups)
+	var a, b StatusSpoke
+	for _, s := range rep.Spokes {
+		switch s.ID {
+		case "store-a":
+			a = s
+		case "store-b":
+			b = s
+		}
+	}
+	if !strings.Contains(a.LastError, "23514") {
+		t.Errorf("store-a last_error = %q, want apply_failed detail (not push_skipped warning)", a.LastError)
+	}
+	if b.LastError != "" {
+		t.Errorf("store-b last_error = %q, want empty (push_skipped is not an error)", b.LastError)
+	}
+}
+
 func TestDX1_StatusExitCodes(t *testing.T) {
 	cases := []struct {
 		name   string
