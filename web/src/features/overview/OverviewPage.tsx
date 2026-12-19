@@ -393,6 +393,11 @@ export default function OverviewPage() {
             <EmptyState title="Nothing is failing" detail="All spokes are applying changes." />
           ) : (
             <div className="px-3.5 pt-0.5 pb-1.5">
+              {data.failed_batches_truncated && (
+                <div className="border-b border-[#1A2220] py-2 font-mono text-[11px] text-[#FBBF24]">
+                  Only the newest 1,000 failed batches are grouped; older failures and uncovered spokes are not listed.
+                </div>
+              )}
               {data.failing.map((item, idx) => {
                 const elapsed = Math.max(0, (now.getTime() - item.since.getTime()) / 1000)
                 return (

@@ -824,6 +824,7 @@ export function buildOverview(range = "24h", configVersion = 42) {
         actions: ["show"],
       },
     ],
+    failed_batches_truncated: false,
     topology: rows.map((r) => ({ id: r.id, zone: r.zone, lag_seconds: r.lag_seconds, state: r.state })),
     topology_counts: [
       { label: "under 5s", count: under5 },
@@ -1241,6 +1242,7 @@ export function buildErrors() {
         rows: 12,
       },
     ],
+    failed_batches_truncated: false,
   }
 }
 

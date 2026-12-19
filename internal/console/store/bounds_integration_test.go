@@ -82,6 +82,9 @@ func TestConsoleBounds_ErrorsFailedBatchesLimited(t *testing.T) {
 	if count != 1000 {
 		t.Errorf("failed batch group count = %d, want newest 1000 cap", count)
 	}
+	if !page.FailedBatchesTruncated {
+		t.Error("FailedBatchesTruncated = false, want true when more than 1000 failed batches exist")
+	}
 }
 
 func TestConsoleBounds_SpokeDetailEventsLimited(t *testing.T) {
@@ -131,5 +134,51 @@ func TestConsoleBounds_SpokeDetailEventsLimited(t *testing.T) {
 		if strings.Contains(ev.Message, healthy.String()) {
 			t.Errorf("healthy acked batch produced an event: %q", ev.Message)
 		}
+	}
+}
+
+func TestConsoleBounds_SpokeDetailRecentAckKept(t *testing.T) {
+	pool, ctx := setupStoreDB(t)
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	fc := &clock.Fake{T: t0}
+	recent := t0.Add(-5 * time.Second)
+
+	addStoreNode(t, ctx, pool, "store1", "active", 13, &recent)
+	execSQL(t, ctx, pool, `UPDATE hs_node SET created_at = $1 WHERE node_id = 'store1'`,
+		t0.Add(-100*time.Hour))
+
+	// This batch was created long before the window of newer failed batches but
+	// acked just now, so its event is the newest one and must be kept.
+	oldAck := uuid.New()
+	execSQL(t, ctx, pool, `INSERT INTO hs_batch
+		(batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts, created_at, acked_at)
+		VALUES ($1, 'store1', 'trading', 0, 1, 1, 1, 'acked', 1, $2, $3)`,
+		oldAck, t0.Add(-500*time.Minute), t0.Add(-1*time.Second))
+
+	const newer = 200
+	ids := make([]uuid.UUID, newer)
+	for i := 0; i < newer; i++ {
+		ids[i] = uuid.New()
+		created := t0.Add(-time.Duration(i+2) * time.Minute)
+		execSQL(t, ctx, pool, `INSERT INTO hs_batch
+			(batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts, created_at, acked_at)
+			VALUES ($1, 'store1', 'trading', 0, 1, 1, 1, 'acked', 1, $2, $3)`,
+			ids[i], created, created.Add(30*time.Second))
+	}
+
+	st := store.New(pool, store.Options{Clock: fc})
+	detail, err := st.SpokeDetail(ctx, "store1")
+	if err != nil {
+		t.Fatalf("SpokeDetail: %v", err)
+	}
+	if len(detail.Events) != 200 {
+		t.Fatalf("events = %d, want newest 200 cap", len(detail.Events))
+	}
+	if !strings.Contains(detail.Events[0].Message, oldAck.String()) ||
+		!strings.Contains(detail.Events[0].Message, "acked after 1 failed attempts") {
+		t.Errorf("newest event = %q, want recently acked batch %s", detail.Events[0].Message, oldAck)
+	}
+	if strings.Contains(detail.Events[len(detail.Events)-1].Message, ids[newer-1].String()) {
+		t.Errorf("oldest batch event %s survived the cap: %q", ids[newer-1], detail.Events[len(detail.Events)-1].Message)
 	}
 }

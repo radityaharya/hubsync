@@ -36,6 +36,11 @@ export default function ErrorsPage() {
         <span className="lbl">
           {fmtInt(data.groups.length)} groups, {fmtInt(data.dead_letters.length)} dead letters
         </span>
+        {data.failed_batches_truncated && (
+          <span className="lbl text-[#FBBF24]" title="Older failed batches exist; counts and first seen only cover the newest 1,000">
+            newest 1,000 failed batches only
+          </span>
+        )}
       </header>
 
       <div className="grid12">

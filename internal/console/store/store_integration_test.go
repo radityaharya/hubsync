@@ -448,6 +448,9 @@ func TestD026_Store_ErrorsGroupsAndConflicts_Integration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Errors: %v", err)
 	}
+	if errPage.FailedBatchesTruncated {
+		t.Error("FailedBatchesTruncated = true under cap, want false")
+	}
 	var group *dto.ErrorGroup
 	for i := range errPage.Groups {
 		g := &errPage.Groups[i]

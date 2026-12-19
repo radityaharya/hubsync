@@ -24,5 +24,6 @@ LEFT JOIN LATERAL (
 ) ft ON true
 WHERE b.peer = $1
   AND (b.status = 'failed' OR (b.status = 'acked' AND b.attempts > 0))
-ORDER BY b.created_at DESC, b.batch_id DESC
+ORDER BY CASE WHEN b.status = 'acked' THEN COALESCE(b.acked_at, b.created_at) ELSE b.created_at END DESC,
+         b.batch_id DESC
 LIMIT $2

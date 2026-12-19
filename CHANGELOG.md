@@ -39,7 +39,7 @@ First public version.
   `--confirm`: a stale, offline or reloading store can still push such a write
   (including through the reload drain before its snapshot) and resurrect the
   deleted row (spec §8, `docs/integration.md`).
-- Hub failed-auth rate limiting is atomic: the per-IP and per-(IP, node id) failure budgets are checked and one token is consumed from each in one critical section. Before, a concurrent burst of wrong-token requests could all observe a non-empty bucket before any of them recorded its failure, so every request in the burst reached the node lookup and got `401` instead of `429 channel_busy` once its budget was spent. Valid current or grace tokens still never consult the failure buckets.
+- Hub failed-auth rate limiting charges each failure atomically: the per-IP and per-(IP, node id) failure budgets are checked and one token is consumed from each in one critical section. Before, a concurrent burst of wrong-token requests could all observe a non-empty bucket before any of them recorded its failure, so the burst could produce more than the configured 30/60 `401` responses instead of `429 channel_busy` once its budget was spent. Charging still happens after token verification, so a valid current or grace token is never refused by an empty bucket; a wrong token for a known node id still costs its token lookup before the limiter answers `429`, as `docs/runbooks/limits.md` records.
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
   (no row contents are logged).
 - Operations: janitor (partition creation, default-partition repair, purge),
@@ -62,10 +62,16 @@ First public version.
   at most the newest 1000 failed batches, and a spoke detail event log reads
   only batches that can produce an event (failed, or acked after at least one
   attempt), at most the newest 200, returning at most 200 newest events.
-  Before, every dead letter, every current failed batch and every batch a
-  spoke ever had (including healthy acked ones inside the outbox retention
-  window) were loaded for one request, so the admin pool and response size grew
-  without bound with history.
+  When more failed batches exist than the cap, Overview and Errors set
+  `failed_batches_truncated`; Errors group counts and first-seen times only
+  cover the newest 1000, and Overview omits the uncovered-spoke item ("without
+  a failed batch record") because an uncovered spoke's batch may be older than
+  the cap. The spoke detail query orders acked batches by
+  `COALESCE(acked_at, created_at)` so an old-created, recently acked batch is
+  not dropped from the newest 200. Before, every dead letter, every current
+  failed batch and every batch a spoke ever had (including healthy acked ones
+  inside the outbox retention window) were loaded for one request, so the
+  admin pool and response size grew without bound with history.
 - Simulator, soak driver, fuzz targets, benchmarks and a Compose smoke suite.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory
@@ -117,13 +123,15 @@ First public version.
   write or insert could commit between the unlocked read and the upsert, and
   the accepted row overwrote it with an older fresh version: the local row's
   LWW version moved backwards and diverged from the relayed accepted row.
-- `admin conflicts accept` advances its fresh `updated_at` by one unit of the
+- `admin conflicts accept` rounds its fresh `updated_at` up to one unit of the
   `updated_at` column's stored timestamp precision (1 ms for `timestamptz(3)`,
   1 s for `timestamptz(0)`) so reduced-precision columns remain strictly newer
-  after storage instead of failing the version guard with "no row changed",
-  and caps its retry loop at three attempts with a clear error when a
-  conflicting row stays unreadable (mismatched conflict primary key or
-  row-level security) instead of spinning until context cancellation. The
+  after storage instead of failing the version guard with "no row changed";
+  the emitted outbox row carries the same precision as the stored local row
+  instead of a nanosecond clock reading that the column would round. It also
+  caps its retry loop at three attempts with a clear error when a conflicting
+  row stays unreadable (mismatched conflict primary key or row-level security)
+  instead of spinning until context cancellation. The
   apply transaction, conflict accept, backfill, purge-tombstone and capture
   install/remove transactions now pin `standard_conforming_strings = on`, so
   generated column-name string literals keep backslashes literal even when a

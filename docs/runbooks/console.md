@@ -75,8 +75,8 @@ Chart history (lag series, rates, failing/behind counts, config-version annotati
 
 The console caps its reads of tables that grow with history so a large fleet or a long outage cannot let one request consume the admin database pool or produce an unbounded JSON response:
 
-- Errors returns the newest 200 dead letters and the newest 1000 failed batches (newest first); Overview also groups at most the newest 1000 failed batches.
-- Spoke detail returns at most the newest 200 event lines. The event query reads only batches that can produce an event (a failed batch, or an acked batch with attempts above zero) and at most the newest 200 of those; healthy acked batches and older history stay out of the request.
+- Errors returns the newest 200 dead letters and the newest 1000 failed batches (newest first); Overview also groups at most the newest 1000 failed batches. When more failed batches exist, both responses set `failed_batches_truncated: true`: group `count` and `first` on Errors only cover the newest 1000, and Overview omits the "without a failed batch record" item because an uncovered failing spoke may own an older batch beyond the cap. The UI shows a note when this flag is set.
+- Spoke detail returns at most the newest 200 event lines. The event query reads only batches that can produce an event (a failed batch, or an acked batch with attempts above zero), ordered by event time (`COALESCE(acked_at, created_at)` for acked batches, `created_at` for failed ones), and at most the newest 200 of those; an old-created batch that was acked recently is kept, while healthy acked batches and older history stay out of the request.
 - Conflicts is already keyset-paginated (200 rows maximum per request, default 50) and the Spokes list is capped at 500 rows per page (default 50).
 
 Older dead letters and failed batches are not deleted; use `hubsync admin deadletter list` / `show` and SQL against `hs_dead_letter` / `hs_batch` to inspect them.

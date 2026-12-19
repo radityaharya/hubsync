@@ -262,10 +262,12 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 					maxVersion = t
 				}
 			}
-			// Add one unit of the updated_at column's stored precision: adding a
-			// fixed microsecond to a timestamptz(3) or timestamptz(0) can round back
-			// to the current stored version, making the version guard reject it.
-			fresh := maxVersion.Add(freshStep)
+			// Fresh version is the smallest multiple of the column's stored
+			// precision strictly greater than every candidate. Adding a fixed
+			// microsecond to a timestamptz(3) or timestamptz(0) can round back to
+			// the current stored version, and a sub-precision timestamp would make
+			// the emitted outbox row differ from the rounded local row.
+			fresh := conflictFreshVersion(maxVersion, freshStep)
 			freshBytes, err := json.Marshal(fresh.UTC().Format(time.RFC3339Nano))
 			if err != nil {
 				return fmt.Errorf("encode fresh updated_at: %w", err)
@@ -376,6 +378,13 @@ func conflictVersionStep(cols map[string]conflictColumn) time.Duration {
 		step *= 10
 	}
 	return step
+}
+
+// conflictFreshVersion returns the smallest value at step precision strictly
+// greater than maxVersion, so the stored local row and the emitted outbox row
+// carry the same timestamp.
+func conflictFreshVersion(maxVersion time.Time, step time.Duration) time.Time {
+	return maxVersion.Truncate(step).Add(step)
 }
 
 func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (string, error) {

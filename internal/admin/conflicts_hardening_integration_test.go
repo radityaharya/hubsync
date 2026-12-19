@@ -59,19 +59,29 @@ func TestConflicts_AcceptReducedPrecisionUpdatedAt(t *testing.T) {
 		name      string
 		precision int
 		current   time.Time
-		step      time.Duration
+		now       time.Time
+		wantFresh time.Time
 	}{
 		{
 			name:      "milliseconds",
 			precision: 3,
 			current:   time.Date(2026, 6, 2, 0, 0, 0, 123000000, time.UTC),
-			step:      time.Millisecond,
+			now:       time.Date(2026, 6, 2, 0, 0, 0, 123000000, time.UTC),
+			wantFresh: time.Date(2026, 6, 2, 0, 0, 0, 124000000, time.UTC),
+		},
+		{
+			name:      "milliseconds with sub-millisecond clock",
+			precision: 3,
+			current:   time.Date(2026, 6, 2, 0, 0, 0, 123000000, time.UTC),
+			now:       time.Date(2026, 6, 2, 0, 0, 0, 123400000, time.UTC),
+			wantFresh: time.Date(2026, 6, 2, 0, 0, 0, 124000000, time.UTC),
 		},
 		{
 			name:      "seconds",
 			precision: 0,
 			current:   time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
-			step:      time.Second,
+			now:       time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
+			wantFresh: time.Date(2026, 6, 2, 0, 0, 1, 0, time.UTC),
 		},
 	}
 	for _, tc := range cases {
@@ -92,10 +102,10 @@ func TestConflicts_AcceptReducedPrecisionUpdatedAt(t *testing.T) {
 				t.Fatalf("seed local row: %v", err)
 			}
 			id := seedConflict(t, pool, "local_won", "incoming")
-			if err := admin.AcceptConflict(ctx, pool, id, "alice", &clock.Fake{T: tc.current}); err != nil {
+			if err := admin.AcceptConflict(ctx, pool, id, "alice", &clock.Fake{T: tc.now}); err != nil {
 				t.Fatalf("AcceptConflict: %v", err)
 			}
-			wantFresh := tc.current.Add(tc.step)
+			wantFresh := tc.wantFresh
 			var name string
 			var updatedAt time.Time
 			if err := pool.QueryRow(ctx, `SELECT name, updated_at FROM public.customer WHERE customer_id = 'c1'`).

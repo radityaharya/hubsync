@@ -204,18 +204,19 @@ every node (spec §8 "Conflict policy by table class"):
   (re-emits the losing incoming row with a fresh version so it wins everywhere
   and records the operator; it locks the local row read and retries a
   version-guarded upsert against a concurrent insert, so its fresh version is
-  always newer than a concurrent local write). The fresh stamp advances by one
-  unit of the `updated_at` column's stored timestamp precision (1 µs default,
-  1 ms for `timestamptz(3)`, 1 s for `timestamptz(0)`) so it stays strictly
-  greater after storage, and the retry loop is capped at three attempts with a
-  clear error when the conflicting row remains unreadable (mismatched primary
-  key or row-level security). The apply transaction and the admin conflict,
-  backfill, purge-tombstone, capture install/remove and plan filter-EXPLAIN
-  transactions pin `standard_conforming_strings = on`, and so do the outbox
-  cutter transactions used by hub incremental pull (cut, batch count/content
-  read, ack) and the console spoke-detail batch lookup, so generated
-  column-name and routing-predicate string literals keep backslashes literal
-  under a session, role or database default of off.
+  always newer than a concurrent local write). The fresh stamp is rounded up
+  to one unit of the `updated_at` column's stored timestamp precision (1 µs
+  default, 1 ms for `timestamptz(3)`, 1 s for `timestamptz(0)`) so it stays
+  strictly greater after storage and the emitted outbox row carries the same
+  stored value as the local row, and the retry loop is capped at three
+  attempts with a clear error when the conflicting row remains unreadable
+  (mismatched primary key or row-level security). The apply transaction and
+  the admin conflict, backfill, purge-tombstone, capture install/remove and
+  plan filter-EXPLAIN transactions pin `standard_conforming_strings = on`,
+  and so do the outbox cutter transactions used by hub incremental pull
+  (cut, batch count/content read, ack) and the console spoke-detail batch
+  lookup, so generated column-name and routing-predicate string literals
+  keep backslashes literal under a session, role or database default of off.
   Old soft-deleted rows are
   hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every

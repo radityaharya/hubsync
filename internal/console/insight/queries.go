@@ -92,14 +92,16 @@ func (i *Insight) failingSince(ctx context.Context) *time.Time {
 
 const maxFailedBatches = 1000
 
-func (i *Insight) failedBatches(ctx context.Context) []failedBatch {
+// failedBatches returns the newest maxFailedBatches failed batches and whether
+// older failed batches exist beyond that cap.
+func (i *Insight) failedBatches(ctx context.Context) ([]failedBatch, bool) {
 	if i.pool == nil {
-		return nil
+		return nil, false
 	}
-	rows, err := i.pool.Query(ctx, sqlFailedBatches, maxFailedBatches)
+	rows, err := i.pool.Query(ctx, sqlFailedBatches, maxFailedBatches+1)
 	if err != nil {
 		i.queryWarn("failed_batches", err)
-		return nil
+		return nil, false
 	}
 	defer rows.Close()
 	var out []failedBatch
@@ -107,15 +109,18 @@ func (i *Insight) failedBatches(ctx context.Context) []failedBatch {
 		var b failedBatch
 		if err := rows.Scan(&b.peer, &b.batchID, &b.channel, &b.lastError, &b.createdAt); err != nil {
 			i.queryWarn("failed_batches", err)
-			return nil
+			return nil, false
 		}
 		out = append(out, b)
 	}
 	if err := rows.Err(); err != nil {
 		i.queryWarn("failed_batches", err)
-		return nil
+		return nil, false
 	}
-	return out
+	if len(out) > maxFailedBatches {
+		return out[:maxFailedBatches], true
+	}
+	return out, false
 }
 
 func (i *Insight) nodeZones(ctx context.Context) map[string]string {

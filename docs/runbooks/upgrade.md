@@ -25,6 +25,8 @@ Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-
 
 An old hub also does not know the `reload_skip_outbox_drain:<node>` override or the `skip_outbox_drain` directive: it never sends the directive and does not consume the key at `/v1/load/finish`. Upgrade the hub before using `--skip-outbox-drain`; on a new hub, `/v1/hello` on an `active` node clears any stale override key (and a normal `admin node reload` clears it too), so a later automatic `needs_load` does not inherit a skip-drain override left behind by an old hub.
 
+**Behind stores may reload during the upgrade.** Migration `00015_purge_watermark_seed.sql` seeds each channel's `purge_watermark:<channel>` from the highest existing cursor for that channel (capped at the globally oldest retained commit minus one). Any store whose cursor is below that seeded baseline — including a store simply behind another store on the channel, and stale, disabled, blocked or abandoned zero cursors — is treated as behind purged history and marked `needs_load`; its next `/hello` starts a snapshot reload of its hub-to-store tables. This is safe (no changes are skipped), but the reload is a full copy of those tables and can be heavy: expect it after upgrading the hub and schedule the upgrade off-peak if many stores may be behind. Stores at the baseline, and fresh databases with no cursors, are unaffected. See spec section 5 and `docs/runbooks/node-lifecycle.md`.
+
 ### 1. Hub
 
 1. Stop the old hub (SIGTERM; it exits 0).
@@ -48,7 +50,7 @@ An old hub also does not know the `reload_skip_outbox_drain:<node>` override or 
 
 Check before touching any agent:
 
-- The old agents must keep syncing. Observed with two old agents running through the hub swap: their logs gain no `WARN` or `ERROR` line after the hub is back (while the hub is down they log `hello failed ... connection refused` with growing backoff, which is expected), `hs_node.last_seen` keeps advancing, and both sides converge with zero lost and zero duplicate rows.
+- The old agents must keep syncing. Observed with two old agents running through the hub swap: their logs gain no `WARN` or `ERROR` line after the hub is back (while the hub is down they log `hello failed ... connection refused` with growing backoff, which is expected), `hs_node.last_seen` keeps advancing, and both sides converge with zero lost and zero duplicate rows. A store below the seeded watermark may show `needs_load` and reload its hub-to-store tables on its next hello; that is the expected upgrade-time reload described above, not data loss.
 - Old agents send no telemetry: `SELECT value FROM hs_meta WHERE key = 'telemetry:store-1'` returns no row. The hub still records their version: `agent_version:store-1` = the old version string.
 - `hs_batch` on the hub has no `failed` rows and drains to no `ready`/`sent` rows.
 - The new hub log has no `level=ERROR` line.

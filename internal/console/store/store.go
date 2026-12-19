@@ -1559,7 +1559,7 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	if err := s.check(); err != nil {
 		return dto.ErrorsPage{}, err
 	}
-	rows, err := s.pool.Query(ctx, sqlFailedBatches, maxErrorBatches)
+	rows, err := s.pool.Query(ctx, sqlFailedBatches, maxErrorBatches+1)
 	if err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read failed batches: %w", err)
 	}
@@ -1584,6 +1584,10 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read failed batches rows: %w", err)
 	}
 	rows.Close()
+	failedBatchesTruncated := len(failed) > maxErrorBatches
+	if failedBatchesTruncated {
+		failed = failed[:maxErrorBatches]
+	}
 
 	deadRows, err := s.pool.Query(ctx, sqlDeadLetters, maxDeadLetters)
 	if err != nil {
@@ -1617,8 +1621,9 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	groups = append(groups, pushSkippedGroups(pushSkips)...)
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].First.After(groups[j].First) })
 	return dto.ErrorsPage{
-		Groups:      groups,
-		DeadLetters: dead,
+		Groups:                 groups,
+		DeadLetters:            dead,
+		FailedBatchesTruncated: failedBatchesTruncated,
 	}, nil
 }
 
