@@ -20,6 +20,13 @@ First public version.
   an unacked `hs_txn` for it, in addition to blocking while a table uses it.
 - Set-based fast-path apply with sequential fallback, last-write-wins on shared
   tables with a conflict log, and dead-letter handling for poison rows.
+- Hub failed-auth rate limiting is atomic: the per-IP and per-(IP, node id)
+  failure budgets are checked and one token is consumed from each in one
+  critical section. Before, a concurrent burst of wrong-token requests could all
+  observe a non-empty bucket before any of them recorded its failure, so every
+  request in the burst got `401` instead of `429 channel_busy` once its budget
+  was spent. Valid current or grace tokens still never consult the failure
+  buckets.
 - Token rotation with a grace period, TLS reload on `SIGHUP`, log scrubbing
   (no row contents are logged).
 - Operations: janitor (partition creation, default-partition repair, purge),
