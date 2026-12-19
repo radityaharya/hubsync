@@ -1083,3 +1083,123 @@ func TestAgentPull_ConfiguredCompressionAcceptEncoding(t *testing.T) {
 	}
 	t.Fatal("no /v1/pull request recorded")
 }
+
+// TestAgentPull_ChannelWorkerReleasesGateBetweenBatches verifies that a
+// low-priority channel draining a multi-batch pull backlog releases its
+// priority gate slot after each batch so a waiting high-priority channel runs
+// before the next low-priority batch.
+func TestAgentPull_ChannelWorkerReleasesGateBetweenBatches(t *testing.T) {
+	hub := newPullTestHub(t, wire.EncZstd)
+	hub.addBatch(t, pullHeader("stocktake", 0, 1), pullRowsFor(0, 1))
+	hub.addBatch(t, pullHeader("stocktake", 1, 2), pullRowsFor(1, 2))
+	hub.addBatch(t, pullHeader("stocktake", 2, 3), pullRowsFor(2, 3))
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	var firstOnce sync.Once
+	allDone := make(chan struct{})
+
+	ap := &callbackPullApplier{
+		fn: func(_ context.Context, _ string, dec *wire.Decoder) (apply.Result, error) {
+			hdr, err := dec.Header()
+			if err != nil {
+				return "", err
+			}
+			for {
+				if _, err := dec.Next(); err == io.EOF {
+					break
+				} else if err != nil {
+					return "", err
+				}
+			}
+			mu.Lock()
+			order = append(order, hdr.Channel)
+			done := len(order) == 4
+			mu.Unlock()
+			if hdr.Channel == "stocktake" {
+				firstOnce.Do(func() {
+					close(firstEntered)
+					<-releaseFirst
+				})
+			}
+			if done {
+				close(allDone)
+			}
+			return apply.Applied, nil
+		},
+	}
+
+	opts := pushTestOptions(hub.URL(), newFakeCutter())
+	opts.MaxParallelChannels = 1
+	opts.Applier = ap
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Start low-priority stocktake worker; wait until it holds the sole slot on batch 1.
+	doneLow := make(chan struct{})
+	go func() {
+		defer close(doneLow)
+		a.channelWorker(ctx, "stocktake", 90)
+	}()
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stocktake batch 1")
+	}
+
+	// Enqueue high-priority trading batch and start its worker while stocktake
+	// holds the gate; then unblock stocktake batch 1.
+	hub.addBatch(t, pullHeader("trading", 0, 1), pullRowsFor(0, 1))
+	doneHigh := make(chan struct{})
+	go func() {
+		defer close(doneHigh)
+		a.channelWorker(ctx, "trading", 20)
+	}()
+	// Wait until trading is queued on the gate before releasing stocktake batch 1.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		a.push.gate.mu.Lock()
+		waiters := len(a.push.gate.waiters)
+		a.push.gate.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("trading worker never queued on gate")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseFirst)
+
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for all 4 pull batches")
+	}
+	cancel()
+	<-doneLow
+	<-doneHigh
+
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	// Batch 1 is stocktake; batch 2 MUST be trading (preempting stocktake batch 2 and 3).
+	if len(got) < 2 || got[0] != "stocktake" || got[1] != "trading" {
+		t.Fatalf("apply order = %v, want [stocktake trading ...]", got)
+	}
+}
+
+type callbackPullApplier struct {
+	fn func(ctx context.Context, peer string, dec *wire.Decoder) (apply.Result, error)
+}
+
+func (c *callbackPullApplier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (apply.Result, error) {
+	return c.fn(ctx, peer, dec)
+}

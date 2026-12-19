@@ -622,18 +622,19 @@ func (a *Agent) channelWorker(ctx context.Context, channel string, priority int)
 			a.resetChannelBackoff(channel)
 		}
 
-		applied := 0
-		// After a push attempt (or when there is nothing to push), pull once
-		// unless this channel is blocked after a poison batch (D-023). Other
-		// channels have their own workers and keep pulling.
-		if !a.pullBlocked(channel) {
+		pulledMore := false
+		// After a push attempt (or when there is nothing to push), pull one
+		// batch unless this channel is blocked after a poison batch (D-023).
+		// Holding the gate for one batch lets higher-priority channels (and
+		// promoted waiters) run between batches of a large pull backlog.
+		if a.pull != nil && a.pull.applier != nil && !a.pullBlocked(channel) {
 			if err := a.push.gate.acquire(ctx, priority); err != nil {
 				return
 			}
 			var err error
-			applied, err = func() (int, error) {
+			_, pulledMore, err = func() (int, bool, error) {
 				defer a.push.gate.release()
-				return a.PullChannel(ctx, channel)
+				return a.pullOne(ctx, channel)
 			}()
 			if ctx.Err() != nil {
 				return
@@ -650,7 +651,7 @@ func (a *Agent) channelWorker(ctx context.Context, channel string, priority int)
 			}
 			a.resetChannelBackoff(channel)
 		}
-		if pushed || applied > 0 {
+		if pushed || pulledMore {
 			continue
 		}
 		if err := a.sleeper.Sleep(ctx, a.pollInterval); err != nil {
