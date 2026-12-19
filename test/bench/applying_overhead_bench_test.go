@@ -173,7 +173,7 @@ func applyRound(ctx context.Context, pool *pgxpool.Pool, table string) (time.Dur
 	if _, err := tx2.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
 		return 0, err
 	}
-	if _, err := tx2.Exec(ctx, `DELETE FROM `+table); err != nil {
+	if _, err := tx2.Exec(ctx, `TRUNCATE `+table); err != nil {
 		return 0, err
 	}
 	return d, tx2.Commit(ctx)

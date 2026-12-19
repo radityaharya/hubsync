@@ -90,12 +90,20 @@ func TestDX4_Hint_WrongRole(t *testing.T) {
 }
 
 func TestDX4_Hint_DatabaseUnreachable(t *testing.T) {
-	_, err := db.NewPool(context.Background(), "postgres://hubsync:s3cr3t@127.0.0.1:1/appdb?sslmode=disable&connect_timeout=2", db.PoolOptions{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close ephemeral port: %v", err)
+	}
+	_, err = db.NewPool(context.Background(), fmt.Sprintf("postgres://hubsync:s3cr3t@%s/appdb?sslmode=disable&connect_timeout=2", addr), db.PoolOptions{})
 	if err == nil {
-		t.Fatal("connected to port 1")
+		t.Fatalf("connected to closed port %s", addr)
 	}
 	wrapped := fmt.Errorf("admin: open database: %w", err)
-	dxHint(t, wrapped, "cannot connect to the database at 127.0.0.1:1: connection refused",
+	dxHint(t, wrapped, "cannot connect to the database at "+addr+": connection refused",
 		"check database_url in the config file and that PostgreSQL is running and reachable from this host")
 	h, _ := hintFor(wrapped)
 	if strings.Contains(h.Cause+h.Fix, "s3cr3t") {
