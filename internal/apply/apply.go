@@ -365,7 +365,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			if tag.RowsAffected() == 0 {
 				rejectReason, rejectRows = ReasonPositionMismatch, int64(max(h.RowCount, 1))
 				return fmt.Errorf("%w: batch %s (epoch %d, from_no %d) does not continue the range already applied from %s on channel %s; the sender was restored or its cursor moved back without an epoch bump (run admin rewind --local on the sender, or admin reload on the hub)",
-					wire.ErrBadBatch, h.BatchID, h.Epoch, h.FromNo, peer, h.Channel)
+					ErrPositionMismatch, h.BatchID, h.Epoch, h.FromNo, peer, h.Channel)
 			}
 		}
 

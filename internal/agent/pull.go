@@ -219,9 +219,10 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 }
 
 // shouldSendFailedAck reports whether an applier error must be reported to
-// the hub with a failed ack. Only apply_failed-class errors do; schema
-// mismatch, bad batch, transient and cancellation errors stay as they were
-// (hold/backoff, no ack).
+// the hub with a failed ack. Only apply_failed-class errors and position
+// mismatches do (the latter would otherwise leave the hub batch "sent" and be
+// re-streamed forever); schema mismatch, other bad batches, transient and
+// cancellation errors stay as they were (hold/backoff, no ack).
 func shouldSendFailedAck(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -229,7 +230,7 @@ func shouldSendFailedAck(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	return errors.Is(err, wire.ErrApplyFailed)
+	return errors.Is(err, wire.ErrApplyFailed) || errors.Is(err, apply.ErrPositionMismatch)
 }
 
 func (a *Agent) pullApplyFailed(ctx context.Context, channel string, batchID uuid.UUID, applyErr error) (int, bool, error) {

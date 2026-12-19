@@ -41,6 +41,9 @@ func TestApply_PositionGuard(t *testing.T) {
 		if !errors.Is(err, wire.ErrBadBatch) {
 			t.Fatalf("%s: err = %v, want bad_batch", what, err)
 		}
+		if !errors.Is(err, apply.ErrPositionMismatch) {
+			t.Fatalf("%s: err = %v, want ErrPositionMismatch", what, err)
+		}
 	}
 	rows := func() int { return mustCount(t, pool, `SELECT count(*) FROM app.items`) }
 
