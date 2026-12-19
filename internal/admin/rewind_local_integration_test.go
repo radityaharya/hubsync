@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/admin"
+	"hubsync/internal/apply"
 	"hubsync/internal/outbox"
 	"hubsync/internal/syncconf"
 	"hubsync/internal/testutil"
@@ -601,5 +602,43 @@ func TestRewindLocal_BumpsOpenBatchesAndCursorlessChannels(t *testing.T) {
 	}
 	if got := rewindLocalQueryInt(t, pool, `SELECT epoch FROM hs_batch WHERE batch_id = $1`, nb.ID); got < floor {
 		t.Fatalf("batch on a cursor-less channel epoch = %d, want >= floor %d", got, floor)
+	}
+}
+
+// A batch the receiver refused until it passed max_attempts is blocked. The
+// rewind moves it to the new epoch, which is the fix for that refusal, so it
+// must be sendable again without a separate `admin batch retry`.
+func TestRewindLocal_UnblocksFailedOpenBatch(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	rewindLocalAddSpokeSelf(t, pool, "store1")
+	rewindLocalExec(t, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`)
+
+	day := rewindLocalDay(t, pool).AddDate(0, 0, -1)
+	base := day.Add(1 * time.Hour)
+	for i := 1; i <= 3; i++ {
+		rewindLocalSeedTxn(t, ctx, pool, "trading", int64(i), i, base.Add(time.Duration(i)*time.Minute))
+	}
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	b, err := cutter.Next(ctx, "hub", "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next: %v %v", b, err)
+	}
+	for i := 0; i < 11; i++ {
+		if err := cutter.Fail(ctx, b.ID, apply.ErrPositionMismatch); err != nil && !errors.Is(err, outbox.ErrBatchBlocked) {
+			t.Fatalf("Fail: %v", err)
+		}
+	}
+
+	if _, err := admin.RewindLocal(ctx, pool, base.Add(30*time.Minute), "tester"); err != nil {
+		t.Fatalf("RewindLocal: %v", err)
+	}
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT status, attempts FROM hs_batch WHERE batch_id = $1`, b.ID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("read batch: %v", err)
+	}
+	if status == "failed" || attempts != 0 {
+		t.Fatalf("batch after rewind = %s/%d attempts, want sendable (not failed, 0 attempts)", status, attempts)
 	}
 }

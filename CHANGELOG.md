@@ -194,6 +194,13 @@ First public version.
 
 ### Behaviour worth knowing
 
+- `admin rewind`, `admin rewind --local` and the hub's failover fence move
+  unacked batches to the new epoch. A batch that was already `failed` (the
+  receiver's position guard had refused it past `max_attempts`) stayed failed
+  and blocked the channel until a separate `admin batch retry`, although the new
+  epoch is exactly what the receiver wanted. It now goes back to `ready` with
+  its attempts cleared in the same statement.
+
 - The apply collapse groups every table by the decoded key columns, not only
   tables whose key type was known to spell one value several ways. With the
   `UPDATE ... FROM` split, an `int` key spelled `1` in one change and `"1"` in

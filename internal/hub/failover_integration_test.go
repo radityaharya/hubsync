@@ -86,3 +86,32 @@ func TestFenceFailover(t *testing.T) {
 		t.Fatalf("epoch bumped twice: %d -> %d", after, got)
 	}
 }
+
+// A batch the old primary's receiver refused until it was blocked goes back to
+// ready on promotion: the new epoch is what the receiver was asking for.
+func TestFenceFailover_UnblocksFailedBatch(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	if bumped, err := hub.FenceFailover(ctx, pool); err != nil || bumped {
+		t.Fatalf("first start = (%v, %v), want (false, nil)", bumped, err)
+	}
+	id := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts, last_error)
+		VALUES ($1, 'store2', 'trading', 0, 5, 1, 1, 'failed', 11, 'position mismatch')`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE hs_meta SET value = '00000000' WHERE key = 'hub_timeline'`); err != nil {
+		t.Fatal(err)
+	}
+	if bumped, err := hub.FenceFailover(ctx, pool); err != nil || !bumped {
+		t.Fatalf("after promotion = (%v, %v), want (true, nil)", bumped, err)
+	}
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT status, attempts FROM hs_batch WHERE batch_id = $1`, id).Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status == "failed" || attempts != 0 {
+		t.Fatalf("batch after promotion = %s/%d attempts, want sendable (not failed, 0 attempts)", status, attempts)
+	}
+}
