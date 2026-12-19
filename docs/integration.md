@@ -204,7 +204,16 @@ every node (spec §8 "Conflict policy by table class"):
   (re-emits the losing incoming row with a fresh version so it wins everywhere
   and records the operator; it locks the local row read and retries a
   version-guarded upsert against a concurrent insert, so its fresh version is
-  always newer than a concurrent local write). Old soft-deleted rows are
+  always newer than a concurrent local write). The fresh stamp advances by one
+  unit of the `updated_at` column's stored timestamp precision (1 µs default,
+  1 ms for `timestamptz(3)`, 1 s for `timestamptz(0)`) so it stays strictly
+  greater after storage, and the retry loop is capped at three attempts with a
+  clear error when the conflicting row remains unreadable (mismatched primary
+  key or row-level security). The apply transaction and the admin conflict,
+  backfill, purge-tombstone and capture install/remove transactions pin
+  `standard_conforming_strings = on`, so generated column-name string literals
+  keep backslashes literal under a session, role or database default of off.
+  Old soft-deleted rows are
   hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
   active peer's cursor, and every disabled/blocked peer still within

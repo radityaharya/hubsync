@@ -98,6 +98,9 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 	}
 	key := qualifiedKey(schema, name)
 	err = db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+			return fmt.Errorf("pin standard_conforming_strings: %w", err)
+		}
 		channel, mode, pkCols, err := loadTableRegistration(ctx, tx, key)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("table is not registered in hs_table (tables are registered by hubsync admin apply): %w", pgx.ErrNoRows)
@@ -193,6 +196,9 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 	}
 	key := qualifiedKey(schema, name)
 	err = db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+			return fmt.Errorf("pin standard_conforming_strings: %w", err)
+		}
 		channel, mode, pkCols, err := loadTableRegistration(ctx, tx, key)
 		registered := true
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -265,6 +265,9 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 		}
 		var chunkRows, chunkBytes int64
 		err := db.InTx(ctx, conn, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+				return fmt.Errorf("pin standard_conforming_strings: %w", err)
+			}
 			if _, err := tx.Exec(ctx, adminBackfillApplyingOff); err != nil {
 				return fmt.Errorf("set applying off: %w", err)
 			}

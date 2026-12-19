@@ -110,6 +110,18 @@ First public version.
   write or insert could commit between the unlocked read and the upsert, and
   the accepted row overwrote it with an older fresh version: the local row's
   LWW version moved backwards and diverged from the relayed accepted row.
+- `admin conflicts accept` advances its fresh `updated_at` by one unit of the
+  `updated_at` column's stored timestamp precision (1 ms for `timestamptz(3)`,
+  1 s for `timestamptz(0)`) so reduced-precision columns remain strictly newer
+  after storage instead of failing the version guard with "no row changed",
+  and caps its retry loop at three attempts with a clear error when a
+  conflicting row stays unreadable (mismatched conflict primary key or
+  row-level security) instead of spinning until context cancellation. The
+  apply transaction, conflict accept, backfill, purge-tombstone and capture
+  install/remove transactions now pin `standard_conforming_strings = on`, so
+  generated column-name string literals keep backslashes literal even when a
+  session, role or database defaults it off; before, a legal identifier ending
+  in a backslash caused a SQL syntax error on the accept and apply paths.
 - `admin lww purge-tombstones` proves a retained deletion commit by decoding
   both the live tombstone candidate's primary key and the outbox `pk` to the
   table's primary-key column values (`jsonb_populate_record`, preserving a

@@ -29,7 +29,6 @@ var (
 	adminLWWPeerCursorsSQL = sqlfs.Must("admin_lww_peer_cursors.sql")
 	adminLWWApplyingOnSQL  = sqlfs.Must("admin_lww_applying_on.sql")
 	adminLWWIdentitySQL    = sqlfs.Must("admin_rewind_local_identity.sql")
-	adminLWWPinStringsSQL  = sqlfs.Must("admin_lww_pin_strings.sql")
 )
 
 // defaultMaxOutboxAge mirrors the hub.max_outbox_age default when the caller
@@ -110,7 +109,7 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		res = PurgeTombstonesResult{Refusals: make(map[string]int)}
 
-		if _, err := tx.Exec(ctx, adminLWWPinStringsSQL); err != nil {
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
 			return fmt.Errorf("pin standard_conforming_strings: %w", err)
 		}
 

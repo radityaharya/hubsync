@@ -33,7 +33,19 @@ var (
 	adminConflictColumnsSQL      = sqlfs.Must("admin_conflict_table_columns.sql")
 	adminConflictEmitSQL         = sqlfs.Must("admin_conflict_emit.sql")
 	adminIdentitySQL             = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminStandardStringsSQL      = sqlfs.Must("standard_conforming_strings_on.sql")
 )
+
+// maxConflictAcceptAttempts bounds AcceptConflict's retry loop when the upsert
+// conflicts with a row the locked current-row read cannot observe (for example
+// a malformed conflict-log primary key or a row-level security policy).
+const maxConflictAcceptAttempts = 3
+
+type conflictColumn struct {
+	identityAlways bool
+	typmod         int32
+	timestamp      bool
+}
 
 // ConflictRow is one hs_conflict_log row with resolution metadata.
 type ConflictRow struct {
@@ -137,6 +149,9 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 	}
 	var tableName string
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
+			return fmt.Errorf("pin standard_conforming_strings: %w", err)
+		}
 		rows, err := tx.Query(ctx, adminConflictGetForUpdateSQL, id)
 		if err != nil {
 			return fmt.Errorf("read conflict: %w", err)
@@ -207,6 +222,7 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 		if err != nil {
 			return err
 		}
+		freshStep := conflictVersionStep(cols)
 		upsertSQL, err := buildConflictUpsertSQL(quoted, c.TableName, cols, pkCols, incoming)
 		if err != nil {
 			return err
@@ -219,7 +235,7 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 			return fmt.Errorf("encode fresh updated_by: %w", err)
 		}
 
-		for {
+		for attempt := 1; attempt <= maxConflictAcceptAttempts; attempt++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -246,7 +262,10 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 					maxVersion = t
 				}
 			}
-			fresh := maxVersion.Add(time.Microsecond)
+			// Add one unit of the updated_at column's stored precision: adding a
+			// fixed microsecond to a timestamptz(3) or timestamptz(0) can round back
+			// to the current stored version, making the version guard reject it.
+			fresh := maxVersion.Add(freshStep)
 			freshBytes, err := json.Marshal(fresh.UTC().Format(time.RFC3339Nano))
 			if err != nil {
 				return fmt.Errorf("encode fresh updated_at: %w", err)
@@ -263,10 +282,13 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 				return fmt.Errorf("upsert accepted row into %s: %w", c.TableName, err)
 			}
 			if rowTag.RowsAffected() == 0 {
-				if !hasCurrent {
-					continue
+				if hasCurrent {
+					return fmt.Errorf("upsert accepted row into %s: no row changed", c.TableName)
 				}
-				return fmt.Errorf("upsert accepted row into %s: no row changed", c.TableName)
+				if attempt == maxConflictAcceptAttempts {
+					return fmt.Errorf("upsert accepted row into %s: conflicting local row is not visible after %d attempts (check the conflict primary key and row-level security)", c.TableName, attempt)
+				}
+				continue
 			}
 			op := "I"
 			if hasCurrent {
@@ -288,6 +310,7 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 			}
 			return nil
 		}
+		return fmt.Errorf("upsert accepted row into %s: retry limit reached", c.TableName)
 	})
 	if err != nil {
 		return fmt.Errorf("admin: accept conflict: %w", err)
@@ -315,28 +338,44 @@ func jsonUpdatedAt(raw []byte) time.Time {
 	return t
 }
 
-func loadConflictTableColumns(ctx context.Context, tx pgx.Tx, schema, table string) (map[string]struct{ identityAlways bool }, error) {
+func loadConflictTableColumns(ctx context.Context, tx pgx.Tx, schema, table string) (map[string]conflictColumn, error) {
 	rows, err := tx.Query(ctx, adminConflictColumnsSQL, schema, table)
 	if err != nil {
 		return nil, fmt.Errorf("read columns of %s.%s: %w", schema, table, err)
 	}
 	defer rows.Close()
-	out := make(map[string]struct{ identityAlways bool })
+	out := make(map[string]conflictColumn)
 	for rows.Next() {
 		var name string
-		var generated, identityAlways bool
-		if err := rows.Scan(&name, &generated, &identityAlways); err != nil {
+		var generated bool
+		var col conflictColumn
+		if err := rows.Scan(&name, &generated, &col.identityAlways, &col.typmod, &col.timestamp); err != nil {
 			return nil, fmt.Errorf("scan column: %w", err)
 		}
 		if generated {
 			continue
 		}
-		out[name] = struct{ identityAlways bool }{identityAlways: identityAlways}
+		out[name] = col
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read columns of %s.%s: %w", schema, table, err)
 	}
 	return out, nil
+}
+
+// conflictVersionStep returns one unit of the stored updated_at precision:
+// 1 microsecond for the default timestamp, 1 ms for timestamptz(3), 1 s for
+// timestamptz(0), and so on. Non-timestamp updated_at columns keep 1 microsecond.
+func conflictVersionStep(cols map[string]conflictColumn) time.Duration {
+	col, ok := cols["updated_at"]
+	if !ok || !col.timestamp || col.typmod < 0 || col.typmod >= 6 {
+		return time.Microsecond
+	}
+	step := time.Microsecond
+	for p := col.typmod; p < 6; p++ {
+		step *= 10
+	}
+	return step
 }
 
 func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (string, error) {
@@ -358,7 +397,7 @@ func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (stri
  FOR UPDATE OF t`, quoted, quoted, joinSQL(left), joinSQL(right)), nil
 }
 
-func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ identityAlways bool }, pkCols []string, present map[string]json.RawMessage) (string, error) {
+func buildConflictUpsertSQL(quoted, tableName string, cols map[string]conflictColumn, pkCols []string, present map[string]json.RawMessage) (string, error) {
 	pkSet := make(map[string]bool, len(pkCols))
 	for _, pk := range pkCols {
 		pkSet[pk] = true
