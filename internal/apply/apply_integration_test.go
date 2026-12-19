@@ -849,11 +849,10 @@ func TestApply_ContextCancelIsUnavailable(t *testing.T) {
 // TestApply_ConcurrentFastPathBatchesOnSharedKeys applies several batches that
 // all write the same keys, staged in different orders, at the same time on the
 // fast path (UPDATE then INSERT in one statement). In local runs no attempt was
-// aborted: the staged rows are collapsed with DISTINCT ON (pk), so every batch
-// reaches the UPDATE in key order whatever order it arrived in. The test guards
-// that: if a change makes two batches lock in different orders, a deadlock must
-// only ever be reported as unavailable, retrying must finish every batch, and no
-// row may end up with a value no batch wrote.
+// aborted. Whether the planner always visits the collapsed rows in key order is
+// not verified, so the test does not assume it: a deadlock must only ever be
+// reported as unavailable, retrying must finish every batch, and no row may end
+// up with a value no batch wrote.
 func TestApply_ConcurrentFastPathBatchesOnSharedKeys(t *testing.T) {
 	const (
 		nBatches = 6
