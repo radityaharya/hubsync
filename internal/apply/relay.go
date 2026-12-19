@@ -17,9 +17,13 @@ import (
 // and calls hs_register once per channel touched, so the hub transaction takes
 // the hub commit ticket.
 //
-// Non-LWW tables relay each collapsed staged row (last change per primary key)
-// verbatim: op, pk, row_data and origin exactly as capture would have written
-// them, except the row is inserted by the applier rather than by a trigger.
+// Non-LWW tables normally relay each collapsed staged row (last change per
+// primary key) verbatim: op, pk, row_data and origin exactly as capture would
+// have written them, except the row is inserted by the applier rather than by a
+// trigger. Non-LWW tables with a secondary unique or exclusion constraint
+// instead relay every staged row in (commit_no, seq) order so intermediate
+// freeing updates or deletes reach peer stores before a later row reuses the
+// constrained value.
 //
 // LWW tables relay rows whose incoming version took effect with their original
 // origin; when an incoming row loses at the hub (local_won), the hub's winning
@@ -42,6 +46,7 @@ var (
 	relayTableChannelSQL = sqlfs.Must("apply_relay_table_channel.sql")
 	relayRoutesSQL       = sqlfs.Must("apply_relay_routes.sql")
 	relayInsertSQL       = sqlfs.Must("apply_relay_insert.sql")
+	relayStreamSQL       = sqlfs.Must("apply_relay_stream.sql")
 	relayRegisterSQL     = sqlfs.Must("apply_relay_register.sql")
 	relayMaxTxnRowsSQL   = sqlfs.Must("apply_relay_max_txn_rows.sql")
 )
@@ -131,6 +136,8 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx, cfgVer string) ([]r
 		stmt := string(relayInsertSQL)
 		if meta.LWW {
 			stmt = buildLWWRelaySQL(meta)
+		} else if meta.secondaryConstraint {
+			stmt = relayStreamSQL
 		} else if meta.pkTyped {
 			stmt = buildRelaySQL(meta)
 		}
