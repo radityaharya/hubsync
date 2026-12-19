@@ -131,7 +131,7 @@ CREATE TABLE hs_channel (
   channel     text PRIMARY KEY CHECK (channel ~ '^[a-z][a-z0-9_]{0,30}$'),
   priority    int NOT NULL DEFAULT 100,          -- lower is served first
   max_rows    int NOT NULL DEFAULT 20000,        -- soft batch size
-  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed (stored jsonb size plus framing)
+  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed (text length of each row plus framing)
   reserved_workers int NOT NULL DEFAULT 0,       -- hub apply workers kept for this channel
   enabled     boolean NOT NULL DEFAULT true
 );
@@ -831,7 +831,7 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
 -- the delete step uses the same CTE with l.op = 'D' and DELETE ... USING
 ```
 
-The built statement differs from this example when the batch carries every key column and at least one non-key, non-identity column: it is `WITH last AS (...), rows AS MATERIALIZED (SELECT ... FROM last l, jsonb_populate_record(...)), upd AS (UPDATE t SET ... FROM rows x WHERE t.key = x.key RETURNING t.key) INSERT INTO t ... SELECT ... FROM rows x WHERE NOT EXISTS (SELECT 1 FROM upd u WHERE u.key = x.key) ORDER BY commit_no, seq`. The result is the same row set. `INSERT ... ON CONFLICT DO UPDATE` costs about 5 times more per row (3.4 s against 0.65 to 1 s per 100k rows on postgres:18-alpine). A key another transaction inserts between the two steps raises 23505 and sends the batch to the sequential path, exactly as a unique violation did before. Key-only column sets keep `ON CONFLICT DO NOTHING`.
+The built statement differs from this example when the batch carries every writable column, at least one of them can be updated, and the table has no non-key `GENERATED ALWAYS AS IDENTITY` column (the UPDATE would skip that column's NOT NULL and CHECK, which the INSERT form checks): it is `WITH last AS (...), rows AS MATERIALIZED (SELECT ... FROM last l, jsonb_populate_record(...)), upd AS (UPDATE t SET ... FROM rows x WHERE t.key = x.key RETURNING t.key) INSERT INTO t ... SELECT ... FROM rows x WHERE NOT EXISTS (SELECT 1 FROM upd u WHERE u.key = x.key) ORDER BY commit_no, seq`. The result is the same row set. `INSERT ... ON CONFLICT DO UPDATE` costs about 5 times more per row (3.4 s against 0.65 to 1 s per 100k rows on postgres:18-alpine). A key another transaction inserts between the two steps raises 23505 and sends the batch to the sequential path, exactly as a unique violation did before. Key-only column sets keep `ON CONFLICT DO NOTHING`.
 
 `hs_stage.pk` is jsonb, so grouping by `pk` compares the key's text, and one key can be spelled several ways: a `timestamptz` as `...T00:00:00+00:00` and as `...T01:00:00+01:00`, an `int` as `1` and as `"1"`, a `numeric` as `1.0` and `1.00`, a `bpchar` with or without padding. The collapse therefore groups every table by the decoded key columns: `DISTINCT ON (k.col, ...)` over `LATERAL jsonb_populate_record(NULL::<table>, s.pk) k`, in the fast upsert, the LWW upsert and conflict log, and both relay statements. Grouping by text is faster only by about 3% of a 100k-row batch, and it let `UPDATE ... FROM` keep either of two rows for one key and let a delete in another spelling miss an insert, so no key type is exempt. The delete step already compares decoded values. The sequential path always compared decoded values, so both paths agree on spelled-differently keys.
 

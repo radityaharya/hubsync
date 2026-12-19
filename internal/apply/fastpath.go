@@ -427,7 +427,11 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 	// proposed row, defaults included, before it looks for the conflict; the
 	// UPDATE half never builds that row. A partial row (omitted columns) is
 	// therefore left to the INSERT form, which has the reference semantics.
-	splittable := len(setExprs) > 0 && len(m.pkCols) > 0 && len(cols) == len(m.writable)
+	// A non-key GENERATED ALWAYS AS IDENTITY column is written by the INSERT but
+	// never by the UPDATE, so its NOT NULL and CHECK would go unchecked for an
+	// existing row: that table keeps the INSERT form too.
+	splittable := len(setExprs) > 0 && len(m.pkCols) > 0 && len(cols) == len(m.writable) &&
+		!m.hasNonKeyIdentity(cols)
 	for i, c := range m.pkCols {
 		j, ok := colIdx[c]
 		if !ok {

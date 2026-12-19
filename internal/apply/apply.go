@@ -1095,6 +1095,20 @@ func (m *tableMeta) updatable(c string) bool {
 	return !identity
 }
 
+// hasNonKeyIdentity reports whether cols holds a GENERATED ALWAYS AS IDENTITY
+// column that is not part of the key.
+func (m *tableMeta) hasNonKeyIdentity(cols []string) bool {
+	for _, c := range cols {
+		if _, isPK := m.pkSet[c]; isPK {
+			continue
+		}
+		if _, ok := m.identityAlways[c]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // overridingClause returns " OVERRIDING SYSTEM VALUE" when an inserted column
 // is GENERATED ALWAYS AS IDENTITY: the origin's value is data, not a local
 // default (D-028.3). Otherwise it returns "" and the statement is unchanged.

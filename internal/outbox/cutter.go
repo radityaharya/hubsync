@@ -4,7 +4,7 @@
 // M1 notes:
 //   - A batch is bounded by the channel's max_rows (default 20000 when the
 //     channel has no hs_channel row) and max_bytes (default 32 MiB), measured
-//     as stored jsonb size plus framing. Both are soft: the first transaction
+//     as the text length of each row plus framing. Both are soft: the first transaction
 //     is always taken.
 //   - Next may return a batch whose routed content is empty (Stream returns 0);
 //     callers may Ack such a batch without sending it.

@@ -194,6 +194,11 @@ First public version.
 
 ### Behaviour worth knowing
 
+- A table with a non-key `GENERATED ALWAYS AS IDENTITY` column keeps the
+  `INSERT ... ON CONFLICT` form on the fast path. The split `UPDATE` never
+  writes that column, so a change that put NULL or a CHECK-violating value in
+  it was accepted for an existing row, while the sequential path refused it.
+
 - `admin rewind`, `admin rewind --local` and the hub's failover fence move
   unacked batches to the new epoch. A batch that was already `failed` (the
   receiver's position guard had refused it past `max_attempts`) stayed failed
@@ -229,8 +234,9 @@ First public version.
 - Database pools recycle connections after 1 hour (5 minutes of jitter), close
   them after 15 idle minutes, health-check every 30 seconds, and use a 10 second
   connect timeout unless the DSN sets `connect_timeout`.
-- The fast apply path reads the staged rows twice per batch (one profile scan and
-  one column-name scan) instead of five probes per table, so validation cost no
+- The fast apply path reads the staged rows three times per batch (the table list,
+  the profile scan and the key-name scan, sent as one pipelined batch) instead of
+  five probes per table, so validation cost no
   longer grows with the number of tables in the batch.
 - A receiver refuses a batch that re-sends a range it already applied under the
   same sender epoch (`bad_batch`, reason `position_mismatch`), so a spoke or hub
@@ -242,7 +248,8 @@ First public version.
   so agents of the previous release keep pulling during a rolling upgrade.
 - The apply fast path writes a table's rows as one UPDATE of the existing keys
   plus an INSERT of the keys the UPDATE did not return, in one statement, when
-  the batch carries every key column. `INSERT ... ON CONFLICT DO UPDATE` cost
+  the batch carries every writable column and no non-key identity column.
+  `INSERT ... ON CONFLICT DO UPDATE` cost
   about 3.4 s per 100k rows on postgres:18-alpine against 0.65 to 1.0 s for the
   split; the 100k-row throughput test went from 24.9k to 78.9k rows/s locally.
 - Apply sends its per-batch setup (transaction settings, deferred constraints,
@@ -299,7 +306,8 @@ First public version.
 - `admin rewind` and `admin rewind --local` also move unacked batches and
   channels without a cursor row into the new epoch.
 - The batch cutter now honours the channel's `max_bytes` (default 32 MiB),
-  measured from the stored jsonb sizes of the candidate transactions, so a
+  measured from the size of the candidate transactions (later changed to the
+  text length of each row, below), so a
   channel of large rows no longer builds batches near the body cap. The NDJSON
   line limit is 8 MiB, because a 1 MiB row full of control characters expands
   about 6x in its text form and was refused on every retry at 4 MiB.
