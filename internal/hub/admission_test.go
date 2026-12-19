@@ -412,6 +412,66 @@ func TestTCHAN2_SettingsRefreshEvery10sAndOnMiss(t *testing.T) {
 	}
 }
 
+func TestTCHAN2_UnknownChannelMissRefreshRateLimited(t *testing.T) {
+	clk := &clock.Fake{T: admissionTestTime(t)}
+	initial := map[string]ChannelSettings{
+		"trading": {Priority: 20, ReservedWorkers: 1},
+	}
+	a, loader, _ := newTestAdmission(t, 4, clk, initial)
+
+	// Warm the cache with a known channel.
+	rel, ok, _ := a.TryAcquire("n1", "trading")
+	if !ok {
+		t.Fatal("known channel acquire failed")
+	}
+	rel()
+	if got := loader.loadCount(); got != 1 {
+		t.Fatalf("initial settings loads = %d, want 1", got)
+	}
+
+	// First miss on an unknown channel triggers one refresh; subsequent Busy +
+	// TryAcquire calls for the same or distinct unknown channels within the
+	// refresh window must not hit the loader again.
+	if busy, _ := a.Busy("n1", "nonexistent"); busy {
+		t.Fatal("nonexistent Busy = true, want false")
+	}
+	rel, ok, _ = a.TryAcquire("n1", "nonexistent")
+	if !ok {
+		t.Fatal("nonexistent acquire failed")
+	}
+	rel()
+	for i := range 20 {
+		ch := fmt.Sprintf("bogus_%d", i)
+		if busy, _ := a.Busy("n1", ch); busy {
+			t.Fatalf("%s Busy = true, want false", ch)
+		}
+		rel, ok, _ := a.TryAcquire("n1", ch)
+		if !ok {
+			t.Fatalf("%s acquire failed", ch)
+		}
+		rel()
+	}
+	if got := loader.loadCount(); got != 2 {
+		t.Fatalf("settings loads after unknown flood = %d, want 2", got)
+	}
+
+	// Once the refresh window elapses, a new channel added to hs_channel is
+	// picked up on the next request.
+	loader.set(map[string]ChannelSettings{
+		"trading": {Priority: 20, ReservedWorkers: 1},
+		"billing": {Priority: 5, ReservedWorkers: 1},
+	})
+	clk.Advance(settingsRefreshInterval)
+	rel, ok, _ = a.TryAcquire("n1", "billing")
+	if !ok {
+		t.Fatal("billing acquire after cooldown failed")
+	}
+	rel()
+	if got := loader.loadCount(); got != 3 {
+		t.Fatalf("settings loads after cooldown = %d, want 3", got)
+	}
+}
+
 func TestTCHAN2_AdmissionMetrics(t *testing.T) {
 	a, _, reg := newTestAdmission(t, 1, nil, map[string]ChannelSettings{
 		"trading":   {Priority: 20},

@@ -39,8 +39,10 @@ import (
 //
 // Channel settings (priority, reserved_workers) are cached from hs_channel.
 // The cache is refreshed every settingsRefreshInterval of injected-clock time
-// and immediately on a miss for a channel not in the cache. Unknown channels
-// use priority 1000 and reserved_workers 0; the caller still rejects malformed
+// and immediately on a miss for a channel not in the cache, rate-limited to at
+// most one negative (still-unknown) miss refresh per settingsRefreshInterval so
+// unknown channel floods cannot hammer the database. Unknown channels use
+// priority 1000 and reserved_workers 0; the caller still rejects malformed
 // channel names.
 
 const (
@@ -88,10 +90,12 @@ type Admission struct {
 	refreshMu sync.Mutex
 	mu        sync.Mutex
 
-	settings      map[string]ChannelSettings
-	loaded        bool
-	lastRefresh   time.Time
-	generation    uint64
+	settings       map[string]ChannelSettings
+	loaded         bool
+	lastRefresh    time.Time
+	hasMissRefresh bool
+	lastMissRefresh time.Time
+	generation     uint64
 	reserved      map[string]int
 	sharedCap     int
 	warnedOversub bool
@@ -276,30 +280,39 @@ func (a *Admission) Busy(node, channel string) (bool, time.Duration) {
 	return true, poolBusyRetry
 }
 
+func (a *Admission) needsRefreshLocked(channel string, now time.Time) bool {
+	if !a.loaded {
+		return !a.hasMissRefresh || now.Sub(a.lastMissRefresh) >= settingsRefreshInterval
+	}
+	if now.Sub(a.lastRefresh) >= settingsRefreshInterval {
+		return true
+	}
+	if _, ok := a.settings[channel]; ok {
+		return false
+	}
+	return !a.hasMissRefresh || now.Sub(a.lastMissRefresh) >= settingsRefreshInterval
+}
+
 func (a *Admission) ensureSettings(channel string) {
 	a.mu.Lock()
-	now := a.clk.Now()
-	if a.loaded {
-		if _, ok := a.settings[channel]; ok && now.Sub(a.lastRefresh) < settingsRefreshInterval {
-			a.mu.Unlock()
-			return
-		}
+	if !a.needsRefreshLocked(channel, a.clk.Now()) {
+		a.mu.Unlock()
+		return
 	}
-	gen := a.generation
 	a.mu.Unlock()
 
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 	a.mu.Lock()
-	if a.generation != gen && a.loaded {
+	if !a.needsRefreshLocked(channel, a.clk.Now()) {
 		a.mu.Unlock()
 		return
 	}
 	a.mu.Unlock()
-	a.loadSettings()
+	a.loadSettings(channel)
 }
 
-func (a *Admission) loadSettings() {
+func (a *Admission) loadSettings(channel string) {
 	// TryAcquire is deliberately non-blocking with respect to apply workers
 	// and has no context parameter; the settings load gets its own bounded
 	// context so a slow database cannot stall the hub indefinitely.
@@ -313,11 +326,17 @@ func (a *Admission) loadSettings() {
 	a.lastRefresh = now
 	a.generation++
 	if err != nil {
+		a.hasMissRefresh = true
+		a.lastMissRefresh = now
 		a.log.Warn("channel settings load failed", "error", err)
 		return
 	}
 	a.applySettingsLocked(loaded, now)
 	a.loaded = true
+	if _, ok := a.settings[channel]; !ok {
+		a.hasMissRefresh = true
+		a.lastMissRefresh = now
+	}
 }
 
 func safeLoadChannels(ctx context.Context, loader ChannelSettingsLoader) (settings map[string]ChannelSettings, err error) {
