@@ -261,6 +261,34 @@ func lastLine(s string) string {
 	return l[len(l)-1]
 }
 
+// assertChannelCursors checks that a spoke has exactly one acked cursor per
+// expected channel (the spoke's sender-side peer is hub) and that each
+// acked_no reached the channel's highest committed transaction number.
+func assertChannelCursors(t testing.TB, p *pgxpool.Pool, wantChannels []string) {
+	t.Helper()
+	var rows, moved int64
+	var got string
+	if err := p.QueryRow(ctxBG(), `
+		SELECT count(*)::bigint,
+		       count(*) FILTER (
+		         WHERE c.acked_no > 0
+		           AND c.acked_no = (SELECT max(t.commit_no)
+		                               FROM hs_txn t
+		                              WHERE t.channel = c.channel
+		                                AND t.commit_no IS NOT NULL)
+		       )::bigint,
+		       coalesce(string_agg(c.channel, ',' ORDER BY c.channel), '')
+		  FROM hs_cursor c
+		 WHERE c.peer = 'hub'`).Scan(&rows, &moved, &got); err != nil {
+		t.Fatalf("read spoke cursors: %v", err)
+	}
+	want := strings.Join(wantChannels, ",")
+	if rows != int64(len(wantChannels)) || moved != int64(len(wantChannels)) || got != want {
+		t.Fatalf("spoke cursors: rows=%d at_channel_max=%d channels=%q, want %d/%d channels=%q",
+			rows, moved, got, len(wantChannels), len(wantChannels), want)
+	}
+}
+
 func TestChaosLimit50Channels(t *testing.T) {
 	t.Parallel()
 	const n = 50
@@ -304,9 +332,14 @@ func TestChaosLimit50Channels(t *testing.T) {
 	}
 	t1 := time.Now()
 	r.converge(2*time.Minute, verifyOpts{whereFn: func(sp *spoke) string { return fmt.Sprintf("t.v LIKE '%%-%s'", sp.NodeID) }}, r.spokes...)
-	// one batch row is acked per channel: all 50 cursors moved
-	if n := queryInt(t, r.hub.Pool, `SELECT count(*) FROM hs_cursor WHERE peer = 'hub' OR peer LIKE 'store%'`); n < 0 {
-		t.Fatal("unreachable")
+	// Every spoke advanced one cursor per channel (all 50) to that channel's
+	// highest committed transaction; the cursors live on the spokes, not the hub.
+	wantChannels := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		wantChannels = append(wantChannels, fmt.Sprintf("ch%02d", i))
+	}
+	for _, sp := range r.spokes {
+		assertChannelCursors(t, sp.Pool, wantChannels)
 	}
 	r.assertNothingStuck(r.spokes...)
 	obs(t, "50 channels: 300 captured single-row transactions over 2 spokes converged in %s", time.Since(t1).Round(time.Millisecond))
