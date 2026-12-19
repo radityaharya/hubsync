@@ -106,10 +106,10 @@ func pushErrorGroups(recs map[string]*pushErrorRecord) []dto.ErrorGroup {
 		}
 		g.Spokes = append(g.Spokes, id)
 		g.Count++
-		if at.Before(g.First) {
+		if !at.IsZero() && (g.First.IsZero() || at.Before(g.First)) {
 			g.First = at
 		}
-		if at.After(g.Last) {
+		if !at.IsZero() && at.After(g.Last) {
 			g.Last = at
 		}
 	}
