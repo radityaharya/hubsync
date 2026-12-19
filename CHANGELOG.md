@@ -59,6 +59,13 @@ First public version.
 - A last-write-wins row relayed by the hub keeps float `-0`, a JSON null in a
   `jsonb` column and an XML declaration, as a captured row does. Before, the
   relay wrote plain `to_jsonb` of the hub's row and the other stores lost them.
+- Environment overrides can switch between the two database URL forms:
+  `HUBSYNC_DATABASE_URL` replaces a `database_url_file` from the config file
+  (without reading that file), and `HUBSYNC_DATABASE_URL_FILE` replaces a
+  `database_url`. Before, the other form stayed set, so loading failed with
+  "exactly one of database_url and database_url_file is required" and the
+  environment could not override the file. Setting both forms in the
+  environment is still rejected.
 - Apply treats a primary key whose JSON text differs between sessions
   (`timestamptz` offsets, `float8` digits) as one key on the fast path, LWW and
   relay, as the sequential path always did. Before, a later delete missed its

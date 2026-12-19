@@ -346,6 +346,7 @@ func applyEnv(c *Config, environ []string) error {
 		byKey[t.key] = t
 	}
 
+	set := make(map[string]bool)
 	for _, entry := range environ {
 		key, val, ok := strings.Cut(entry, "=")
 		if !ok || !strings.HasPrefix(key, "HUBSYNC_") || isCLIOwnedEnv(key) {
@@ -358,6 +359,20 @@ func applyEnv(c *Config, environ []string) error {
 		if err := setEnvField(t.field, val); err != nil {
 			return fmt.Errorf("%w: %s: %s: %w", ErrInvalid, t.path, key, err)
 		}
+		set[key] = true
+	}
+	// database_url and database_url_file are two forms of the same setting.
+	// An environment override of one supersedes the other form from the YAML
+	// file; setting both in the environment is still rejected by Validate.
+	const (
+		dbURLKey     = "HUBSYNC_DATABASE_URL"
+		dbURLFileKey = "HUBSYNC_DATABASE_URL_FILE"
+	)
+	if set[dbURLKey] && !set[dbURLFileKey] {
+		c.DatabaseURLFile = ""
+	}
+	if set[dbURLFileKey] && !set[dbURLKey] {
+		c.DatabaseURL = ""
 	}
 	return nil
 }

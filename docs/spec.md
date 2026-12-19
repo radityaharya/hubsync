@@ -902,7 +902,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 
 ### Configuration
 
-One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, written from the sync config (section 6), not in this file.
+One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). An environment override wins over the file: `HUBSYNC_DATABASE_URL` replaces a `database_url_file` in the file (the file is not read), and `HUBSYNC_DATABASE_URL_FILE` replaces a `database_url`; setting both forms in the environment is still rejected. Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, written from the sync config (section 6), not in this file.
 
 ```yaml
 node_id: store-017
