@@ -268,3 +268,52 @@ func TestSim_I4I6ViolationRedaction(t *testing.T) {
 		t.Errorf("I6 detail leaked row content: %s", i6.Detail)
 	}
 }
+
+func TestSim_SourceClauseIncludesPK(t *testing.T) {
+	pkCols := []string{"site_id", "sale_id"}
+	wantPK := `jsonb_build_object('site_id', t."site_id", 'sale_id', t."sale_id") AS pk`
+	filter := `o.pk->>'site_id' = :target`
+
+	for _, tc := range []struct {
+		name  string
+		build func([]string, string) (string, error)
+	}{
+		{"digest", func(pk []string, f string) (string, error) {
+			return buildDigestSQL("public.sale", pk, f, "store-001")
+		}},
+		{"key", func(pk []string, f string) (string, error) {
+			return buildKeySQL("public.sale", pk, f, "store-001")
+		}},
+	} {
+		t.Run(tc.name+"/with_pk_filter", func(t *testing.T) {
+			q, err := tc.build(pkCols, filter)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if !strings.Contains(q, wantPK) {
+				t.Errorf("query %q missing %q", q, wantPK)
+			}
+			if strings.Contains(q, "NULL::jsonb AS pk") {
+				t.Errorf("query %q still contains NULL::jsonb AS pk", q)
+			}
+		})
+		t.Run(tc.name+"/empty_pk_with_filter", func(t *testing.T) {
+			q, err := tc.build(nil, filter)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if !strings.Contains(q, `'{}'::jsonb AS pk`) {
+				t.Errorf("query %q missing '{}'::jsonb AS pk", q)
+			}
+		})
+		t.Run(tc.name+"/empty_filter", func(t *testing.T) {
+			q, err := tc.build(pkCols, "")
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if strings.Contains(q, "LATERAL") {
+				t.Errorf("query %q unexpectedly contains LATERAL: %s", q, q)
+			}
+		})
+	}
+}

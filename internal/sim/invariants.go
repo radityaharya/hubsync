@@ -210,7 +210,7 @@ func tableFromClause(table string) (string, error) {
 	return pgx.Identifier{schema, name}.Sanitize() + " AS t", nil
 }
 
-func sourceClause(table, filter, nodeID string) (from, where string, err error) {
+func sourceClause(table string, pkCols []string, filter, nodeID string) (from, where string, err error) {
 	from, err = tableFromClause(table)
 	if err != nil {
 		return "", "", err
@@ -222,13 +222,17 @@ func sourceClause(table, filter, nodeID string) (from, where string, err error) 
 	if err != nil {
 		return "", "", fmt.Errorf("sim: evaluate filter for %s: %w", table, err)
 	}
-	from += ", LATERAL (SELECT to_jsonb(t) AS row_data, NULL::jsonb AS pk, 'I'::text AS op) AS o"
+	pkExpr := "'{}'::jsonb"
+	if len(pkCols) > 0 {
+		pkExpr = keyJSONExpr("t", pkCols)
+	}
+	from += ", LATERAL (SELECT to_jsonb(t) AS row_data, " + pkExpr + " AS pk, 'I'::text AS op) AS o"
 	where = " WHERE (" + rewritten + ")"
 	return from, where, nil
 }
 
 func buildDigestSQL(table string, pkCols []string, filter, nodeID string) (string, error) {
-	from, where, err := sourceClause(table, filter, nodeID)
+	from, where, err := sourceClause(table, pkCols, filter, nodeID)
 	if err != nil {
 		return "", err
 	}
@@ -239,7 +243,7 @@ func buildDigestSQL(table string, pkCols []string, filter, nodeID string) (strin
 }
 
 func buildKeySQL(table string, pkCols []string, filter, nodeID string) (string, error) {
-	from, where, err := sourceClause(table, filter, nodeID)
+	from, where, err := sourceClause(table, pkCols, filter, nodeID)
 	if err != nil {
 		return "", err
 	}
