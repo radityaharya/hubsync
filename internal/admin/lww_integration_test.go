@@ -393,3 +393,268 @@ func TestPurgeTombstones_RefusesNonApplyingRole(t *testing.T) {
 		t.Fatalf("hs_outbox count = %d, want %d", got, outboxBefore)
 	}
 }
+
+func lwwPoolWithTZ(t *testing.T, base *pgxpool.Pool, tz string) *pgxpool.Pool {
+	t.Helper()
+	cfg := base.Config().Copy()
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	cfg.ConnConfig.RuntimeParams["timezone"] = tz
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("new pool with timezone %s: %v", tz, err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func lwwSeedRawDeleteTxn(t *testing.T, ctx context.Context, pool *pgxpool.Pool, commitNo int64, tableName, pkJSON string, deletedAt, updatedAt time.Time, updatedBy string) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', $1, true)`, strconv.FormatInt(commitNo, 10)); err != nil {
+		t.Fatalf("set commit_no: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.rows_shared', '1', true)`); err != nil {
+		t.Fatalf("set rows: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hs_txn (channel) VALUES ('shared')`); err != nil {
+		t.Fatalf("insert hs_txn: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
+		VALUES ('shared', 'store1', $1, 'U',
+		        $2::jsonb,
+		        $2::jsonb || jsonb_build_object(
+		            'updated_at', $3::timestamptz,
+		            'updated_by', $4::text,
+		            'deleted_at', $5::timestamptz))`,
+		tableName, pkJSON, updatedAt, updatedBy, deletedAt); err != nil {
+		t.Fatalf("insert hs_outbox: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+}
+
+func setupLWWCustomTableDB(t *testing.T, tableName string, pkCols []string, ddl string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	lwwPurgeExec(t, pool, ddl)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_channel (channel) VALUES ('shared')`)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ($1, 'shared', 'row', $2)`, tableName, pkCols)
+	lwwPurgeExec(t, pool, `INSERT INTO hs_route (table_name, from_group, to_group, lww)
+		VALUES ($1, 'store', 'hub', true),
+		       ($1, 'store', 'store', true),
+		       ($1, 'hub', 'store', true)`, tableName)
+	if err := admin.NewCaptureInstaller(pool).Install(ctx, tableName); err != nil {
+		t.Fatalf("install capture on %s: %v", tableName, err)
+	}
+	lwwPurgeExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES
+		('hub', 'hub', 'active'), ('store1', 'store', 'active')`)
+	return pool
+}
+
+func TestPurgeTombstones_NonCanonicalPK_Timestamptz(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+	eventTS := time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name     string
+		outboxPK string
+		purgeTZ  string
+	}{
+		{
+			name:     "outbox +07:00 purge UTC",
+			outboxPK: `{"event_ts":"2026-05-22T19:00:00+07:00"}`,
+			purgeTZ:  "UTC",
+		},
+		{
+			name:     "outbox UTC purge Asia/Jakarta",
+			outboxPK: `{"event_ts":"2026-05-22T12:00:00+00:00"}`,
+			purgeTZ:  "Asia/Jakarta",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pool := setupLWWCustomTableDB(t, "public.tz_event", []string{"event_ts"}, `
+				CREATE TABLE public.tz_event (
+					event_ts timestamptz PRIMARY KEY,
+					name text NOT NULL,
+					updated_at timestamptz NOT NULL,
+					updated_by text NOT NULL,
+					deleted_at timestamptz
+				)`)
+			tzPool := lwwPoolWithTZ(t, pool, tc.purgeTZ)
+
+			err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, `INSERT INTO public.tz_event
+					(event_ts, name, updated_at, updated_by, deleted_at)
+					VALUES ($1, 'x', $2, 'store1', $2)`, eventTS, oldDeleted)
+				return err
+			})
+			if err != nil {
+				t.Fatalf("insert tombstone: %v", err)
+			}
+
+			lwwSeedRawDeleteTxn(t, ctx, pool, 5, "public.tz_event", tc.outboxPK, oldDeleted, oldDeleted, "store1")
+			// Unrelated table rows with incompatible pk JSON shapes must not cause
+			// jsonb_populate_record cast errors even when all other predicates match.
+			lwwSeedRawDeleteTxn(t, ctx, pool, 6, "public.other", `{"id":"not-a-timestamp"}`, oldDeleted, oldDeleted, "store1")
+			lwwSeedRawDeleteTxn(t, ctx, pool, 7, "public.other", `{"event_ts":"not-a-timestamp"}`, oldDeleted, oldDeleted, "store1")
+
+			// Peer has not acked commit 5: must refuse with peer_unacked:store1.
+			lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', 'shared', 4)`)
+			res, err := admin.PurgeTombstones(ctx, tzPool, admin.PurgeTombstonesOptions{
+				OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+			})
+			if err != nil {
+				t.Fatalf("PurgeTombstones (unacked): %v", err)
+			}
+			if res.Deleted != 0 || res.Refused != 1 || res.Refusals["peer_unacked:store1"] != 1 {
+				t.Fatalf("unacked result = %+v, want deleted=0 refused=1 peer_unacked:store1", res)
+			}
+			if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.tz_event`); got != 1 {
+				t.Fatalf("tz_event rows after unacked refusal = %d, want 1", got)
+			}
+
+			// Peer has acked commit 5: must find the deletion commit and purge.
+			lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 5 WHERE peer = 'store1'`)
+			res, err = admin.PurgeTombstones(ctx, tzPool, admin.PurgeTombstonesOptions{
+				OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+			})
+			if err != nil {
+				t.Fatalf("PurgeTombstones (acked): %v", err)
+			}
+			if res.Deleted != 1 || res.Refused != 0 {
+				t.Fatalf("acked result = %+v, want deleted=1 refused=0", res)
+			}
+			if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.tz_event`); got != 0 {
+				t.Fatalf("tz_event rows after purge = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestPurgeTombstones_NonCanonicalPK_Numeric(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+
+	pool := setupLWWCustomTableDB(t, "public.num_item", []string{"item_id"}, `
+		CREATE TABLE public.num_item (
+			item_id numeric PRIMARY KEY,
+			name text NOT NULL,
+			updated_at timestamptz NOT NULL,
+			updated_by text NOT NULL,
+			deleted_at timestamptz
+		)`)
+	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.num_item
+			(item_id, name, updated_at, updated_by, deleted_at)
+			VALUES (1.0, 'x', $1, 'store1', $1)`, oldDeleted)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("insert tombstone: %v", err)
+	}
+
+	lwwSeedRawDeleteTxn(t, ctx, pool, 5, "public.num_item", `{"item_id":"1.00"}`, oldDeleted, oldDeleted, "store1")
+	lwwSeedRawDeleteTxn(t, ctx, pool, 6, "public.other", `{"item_id":"not-a-number"}`, oldDeleted, oldDeleted, "store1")
+
+	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', 'shared', 4)`)
+	res, err := admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("PurgeTombstones (unacked): %v", err)
+	}
+	if res.Deleted != 0 || res.Refused != 1 || res.Refusals["peer_unacked:store1"] != 1 {
+		t.Fatalf("unacked result = %+v, want deleted=0 refused=1 peer_unacked:store1", res)
+	}
+
+	lwwPurgeExec(t, pool, `UPDATE hs_cursor SET acked_no = 5 WHERE peer = 'store1'`)
+	res, err = admin.PurgeTombstones(ctx, pool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("PurgeTombstones (acked): %v", err)
+	}
+	if res.Deleted != 1 || res.Refused != 0 {
+		t.Fatalf("acked result = %+v, want deleted=1 refused=0", res)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.num_item`); got != 0 {
+		t.Fatalf("num_item rows after purge = %d, want 0", got)
+	}
+}
+
+func TestPurgeTombstones_NonCanonicalPK_Composite(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &clock.Fake{T: now}
+	oldDeleted := now.Add(-10 * 24 * time.Hour)
+	eventTS := time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC)
+
+	pool := setupLWWCustomTableDB(t, "public.tenant_event", []string{"tenant_id", "event_ts"}, `
+		CREATE TABLE public.tenant_event (
+			tenant_id int NOT NULL,
+			event_ts timestamptz NOT NULL,
+			name text NOT NULL,
+			updated_at timestamptz NOT NULL,
+			updated_by text NOT NULL,
+			deleted_at timestamptz,
+			PRIMARY KEY (tenant_id, event_ts)
+		)`)
+	tzPool := lwwPoolWithTZ(t, pool, "UTC")
+
+	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.tenant_event
+			(tenant_id, event_ts, name, updated_at, updated_by, deleted_at)
+			VALUES (10, $1, 'a', $2, 'store1', $2),
+			       (20, $1, 'b', $2, 'store1', $2)`, eventTS, oldDeleted)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("insert tombstones: %v", err)
+	}
+
+	lwwSeedRawDeleteTxn(t, ctx, pool, 5, "public.tenant_event", `{"tenant_id":10,"event_ts":"2026-05-22T19:00:00+07:00"}`, oldDeleted, oldDeleted, "store1")
+	lwwSeedRawDeleteTxn(t, ctx, pool, 6, "public.tenant_event", `{"tenant_id":20,"event_ts":"2026-05-22T19:00:00+07:00"}`, oldDeleted, oldDeleted, "store1")
+	lwwSeedRawDeleteTxn(t, ctx, pool, 7, "public.other", `{"tenant_id":"bad","event_ts":"not-a-timestamp"}`, oldDeleted, oldDeleted, "store1")
+
+	lwwPurgeExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store1', 'shared', 5)`)
+	res, err := admin.PurgeTombstones(ctx, tzPool, admin.PurgeTombstonesOptions{
+		OlderThan: 7 * 24 * time.Hour, Confirm: true, By: "alice", Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("PurgeTombstones: %v", err)
+	}
+	if res.Deleted != 1 || res.Refused != 1 || res.Refusals["peer_unacked:store1"] != 1 {
+		t.Fatalf("result = %+v, want deleted=1 refused=1 peer_unacked:store1", res)
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.tenant_event WHERE tenant_id = 10`); got != 0 {
+		t.Fatalf("tenant 10 still present after purge")
+	}
+	if got := lwwPurgeCount(t, pool, `SELECT count(*) FROM public.tenant_event WHERE tenant_id = 20`); got != 1 {
+		t.Fatalf("tenant 20 deleted despite unacked commit 6")
+	}
+}

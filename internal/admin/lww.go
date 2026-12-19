@@ -24,11 +24,10 @@ var (
 	// ErrTombstoneNotHub is returned when purge-tombstones runs on a spoke.
 	ErrTombstoneNotHub = errors.New("admin: lww purge-tombstones requires the hub database")
 
-	adminLWWTablesSQL       = sqlfs.Must("admin_lww_tables.sql")
-	adminLWWDeleteCommitSQL = sqlfs.Must("admin_lww_delete_commit.sql")
-	adminLWWPeerCursorsSQL  = sqlfs.Must("admin_lww_peer_cursors.sql")
-	adminLWWApplyingOnSQL   = sqlfs.Must("admin_lww_applying_on.sql")
-	adminLWWIdentitySQL     = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminLWWTablesSQL      = sqlfs.Must("admin_lww_tables.sql")
+	adminLWWPeerCursorsSQL = sqlfs.Must("admin_lww_peer_cursors.sql")
+	adminLWWApplyingOnSQL  = sqlfs.Must("admin_lww_applying_on.sql")
+	adminLWWIdentitySQL    = sqlfs.Must("admin_rewind_local_identity.sql")
 )
 
 // defaultMaxOutboxAge mirrors the hub.max_outbox_age default when the caller
@@ -171,10 +170,14 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 			if err != nil {
 				return err
 			}
+			deleteCommitSQL, err := buildTombstoneDeleteCommitSQL(tbl)
+			if err != nil {
+				return err
+			}
 			for _, cand := range candidates {
 				res.Scanned++
 				var commitNo *int64
-				if err := tx.QueryRow(ctx, adminLWWDeleteCommitSQL,
+				if err := tx.QueryRow(ctx, deleteCommitSQL,
 					cand.table.name, cand.pk, cand.updatedAt, cand.updatedBy).Scan(&commitNo); err != nil {
 					return fmt.Errorf("find deletion commit for %s: %w", cand.table.name, err)
 				}
@@ -303,6 +306,37 @@ func loadTombstoneCandidates(ctx context.Context, tx pgx.Tx, tbl lwwTableRef, cu
 	return out, nil
 }
 
+func buildTombstoneDeleteCommitSQL(tbl lwwTableRef) (string, error) {
+	if len(tbl.pkCols) == 0 {
+		return "", errors.New("table has no primary key columns")
+	}
+	quoted := pgx.Identifier{tbl.schema, tbl.table}.Sanitize()
+	var left, right []string
+	for _, col := range tbl.pkCols {
+		q := pgx.Identifier{col}.Sanitize()
+		left = append(left, "opk."+q)
+		right = append(right, "cpk."+q)
+	}
+	// MATERIALIZED keeps the o.table_name filter as a fence so Postgres cannot
+	// push jsonb_populate_record onto unrelated tables' o.pk values.
+	return fmt.Sprintf(`WITH candidates AS MATERIALIZED (
+SELECT o.pk, o.row_data, t.commit_no
+  FROM hs_outbox o
+  JOIN hs_txn t ON t.day = o.day AND t.txid = o.txid AND t.channel = o.channel
+ WHERE o.table_name = $1
+   AND o.row_data->>'deleted_at' IS NOT NULL
+   AND (o.row_data->>'updated_at')::timestamptz = $3::timestamptz
+   AND o.row_data->>'updated_by' COLLATE "C" = $4 COLLATE "C"
+   AND t.commit_no IS NOT NULL
+)
+SELECT max(o.commit_no)::bigint
+  FROM candidates o,
+       LATERAL jsonb_populate_record(NULL::%s, o.pk) AS opk,
+       jsonb_populate_record(NULL::%s, $2::jsonb) AS cpk
+ WHERE (%s) = (%s)`,
+		quoted, quoted, strings.Join(left, ", "), strings.Join(right, ", ")), nil
+}
+
 func buildTombstoneDeleteSQL(tbl lwwTableRef) (string, error) {
 	if len(tbl.pkCols) == 0 {
 		return "", errors.New("table has no primary key columns")
@@ -319,7 +353,7 @@ func buildTombstoneDeleteSQL(tbl lwwTableRef) (string, error) {
  WHERE (%s) = (%s)
    AND t.deleted_at < $2::timestamptz
    AND t.updated_at = $3::timestamptz
-   AND t.updated_by = $4`,
+   AND t.updated_by COLLATE "C" = $4 COLLATE "C"`,
 		quoted, quoted, strings.Join(left, ", "), strings.Join(right, ", ")), nil
 }
 
