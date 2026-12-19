@@ -339,57 +339,39 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 	var rejectReason string
 	var rejectRows int64
 	err = db.InTx(ctx, a.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, txSetupSQL, a.workMem); err != nil {
-			return fmt.Errorf("apply: setup transaction: %w", err)
-		}
-		if _, err := tx.Exec(ctx, deferConstraintsSQL); err != nil {
-			return fmt.Errorf("apply: defer constraints: %w", err)
-		}
-
-		// Hub only: hold the pushing node's hs_node row until commit so a
-		// concurrent admin node reload cannot interleave with this batch, and
-		// refuse the batch if the node is no longer active.
+		// The setup statements do not depend on each other's results, so they
+		// go out as one pipelined batch (one round trip instead of up to six)
+		// and their results are read in order, so every check below still sees
+		// the same answer it did when each ran alone. Statements after a
+		// failed check have already run, but the transaction rolls back.
+		//
+		// Hub only: the node row is share-locked until commit so a concurrent
+		// admin node reload cannot interleave with this batch, and the batch is
+		// refused if the node is no longer active. Position guard (spec
+		// section 8): a batch must continue from the range already applied
+		// under its epoch; epoch 0 is unguarded (dead-letter replay and
+		// hand-built headers). It is judged after the duplicate test so a
+		// redelivery of an applied batch stays a Duplicate. config_version is
+		// read once per batch so live admin apply changes (LWW, relay routes,
+		// channel) invalidate cached tableMeta without a restart.
+		var setup pgx.Batch
+		setup.Queue(txSetupSQL, a.workMem)
+		setup.Queue(deferConstraintsSQL)
 		if a.enforceRoutes {
-			var status string
-			switch err := tx.QueryRow(ctx, lockPeerNodeSQL, peer).Scan(&status); {
-			case errors.Is(err, pgx.ErrNoRows):
-			case err != nil:
-				return fmt.Errorf("apply: lock node: %w", err)
-			case status == "needs_load" || status == "loading":
-				return wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pushing")
-			case status == "blocked" || status == "disabled":
-				return wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
-			}
+			setup.Queue(lockPeerNodeSQL, peer)
 		}
-
-		tag, err := tx.Exec(ctx, insertAppliedSQL, peer, h.BatchID)
-		if err != nil {
-			return fmt.Errorf("apply: insert applied batch: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return errDuplicateBatch
-		}
-
-		// Position guard (spec section 8): a batch must continue from the range
-		// already applied under its epoch. Epoch 0 is unguarded (dead-letter
-		// replay and hand-built headers). Checked after the duplicate test so
-		// a redelivery of an applied batch stays a Duplicate.
+		setup.Queue(insertAppliedSQL, peer, h.BatchID)
 		if h.Epoch > 0 {
-			tag, err := tx.Exec(ctx, advancePositionSQL, peer, h.Channel, h.Epoch, h.FromNo, h.ToNo, h.BatchID)
-			if err != nil {
-				return fmt.Errorf("apply: advance position: %w", err)
-			}
-			if tag.RowsAffected() == 0 {
-				rejectReason, rejectRows = ReasonPositionMismatch, int64(max(h.RowCount, 1))
-				return fmt.Errorf("%w: batch %s (epoch %d, from_no %d) does not continue the range already applied from %s on channel %s; the sender was restored or its cursor moved back without an epoch bump (run admin rewind --local on the sender, or admin reload on the hub)",
-					ErrPositionMismatch, h.BatchID, h.Epoch, h.FromNo, peer, h.Channel)
-			}
+			setup.Queue(advancePositionSQL, peer, h.Channel, h.Epoch, h.FromNo, h.ToNo, h.BatchID)
 		}
-
-		// Read hs_meta.config_version once per batch so live admin apply changes
-		// (LWW, relay routes, channel) invalidate cached tableMeta without a restart.
-		cfgVer, err := readConfigVersion(ctx, tx)
+		setup.Queue(configVersionSQL)
+		cfgVer, err := a.runSetup(ctx, tx, &setup, peer, h)
 		if err != nil {
+			var pm *positionMismatch
+			if errors.As(err, &pm) {
+				rejectReason, rejectRows = ReasonPositionMismatch, int64(max(h.RowCount, 1))
+				return pm.err
+			}
 			return err
 		}
 		a.syncConfigVersion(cfgVer)
@@ -776,9 +758,57 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *c
 	return nil
 }
 
-func readConfigVersion(ctx context.Context, tx pgx.Tx) (string, error) {
+// positionMismatch carries the error for a batch the position guard refused, so
+// Apply can record the reject reason before returning it.
+type positionMismatch struct{ err error }
+
+func (p *positionMismatch) Error() string { return p.err.Error() }
+func (p *positionMismatch) Unwrap() error { return p.err }
+
+// runSetup sends the batch queued by Apply and reads its results in the order
+// the statements were queued: transaction settings, deferred constraints, the
+// hub's node lock, the applied-batch row, the position guard, then
+// config_version. It returns config_version.
+func (a *Applier) runSetup(ctx context.Context, tx pgx.Tx, setup *pgx.Batch, peer string, h *wire.Header) (string, error) {
+	br := tx.SendBatch(ctx, setup)
+	defer func() { _ = br.Close() }()
+	if _, err := br.Exec(); err != nil {
+		return "", fmt.Errorf("apply: setup transaction: %w", err)
+	}
+	if _, err := br.Exec(); err != nil {
+		return "", fmt.Errorf("apply: defer constraints: %w", err)
+	}
+	if a.enforceRoutes {
+		var status string
+		switch err := br.QueryRow().Scan(&status); {
+		case errors.Is(err, pgx.ErrNoRows):
+		case err != nil:
+			return "", fmt.Errorf("apply: lock node: %w", err)
+		case status == "needs_load" || status == "loading":
+			return "", wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pushing")
+		case status == "blocked" || status == "disabled":
+			return "", wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
+		}
+	}
+	tag, err := br.Exec()
+	if err != nil {
+		return "", fmt.Errorf("apply: insert applied batch: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return "", errDuplicateBatch
+	}
+	if h.Epoch > 0 {
+		tag, err := br.Exec()
+		if err != nil {
+			return "", fmt.Errorf("apply: advance position: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return "", &positionMismatch{fmt.Errorf("%w: batch %s (epoch %d, from_no %d) does not continue the range already applied from %s on channel %s; the sender was restored or its cursor moved back without an epoch bump (run admin rewind --local on the sender, or admin reload on the hub)",
+				ErrPositionMismatch, h.BatchID, h.Epoch, h.FromNo, peer, h.Channel)}
+		}
+	}
 	var ver string
-	if err := tx.QueryRow(ctx, configVersionSQL).Scan(&ver); err != nil {
+	if err := br.QueryRow().Scan(&ver); err != nil {
 		return "", fmt.Errorf("apply: read config version: %w", err)
 	}
 	return ver, nil

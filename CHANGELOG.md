@@ -230,6 +230,12 @@ First public version.
   the batch carries every key column. `INSERT ... ON CONFLICT DO UPDATE` cost
   about 3.4 s per 100k rows on postgres:18-alpine against 0.65 to 1.0 s for the
   split; the 100k-row throughput test went from 24.9k to 78.9k rows/s locally.
+- Apply sends its per-batch setup (transaction settings, deferred constraints,
+  the hub's node lock, the applied-batch row, the position guard and the
+  config_version read) as one pipelined batch instead of up to six round trips.
+  The checks still run in the same order on the same results. On the local
+  container a warm two-row batch went from 12.9 ms to about 10.3 ms (two runs
+  each); large batches are unaffected, since this removes a fixed cost per batch.
 - A hub push waits up to 2 s for a free apply slot, and the auth lookup waits up
   to 2 s for a control slot, before answering `429 channel_busy`. A burst of 100
   spokes on 16 workers used to be turned away with a 1 to 2 s `retry_after_s`
