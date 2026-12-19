@@ -639,3 +639,103 @@ func admissionMetricValue(t *testing.T, reg *prometheus.Registry, name string, l
 	}
 	return 0
 }
+
+func TestAcquireWait_TakesASlotReleasedWhileWaiting(t *testing.T) {
+	a, _, reg := newTestAdmission(t, 1, &clock.Fake{T: admissionTestTime(t)}, map[string]ChannelSettings{"trading": {Priority: 20}})
+	hold, ok, _ := a.TryAcquire("store1", "trading")
+	if !ok {
+		t.Fatal("first acquire failed")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		hold()
+	}()
+	rel, ok, retry := a.AcquireWait(context.Background(), "store2", "trading", 5*time.Second)
+	if !ok {
+		t.Fatalf("AcquireWait = (ok=false retry=%v), want a slot once store1 released", retry)
+	}
+	rel()
+	if got := admissionRegValue(t, reg, "trading", "admitted"); got != 2 {
+		t.Fatalf("admitted = %v, want 2 (one per call, not per wake-up)", got)
+	}
+	if got := admissionRegValue(t, reg, "trading", "busy_pool"); got != 0 {
+		t.Fatalf("busy_pool = %v, want 0 for a request that was admitted", got)
+	}
+}
+
+func TestAcquireWait_RejectsAfterMaxWaitAndPairBusyAtOnce(t *testing.T) {
+	a, _, reg := newTestAdmission(t, 1, &clock.Fake{T: admissionTestTime(t)}, map[string]ChannelSettings{"trading": {Priority: 20}})
+	hold, ok, _ := a.TryAcquire("store1", "trading")
+	if !ok {
+		t.Fatal("first acquire failed")
+	}
+	defer hold()
+
+	start := time.Now()
+	if _, ok, retry := a.AcquireWait(context.Background(), "store1", "trading", 5*time.Second); ok || retry != pairBusyRetry {
+		t.Fatalf("same pair = (ok=%v retry=%v), want an immediate pair-busy rejection", ok, retry)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("pair-busy rejection waited %v, want none", time.Since(start))
+	}
+
+	// The fake clock never advances, so a zero wait is the deadline case.
+	if _, ok, retry := a.AcquireWait(context.Background(), "store2", "trading", 0); ok || retry != poolBusyRetry {
+		t.Fatalf("full pool = (ok=%v retry=%v), want busy_pool %v", ok, retry, poolBusyRetry)
+	}
+	if got := admissionRegValue(t, reg, "trading", "busy_pool"); got != 1 {
+		t.Fatalf("busy_pool = %v, want 1", got)
+	}
+}
+
+func TestAcquireWait_ContextCancelStopsTheWait(t *testing.T) {
+	a, _, _ := newTestAdmission(t, 1, &clock.Fake{T: admissionTestTime(t)}, map[string]ChannelSettings{"trading": {Priority: 20}})
+	hold, _, _ := a.TryAcquire("store1", "trading")
+	defer hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok, _ := a.AcquireWait(ctx, "store2", "trading", time.Hour)
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("AcquireWait admitted with no free slot")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcquireWait ignored context cancellation")
+	}
+}
+
+func admissionRegValue(t *testing.T, reg *prometheus.Registry, channel, result string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "hubsync_admission_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var ch, res string
+			for _, l := range m.GetLabel() {
+				switch l.GetName() {
+				case "channel":
+					ch = l.GetValue()
+				case "result":
+					res = l.GetValue()
+				}
+			}
+			if ch == channel && res == result {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}

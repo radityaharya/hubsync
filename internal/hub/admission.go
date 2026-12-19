@@ -48,6 +48,7 @@ import (
 const (
 	pairBusyRetry           = time.Second
 	poolBusyRetry           = 2 * time.Second
+	admissionMaxWait        = 2 * time.Second
 	settingsRefreshInterval = 10 * time.Second
 	settingsLoadTimeout     = 5 * time.Second
 	unknownChannelPriority  = 1000
@@ -104,6 +105,9 @@ type Admission struct {
 	used    map[string]int
 	active  map[admissionPair]struct{}
 	waiting map[string]time.Time
+	// changed is closed and replaced whenever a slot is released, so a request
+	// waiting for a slot wakes without polling.
+	changed chan struct{}
 
 	admissions *prometheus.CounterVec
 	inUseGauge *prometheus.GaugeVec
@@ -132,6 +136,7 @@ func NewAdmission(o AdmissionOptions) (*Admission, error) {
 		// Until settings load, every slot is shared: an unreadable hs_channel
 		// must not wedge pushes by advertising zero shared capacity.
 		sharedCap: o.Workers,
+		changed:   make(chan struct{}),
 		settings:  map[string]ChannelSettings{},
 		reserved:  map[string]int{},
 		used:      map[string]int{},
@@ -183,6 +188,67 @@ func NewAdmission(o AdmissionOptions) (*Admission, error) {
 // than once. On rejection it returns retryAfter (1s for the same pair, 2s when
 // the pool has no free slot for this channel).
 func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, retryAfter time.Duration) {
+	return a.tryAcquire(node, channel, true)
+}
+
+// AcquireWait is TryAcquire that, when the pool (not the pair) is full, waits up
+// to maxWait for a slot before rejecting. A fixed 2 s retry_after leaves apply
+// workers idle while rejected spokes sleep: 100 spokes on 16 workers measured
+// 2.4k to 4.8k rows/s locally, because each batch takes about 130 ms and every
+// rejected spoke then waits 2 s. A pair that is already busy is still rejected
+// at once, since waiting cannot help it. Metrics count one result per call, not
+// one per wake-up.
+func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWait time.Duration) (release func(), ok bool, retryAfter time.Duration) {
+	deadline := a.clk.Now().Add(maxWait)
+	for {
+		a.mu.Lock()
+		changed := a.changed
+		a.mu.Unlock()
+		release, ok, retryAfter = a.tryAcquire(node, channel, false)
+		if ok {
+			a.noteResult(channel, "admitted")
+			return release, true, 0
+		}
+		left := deadline.Sub(a.clk.Now())
+		if retryAfter == pairBusyRetry || left <= 0 {
+			a.noteResult(channel, admissionRejection(retryAfter))
+			return nil, false, retryAfter
+		}
+		timer := time.NewTimer(left)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+			a.noteResult(channel, admissionRejection(retryAfter))
+			return nil, false, retryAfter
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false, retryAfter
+		}
+	}
+}
+
+func admissionRejection(retryAfter time.Duration) string {
+	if retryAfter == pairBusyRetry {
+		return "busy_pair"
+	}
+	return "busy_pool"
+}
+
+// PairBusy is the part of Busy that does not depend on the pool: a push for a
+// pair that already has one in flight cannot be admitted by waiting, so it is
+// rejected before its body is read.
+func (a *Admission) PairBusy(node, channel string) bool {
+	a.mu.Lock()
+	_, busy := a.active[admissionPair{node: node, channel: channel}]
+	a.mu.Unlock()
+	if busy {
+		a.noteResult(channel, "busy_pair")
+	}
+	return busy
+}
+
+func (a *Admission) tryAcquire(node, channel string, note bool) (release func(), ok bool, retryAfter time.Duration) {
 	a.ensureSettings(channel)
 
 	a.mu.Lock()
@@ -190,7 +256,9 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 	key := admissionPair{node: node, channel: channel}
 	if _, busy := a.active[key]; busy {
 		a.mu.Unlock()
-		a.noteResult(channel, "busy_pair")
+		if note {
+			a.noteResult(channel, "busy_pair")
+		}
 		return nil, false, pairBusyRetry
 	}
 
@@ -210,7 +278,9 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 	}
 	if !admit {
 		a.mu.Unlock()
-		a.noteResult(channel, "busy_pool")
+		if note {
+			a.noteResult(channel, "busy_pool")
+		}
 		return nil, false, poolBusyRetry
 	}
 
@@ -221,7 +291,9 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 	a.setInUse(channel, a.used[channel])
 	a.mu.Unlock()
 
-	a.noteResult(channel, "admitted")
+	if note {
+		a.noteResult(channel, "admitted")
+	}
 
 	var once sync.Once
 	return func() {
@@ -235,6 +307,8 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 				a.inUse--
 			}
 			a.setInUse(channel, a.used[channel])
+			close(a.changed)
+			a.changed = make(chan struct{})
 			a.mu.Unlock()
 		})
 	}, true, 0

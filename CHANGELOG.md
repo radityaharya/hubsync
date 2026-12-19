@@ -230,6 +230,13 @@ First public version.
   the batch carries every key column. `INSERT ... ON CONFLICT DO UPDATE` cost
   about 3.4 s per 100k rows on postgres:18-alpine against 0.65 to 1.0 s for the
   split; the 100k-row throughput test went from 24.9k to 78.9k rows/s locally.
+- A hub push waits up to 2 s for a free apply slot, and the auth lookup waits up
+  to 2 s for a control slot, before answering `429 channel_busy`. A burst of 100
+  spokes on 16 workers used to be turned away with a 1 to 2 s `retry_after_s`
+  while the workers sat idle: the local hub apply benchmark (30,000 rows) read
+  2.4k to 4.8k rows/s with 260 to 370 rejected requests, and now reads 39k to
+  45k rows/s with none. A push for a pair that already has one in flight is
+  still rejected at once.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.

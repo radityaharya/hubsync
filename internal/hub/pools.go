@@ -33,6 +33,9 @@ var allDBClasses = []dbClass{classApply, classPull, classControl, classAdmin}
 
 const dbClassBusyRetry = time.Second
 
+// controlWait is how long an auth lookup waits for a control slot.
+const controlWait = 2 * time.Second
+
 type classLimiter struct {
 	name string
 	sem  chan struct{}
@@ -145,6 +148,43 @@ func (p *dbPools) tryAcquireBestEffort(c dbClass) (release func(), ok bool) {
 	return p.tryAcquireClass(c, false)
 }
 
+// acquireWait is tryAcquire that waits up to maxWait for a slot of class c
+// before giving up. The auth lookup that every request makes first uses it:
+// a burst of spokes arriving together would otherwise be turned away with a
+// 1 s retry although a slot frees within a few milliseconds.
+func (p *dbPools) acquireWait(ctx context.Context, c dbClass, maxWait time.Duration) (release func(), ok bool) {
+	if rel, ok := p.tryAcquireBestEffort(c); ok {
+		return rel, true
+	}
+	if p == nil || p.limits[c] == nil {
+		return func() {}, true
+	}
+	l := p.limits[c]
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case l.sem <- struct{}{}:
+	case <-timer.C:
+		return p.tryAcquire(c)
+	case <-ctx.Done():
+		return nil, false
+	}
+	l.inUse.Add(1)
+	if l.gauge != nil {
+		l.gauge.WithLabelValues(l.name).Inc()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-l.sem
+			l.inUse.Add(-1)
+			if l.gauge != nil {
+				l.gauge.WithLabelValues(l.name).Dec()
+			}
+		})
+	}, true
+}
+
 func (p *dbPools) tryAcquireClass(c dbClass, countSaturation bool) (release func(), ok bool) {
 	if p == nil {
 		return func() {}, true
@@ -214,7 +254,7 @@ func (s *Server) controlLookup() NodeLookup {
 }
 
 func (l *limitedLookup) TokenHash(ctx context.Context, nodeID string) ([]byte, string, error) {
-	rel, ok := l.pools.tryAcquire(classControl)
+	rel, ok := l.pools.acquireWait(ctx, classControl, controlWait)
 	if !ok {
 		return nil, "", wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy")
 	}

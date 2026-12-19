@@ -104,3 +104,43 @@ func TestServer_MTLSFailureDoesNotRecordTokenUse(t *testing.T) {
 		t.Fatalf("RecordTokenUse called %d times on mTLS failure, want 0", got)
 	}
 }
+
+func TestDBPools_AcquireWaitTakesASlotFreedWhileWaiting(t *testing.T) {
+	pools, err := newDBPools(1, 1, 1, 1, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("newDBPools: %v", err)
+	}
+	hold, ok := pools.tryAcquire(classControl)
+	if !ok {
+		t.Fatal("first acquire failed")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		hold()
+	}()
+	rel, ok := pools.acquireWait(context.Background(), classControl, 5*time.Second)
+	if !ok {
+		t.Fatal("acquireWait gave up although the slot was freed")
+	}
+	rel()
+	rel()
+	if got := pools.limits[classControl].inUse.Load(); got != 0 {
+		t.Fatalf("in use = %d after release, want 0", got)
+	}
+}
+
+func TestDBPools_AcquireWaitGivesUpAfterMaxWait(t *testing.T) {
+	pools, err := newDBPools(1, 1, 1, 1, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("newDBPools: %v", err)
+	}
+	hold, _ := pools.tryAcquire(classControl)
+	defer hold()
+	start := time.Now()
+	if _, ok := pools.acquireWait(context.Background(), classControl, 50*time.Millisecond); ok {
+		t.Fatal("acquireWait took a slot that is held")
+	}
+	if d := time.Since(start); d < 40*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("acquireWait returned after %v, want about 50ms", d)
+	}
+}

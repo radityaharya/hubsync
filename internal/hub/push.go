@@ -76,8 +76,8 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	// Reject an already-busy channel before reading the body: reuploads of a
 	// duplicate/retried push must not waste WAN bandwidth or spool disk. The
 	// real admission acquire still happens after spooling.
-	if busy, retryAfter := s.admission.Busy(nodeID, channel); busy {
-		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
+	if s.admission.PairBusy(nodeID, channel) {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, pairBusyRetry, "channel busy"))
 		return
 	}
 
@@ -162,7 +162,7 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	batchID := h.BatchID.String()
 	peer := h.Node
 
-	release, ok, retryAfter := s.admission.TryAcquire(nodeID, channel)
+	release, ok, retryAfter := s.admission.AcquireWait(ctx, nodeID, channel, admissionMaxWait)
 	if !ok {
 		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
 		return
