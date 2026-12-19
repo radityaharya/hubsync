@@ -923,42 +923,74 @@ func TestAgentPush_SkipsChannelInBackoffUntilClockAdvances(t *testing.T) {
 }
 
 func TestAgentPushCycle_HonoursRetryAfter(t *testing.T) {
-	fc := newFakeCutter(&fakeBatch{
-		batch: testBatch("trading", 0, 1),
-		count: 1,
-		rows:  testRows(0, 1, 1),
-	})
-	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
-		if n == 1 {
-			wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, 30*time.Second, "busy"))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	opts := pushTestOptions(hub.URL(), fc)
-	a, err := New(opts)
-	if err != nil {
-		t.Fatalf("New: %v", err)
+	cases := []struct {
+		name       string
+		retryAfter time.Duration
+		rand       clock.Rand
+		wantWait   time.Duration
+	}{
+		{
+			// pushTestOptions uses maxRand, so +25% jitter applies.
+			name:       "max_jitter_30s",
+			retryAfter: 30 * time.Second,
+			wantWait:   37*time.Second + 500*time.Millisecond,
+		},
+		{
+			name:       "min_jitter_honours_lower_bound",
+			retryAfter: 30 * time.Second,
+			rand:       &zeroRand{},
+			wantWait:   30 * time.Second,
+		},
+		{
+			// Additive jitter is capped at 30s even when 25% of Retry-After is larger.
+			name:       "jitter_capped_at_30s",
+			retryAfter: 180 * time.Second,
+			wantWait:   210 * time.Second,
+		},
 	}
-	a.push.channels = staticChannels{"trading"}
-	fcClock := opts.Clock.(*clock.Fake)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeCutter(&fakeBatch{
+				batch: testBatch("trading", 0, 1),
+				count: 1,
+				rows:  testRows(0, 1, 1),
+			})
+			hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
+				if n == 1 {
+					wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, tc.retryAfter, "busy"))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			opts := pushTestOptions(hub.URL(), fc)
+			if tc.rand != nil {
+				opts.Rand = tc.rand
+			}
+			a, err := New(opts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			a.push.channels = staticChannels{"trading"}
+			fcClock := opts.Clock.(*clock.Fake)
 
-	if err := a.PushCycle(context.Background()); err == nil {
-		t.Fatal("expected channel_busy error")
-	}
-	fcClock.Advance(29 * time.Second)
-	if err := a.PushCycle(context.Background()); err != nil {
-		t.Fatalf("PushCycle during retry_after: %v", err)
-	}
-	if got := len(hub.reqs()); got != 1 {
-		t.Fatalf("requests at 29s = %d, want 1", got)
-	}
-	fcClock.Advance(time.Second)
-	if err := a.PushCycle(context.Background()); err != nil {
-		t.Fatalf("PushCycle after retry_after: %v", err)
-	}
-	if got := len(hub.reqs()); got != 2 {
-		t.Fatalf("requests after retry_after = %d, want 2", got)
+			if err := a.PushCycle(context.Background()); err == nil {
+				t.Fatal("expected channel_busy error")
+			}
+			fcClock.Advance(tc.wantWait - time.Millisecond)
+			if err := a.PushCycle(context.Background()); err != nil {
+				t.Fatalf("PushCycle during retry_after: %v", err)
+			}
+			if got := len(hub.reqs()); got != 1 {
+				t.Fatalf("requests at %v = %d, want 1", tc.wantWait-time.Millisecond, got)
+			}
+			fcClock.Advance(time.Millisecond)
+			if err := a.PushCycle(context.Background()); err != nil {
+				t.Fatalf("PushCycle after retry_after: %v", err)
+			}
+			if got := len(hub.reqs()); got != 2 {
+				t.Fatalf("requests after retry_after = %d, want 2", got)
+			}
+		})
 	}
 }
 
