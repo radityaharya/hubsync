@@ -451,3 +451,37 @@ func TestM4Verify_Performance200kMemoryBounded(t *testing.T) {
 		t.Errorf("total allocations = %d bytes, want < %d", totalAlloc, limit)
 	}
 }
+
+func TestM4Verify_BucketKeyBoundsUseCCollation(t *testing.T) {
+	hub, node := newPair(t)
+	ctx := context.Background()
+	execBoth(t, hub, node, `CREATE TABLE public.coll_pk (id text PRIMARY KEY, v text NOT NULL)`)
+	execBoth(t, hub, node, `INSERT INTO public.coll_pk (id, v) VALUES ('a', 'v1'), ('B', 'v2')`)
+	if _, err := node.Exec(ctx, `UPDATE public.coll_pk SET v = 'changed' WHERE id = 'a'`); err != nil {
+		t.Fatalf("update node row: %v", err)
+	}
+
+	rep, err := verify.Compare(ctx, hub, node, verify.Options{
+		Tables: []string{"public.coll_pk"},
+		Ranges: 1,
+	})
+	if err != nil {
+		t.Fatalf("Compare: %v", err)
+	}
+	tr := rep.Tables[0]
+	if len(tr.Ranges) != 1 {
+		t.Fatalf("len(Ranges) = %d, want 1: %+v", len(tr.Ranges), tr.Ranges)
+	}
+	var low, high struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(tr.Ranges[0].KeyLow, &low); err != nil {
+		t.Fatalf("unmarshal KeyLow %q: %v", tr.Ranges[0].KeyLow, err)
+	}
+	if err := json.Unmarshal(tr.Ranges[0].KeyHigh, &high); err != nil {
+		t.Fatalf("unmarshal KeyHigh %q: %v", tr.Ranges[0].KeyHigh, err)
+	}
+	if low.ID != "B" || high.ID != "a" {
+		t.Fatalf("bucket bounds = %q..%q, want B..a (COLLATE \"C\")", low.ID, high.ID)
+	}
+}

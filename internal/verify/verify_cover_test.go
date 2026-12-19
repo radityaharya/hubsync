@@ -31,6 +31,19 @@ func TestM4Verify_BucketSQLAbsMinInt64(t *testing.T) {
 	}
 }
 
+func TestM4Verify_BucketSQLKeyBoundsUseCCollation(t *testing.T) {
+	raw, err := sqlfs.FS.ReadFile("verify_buckets.sql")
+	if err != nil {
+		t.Fatalf("read verify_buckets.sql: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{`min(pk::text COLLATE "C")`, `max(pk::text COLLATE "C")`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("verify_buckets.sql missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestM4Verify_BucketIndexExtremeValues(t *testing.T) {
 	// MinInt64 is the one negative int64 whose magnitude is not representable
 	// as an int64. BucketIndex must still map it into [0, ranges).
