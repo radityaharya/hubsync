@@ -100,7 +100,10 @@ First public version.
   the database without creating the apply temp table `hs_stage`. Before, they
   failed with `cannot execute CREATE TABLE in a read-only transaction` on a
   read-only role or standby connection although they document that they only
-  read.
+  read. `admin migrate status` also reads `goose_db_version` directly instead
+  of using a goose provider, which created and seeded that table when it was
+  missing; on an unmigrated read-only database it failed with the same error,
+  and on a writable one it created `goose_db_version` as a side effect.
 - `admin conflicts accept` locks the current local row (`FOR UPDATE`) before
   reading its version and guards its upsert on `(updated_at, updated_by)`,
   retrying against a row inserted concurrently. Before, a concurrent local

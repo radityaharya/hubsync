@@ -5,6 +5,7 @@ package db_test
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"testing"
@@ -1003,4 +1004,67 @@ func metaValue(t *testing.T, pool *pgxpool.Pool, key string) string {
 		t.Fatalf("read hs_meta %s: %v", key, err)
 	}
 	return v
+}
+
+// TestMigrationVersion_DoesNotCreateTable: reading the migration version must
+// be read-only. goose.NewProvider/GetDBVersion creates and seeds
+// goose_db_version on an unmigrated database, which fails with "cannot
+// execute CREATE TABLE in a read-only transaction" on a read-only role or
+// standby and mutates a writable fresh database during `admin migrate status`.
+// A missing goose_db_version table means version 0, like doctor reports.
+func TestMigrationVersion_DoesNotCreateTable(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("writable fresh database", func(t *testing.T) {
+		pool := testutil.NewDB(t)
+		v, err := db.MigrationVersion(ctx, pool)
+		if err != nil {
+			t.Fatalf("MigrationVersion: %v", err)
+		}
+		if v != 0 {
+			t.Fatalf("MigrationVersion = %d, want 0", v)
+		}
+		var exists bool
+		if err := pool.QueryRow(ctx,
+			`SELECT to_regclass('public.goose_db_version') IS NOT NULL`).Scan(&exists); err != nil {
+			t.Fatalf("check goose_db_version: %v", err)
+		}
+		if exists {
+			t.Error("MigrationVersion created goose_db_version on a fresh database")
+		}
+	})
+
+	t.Run("read-only fresh database", func(t *testing.T) {
+		base := testutil.NewDB(t)
+		u, err := url.Parse(testutil.DSN(t, base))
+		if err != nil {
+			t.Fatalf("parse dsn: %v", err)
+		}
+		q := u.Query()
+		q.Set("options", "-c default_transaction_read_only=on")
+		u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
+		roPool, err := db.NewPool(ctx, u.String(), db.PoolOptions{WithoutStage: true})
+		if err != nil {
+			t.Fatalf("NewPool read-only: %v", err)
+		}
+		t.Cleanup(roPool.Close)
+		v, err := db.MigrationVersion(ctx, roPool)
+		if err != nil {
+			t.Fatalf("MigrationVersion on read-only fresh database: %v", err)
+		}
+		if v != 0 {
+			t.Fatalf("MigrationVersion = %d, want 0", v)
+		}
+	})
+
+	t.Run("migrated database", func(t *testing.T) {
+		pool := testutil.NewMigratedDB(t, "store1")
+		v, err := db.MigrationVersion(ctx, pool)
+		if err != nil {
+			t.Fatalf("MigrationVersion: %v", err)
+		}
+		if v != 15 {
+			t.Fatalf("MigrationVersion = %d, want 15", v)
+		}
+	})
 }

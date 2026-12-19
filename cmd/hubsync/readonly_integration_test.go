@@ -84,3 +84,20 @@ routes:
 		})
 	}
 }
+
+// TestReadOnlyMigrateStatus_UnmigratedDB: `admin migrate status` must report
+// 0 on a fresh database without creating goose_db_version. Reading the version
+// through goose's provider used to run CREATE TABLE goose_db_version, which
+// fails on a read-only connection and leaves a migration table behind on a
+// writable one.
+func TestReadOnlyMigrateStatus_UnmigratedDB(t *testing.T) {
+	pool := testutil.NewDB(t)
+	cfg := cliHubConfig(t, readOnlyDSN(t, testutil.DSN(t, pool)))
+	out, errOut, err := runCLI(t, cfg, newRootCmd(), "admin", "migrate", "status")
+	if err != nil {
+		t.Fatalf("migrate status on read-only unmigrated database failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	if got := strings.TrimSpace(out); got != "0" {
+		t.Fatalf("migrate status output = %q, want 0", got)
+	}
+}
