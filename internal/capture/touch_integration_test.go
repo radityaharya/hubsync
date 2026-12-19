@@ -621,8 +621,14 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 11 {
-		t.Errorf("migration version = %d, want 11", version)
+	if version != 12 {
+		t.Errorf("migration version = %d, want 12", version)
+	}
+	functionsExist(true)
+
+	// 00012 (hot path indexes) reverts first and touches no functions.
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatalf("migrate down 00012: %v", err)
 	}
 	functionsExist(true)
 
@@ -669,8 +675,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 11 {
-		t.Errorf("migration version after re-up = %d, want 11", version)
+	if version != 12 {
+		t.Errorf("migration version after re-up = %d, want 12", version)
 	}
 	functionsExist(true)
 }
