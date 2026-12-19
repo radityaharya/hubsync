@@ -385,7 +385,11 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 	last := "WITH last AS (SELECT row_data, commit_no, seq FROM (" + m.stageCollapse().lastPerKey("op", "row_data", "commit_no", "seq") + ") l WHERE l.op <> 'D') "
 
 	pkIdx := make([]int, len(m.pkCols))
-	splittable := len(setExprs) > 0 && len(m.pkCols) > 0
+	// INSERT ... ON CONFLICT checks NOT NULL and CHECK constraints on the
+	// proposed row, defaults included, before it looks for the conflict; the
+	// UPDATE half never builds that row. A partial row (omitted columns) is
+	// therefore left to the INSERT form, which has the reference semantics.
+	splittable := len(setExprs) > 0 && len(m.pkCols) > 0 && len(cols) == len(m.writable)
 	for i, c := range m.pkCols {
 		j, ok := colIdx[c]
 		if !ok {

@@ -257,6 +257,12 @@ First public version.
   from the clock and the cursors only, so an open batch whose epoch was ahead of
   the clock (a clock stepped back) stayed at or above the floor and was not
   moved, and the receiver refused it as a re-cut range.
+- A batch whose rows omit a column (a partial row) is applied with
+  `INSERT ... ON CONFLICT` again. The faster `UPDATE ... FROM` form never builds
+  the proposed row, so it accepted a partial row that left a `NOT NULL` or
+  `CHECK` column unset on an existing key, where the sequential path fails the
+  batch with 23502 or 23514. Rows that carry every writable column keep the
+  faster form.
 - A hub push whose node was removed while it waited on the node lock is now
   refused with `node_blocked`. It used to skip every row as unrouted, ack the
   batch and write applied-batch and position rows for a node that no longer
