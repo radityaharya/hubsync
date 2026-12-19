@@ -58,6 +58,27 @@ func TestAnyRelayRoute(t *testing.T) {
 	}
 }
 
+func TestSQLTextArrayLiteral(t *testing.T) {
+	cases := []struct {
+		name string
+		cols []string
+		want string
+	}{
+		{name: "empty", cols: nil, want: `ARRAY[]::text[]`},
+		{name: "empty slice", cols: []string{}, want: `ARRAY[]::text[]`},
+		{name: "simple", cols: []string{"id", "val"}, want: `ARRAY['id', 'val']::text[]`},
+		{name: "mixed case and spaces", cols: []string{"OddCol", "we ird"}, want: `ARRAY['OddCol', 'we ird']::text[]`},
+		{name: "single quotes", cols: []string{"it's", "a''b", "'"}, want: `ARRAY['it''s', 'a''''b', '''']::text[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqlTextArrayLiteral(tc.cols); got != tc.want {
+				t.Fatalf("sqlTextArrayLiteral(%q) = %s, want %s", tc.cols, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildLWWRelaySQL(t *testing.T) {
 	m := &tableMeta{
 		schema:   "app",
@@ -65,13 +86,17 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 		quoted:   pgx.Identifier{"app", "odd table"}.Sanitize(),
 		pkCols:   []string{"odd id", "site"},
 		pkQuoted: []string{pgx.Identifier{"odd id"}.Sanitize(), pgx.Identifier{"site"}.Sanitize()},
+		writable: []string{"odd id", "site", "it's"},
 	}
 	got := buildLWWRelaySQL(m)
+	localExpr := `coalesce((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(to_jsonb(t)) AS e WHERE e.key = ANY(ARRAY['odd id', 'site', 'it''s']::text[]) AND i.row_data ? e.key), '{}'::jsonb)`
+	incExpr := `coalesce((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(i.inc_row) AS e WHERE e.key = ANY(ARRAY['odd id', 'site', 'it''s']::text[]) AND i.row_data ? e.key), '{}'::jsonb)`
 	wants := []string{
 		`INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)`,
 		`SELECT DISTINCT ON (pk) origin, table_name, op, pk, row_data, commit_no, seq`,
 		`WHERE table_name = $1`,
 		`ORDER BY ` + lwwWinnerOrder, // greatest version per key, not the last row (D-028.2)
+		`SELECT l.origin, l.table_name, l.op, l.pk, l.row_data, l.commit_no, l.seq,`,
 		`LATERAL jsonb_populate_record(NULL::"app"."odd table", l.row_data) r`,
 		`r."odd id" AS k0, r."site" AS k1`,
 		`to_jsonb(r) AS inc_row`,
@@ -80,10 +105,10 @@ func TestBuildLWWRelaySQL(t *testing.T) {
 		`JOIN "app"."odd table" t ON (t."odd id", t."site") = (i.k0, i.k1)`,
 		`t.updated_at = i.updated_at`,
 		`t.updated_by COLLATE "C" = i.updated_by COLLATE "C"`,
-		`to_jsonb(t) IS NOT DISTINCT FROM i.inc_row`,
+		localExpr + ` IS NOT DISTINCT FROM ` + incExpr,
 		`coalesce(nullif(current_setting('hubsync.node_id', true), ''), 'hub')`,
 		`((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")`,
-		`to_jsonb(t) IS DISTINCT FROM i.inc_row`,
+		localExpr + ` IS DISTINCT FROM ` + incExpr,
 		`SELECT $2, origin, table_name, op, pk, row_data`,
 		`ORDER BY commit_no, seq, branch`,
 	}

@@ -31,14 +31,17 @@ import (
 // relayed row_data is always the post-apply local row (to_jsonb of the final
 // row in the table, passed through hs_fx_merge so it carries the same value
 // fidelity as a captured row), which is what the hub actually holds after
-// apply. The test for "the incoming row took effect" still compares plain
-// to_jsonb on both sides on purpose: the incoming row is rebuilt by
-// jsonb_populate_record, which turns a JSON null into SQL NULL, so comparing
-// merged rows would call every such row a local win. The plain compare is
-// blind to -0, a JSON null and an XML declaration on both sides alike, which
-// only matters for a tie in version, where the contents are taken to be equal. Deletes
-// on LWW tables are rejected by the apply step itself, so no LWW delete can be
-// relayed.
+// apply. The test for "the incoming row took effect" compares plain to_jsonb on
+// both sides restricted to the table's writable columns present as keys in
+// row_data: the incoming row is rebuilt by jsonb_populate_record, which turns a
+// JSON null into SQL NULL, so comparing merged rows would call every such row a
+// local win; restricting to supplied writable columns avoids false local_won
+// relays for generated columns and columns added with defaults during rolling
+// schema upgrades, while still comparing explicit JSON null values. The plain
+// compare is blind to -0, a JSON null in jsonb and an XML declaration on both
+// sides alike, which only matters for a tie in version, where the contents are
+// taken to be equal. Deletes on LWW tables are rejected by the apply step
+// itself, so no LWW delete can be relayed.
 
 const storeNodeGroup = "store"
 
@@ -191,14 +194,27 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx, cfgVer string) ([]r
 	return counts, nil
 }
 
+// sqlTextArrayLiteral renders cols as a PostgreSQL text[] literal safe for
+// arbitrary column names (including quotes and empty slices).
+func sqlTextArrayLiteral(cols []string) string {
+	if len(cols) == 0 {
+		return "ARRAY[]::text[]"
+	}
+	elems := make([]string, len(cols))
+	for i, c := range cols {
+		elems[i] = "'" + strings.ReplaceAll(c, "'", "''") + "'"
+	}
+	return "ARRAY[" + strings.Join(elems, ", ") + "]::text[]"
+}
+
 // buildLWWRelaySQL builds the per-table relay insert for a last-write-wins
 // table. A key whose incoming row took effect (post-apply local version equals
-// the incoming version and content) is relayed with its original origin, so
-// ordinary rows never go back to their origin. A key whose incoming row lost
-// at the hub (local_won: local version is greater, or equal with different
-// content) relays the hub's winning row with origin = the hub node id, so the
-// sender receives the winning row and converges. row_data is always the
-// post-apply local row.
+// the incoming version and supplied writable columns match) is relayed with its
+// original origin, so ordinary rows never go back to their origin. A key whose
+// incoming row lost at the hub (local_won: local version is greater, or equal
+// with differing supplied writable columns) relays the hub's winning row with
+// origin = the hub node id, so the sender receives the winning row and
+// converges. row_data is always the post-apply local row.
 func buildLWWRelaySQL(m *tableMeta) string {
 	keySelects := make([]string, len(m.pkQuoted))
 	pkLeft := make([]string, len(m.pkQuoted))
@@ -208,10 +224,21 @@ func buildLWWRelaySQL(m *tableMeta) string {
 		pkLeft[i] = "t." + q
 		pkRight[i] = fmt.Sprintf("i.k%d", i)
 	}
+	writableArr := sqlTextArrayLiteral(m.writable)
+	// Restrict both sides to writable columns present as keys in i.row_data so
+	// generated columns and columns omitted during rolling schema upgrades do
+	// not trigger false local_won relays, while explicit JSON null keys remain
+	// present (i.row_data ? e.key is true) and are still compared.
+	localSupplied := fmt.Sprintf(
+		`coalesce((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(to_jsonb(t)) AS e WHERE e.key = ANY(%s) AND i.row_data ? e.key), '{}'::jsonb)`,
+		writableArr)
+	incSupplied := fmt.Sprintf(
+		`coalesce((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(i.inc_row) AS e WHERE e.key = ANY(%s) AND i.row_data ? e.key), '{}'::jsonb)`,
+		writableArr)
 	return fmt.Sprintf(`WITH last AS (
   %s
 ), inc AS (
-  SELECT l.origin, l.table_name, l.op, l.pk, l.commit_no, l.seq,
+  SELECT l.origin, l.table_name, l.op, l.pk, l.row_data, l.commit_no, l.seq,
          r.updated_at, r.updated_by, to_jsonb(r) AS inc_row, %s
     FROM last l, LATERAL jsonb_populate_record(NULL::%s, l.row_data) r
 ), relayed AS (
@@ -221,7 +248,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
    WHERE i.op <> 'D'
      AND t.updated_at = i.updated_at
      AND t.updated_by COLLATE "C" = i.updated_by COLLATE "C"
-     AND to_jsonb(t) IS NOT DISTINCT FROM i.inc_row
+     AND %s IS NOT DISTINCT FROM %s
   UNION ALL
   SELECT i.commit_no, i.seq,
          coalesce(nullif(current_setting('hubsync.node_id', true), ''), 'hub'),
@@ -231,7 +258,7 @@ func buildLWWRelaySQL(m *tableMeta) string {
    WHERE i.op <> 'D'
      AND ((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")
           OR ((t.updated_at, t.updated_by COLLATE "C") = (i.updated_at, i.updated_by COLLATE "C")
-              AND to_jsonb(t) IS DISTINCT FROM i.inc_row))
+              AND %s IS DISTINCT FROM %s))
 )
 INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
 SELECT $2, origin, table_name, op, pk, row_data
@@ -243,7 +270,11 @@ SELECT $2, origin, table_name, op, pk, row_data
 		m.quoted,
 		strings.Join(pkLeft, ", "),
 		strings.Join(pkRight, ", "),
+		localSupplied,
+		incSupplied,
 		m.quoted,
 		strings.Join(pkLeft, ", "),
-		strings.Join(pkRight, ", "))
+		strings.Join(pkRight, ", "),
+		localSupplied,
+		incSupplied)
 }
