@@ -1,6 +1,7 @@
 SELECT a.attname::text,
        a.attgenerated <> '' AS generated,
-       a.attidentity = 'a' AS identity_always
+       a.attidentity = 'a' AS identity_always,
+       a.atttypmod
   FROM pg_attribute a
   JOIN pg_class c ON c.oid = a.attrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace

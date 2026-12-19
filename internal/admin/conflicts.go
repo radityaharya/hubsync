@@ -11,12 +11,15 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
 	sqlfs "hubsync/sql"
 )
+
+const maxConflictAcceptAttempts = 3
 
 var (
 	// ErrConflictNotFound is returned when a conflict id does not exist.
@@ -25,6 +28,9 @@ var (
 	ErrConflictAlreadyResolved = errors.New("admin: conflict already resolved")
 	// ErrConflictNotLoser is returned for a conflict whose decision is incoming_won.
 	ErrConflictNotLoser = errors.New("admin: conflict has no losing incoming row")
+	// ErrConflictAcceptRace is returned when accepting a conflict keeps losing a
+	// concurrent row race across all bounded retry attempts.
+	ErrConflictAcceptRace = errors.New("admin: conflict target row changed concurrently")
 
 	adminConflictListSQL         = sqlfs.Must("admin_conflict_list.sql")
 	adminConflictGetSQL          = sqlfs.Must("admin_conflict_get.sql")
@@ -195,60 +201,98 @@ func AcceptConflict(ctx context.Context, pool *pgxpool.Pool, id int64, by string
 			return fmt.Errorf("table %s has no primary key columns", c.TableName)
 		}
 
-		// Current local row (if any) decides insert vs update and contributes
-		// its version to the fresh stamp so the accepted row wins everywhere.
-		curSQL, err := buildConflictCurrentRowSQL(quoted, c.TableName, pkCols)
-		if err != nil {
-			return err
-		}
-		var curRaw string
-		hasCurrent := true
-		if err := tx.QueryRow(ctx, curSQL, string(c.PK)).Scan(&curRaw); errors.Is(err, pgx.ErrNoRows) {
-			hasCurrent = false
-		} else if err != nil {
-			return fmt.Errorf("read current row of %s: %w", c.TableName, err)
-		}
-
-		maxVersion := clk.Now().UTC()
-		for _, raw := range []json.RawMessage{c.Incoming, c.LocalRow} {
-			if t := jsonUpdatedAt(raw); t.After(maxVersion) {
-				maxVersion = t
-			}
-		}
-		if hasCurrent {
-			if t := jsonUpdatedAt([]byte(curRaw)); t.After(maxVersion) {
-				maxVersion = t
-			}
-		}
-		fresh := maxVersion.Add(time.Microsecond)
-		freshBytes, err := json.Marshal(fresh.UTC().Format(time.RFC3339Nano))
-		if err != nil {
-			return fmt.Errorf("encode fresh updated_at: %w", err)
-		}
-		freshBy, err := json.Marshal(localNode)
-		if err != nil {
-			return fmt.Errorf("encode fresh updated_by: %w", err)
-		}
-		incoming["updated_at"] = freshBytes
-		incoming["updated_by"] = freshBy
-		rowJSON, err := json.Marshal(incoming)
-		if err != nil {
-			return fmt.Errorf("encode accepted row: %w", err)
-		}
-
 		cols, err := loadConflictTableColumns(ctx, tx, schema, table)
 		if err != nil {
 			return err
 		}
-		upsertSQL, err := buildConflictUpsertSQL(quoted, c.TableName, cols, pkCols, incoming)
+		var fxKey string
+		if err := tx.QueryRow(ctx, `SELECT hs_fx_key()`).Scan(&fxKey); err != nil {
+			return fmt.Errorf("read fidelity marker key: %w", err)
+		}
+		var updatedAtTypmod int32 = -1
+		if col, ok := cols["updated_at"]; ok {
+			updatedAtTypmod = col.typmod
+		}
+		step := conflictTimestampStep(updatedAtTypmod)
+		curSQL, err := buildConflictCurrentRowSQL(quoted, c.TableName, pkCols)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.applying', 'on', true)`); err != nil {
 			return fmt.Errorf("set applying on: %w", err)
 		}
-		if _, err := tx.Exec(ctx, upsertSQL, string(rowJSON)); err != nil {
-			return fmt.Errorf("upsert accepted row into %s: %w", c.TableName, err)
+
+		var hasCurrent bool
+		var rowJSON []byte
+		accepted := false
+		for attempt := 1; attempt <= maxConflictAcceptAttempts; attempt++ {
+			// Lock the current local row (if any) so concurrent writers serialize
+			// before we compute the fresh stamp; a concurrent insert on a missing
+			// row hits ON CONFLICT DO NOTHING and retries here with the row locked.
+			var curRaw string
+			hasCurrent = true
+			if err := tx.QueryRow(ctx, curSQL, string(c.PK)).Scan(&curRaw); errors.Is(err, pgx.ErrNoRows) {
+				hasCurrent = false
+			} else if err != nil {
+				return fmt.Errorf("read current row of %s: %w", c.TableName, err)
+			}
+
+			var curUpdatedAt, curUpdatedBy *string
+			maxVersion := clk.Now().UTC()
+			for _, raw := range []json.RawMessage{c.Incoming, c.LocalRow} {
+				if t := jsonUpdatedAt(raw); t.After(maxVersion) {
+					maxVersion = t
+				}
+			}
+			if hasCurrent {
+				if t := jsonUpdatedAt([]byte(curRaw)); t.After(maxVersion) {
+					maxVersion = t
+				}
+				curUpdatedAt, curUpdatedBy, err = jsonVersion([]byte(curRaw))
+				if err != nil {
+					return fmt.Errorf("read current version of %s: %w", c.TableName, err)
+				}
+			}
+			fresh := maxVersion.UTC().Truncate(step).Add(step)
+			freshBytes, err := json.Marshal(fresh.Format(time.RFC3339Nano))
+			if err != nil {
+				return fmt.Errorf("encode fresh updated_at: %w", err)
+			}
+			freshBy, err := json.Marshal(localNode)
+			if err != nil {
+				return fmt.Errorf("encode fresh updated_by: %w", err)
+			}
+			incoming["updated_at"] = freshBytes
+			incoming["updated_by"] = freshBy
+			filtered, err := filterConflictRow(incoming, cols, fxKey)
+			if err != nil {
+				return fmt.Errorf("filter accepted row for %s: %w", c.TableName, err)
+			}
+			rowJSON, err = json.Marshal(filtered)
+			if err != nil {
+				return fmt.Errorf("encode accepted row: %w", err)
+			}
+
+			upsertSQL, guarded, err := buildConflictUpsertSQL(quoted, c.TableName, cols, pkCols, filtered, hasCurrent)
+			if err != nil {
+				return err
+			}
+			var tag pgconn.CommandTag
+			if guarded {
+				tag, err = tx.Exec(ctx, upsertSQL, string(rowJSON), curUpdatedAt, curUpdatedBy)
+			} else {
+				tag, err = tx.Exec(ctx, upsertSQL, string(rowJSON))
+			}
+			if err != nil {
+				return fmt.Errorf("upsert accepted row into %s: %w", c.TableName, err)
+			}
+			if tag.RowsAffected() > 0 {
+				accepted = true
+				break
+			}
+		}
+		if !accepted {
+			return fmt.Errorf("%w: %s after %d attempts", ErrConflictAcceptRace, c.TableName, maxConflictAcceptAttempts)
 		}
 		op := "I"
 		if hasCurrent {
@@ -295,23 +339,98 @@ func jsonUpdatedAt(raw []byte) time.Time {
 	return t
 }
 
-func loadConflictTableColumns(ctx context.Context, tx pgx.Tx, schema, table string) (map[string]struct{ identityAlways bool }, error) {
+type conflictTableColumn struct {
+	identityAlways bool
+	typmod         int32
+}
+
+// conflictTimestampStep returns one unit of precision for a PostgreSQL
+// timestamptz atttypmod: 10^(6-p) microseconds for p in 0..6, 1µs otherwise.
+func conflictTimestampStep(typmod int32) time.Duration {
+	if typmod < 0 || typmod > 6 {
+		return time.Microsecond
+	}
+	step := time.Second
+	for i := int32(0); i < typmod; i++ {
+		step /= 10
+	}
+	return step
+}
+
+func jsonVersion(raw []byte) (updatedAt, updatedBy *string, err error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, nil, err
+	}
+	if v, ok := obj["updated_at"]; ok {
+		if err := json.Unmarshal(v, &updatedAt); err != nil {
+			return nil, nil, err
+		}
+	}
+	if v, ok := obj["updated_by"]; ok {
+		if err := json.Unmarshal(v, &updatedBy); err != nil {
+			return nil, nil, err
+		}
+	}
+	return updatedAt, updatedBy, nil
+}
+
+// filterConflictRow keeps only columns currently present on the table, plus
+// the fidelity marker key (with any dropped column entries stripped).
+func filterConflictRow(incoming map[string]json.RawMessage, cols map[string]conflictTableColumn, fxKey string) (map[string]json.RawMessage, error) {
+	out := make(map[string]json.RawMessage, len(incoming))
+	for k, v := range incoming {
+		if _, ok := cols[k]; ok {
+			out[k] = v
+		}
+	}
+	if fxKey == "" {
+		return out, nil
+	}
+	rawMarker, ok := incoming[fxKey]
+	if !ok {
+		return out, nil
+	}
+	var marker map[string]json.RawMessage
+	if err := json.Unmarshal(rawMarker, &marker); err != nil || marker == nil {
+		out[fxKey] = rawMarker
+		return out, nil
+	}
+	kept := make(map[string]json.RawMessage, len(marker))
+	for k, v := range marker {
+		if _, ok := cols[k]; ok {
+			kept[k] = v
+		}
+	}
+	if len(kept) == 0 {
+		return out, nil
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return nil, err
+	}
+	out[fxKey] = b
+	return out, nil
+}
+
+func loadConflictTableColumns(ctx context.Context, tx pgx.Tx, schema, table string) (map[string]conflictTableColumn, error) {
 	rows, err := tx.Query(ctx, adminConflictColumnsSQL, schema, table)
 	if err != nil {
 		return nil, fmt.Errorf("read columns of %s.%s: %w", schema, table, err)
 	}
 	defer rows.Close()
-	out := make(map[string]struct{ identityAlways bool })
+	out := make(map[string]conflictTableColumn)
 	for rows.Next() {
 		var name string
 		var generated, identityAlways bool
-		if err := rows.Scan(&name, &generated, &identityAlways); err != nil {
+		var typmod int32
+		if err := rows.Scan(&name, &generated, &identityAlways, &typmod); err != nil {
 			return nil, fmt.Errorf("scan column: %w", err)
 		}
 		if generated {
 			continue
 		}
-		out[name] = struct{ identityAlways bool }{identityAlways: identityAlways}
+		out[name] = conflictTableColumn{identityAlways: identityAlways, typmod: typmod}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read columns of %s.%s: %w", schema, table, err)
@@ -332,15 +451,16 @@ func buildConflictCurrentRowSQL(quoted, tableName string, pkCols []string) (stri
 	return fmt.Sprintf(`SELECT to_jsonb(t)::text
   FROM %s AS t, jsonb_populate_record(NULL::%s, $1::jsonb) AS r
  WHERE (%s) = (%s)
- LIMIT 1`, quoted, quoted, joinSQL(left), joinSQL(right)), nil
+ LIMIT 1
+   FOR UPDATE OF t`, quoted, quoted, joinSQL(left), joinSQL(right)), nil
 }
 
-func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ identityAlways bool }, pkCols []string, present map[string]json.RawMessage) (string, error) {
+func buildConflictUpsertSQL(quoted, tableName string, cols map[string]conflictTableColumn, pkCols []string, present map[string]json.RawMessage, hasCurrent bool) (sqlText string, guarded bool, err error) {
 	pkSet := make(map[string]bool, len(pkCols))
 	for _, pk := range pkCols {
 		pkSet[pk] = true
 		if _, ok := present[pk]; !ok {
-			return "", fmt.Errorf("accepted row for %s missing primary key column %s", tableName, pk)
+			return "", false, fmt.Errorf("accepted row for %s missing primary key column %s", tableName, pk)
 		}
 	}
 	var names []string
@@ -350,7 +470,7 @@ func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ id
 		}
 	}
 	if len(names) == 0 {
-		return "", fmt.Errorf("accepted row for %s has no writable columns", tableName)
+		return "", false, fmt.Errorf("accepted row for %s has no writable columns", tableName)
 	}
 	sortStrings(names)
 	var qcols, sel, set []string
@@ -376,15 +496,15 @@ func buildConflictUpsertSQL(quoted, tableName string, cols map[string]struct{ id
 	if override {
 		overrideSQL = " OVERRIDING SYSTEM VALUE"
 	}
-	var sqlText string
-	if len(set) == 0 {
-		sqlText = fmt.Sprintf(`INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO NOTHING`,
+	if !hasCurrent || len(set) == 0 {
+		sqlText = fmt.Sprintf(`INSERT INTO %s AS t (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO NOTHING`,
 			quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ))
-	} else {
-		sqlText = fmt.Sprintf(`INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO UPDATE SET %s`,
-			quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ), joinSQL(set))
+		return sqlText, false, nil
 	}
-	return sqlText, nil
+	sqlText = fmt.Sprintf(`INSERT INTO %s AS t (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r ON CONFLICT (%s) DO UPDATE SET %s WHERE t.%s IS NOT DISTINCT FROM $2::timestamptz AND t.%s IS NOT DISTINCT FROM $3::text`,
+		quoted, joinSQL(qcols), overrideSQL, joinSQL(sel), quoted, joinSQL(pkQ), joinSQL(set),
+		pgx.Identifier{"updated_at"}.Sanitize(), pgx.Identifier{"updated_by"}.Sanitize())
+	return sqlText, true, nil
 }
 
 func joinSQL(parts []string) string {
