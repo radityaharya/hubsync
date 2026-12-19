@@ -459,3 +459,62 @@ func TestTLOAD_TableExpiredTTLReturns409WithoutPullPool(t *testing.T) {
 		t.Fatalf("code = %q, want reload_required", envl.Error.Code)
 	}
 }
+
+func TestTLOAD_TablePathUnescape(t *testing.T) {
+	const token = "load-unit-token-0123456789abcdef"
+	s, sess := newLoadUnitServer(t)
+	// Replace session tables with escaped characters; hold classPull full so a
+	// matched table stops cleanly at 429 hub busy instead of touching nil pool.
+	sess.Tables["public.a/b"] = ""
+	sess.Tables["public.pct%1"] = ""
+	var held []func()
+	for {
+		rel, ok := s.pools.tryAcquire(classPull)
+		if !ok {
+			break
+		}
+		held = append(held, rel)
+	}
+	defer func() {
+		for _, rel := range held {
+			rel()
+		}
+	}()
+
+	for _, tc := range []struct {
+		name     string
+		rawTable string
+		wantHTTP int
+		wantCode string
+	}{
+		{name: "percent_slash", rawTable: "public.a%2Fb", wantHTTP: http.StatusTooManyRequests, wantCode: "channel_busy"},
+		{name: "percent_literal", rawTable: "public.pct%251", wantHTTP: http.StatusTooManyRequests, wantCode: "channel_busy"},
+		{name: "invalid_escape", rawTable: "public.bad%ZZ", wantHTTP: http.StatusBadRequest, wantCode: "bad_batch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec *httptest.ResponseRecorder
+			if tc.name == "invalid_escape" {
+				req := httptest.NewRequest(http.MethodGet, "/v1/load/placeholder?snapshot="+url.QueryEscape(sess.Snapshot), nil)
+				req.URL.Path = "/v1/load/" + tc.rawTable
+				req.URL.RawPath = "/v1/load/" + tc.rawTable
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Node-Id", "store1")
+				req.Header.Set("X-Load-Id", sess.ID)
+				rec = httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, req)
+			} else {
+				rec = doLoadGet(t, s.Handler(), "/v1/load/"+tc.rawTable+"?snapshot="+url.QueryEscape(sess.Snapshot), token, sess.ID)
+			}
+			if rec.Code != tc.wantHTTP {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantHTTP, rec.Body.String())
+			}
+			var envl wire.Envelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &envl); err != nil {
+				t.Fatalf("decode envelope: %v", err)
+			}
+			if envl.Error.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", envl.Error.Code, tc.wantCode)
+			}
+		})
+	}
+}

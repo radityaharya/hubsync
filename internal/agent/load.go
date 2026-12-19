@@ -260,7 +260,7 @@ func (a *Agent) loadCopyTable(ctx context.Context, tx pgx.Tx, loadID, snapshot, 
 		}
 		return fmt.Errorf("agent: load %s: %w", table, perr)
 	}
-	cols, err := parseLoadColumns(resp.Header.Get("X-Columns"))
+	cols, err := parseLoadColumnsHeader(resp.Header)
 	if err != nil {
 		_ = resp.Body.Close()
 		return fmt.Errorf("agent: load %s: %w", table, err)
@@ -434,6 +434,25 @@ func (l *loadTableReader) bytesRead() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.n
+}
+
+func parseLoadColumnsHeader(h http.Header) ([]string, error) {
+	if raw := h.Get("X-Columns-JSON"); strings.TrimSpace(raw) != "" {
+		var cols []string
+		if err := json.Unmarshal([]byte(raw), &cols); err != nil {
+			return nil, fmt.Errorf("invalid X-Columns-JSON header: %w", err)
+		}
+		if len(cols) == 0 {
+			return nil, errors.New("empty X-Columns-JSON header")
+		}
+		for _, c := range cols {
+			if c == "" {
+				return nil, errors.New("empty column in X-Columns-JSON header")
+			}
+		}
+		return cols, nil
+	}
+	return parseLoadColumns(h.Get("X-Columns"))
 }
 
 func parseLoadColumns(header string) ([]string, error) {

@@ -138,6 +138,36 @@ func TestTLOAD_ParseLoadColumnsAndCopySQL(t *testing.T) {
 	if _, err := buildAgentCopySQL("a.b.c", []string{"x"}); err == nil {
 		t.Fatal("buildAgentCopySQL accepted bad table name")
 	}
+
+	hJSON := make(http.Header)
+	hJSON.Set("X-Columns-JSON", `["id","a,b"," lead ","trail "]`)
+	hJSON.Set("X-Columns", "broken,fallback")
+	gotJSON, err := parseLoadColumnsHeader(hJSON)
+	if err != nil {
+		t.Fatalf("parseLoadColumnsHeader JSON: %v", err)
+	}
+	wantJSON := []string{"id", "a,b", " lead ", "trail "}
+	if len(gotJSON) != len(wantJSON) {
+		t.Fatalf("gotJSON = %q, want %q", gotJSON, wantJSON)
+	}
+	for i := range wantJSON {
+		if gotJSON[i] != wantJSON[i] {
+			t.Fatalf("gotJSON[%d] = %q, want %q", i, gotJSON[i], wantJSON[i])
+		}
+	}
+	for _, bad := range []string{`[]`, `["id",""]`, `not-json`} {
+		hBad := make(http.Header)
+		hBad.Set("X-Columns-JSON", bad)
+		if _, err := parseLoadColumnsHeader(hBad); err == nil {
+			t.Errorf("parseLoadColumnsHeader(%q) = nil err", bad)
+		}
+	}
+	hLegacy := make(http.Header)
+	hLegacy.Set("X-Columns", "id, name")
+	gotLegacy, err := parseLoadColumnsHeader(hLegacy)
+	if err != nil || strings.Join(gotLegacy, "|") != "id|name" {
+		t.Fatalf("parseLoadColumnsHeader legacy = %v, %v", gotLegacy, err)
+	}
 }
 
 func TestTLOAD_AgentLoadWithoutDatabase(t *testing.T) {

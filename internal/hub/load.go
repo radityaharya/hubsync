@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -316,7 +317,11 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "snapshot does not match load"))
 		return
 	}
-	table := chi.URLParam(r, "table")
+	table, err := loadTableParam(r)
+	if err != nil {
+		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid table path"))
+		return
+	}
 	filter, ok := sess.Tables[table]
 	if !ok {
 		wire.WriteError(w, wire.Errorf(wire.ErrNotFound, 0, "unknown table"))
@@ -395,6 +400,11 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	colsJSON, err := json.Marshal(cols)
+	if err != nil {
+		wire.WriteError(w, fmt.Errorf("hub: load table: encode columns: %w", err))
+		return
+	}
 	enc := wire.Negotiate(r.Header.Get("Accept-Encoding"), s.compression)
 	dw := newWriteWatchdog(w, time.Now(), maxDur, s.pullMinBytesPerSec)
 	cw, err := wire.NewCompressWriter(dw, enc)
@@ -405,6 +415,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("X-Columns", strings.Join(cols, ","))
+	w.Header().Set("X-Columns-JSON", string(colsJSON))
 	if enc != wire.EncIdentity {
 		w.Header().Set("Content-Encoding", string(enc))
 	}
@@ -453,6 +464,20 @@ func (c *loadByteCounter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
+}
+
+func loadTableParam(r *http.Request) (string, error) {
+	// net/http decodes r.URL.Path once, except when an escape such as %2F or
+	// %25 requires RawPath. Reading the raw segment avoids double-unescaping
+	// literal '%' (e.g. %251 -> %1 -> invalid escape).
+	if r.URL.RawPath != "" {
+		raw := r.URL.RawPath
+		if i := strings.LastIndexByte(raw, '/'); i >= 0 {
+			raw = raw[i+1:]
+		}
+		return url.PathUnescape(raw)
+	}
+	return chi.URLParam(r, "table"), nil
 }
 
 func loadTableColumns(ctx context.Context, tx pgx.Tx, schema, name string) ([]string, error) {
