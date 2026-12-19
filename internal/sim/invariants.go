@@ -831,9 +831,13 @@ type partitionRef struct {
 	child  string
 }
 
-func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, error) {
+func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, time.Time, error) {
 	var out []partitionRef
+	var today time.Time
 	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, invTodaySQL).Scan(&today); err != nil {
+			return fmt.Errorf("read database utc date: %w", err)
+		}
 		rows, err := tx.Query(ctx, invPartitionsSQL)
 		if err != nil {
 			return err
@@ -849,9 +853,10 @@ func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, er
 		return rows.Err()
 	})
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return out, nil
+	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.UTC)
+	return out, today, nil
 }
 
 func partitionDay(parent, child string) (time.Time, bool) {
@@ -952,14 +957,12 @@ func notDroppableReason(ctx context.Context, node nodeRef, day time.Time) (strin
 
 func checkI7(ctx context.Context, w *World) ([]Violation, error) {
 	nodes := worldNodes(w)
-	if len(nodes) == 0 || w.Clock == nil {
+	if len(nodes) == 0 {
 		return nil, nil
 	}
-	now := w.Clock.Now().UTC()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	var vs []Violation
 	for _, node := range nodes {
-		parts, err := loadPartitions(ctx, node.Pool)
+		parts, today, err := loadPartitions(ctx, node.Pool)
 		if err != nil {
 			return nil, fmt.Errorf("sim: I7 partitions on %s: %w", node.ID, err)
 		}
@@ -968,8 +971,10 @@ func checkI7(ctx context.Context, w *World) ([]Violation, error) {
 			if !ok {
 				continue
 			}
-			// At least one full day in the past (UTC): the whole day ended
-			// before today's UTC date.
+			// At least one full day in the past (UTC) according to the
+			// database's clock, which also stamps hs_txn.day and the
+			// partitions themselves: the whole day ended before today's UTC
+			// date.
 			if !day.Before(today) {
 				continue
 			}
