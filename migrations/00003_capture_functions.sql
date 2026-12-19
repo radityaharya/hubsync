@@ -97,10 +97,4 @@ DROP TRIGGER IF EXISTS hs_commit_ticket ON hs_txn;
 DROP FUNCTION IF EXISTS hs_commit_ticket();
 DROP FUNCTION IF EXISTS hs_block_truncate();
 DROP FUNCTION IF EXISTS hs_capture_row();
-DROP FUNCTION IF EXISTS hs_register(text, bigint, bigint);
 DROP FUNCTION IF EXISTS hs_register(text, bigint);
--- Compatibility stubs left by migration 00007's Down for newer statement-mode
--- trigger functions are meaningless once capture itself is gone.
-DROP FUNCTION IF EXISTS hs_fx_marker(anyelement, jsonb);
-DROP FUNCTION IF EXISTS hs_fx_has(regclass);
-DROP FUNCTION IF EXISTS hs_fx_key();

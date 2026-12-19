@@ -113,10 +113,9 @@ Using a relay table (`store->store`) such as `public.customer`:
    `internal/hub/push.go`).
 3. The hub applier stages the batch with `COPY`, applies it in one transaction,
    and writes `hs_applied_batch`. For tables with a `store->store` route the
-   applier also copies the collapsed rows (or, for a table with a secondary
-   unique or exclusion constraint, every staged row in order) into the hub's
-   `hs_outbox` with the original `origin` and calls `hs_register`, so the hub
-   transaction takes the hub commit ticket (spec §2, §8; `internal/apply/relay.go`).
+   applier also copies the collapsed rows into the hub's `hs_outbox` with the
+   original `origin` and calls `hs_register`, so the hub transaction takes the
+   hub commit ticket (spec §2, §8; `internal/apply/relay.go`).
 4. The hub router builds the predicate per channel and target group, never
    sends a row back to its `origin`, and queues the hub outbox rows for each
    target spoke per channel (spec §2, §6; `internal/route/router.go`).
@@ -169,7 +168,7 @@ runbook `node-lifecycle.md`).
 | --- | --- | --- |
 | §1 Overview, goals, decisions | Scope, non-goals, design targets, key decisions | `docs/spec.md`; this page; `docs/glossary.md`, `docs/faq.md` |
 | §2 Architecture | Roles, components, data flow, deployment | `cmd/hubsync/hub.go`, `cmd/hubsync/agent.go`, `internal/hub/`, `internal/agent/`; `docs/architecture.md` |
-| §3 Data model | Normative `hs_*` DDL, invariants | `migrations/00001_control_tables.sql` ... `00016_applying_refresh_search_path.sql`, `sql/` |
+| §3 Data model | Normative `hs_*` DDL, invariants | `migrations/00001_control_tables.sql` ... `00011_applying_inline.sql`, `sql/` |
 | §4 Capture | Triggers, `hs_register`, row/statement modes, admin capture commands | `internal/capture/`, `internal/admin/capture.go`, `migrations/00003_capture_functions.sql` |
 | §5 Ordering and batching | Commit ticket, `Next`/`Stream`/`Ack`/`Fail`, resend, purge | `internal/outbox/cutter.go`, `sql/outbox_*.sql`, `internal/janitor/purge.go`, `migrations/00003_capture_functions.sql` |
 | §6 Channels and routing | Channels, routes, filters, `sync.yaml`, config version, ownership | `internal/route/`, `internal/syncconf/`, `internal/admin/syncapply.go`, `internal/admin/plancheck.go`, `deploy/sync.yaml` |

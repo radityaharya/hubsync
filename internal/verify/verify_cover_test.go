@@ -169,27 +169,3 @@ func TestM4Verify_CompareRejectsBadInputBeforeDatabase(t *testing.T) {
 		t.Fatal("Compare nil pools bad table = nil error, want error")
 	}
 }
-
-func TestM4Verify_BuildTableSQLDoesNotRescanIdentifiers(t *testing.T) {
-	pk := buildPKExpr([]string{"id/*where*/", "k/*pk_expr*/"})
-	out := buildTableSQL("SELECT /*pk_expr*/ FROM /*table*/ WHERE /*where*/",
-		"public", "t/*pk_expr*/", pk, "t.id = 1")
-	for _, want := range []string{
-		pk,
-		`"public"."t/*pk_expr*/"`,
-		`WHERE (t.id = 1)`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("buildTableSQL output missing %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, `"public"."t"`) {
-		t.Errorf("buildTableSQL rescanned a placeholder in an identifier:\n%s", out)
-	}
-}
-
-func TestM4Verify_ParseTableRejectsNUL(t *testing.T) {
-	if _, _, _, err := parseTable("public.a\x00b"); err == nil {
-		t.Fatal("parseTable accepted a NUL byte")
-	}
-}

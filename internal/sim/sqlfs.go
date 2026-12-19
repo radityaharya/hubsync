@@ -24,7 +24,6 @@ var (
 	invPartitionsSQL        = mustSimSQL("inv_partitions.sql")
 	invOldOpenTxSQL         = mustSimSQL("inv_old_open_tx.sql")
 	invTxnDaySQL            = mustSimSQL("inv_txn_day.sql")
-	invTodaySQL             = mustSimSQL("inv_today.sql")
 	invCatalogPKSQL         = mustSimSQL("inv_catalog_pk.sql")
 	simConfigVersionSQL     = mustSimSQL("sim_config_version.sql")
 	simTriggerCountSQL      = mustSimSQL("sim_trigger_count.sql")

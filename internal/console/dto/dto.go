@@ -183,22 +183,17 @@ type HubHealth struct {
 
 // Overview is GET /console/api/overview?range=.
 type Overview struct {
-	GeneratedAt time.Time     `json:"generated_at"`
-	Range       Range         `json:"range"`
-	Banner      Banner        `json:"banner"`
-	Tiles       Tiles         `json:"tiles"`
-	Lag         LagChart      `json:"lag"`
-	Failing     []FailingItem `json:"failing"`
-	// FailedBatchesTruncated is true when more than the newest 1000 failed
-	// batches exist and only those were grouped. The uncovered-peer item is
-	// omitted in that case because a failing spoke's batch may be older than
-	// the cap.
-	FailedBatchesTruncated bool        `json:"failed_batches_truncated"`
-	Topology               []TopoSpoke `json:"topology"`
-	TopologyCounts         []Bucket    `json:"topology_counts"` // under 5s, 5-30s, 30s-5m, failing, disconnected
-	Rates                  Rates       `json:"rates"`
-	FurthestBehind         []SpokeRow  `json:"furthest_behind"` // five rows
-	Hub                    HubHealth   `json:"hub"`
+	GeneratedAt    time.Time     `json:"generated_at"`
+	Range          Range         `json:"range"`
+	Banner         Banner        `json:"banner"`
+	Tiles          Tiles         `json:"tiles"`
+	Lag            LagChart      `json:"lag"`
+	Failing        []FailingItem `json:"failing"`
+	Topology       []TopoSpoke   `json:"topology"`
+	TopologyCounts []Bucket      `json:"topology_counts"` // under 5s, 5-30s, 30s-5m, failing, disconnected
+	Rates          Rates         `json:"rates"`
+	FurthestBehind []SpokeRow    `json:"furthest_behind"` // five rows
+	Hub            HubHealth     `json:"hub"`
 }
 
 // ---- Performance ----------------------------------------------------------
@@ -508,9 +503,6 @@ type DeadLetter struct {
 type ErrorsPage struct {
 	Groups      []ErrorGroup `json:"groups"`
 	DeadLetters []DeadLetter `json:"dead_letters"`
-	// FailedBatchesTruncated is true when more than the newest 1000 failed
-	// batches exist; each group's Count and First only cover those newest rows.
-	FailedBatchesTruncated bool `json:"failed_batches_truncated"`
 }
 
 // ConflictRow is one hs_conflict_log entry.

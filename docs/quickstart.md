@@ -24,27 +24,7 @@ This builds `hubsync:dev` from the [`Dockerfile`](../Dockerfile). The build
 works without `web/`; the embedded console then serves its built-in "not built"
 page until the web app is built with `make web` (see [Web console](#web-console)).
 
-## 2. Generate dev secrets, start the databases and initialise the nodes
-
-The raw `docker compose` path used in this walkthrough needs two setup steps
-that `make up` performs for you (but only for its own Compose invocation):
-
-```sh
-make dev-secrets
-export HS_DEV_UID=$(id -u)
-export HS_DEV_GID=$(id -g)
-```
-
-`make dev-secrets` creates the git-ignored dev tokens and self-signed TLS
-certificate under `deploy/secrets/`
-([`deploy/secrets/README.md`](../deploy/secrets/README.md)). Without them the
-hub and agents fail to load their TLS key pair and token files. The Compose
-services run as `user: "${HS_DEV_UID:-1000}:${HS_DEV_GID:-1000}"`, while the
-generated secrets are owner-only; exporting your host UID and GID lets the
-containers read them on hosts whose IDs are not `1000:1000` (skip the exports
-if your host user is `1000:1000`, or use `make up` to generate secrets, export
-the IDs and start the whole stack in one step). The step-by-step Compose
-commands below initialise the databases before starting the hub and agents.
+## 2. Start the databases and initialise the nodes
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --wait pg-hub pg-store1

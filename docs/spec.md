@@ -1,6 +1,6 @@
 # Hubsync: hub-and-spoke Postgres sync engine in Go (engineering spec)
 
-Dec 16, 2026 · @Raditya Harya · as built, schema version 16 (December 2026)
+Dec 16, 2026 · @Raditya Harya · as built, schema version 11 (December 2026)
 
 This document describes the system as built. Every section is implemented and tested; section 13 lists what each milestone delivered and the one release gate still open, and section 15 lists the risks and the decisions left to the operator.
 
@@ -131,7 +131,7 @@ CREATE TABLE hs_channel (
   channel     text PRIMARY KEY CHECK (channel ~ '^[a-z][a-z0-9_]{0,30}$'),
   priority    int NOT NULL DEFAULT 100,          -- lower is served first
   max_rows    int NOT NULL DEFAULT 20000,        -- soft batch size
-  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch estimate, 32 MiB of captured row-image pg_column_size (not wire bytes)
+  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed
   reserved_workers int NOT NULL DEFAULT 0,       -- hub apply workers kept for this channel
   enabled     boolean NOT NULL DEFAULT true
 );
@@ -164,7 +164,6 @@ CREATE TABLE hs_txn (                -- one row per capturing transaction and ch
   channel    text NOT NULL,
   commit_no  bigint,                 -- set at commit (section 5); never NULL once visible to others
   row_count  int NOT NULL DEFAULT 0, -- rows this transaction captured in this channel
-  byte_count bigint NOT NULL DEFAULT 0, -- estimated summed pg_column_size of captured row images (pre-fidelity merge; not wire size)
   started_at timestamptz NOT NULL DEFAULT now(),  -- transaction start time: peer lag metric
   PRIMARY KEY (day, txid, channel)
 ) PARTITION BY RANGE (day);
@@ -252,7 +251,7 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 - Foreign keys between synced tables stay inside one channel and are `DEFERRABLE INITIALLY IMMEDIATE` so the applier can defer them per batch. `hubsync admin plan` rejects a sync config that breaks this.
 - Tables in statement capture mode have immutable primary keys; the capture trigger raises if a statement changes one. `hubsync admin plan` rejects an outgoing foreign key whose referential action rewrites referencing columns (`ON UPDATE CASCADE`, `ON UPDATE SET NULL`, `ON UPDATE SET DEFAULT`, `ON DELETE SET NULL`, `ON DELETE SET DEFAULT`, respecting a `SET NULL`/`SET DEFAULT` column list on delete) when those columns include a statement-mode table's primary key, because PostgreSQL runs an `UPDATE` on the referencing table: cascade changes the key, set default resets it and set null violates `NOT NULL`. `ON DELETE CASCADE` deletes child rows and is captured as deletes.
 - One transaction captures at most `hubsync.max_txn_rows` rows (default 500,000). Bulk jobs commit in chunks; a stocktake posting of 30,000 rows fits easily.
-- Tables on a last-write-wins route carry columns named exactly `updated_at timestamptz NOT NULL` and `updated_by text NOT NULL`, maintained by `hs_touch()` (section 8), and use soft delete (`deleted_at`) instead of `DELETE`; quoted mixed-case column names do not match (`admin plan` reports `lww_columns_missing`).
+- Tables on a last-write-wins route carry `updated_at timestamptz NOT NULL` and `updated_by text NOT NULL`, maintained by `hs_touch()` (section 8), and use soft delete (`deleted_at`) instead of `DELETE`.
 - Columns used in a route `filter_expr` are immutable after insert.
 - New columns must be nullable or have a `DEFAULT` (section 10, migrations).
 
@@ -266,19 +265,16 @@ There is one canonical spelling of a table name everywhere Hubsync stores or com
 
 ## 4. Capture
 
-Capture runs inside the application's own transaction in one of two modes, chosen per table in `hs_table.capture_mode`. Row mode uses one generic per-row trigger and suits small or rarely bulk-written tables. Statement mode uses generated per-statement triggers with transition tables and suits bulk tables such as stocktake lines and stock adjustments: a 30,000-row statement becomes one set-based `INSERT ... SELECT` instead of 30,000 trigger calls. Both modes register the transaction with `hs_register(channel, rows, bytes)`, which feeds the commit ticket (section 5) and records the batch limits' row and uncompressed byte totals.
+Capture runs inside the application's own transaction in one of two modes, chosen per table in `hs_table.capture_mode`. Row mode uses one generic per-row trigger and suits small or rarely bulk-written tables. Statement mode uses generated per-statement triggers with transition tables and suits bulk tables such as stocktake lines and stock adjustments: a 30,000-row statement becomes one set-based `INSERT ... SELECT` instead of 30,000 trigger calls. Both modes register the transaction with `hs_register()`, which feeds the commit ticket (section 5).
 
 ```sql
 -- Called by every capture trigger. Registers the transaction once per channel,
--- enforces the row limit, accumulates row and captured-image byte counts, and
--- enforces the cross-channel policy. Older generated statement-mode functions
--- still call the 2-argument legacy signature, which records 0 bytes.
-CREATE FUNCTION hs_register(p_channel text, p_rows bigint, p_bytes bigint) RETURNS void LANGUAGE plpgsql AS $$
+-- enforces the row limit and the cross-channel policy.
+CREATE FUNCTION hs_register(p_channel text, p_rows bigint) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
-  chans   text   := coalesce(current_setting('hubsync.txn_channels', true), '');
-  rows_k  text   := 'hubsync.rows_' || p_channel;
-  bytes_k text   := 'hubsync.bytes_' || p_channel;
-  total   bigint := coalesce(nullif(current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
+  chans  text   := coalesce(current_setting('hubsync.txn_channels', true), '');
+  rows_k text   := 'hubsync.rows_' || p_channel;
+  total  bigint := coalesce(nullif(current_setting('hubsync.txn_rows', true), ''), '0')::bigint + p_rows;
 BEGIN
   IF total > current_setting('hubsync.max_txn_rows')::bigint THEN
     RAISE EXCEPTION 'hubsync: transaction captures more than % rows; commit in smaller chunks',
@@ -287,8 +283,6 @@ BEGIN
   PERFORM set_config('hubsync.txn_rows', total::text, true);
   PERFORM set_config(rows_k,
     (coalesce(nullif(current_setting(rows_k, true), ''), '0')::bigint + p_rows)::text, true);
-  PERFORM set_config(bytes_k,
-    (coalesce(nullif(current_setting(bytes_k, true), ''), '0')::bigint + p_bytes)::text, true);
   IF NOT (p_channel = ANY (string_to_array(chans, ','))) THEN
     IF chans <> '' AND current_setting('hubsync.cross_channel') = 'reject' THEN
       RAISE EXCEPTION 'hubsync: one transaction may not write channels % and %', chans, p_channel;
@@ -306,15 +300,14 @@ DECLARE
   ch  text := TG_ARGV[0];
   org text := current_setting('hubsync.node_id');
   tbl text := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;           -- canonical, unquoted (section 3, Table names)
-  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; sz bigint; old_sz bigint; i int;
+  jn jsonb; jo jsonb; new_pk jsonb := '{}'; old_pk jsonb := '{}'; i int;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF TG_OP <> 'DELETE' THEN jn := to_jsonb(NEW); END IF;
   IF TG_OP <> 'INSERT' THEN jo := to_jsonb(OLD); END IF;
   IF TG_OP = 'UPDATE' AND jo = jn
      AND hs_fx_marker(OLD, jo) IS NOT DISTINCT FROM hs_fx_marker(NEW, jn) THEN RETURN NULL; END IF;  -- no-op update
-  sz := pg_column_size(coalesce(jn, jo));
-  IF sz > 1048576 THEN
+  IF pg_column_size(coalesce(jn, jo)) > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', tbl;
   END IF;
   FOR i IN 1 .. TG_NARGS - 1 LOOP
@@ -323,20 +316,14 @@ BEGIN
   END LOOP;
   IF TG_OP <> 'DELETE' THEN jn := hs_fx_merge(NEW, jn); END IF;
   IF TG_OP = 'UPDATE' AND old_pk <> new_pk THEN                       -- key change
-    old_sz := pg_column_size(jo);
-    jo := hs_fx_merge(OLD, jo);
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     VALUES (ch, org, tbl, 'D', old_pk, jo), (ch, org, tbl, 'I', new_pk, jn);
-    PERFORM hs_register(ch, 2, sz + old_sz);
-  ELSIF TG_OP = 'DELETE' THEN
-    jo := hs_fx_merge(OLD, jo);
-    INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-    VALUES (ch, org, tbl, 'D', old_pk, jo);
-    PERFORM hs_register(ch, 1, sz);
+    PERFORM hs_register(ch, 2);
   ELSE
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
-    VALUES (ch, org, tbl, left(TG_OP, 1), new_pk, jn);
-    PERFORM hs_register(ch, 1, sz);
+    VALUES (ch, org, tbl, left(TG_OP, 1),
+            CASE WHEN TG_OP = 'DELETE' THEN old_pk ELSE new_pk END, coalesce(jn, jo));
+    PERFORM hs_register(ch, 1);
   END IF;
   RETURN NULL;
 END $$;
@@ -351,7 +338,7 @@ END $$;
 -- ROW(hs__o.*). hs_fx_has/hs_fx_marker/hs_fx_key/hs_fx_text and hs_fx_col come
 -- from migration 00007.
 CREATE FUNCTION hs_cap_stocktake_line_ins() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
@@ -363,18 +350,16 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
-         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
-    INTO hs__cnt, hs__max, hs__bytes;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 
 CREATE FUNCTION hs_cap_stocktake_line_upd() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
@@ -394,17 +379,15 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
-         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
-    INTO hs__cnt, hs__max, hs__bytes;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.stocktake_line';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('stocktake', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 -- hs_cap_stocktake_line_del() is the same shape over old_rows with op 'D'; it applies
--- the same row-size check and the same fidelity merge (rowJSON/payload) to the old rows.
+-- the same row-size check and payload without a fidelity merge.
 
 -- PostgreSQL allows transition tables only on single-event triggers, so one trigger per event.
 CREATE TRIGGER hs_cap_ins AFTER INSERT ON public.stocktake_line
@@ -435,16 +418,15 @@ This is a reference implementation. It must pass the capture tests in section 12
 
 ### Behaviour that must hold
 
-- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). The recorded role is compiled into `hs_applying()` itself, a one-line SQL function the planner inlines, so the check reads no table per row; a trigger on `hs_meta` regenerates it whenever `applying_role` changes (migration 00011); migration 00016 pins a safe `search_path` on the SECURITY DEFINER refresh and trigger wrapper and qualifies `public.hs_meta` / `public.hs_applying`. The role is deliberately not cached in a session setting, which any client could set. Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
+- Loop prevention: while the applier runs it sets `hubsync.applying = on`; the trigger functions call `hs_applying()`, which honours it only when `current_user` matches `hs_meta.applying_role` recorded by `admin init` (old installs without the key keep the previous fallback and `doctor` warns). The recorded role is compiled into `hs_applying()` itself, a one-line SQL function the planner inlines, so the check reads no table per row; a trigger on `hs_meta` regenerates it whenever `applying_role` changes (migration 00011). The role is deliberately not cached in a session setting, which any client could set. Capture, touch, TRUNCATE-guard and commit-ticket triggers are created `ENABLE ALWAYS` so `session_replication_role = replica` (pg_restore, ETL tools) cannot silence them; the applier still skips capture because its role is the recorded hubsync role. The router never sends a row back to its `origin`; relay rows are written to the hub outbox by the applier itself with the original `origin` (section 8).
 - Pick statement mode for tables whose statements regularly touch more than about 50 rows (stocktake lines, adjustments, price loads). Row mode stays the default.
 - Row mode and statement mode must produce the same outbox content for the same changes, apart from row order inside one statement. T-CAP-7 checks this.
 - Statement mode enforces the same 1 MiB row limit as row mode at write time with the same error text (`hubsync: row in <schema>.<table> exceeds 1 MiB`), and its generated SQL uses only `hs__`-prefixed aliases qualified by those aliases so no user column name can make it fail or capture a scalar.
-- Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it. The same replacements and marker apply to `DELETE` row_data and to the delete half of a row-mode key-changing update, so a deleted row's image matches its insert/update image. Rolling back below migration 00007 keeps `hs_fx_key()`, `hs_fx_has(regclass)` and `hs_fx_marker(anyelement,jsonb)` as no-op pre-fidelity compatibility stubs (`hs_fx_has` false, `hs_fx_marker` NULL) so statement-mode trigger functions generated by newer releases keep capturing plain `to_jsonb` rows until an old binary's `capture install` regenerates them; re-applying 00007 replaces the stubs with the real helpers.
+- Value fidelity (D-037): `to_jsonb` is not faithful for float `-0`, an XML declaration, a `jsonb[]` element that is JSON null and a scalar `jsonb` column holding the JSON null literal. Capture replaces the first three by their exact text as a JSON string inline in `row_data` (the receiver's column input function rebuilds them) and records scalar jsonb null columns under one extra marker key, `hs_fx_key()`, whose value is `{"<column>": "null"}`; a receiver strips that key and applies it (section 8). `xml[]` is not covered: array output drops the declaration before any cast can see it.
 - Statement mode needs three triggers per table and an immutable primary key. Transition tables are not allowed on individual partitions or with column lists, so partitioned application tables are out of scope (section 1).
-- `capture install` drops every capture trigger name (`hs_cap_row`, `hs_cap_ins`, `hs_cap_upd`, `hs_cap_del`) before creating the triggers for the table's current mode, and `capture remove` drops all of them, so changing `hs_table.capture_mode` never leaves both modes' triggers active on the same table. `capture remove` also drops the generated statement-mode functions and touch triggers; if the table is no longer registered in `hs_table` but the relation still exists, it removes whatever capture triggers, generated functions and touch triggers remain as orphans.
 - `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and `hubsync.cross_channel` (`reject` by default, or `split`) are set once per database by `hubsync admin init` with `ALTER DATABASE ... SET`. Capture fails closed: until `admin init` has set them, every capturing statement raises. All per-transaction settings use `set_config(..., true)`, so they reset at commit and roll back with a savepoint.
 - `hs_outbox_seq` may cache values because `seq` orders rows only inside one transaction; order between transactions comes from commit numbers.
-- Deletes store the full old row in `row_data` with the same value fidelity as inserted and updated rows, so route filters and other consumers evaluate them consistently. Generated columns appear in `row_data`; the applier skips them.
+- Deletes store the full old row in `row_data`, so route filters can evaluate them. Generated columns appear in `row_data`; the applier skips them.
 - Capture, touch, TRUNCATE-guard and commit-ticket triggers are `ENABLE ALWAYS`, so `session_replication_role = replica` does not silence capture or bypass the guard; `admin capture verify` and `doctor` flag triggers whose `tgenabled` is not `A` and any `session_replication_role != origin` in `pg_db_role_setting` role/database defaults.
 
 ### Admin commands
@@ -452,9 +434,9 @@ This is a reference implementation. It must pass the capture tests in section 12
 | Command | Behaviour |
 | --- | --- |
 | `hubsync admin init` | Create control tables and functions, set database-level settings, register the node |
-| `hubsync admin capture install --table T` (or `--all`) | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, drop any capture triggers from either mode, and create the triggers for its `capture_mode`; idempotent. A table with an enabled LWW route also gets the `hs_touch` and `hs_lww_nodelete` triggers; a registered table without one has any stale touch triggers removed. `--all` does this for every `hs_table` row and prints `rewrote capture: <table>` for each table it rewrote |
-| `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog, require `tgenabled = 'A'` on capture/touch triggers, report stale `hs_touch`/`hs_lww_nodelete` triggers on non-LWW or unregistered tables as orphan triggers, and flag `session_replication_role != origin` in role/database defaults (`pg_db_role_setting`); non-zero exit on drift |
-| `hubsync admin capture remove --table T` | Drop all capture trigger names (`hs_cap_row`, `hs_cap_ins`, `hs_cap_upd`, `hs_cap_del`), `hs_no_truncate`, the touch triggers and the generated statement-mode functions; any `hs_table` row is left in place. A table no longer registered in `hs_table` is still cleaned up while the relation exists, removing orphan capture objects. An existing table with nothing installed is a successful no-op; a missing relation is an error |
+| `hubsync admin capture install --table T` (or `--all`) | Read the table's `hs_table` row (fail if absent; tables are registered by `admin apply`), check the primary key in `pg_index` matches `pk_cols`, generate and create the triggers for its `capture_mode`; idempotent. `--all` does this for every `hs_table` row and prints `rewrote capture: <table>` for each table it rewrote |
+| `hubsync admin capture verify` | Compare installed triggers, mode and key columns with `hs_table` and the catalog, require `tgenabled = 'A'` on capture/touch triggers, and flag `session_replication_role != origin` in role/database defaults (`pg_db_role_setting`); non-zero exit on drift |
+| `hubsync admin capture remove --table T` | Drop the triggers and the generated functions |
 
 ## 5. Ordering and batching
 
@@ -482,8 +464,7 @@ BEGIN
   END IF;
   UPDATE hs_txn
      SET commit_no = no,
-         row_count = coalesce(nullif(current_setting('hubsync.rows_' || NEW.channel, true), ''), '0')::int,
-         byte_count = coalesce(nullif(current_setting('hubsync.bytes_' || NEW.channel, true), ''), '0')::bigint
+         row_count = coalesce(nullif(current_setting('hubsync.rows_' || NEW.channel, true), ''), '0')::int
    WHERE day = NEW.day AND txid = NEW.txid AND channel = NEW.channel;
   RETURN NULL;
 END $$;
@@ -506,15 +487,13 @@ Cost: the lock serializes the commit step, including the WAL flush, of transacti
 ### Cutting a batch: `Next(peer, channel)`
 
 1. If an unacked batch exists for the peer and channel (`ready`, `sent` or `failed`), return it unchanged for resend.
-2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count` and `byte_count` (an estimate: the in-memory `pg_column_size` of the captured row images before the value-fidelity merge, summing old and new images for a key-changing update; it is not the compressed or wire batch size, and statement-mode functions generated before migration 00012 record 0 bytes until `capture install` regenerates them), until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
+2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
 3. If none, return nothing. Otherwise insert an `hs_batch` row with `from_no = acked_no` and `to_no` = the last commit number taken.
 4. On the hub, if routing leaves the batch with zero rows for this peer, mark it acked without sending it.
 
 ```sql
 -- step 2: candidate transactions
-SELECT commit_no,
-       sum(row_count) OVER (ORDER BY commit_no) AS rows_so_far,
-       sum(byte_count) OVER (ORDER BY commit_no) AS bytes_so_far
+SELECT commit_no, sum(row_count) OVER (ORDER BY commit_no) AS rows_so_far
 FROM hs_txn
 WHERE channel = $1 AND commit_no > $2            -- channel, acked_no
 ORDER BY commit_no
@@ -534,10 +513,8 @@ The content query is streamed straight to the HTTP response; a batch is never bu
 ### Ack and resend
 
 - `Ack(batch_id)`, in one transaction: mark the batch `acked` and set the cursor's `acked_no = to_no`. If the cursor is behind purged history for the channel, neither `Next` nor `Ack` cuts or acks an empty batch: the peer is marked `needs_load` and the hub answers `reload_required`.
-- Delivery-gap detection uses the per-channel `purge_watermark:<channel>` in `hs_meta` when the `purge_watermark` sentinel exists: any purged transaction for the channel above `acked_no` is a gap. Migration `00015_purge_watermark_seed.sql` seeds the sentinel and a per-channel high-water baseline from existing sender cursors on upgrade when the sentinel is absent and cursors exist: `max(acked_no)` over all cursor rows for the channel (all peer states, including disabled, blocked and abandoned zero cursors, count), capped at the globally oldest retained `commit_no` minus one and at zero. A cursor below it is behind purged history, while the caught-up high cursor is not false-gapped when another channel interleaves lower commit numbers; after an upgrade, a store whose cursor is below the seeded baseline (for example a store behind a caught-up peer, or a stale, disabled, blocked or zero cursor) is therefore marked `needs_load` and reloads its hub-to-store tables on its next hello. Loading sets a new cursor at least the watermark and rewind clamps to oldest retained minus one. A channel with no cursor rows gets no channel key (treated as zero), and fresh databases with no cursors are left unseeded for the first exact purge to record. If every cursor on a channel is itself below purged history there is no higher peer to reveal it, so an all-behind pre-upgrade channel is not detected until a later purge raises the watermark. A binary rollback to a release whose janitor purges without maintaining these keys leaves stale under-reporting watermarks on roll-forward; clear the sentinel and channel keys (falling back to the conservative retained-history check) or reload affected peers before resuming incremental delivery (upgrade runbook).
-- Before any sentinel exists (a fresh database before its first purge, or manually deleted metadata), an advanced cursor (`acked_no > 0`) is compared with the channel's oldest retained `commit_no`; another channel retaining a lower `commit_no` does not mask purged history on this channel because commit numbers are shared across channels. A cursor still at zero or absent uses the global oldest retained `commit_no` instead, and a fresh channel with no cursor row is not a gap. This fallback is heuristic only when the sentinel was deleted after purges: the seeded/recorded watermark path is exact.
 - Committed transactions never change, so resending re-runs the content query over the stored `(from_no, to_no]` and returns the same rows. A route change between attempts is safe because the receiver deduplicates by `batch_id`.
-- A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked` for that channel. The sender does not resend it or change its status back to `sent` (the hub's pull answers `204`, the agent's push returns `blocked`) until an operator resolves it with `hubsync admin batch retry|skip` (section 8); `retry` resets attempts and makes it ready again.
+- A batch that fails more than `max_attempts` (default 10) moves to `failed` and the peer to `blocked`. Operators resolve it with `hubsync admin batch retry|skip` (section 8).
 - One unacked batch per peer and channel (stop-and-wait), enforced by the unique partial index on `hs_batch`. Different channels run in parallel.
 
 ### Go interface
@@ -589,14 +566,13 @@ Channels decide order and priority; routes decide destinations. Every synced tab
 ### Route semantics
 
 - A route is `(table_name, from_group, to_group, filter_expr, lww)`. `from_group` is the group of the row's `origin` node; `to_group` is the group of the target.
-- `filter_expr` is a SQL boolean expression over `o.row_data`, `o.pk`, `o.op` and the bound parameter `:target` (the target node id). Example: `o.row_data->>'store_id' = :target`. `o.row_data` and `o.pk` are JSON objects whose keys are the exact catalog column names, so a wrong-case key matches no row; `admin plan` rejects a filter that references a key not present as an exact column name (`filter_unknown_column`), including keys read through parentheses or casts around `o.row_data`/`o.pk`. The per-table filter `EXPLAIN` substitutes the quoted table identifier and the filter in one pass, so a legal table name containing placeholder-like text such as `{{filter}}` is kept verbatim, and it binds its `plan-check` argument only when the filter references `:target`, so a filter without `:target` still reaches the seq-scan check instead of failing argument binding. Both filter `EXPLAIN` transactions pin `standard_conforming_strings = on` before running, so a legal filter literal containing a backslash is validated as written under a role or database default of off.
+- `filter_expr` is a SQL boolean expression over `o.row_data`, `o.pk`, `o.op` and the bound parameter `:target` (the target node id). Example: `o.row_data->>'store_id' = :target`.
 - Filter columns must be immutable after insert (section 3), because an update that moves a row between targets is not detected.
 - The hub is the only node that evaluates filters for hub to store traffic. A spoke pushes every row of a table that has a route from its group to `hub`.
 - The hub enforces that rule on every pushed batch and never trusts the agent: it applies and relays a pushed row only when an enabled route sends its table from the pushing node's group to `hub`. Any other row (a table with no such route, including a table routed only `hub to store`) is skipped, not applied, not relayed and not failed; the batch is still acknowledged and the skip is counted in `hubsync_rows_skipped_total{channel,table,reason}`. The hub also writes an `hs_meta` record `push_skipped:<node_id>` (push_error-style JSON, no row data) so the console shows the node pushing unrouted rows, and logs a rate-limited WARN per node and table plus an ERROR-level hourly summary.
 - A `store to store` route makes the hub relay: the hub applier copies those rows into the hub outbox with their original origin (section 8), and the router sends them to every other store. For a losing LWW row (`local_won`) the hub instead relays its winning row with origin = the hub node id so the sender converges; ordinary rows never go back to their origin.
 - Filters are written by trusted administrators. `hubsync admin plan` rejects `;`, `--`, `/*` and any expression that fails `EXPLAIN` against the generated query, but it is not a sandbox.
 - In the sync config a route lists `tables` and explicit `flows` (`store->hub`, `hub->store`, `store->store`); each table x flow becomes one `hs_route` row. `store->store` means hub relay and requires `store->hub`. Filters are allowed only on flows into stores.
-- When one table has both a `hub->store` route and a `store->store` route, their filters must be identical after normalization (unquoted words case-folded and formatting whitespace outside string literals ignored, literal contents exact); config validation (`syncconf.Parse`) and `admin plan`/`apply` reject the file naming the table and both routes otherwise. A store initial load has no row origin to choose between the two filters (section 9), so differing filters would over-deliver rows or include rows a route's filter excludes.
 
 ### Example routes
 
@@ -626,8 +602,6 @@ WHERE t.channel = 'catalog' AND t.commit_no > $from_no AND t.commit_no <= $to_no
   )
 ORDER BY t.commit_no, o.seq;
 ```
-
-The outbox cutter's batch cut, count/content read and ack transactions, and the console spoke-detail first-row lookup, pin `standard_conforming_strings = on` as their first statement, so the generated predicate's table and group literals and route-filter string literals keep backslashes literal regardless of the hub role or database default.
 
 On an agent the predicate is simpler: every row of the channel whose table has a route from the agent's group to `hub`.
 
@@ -667,12 +641,12 @@ A table may also set `owner_key: <column>` to require each pushed row's value in
 | Table channel change | blocked (the drained channel-move procedure is not implemented); `apply` refuses it even with `--confirm` |
 | Channel remove | blocked while a table in the desired file uses it, or while the hub has an undelivered backlog for it (an open `hs_batch` or a committed `hs_txn` not yet acked by every counted store peer); otherwise confirm |
 
-`apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one. For a channel remove, the hub backlog check reads the hub's sender-side `hs_batch` and `hs_txn`/`hs_cursor` rows for the channel: any open batch (`ready`, `sent`, `failed`) for a counted store peer blocks, as does any committed `hs_txn` above the `acked_no` of a store peer that still holds the purge floor (active stores, plus `disabled`/`blocked` stores seen within `max_outbox_age`; `needs_load`/`loading` stores take a load snapshot). Rows already acked by every counted peer do not block even while retained history has not been purged. The check covers the hub's sending side only: a `store->hub` backlog lives in the spoke's own outbox and is not visible to `admin plan`, so drain and verify spokes before removing a channel that carries store-to-hub routes. Agents only pull channels whose `hs_channel.enabled` is true (`sql/agent_channels.sql`): drain and remove a channel while it is still enabled; if you disable it first, agents stop pulling it, the hub backlog cannot drain, and the channel remove stays blocked until it is re-enabled and drained.
+`apply` refuses to run while any `blocked` change is present, even with `--confirm`. `plan` prints the `admin backfill` command for every route that needs one. For a channel remove, the hub backlog check reads the hub's sender-side `hs_batch` and `hs_txn`/`hs_cursor` rows for the channel: any open batch (`ready`, `sent`, `failed`) blocks, as does any committed `hs_txn` above the `acked_no` of a store peer that still holds the purge floor (active stores, plus `disabled`/`blocked` stores seen within `max_outbox_age`; `needs_load`/`loading` stores take a load snapshot). Rows already acked by every counted peer do not block even while retained history has not been purged. The check covers the hub's sending side only: a `store->hub` backlog lives in the spoke's own outbox and is not visible to `admin plan`, so drain and verify spokes before removing a channel that carries store-to-hub routes.
 
 ### Configuration distribution
 
 - The hub keeps channels, tables, routes and nodes in `hs_channel`, `hs_table`, `hs_route` and `hs_node`. `hubsync admin apply` writes the changes in one transaction and bumps `hs_meta.config_version` by one when anything changed; a no-op apply leaves it unchanged. Node registration does not bump it.
-- Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when it is behind. Agents apply `hs_table` changes and enabled LWW route changes by installing or removing capture and touch triggers through the same code as `admin capture install`.
+- Agents send their known `config_version` in `/v1/hello` and fetch `/v1/config` when it is behind. Agents apply `hs_table` changes by installing or removing triggers through the same code as `admin capture install`.
 - A route added or enabled applies to transactions that commit from then on. Existing rows are not sent unless an operator runs `hubsync admin backfill --table T --node N` (section 9). `admin plan` flags it and `admin apply` requires `--confirm`.
 - A disabled route stops sending immediately; rows already in the outbox for it are skipped, not queued.
 - Moving a table to another channel is refused: `admin plan` classifies it as `blocked` and `admin apply` refuses it even with `--confirm`, because the drained channel-move procedure (pause capture for the table, wait until both channels are fully acked by every active peer, then switch) is not implemented. Do not edit `hs_table` by hand.
@@ -696,7 +670,6 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 - Each node has a random 256-bit API token. The hub stores only its SHA-256 (`hs_node.token_hash`).
 - Requests carry `Authorization: Bearer <token>` and `X-Node-Id: <node_id>`. The hub rejects a token used with another node id.
-- Failed authentications are charged to a per-IP and a per-(IP, node id) token bucket after token verification fails. Checking both buckets and consuming one token from each is one atomic step, so a concurrent burst of wrong-token requests cannot all pass the check before any failure is recorded; a valid current or grace token never consults the buckets.
 - Optional agent mTLS: with `hub.tls_client_ca_file` set, the hub also requires a client certificate whose CN, DNS SAN or URI SAN equals the node id (`docs/runbooks/tls.md`). The bearer token is required either way.
 - `hubsync admin node token rotate --node N` issues a new token; the old one stays valid for `token_grace` (default 24 h). `--token-file PATH` preflights the destination before committing the new hash and writes the plaintext with mode `0400` (atomic sibling replacement, keeping symlinks and existing owner/group).
 
@@ -704,14 +677,14 @@ The agent is always the HTTP client. All endpoints are under `/v1`, served over 
 
 | Method and path | Caller | Purpose |
 | --- | --- | --- |
-| `POST /v1/hello` | agent | Heartbeat and handshake. Sends `schema_version`, `config_version`, agent version, clock, per-channel outbox lag, and an optional `telemetry` object of agent gauges (D-027). Returns server time, current `config_version`, node status, per-channel `retry_after_s` hints, and directives such as `reload_required` and (while loading with an operator override) `skip_outbox_drain`; unknown directives are ignored by older agents. The skip-drain override is read in a statement after the node UPDATE, and an `active` node hello clears any stale `reload_skip_outbox_drain:<node>` key |
+| `POST /v1/hello` | agent | Heartbeat and handshake. Sends `schema_version`, `config_version`, agent version, clock, per-channel outbox lag, and an optional `telemetry` object of agent gauges (D-027). Returns server time, current `config_version`, node status, per-channel `retry_after_s` hints, and directives such as `reload_required` |
 | `GET /v1/config?since=N` | agent | Channels, tables, routes and settings; `304` when unchanged |
-| `POST /v1/push?channel=C` | agent | Send one batch of channel C to the hub (header line plus row lines). Accepted for `active`, `needs_load` and `loading` nodes; `blocked`/`disabled` get `403 node_blocked` |
-| `GET /v1/pull?channel=C` | agent | Receive the next batch of channel C for this node, or `204` when nothing is pending. Without `channel`, the hub picks the highest-priority channel with pending data. Rejected with `409 reload_required` for `needs_load`/`loading` nodes |
+| `POST /v1/push?channel=C` | agent | Send one batch of channel C to the hub (header line plus row lines) |
+| `GET /v1/pull?channel=C` | agent | Receive the next batch of channel C for this node, or `204` when nothing is pending. Without `channel`, the hub picks the highest-priority channel with pending data |
 | `POST /v1/ack` | agent | Report the outcome of a pulled batch: `{"batch_id", "result": "applied", "duplicate" or "failed", "error"?}`. `error` is allowed only with `failed` (truncated to 500 characters, never row data). `failed` makes the hub count an attempt on the batch (section 8); the reply is `{"result":"failed"}`, or `{"result":"blocked"}` once attempts exceed `max_attempts` |
 | `POST /v1/load/begin` | agent | Start an initial load: the hub sets the node `loading`, holds a `REPEATABLE READ` transaction that exports a snapshot, reads `K` per channel that has a matching route into the node's group in it (`hub->store`; for a store also `store->store`), and returns `{"load_id","snapshot","channels":{"catalog":K},"tables":[{"table","filter"}]}`. A load not finished within `load_ttl` (default 30 min) is released. At most `max_concurrent_loads` (default 2) run at once; more get `429 channel_busy` |
 | `GET /v1/load/{table}?snapshot=ID` | agent | Stream a table for initial load (section 9); also needs the `X-Load-Id` header from `begin` |
-| `POST /v1/load/finish` | agent | `{"load_id"}`: verifies the node is still `loading` (rejecting with `403 node_blocked` if `disabled`/`blocked` or `409 reload_required` if `needs_load` and releasing the snapshot), retires any open `hs_batch` rows for the node, deletes any `reload_skip_outbox_drain:<node>` override, sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
+| `POST /v1/load/finish` | agent | `{"load_id"}`: verifies the node is still `loading` (rejecting with `403 node_blocked` if `disabled`/`blocked` or `409 reload_required` if `needs_load` and releasing the snapshot), retires any open `hs_batch` rows for the node, sets `hs_cursor.acked_no = K` per channel, sets the node `active` and releases the snapshot. Idempotent for one minute |
 | `GET /healthz`, `GET /readyz` | probes | Liveness and readiness (hub: database reachable) |
 | `GET /metrics` | monitoring | Prometheus metrics, on the admin listener only |
 
@@ -723,21 +696,21 @@ The hub also exposes `hubsync_peer_reported_lag_seconds{peer,channel}` from the 
 
 All numeric fields are optional and absent means unknown: `uptime_s` (agent process uptime), `disk_free_bytes` and `disk_total_bytes` (filesystem holding the Postgres data directory, only when the agent config sets `data_dir`), `db_bytes` (`pg_database_size(current_database())`), `outbox_rows` (estimated rows in the local `hs_outbox` partitions), `outbox_oldest_age_s` (age of the oldest retained `hs_txn`), `capture_mean_ms` (mean time per call of the capture functions since PostgreSQL last reset the function statistics, from `pg_stat_user_functions` when `track_functions` is `pl` or `all`; absent otherwise, no percentiles and no write-path instrumentation), `memory_bytes` (Go runtime `Sys`), `goroutines`, `oldest_open_txn_age_s` (oldest non-idle transaction in `pg_stat_activity` for this database), `compression` (`zstd` or `gzip`), `rtt_ms` (EWMA of the agent's previous hello round trip), `retries` and `timeouts` (failed and timed-out hub requests since process start), `sent_today_rows` and `received_today_rows` (rows pushed and applied since 00:00 UTC, kept in memory and reset at midnight UTC), `backlog_rows` and `backlog_txns` (local `hs_txn` rows above `hs_cursor.acked_no` for peer `hub`). The per-channel `lag` object (existing `pending_txns`, `oldest_age_s`) is now filled from the local `hs_txn` and `hs_cursor` rows.
 
-D-037 adds agent-side call measurements over a 5 minute rolling window: `push_mean_ms`, `pull_mean_ms` and `apply_mean_ms` (mean of successful `/v1/push` and `/v1/pull` round trips up to the response headers, and of applied pulled batches; absent when the window holds no sample), `attempts_total` and `retries_total` (hub requests since process start and those that ended in a transport error, timeout, 429 or 5xx, so their ratio is the retry rate shown on the spoke detail and in the console Performance network table, clamped to 0..1 and null until both counters are reported with `attempts_total` above zero), and `paced_seconds` (seconds the hub imposed with `429 channel_busy` `Retry-After` in the window; the console groups paced spokes with behind in the Spokes filter/counts, Overview banner/tiles/worst-behind and in-memory behind history). These optional fields are dropped individually when negative, non-finite or out of bounds, logged at debug; the rest of the report is kept. The hub also stores `clock_offset_ms` (the agent's `clock` minus the hub's receive time in whole milliseconds, only when within 366 days; never taken from the agent's report). D-037 item 4: when a `/v1/push` is rejected with `apply_failed`, `too_large` or `bad_batch`, the hub writes `hs_meta` key `push_error:<node_id>` as JSON `{"at","code","message","channel"}` (message sanitised, no row data, at most 500 characters) and deletes the key on the next successful push from that node; the console and `hubsync status` show the node as failing with the stored message until then.
+D-037 adds agent-side call measurements over a 5 minute rolling window: `push_mean_ms`, `pull_mean_ms` and `apply_mean_ms` (mean of successful `/v1/push` and `/v1/pull` round trips up to the response headers, and of applied pulled batches; absent when the window holds no sample), `attempts_total` and `retries_total` (hub requests since process start and those that ended in a transport error, timeout, 429 or 5xx, so their ratio is the retry rate), and `paced_seconds` (seconds the hub imposed with `429 channel_busy` `Retry-After` in the window). These optional fields are dropped individually when negative, non-finite or out of bounds, logged at debug; the rest of the report is kept. The hub also stores `clock_offset_ms` (the agent's `clock` minus the hub's receive time in whole milliseconds, only when within 366 days; never taken from the agent's report). D-037 item 4: when a `/v1/push` is rejected with `apply_failed`, `too_large` or `bad_batch`, the hub writes `hs_meta` key `push_error:<node_id>` as JSON `{"at","code","message","channel"}` (message sanitised, no row data, at most 500 characters) and deletes the key on the next successful push from that node; the console and `hubsync status` show the node as failing with the stored message until then.
 
 ### Batch wire format
 
 The first line is the header. Each following line is one outbox row, ordered by commit number and then `seq`. Rows of one transaction are contiguous.
 
 ```json
-{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":15,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
+{"batch_id":"0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e5f","node":"store-017","channel":"trading","schema_version":12,"from_no":88120,"to_no":88121,"txn_count":1,"row_count":2}
 {"c":88121,"seq":4802,"origin":"store-017","t":"public.sale","op":"I","pk":{"site_id":17,"sale_id":9001},"row":{"site_id":17,"sale_id":9001,"total":"125000.00","paid_at":"2026-12-16T02:11:09Z"}}
 {"c":88121,"seq":4803,"origin":"store-017","t":"public.sale_line","op":"I","pk":{"site_id":17,"sale_id":9001,"line_no":1},"row":{"site_id":17,"sale_id":9001,"line_no":1,"item_id":5521,"qty":"2"}}
 ```
 
 - `row_count` and `txn_count` in the header count the rows and transactions in this body, after routing. The sender counts them over the same content query inside the same `REPEATABLE READ` transaction as the stream. The receiver verifies `row_count` and that every `c` lies in `(from_no, to_no]`; a mismatch is a `400` and nothing is applied.
 - Rows go straight from the decoder into `COPY` on the receiver (section 8). Values stay JSON text end to end: never decode numbers into `float64`.
-- When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. This applies to `DELETE` rows as well as `I`/`U` rows. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
+- When a captured row has a scalar jsonb column holding the JSON null literal, its `row` object carries one extra top-level key, `hs_fx_key()` (migration 00007: `hubsync.row_text.v1.` plus 52 underscores), mapping those columns to `"null"`. The key is not a column: receivers strip it before validating columns and apply it (section 8), and rows without it are unchanged. An old receiver rejects such a row with `schema_mismatch` and holds the batch, so the hub is upgraded before spokes (section 10); batches from an old agent carry no marker and apply to a new hub unchanged.
 - Batch ids are UUIDv7 generated by the sender.
 
 ### Error envelope and behaviour
@@ -750,10 +723,10 @@ Errors are `{"error": {"code": "...", "message": "...", "retry_after_s": 30}}`.
 | 401 | `unauthorized` | Bad token or node id | Back off 5 min, log loudly |
 | 403 | `node_blocked` | Node disabled or blocked (rejected `/hello` does not update `last_seen` or `schema_version`) | Stop syncing, keep retrying `/hello` every 5 min |
 | 409 | `schema_mismatch` | Payload has a column the receiver lacks | Hold the batch, retry after `retry_after_s`; never drop columns |
-| 409 | `reload_required` | Pull or load rejected because the node is `needs_load` or `loading` (push is still accepted so the loader can drain local writes) | Start the load flow |
+| 409 | `reload_required` | Node must run an initial load | Start the load flow |
 | 413 | `too_large` | Compressed body over `hub.max_compressed_body`, decompressed body over `hub.max_uncompressed_body` (default 1 GiB), or decompression ratio over `hub.max_decompression_ratio` | Cannot happen within `max_txn_rows`; alert |
 | 422 | `apply_failed` | Apply failed after the in-transaction fallback | Count an attempt; at `max_attempts` mark `failed` |
-| 429 | `channel_busy` | Hub admission control for this channel (that store's own unacked hub-outbox rows over `channel_backlog_limit`, or apply workers busy), a full request-class pool (including `/hello` and `/config`), or failed-auth rate limiting. The backlog gate counts every committed `hs_txn` of the channel above that store's cursor, including transactions relayed by the hub from rows that store itself originated; a stuck or blocked pull on the channel cannot drain it, so that store's pushes on the channel are rejected too. | Wait `retry_after_s` (the agent adds reconnect jitter), keep other channels running; data waits safely in the spoke outbox |
+| 429 | `channel_busy` | Hub admission control for this channel (that store's own unacked hub-outbox rows over `channel_backlog_limit`, or apply workers busy), a full request-class pool (including `/hello` and `/config`), or failed-auth rate limiting | Wait `retry_after_s` (the agent adds reconnect jitter), keep other channels running; data waits safely in the spoke outbox |
 | 503 | `unavailable` | Hub overloaded or draining | Back off with jitter |
 
 ### Agent cycle
@@ -830,9 +803,9 @@ ON CONFLICT (store_id, stocktake_id, line_no) DO UPDATE
 -- the delete step uses the same CTE with l.op = 'D' and DELETE ... USING
 ```
 
-`hs_stage.pk` is jsonb, so `DISTINCT ON (pk)` compares the key's text. That is one key per value for most types, but not for a primary-key column whose text differs between sessions or nodes: `timestamp`, `timestamptz`, `float4`, `float8`, `money` and `json`, also behind a domain (the same list as the `pk_type_not_canonical` warning, D-035). The same `timestamptz` instant can arrive as `...T00:00:00+00:00` and as `...T01:00:00+01:00`. For a table with such a key column the collapse groups by the decoded key columns instead: `DISTINCT ON (k.col, ...)` over `LATERAL jsonb_populate_record(NULL::<table>, s.pk) k`, in the fast upsert, the LWW upsert and conflict log, and both relay statements that collapse per key. Tables with any other key keep grouping by `pk`, which costs nothing extra. The delete step already compares decoded values. The sequential path always compared decoded values, so both paths agree on spelled-differently keys.
+`hs_stage.pk` is jsonb, so `DISTINCT ON (pk)` compares the key's text. That is one key per value for most types, but not for a primary-key column whose text differs between sessions or nodes: `timestamp`, `timestamptz`, `float4`, `float8`, `money` and `json`, also behind a domain (the same list as the `pk_type_not_canonical` warning, D-035). The same `timestamptz` instant can arrive as `...T00:00:00+00:00` and as `...T01:00:00+01:00`. For a table with such a key column the collapse groups by the decoded key columns instead: `DISTINCT ON (k.col, ...)` over `LATERAL jsonb_populate_record(NULL::<table>, s.pk) k`, in the fast upsert, the LWW upsert and conflict log, and both relay statements. Tables with any other key keep grouping by `pk`, which costs nothing extra. The delete step already compares decoded values. The sequential path always compared decoded values, so both paths agree on spelled-differently keys.
 
-For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. On a DELETE row, `row_data` is used by route filters, origin checks and relay, not by the upsert, so a marker key there is accepted and skipped; deletes match rows by `pk`. Batches without the marker key apply unchanged. Primary keys are decoded the same way from `pk`: primary-key columns are `NOT NULL`, so a JSON null in `pk` for a `jsonb` key column is the JSON null literal rather than SQL NULL (deletes, the LWW conflict-log and relay key joins, `admin conflicts accept` and `admin lww purge-tombstones` all match it as that value). The apply transaction pins `standard_conforming_strings = on`, as do the admin conflict-accept, backfill, purge-tombstones, capture-install/remove and plan filter-EXPLAIN transactions, the outbox cutter's batch cut, count/content read and ack transactions, and the console spoke-detail batch lookup, so generated column-name and routing-predicate string literals keep backslashes literal regardless of session, role or database defaults.
+For value fidelity the applier treats `hs_fx_key()` as a known but non-writable key of `row_data`, excludes it from the column key set, and passes each column through `hs_fx_col(value, row_data, column)` when building the upsert; that returns the populated value normally and the marker's jsonb value for a marked scalar jsonb column (the JSON null literal) on the fast path, the sequential path and LWW tables alike. Batches without the marker key apply unchanged.
 
 The column list is cached per table from `pg_attribute`, excluding generated and dropped columns, and intersected with the keys present in the incoming rows, so omitted columns take their defaults. `GENERATED ALWAYS AS IDENTITY` columns are not excluded: the origin's value is data, so an `INSERT` that lists one uses `OVERRIDING SYSTEM VALUE` on both paths, and an existing row keeps its local identity value on conflict. `GENERATED ALWAYS AS (expr) STORED` columns stay excluded. If an incoming row has a key that is not a local column, the whole batch is rejected with `schema_mismatch` (409); a column is never dropped silently.
 
@@ -840,7 +813,7 @@ The column list is cached per table from `pg_attribute`, excluding generated and
 
 Rows are applied one statement per row, in commit-number and `seq` order, exactly as the origin wrote them. The applier uses it:
 
-- always for tables with a unique constraint, a unique index (including a partial unique index) or an exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
+- always for tables with a unique constraint or exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
 - for the whole batch, once, when the fast path raises `unique_violation` or `exclusion_violation`: roll back, then retry the batch on the sequential path in a new transaction.
 
 If any table in a batch needs the sequential path, the whole batch (all tables) is applied sequentially in commit order. Mixing the paths is not allowed: a sequential parent's replayed `DELETE` could cascade away rows that a fast child table wrote for a later transaction.
@@ -849,7 +822,7 @@ T-APPLY-6 checks that both paths produce identical tables for random change sequ
 
 ### Relay
 
-On the hub, after the data steps, the applier copies the relay rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n, bytes)` with the inserted rows' summed `pg_column_size(row_data)`. Non-LWW relay tables normally relay one collapsed row per key (the last change). A non-LWW relay table with a secondary unique constraint, unique index or exclusion constraint is applied sequentially because intermediate states can matter (for example a unique-value swap), so it relays every staged row in commit-number and `seq` order; the receiving store also takes the sequential path and replays those states. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order. On an LWW table, a row that took effect keeps its origin; when the incoming row loses at the hub (`local_won`) the hub relays its post-apply winning row with `origin = hub` so the sender receives it and converges. Ordinary relayed rows still never go back to their origin. The relayed LWW `row_data` has the same value fidelity as a captured row (`hs_fx_merge(row, to_jsonb(row))`, section 4): float `-0`, a JSON null in a `jsonb` column and an XML declaration reach the other stores. The test for "the incoming row took effect" compares plain `to_jsonb` on both sides, so for two rows with an equal version it cannot tell those values apart; it decides only the origin a row is relayed under, never its contents.
+On the hub, after the data steps, the applier copies the collapsed rows of relay tables (tables with a `store to store` route) into `hs_outbox` with their original `origin`, then calls `hs_register(channel, n)`. The hub transaction takes the hub's commit ticket, so relayed changes reach other stores in hub commit order. On an LWW table, a row that took effect keeps its origin; when the incoming row loses at the hub (`local_won`) the hub relays its post-apply winning row with `origin = hub` so the sender receives it and converges. Ordinary relayed rows still never go back to their origin. The relayed LWW `row_data` has the same value fidelity as a captured row (`hs_fx_merge(row, to_jsonb(row))`, section 4): float `-0`, a JSON null in a `jsonb` column and an XML declaration reach the other stores. The test for "the incoming row took effect" compares plain `to_jsonb` on both sides, so for two rows with an equal version it cannot tell those values apart; it decides only the origin a row is relayed under, never its contents.
 
 ### Conflict policy by table class
 
@@ -868,19 +841,19 @@ WHERE (EXCLUDED.updated_at, EXCLUDED.updated_by) > (customer.updated_at, custome
 ```
 
 - Before that upsert, one statement joins the collapsed rows to existing local rows that differ and writes each one to `hs_conflict_log` with both versions and the decision. Losing writes are never silent.
-- `hs_touch()` is a `BEFORE INSERT OR UPDATE` row trigger that sets `updated_by = current_setting('hubsync.node_id')`, and does nothing while `hubsync.applying = on`. On INSERT it sets `updated_at = clock_timestamp()`; on UPDATE it is monotonic: `updated_at = greatest(clock_timestamp(), OLD.updated_at + interval '1 microsecond')`, so a lagging node clock never moves a row's version backwards after it applied a newer remote row. `admin capture install` and agent config reconciliation install `hs_touch` and `hs_lww_nodelete` only while the table has an enabled LWW route, and remove them otherwise. While LWW is off, local writes get no touch stamping and hard DELETEs are not blocked; rows written or deleted in that window keep ordinary table semantics, and after re-enabling LWW those rows keep whatever `updated_at`/`updated_by` they then have. Re-run `admin backfill --table T` for rows that need to propagate after re-enabling, and expect LWW comparisons for rows stamped while LWW was off to use those stale versions, so they can lose to a newer version and be recorded in `hs_conflict_log`.
+- `hs_touch()` is a `BEFORE INSERT OR UPDATE` row trigger that sets `updated_by = current_setting('hubsync.node_id')`, and does nothing while `hubsync.applying = on`. On INSERT it sets `updated_at = clock_timestamp()`; on UPDATE it is monotonic: `updated_at = greatest(clock_timestamp(), OLD.updated_at + interval '1 microsecond')`, so a lagging node clock never moves a row's version backwards after it applied a newer remote row.
 - Shared tables use soft delete (`deleted_at`). A hard `DELETE` on an LWW table fails the batch as `apply_failed`.
 - Clock skew decides LWW winners. Run NTP on every node and alert when a node's clock differs from the hub's by more than 2 s (reported in `/v1/hello`).
-- Future timestamp guard: the hub rejects an LWW row whose `updated_at` is greater than hub now plus `hub.lww_max_future_skew` (default 5m; 0 disables). Rejection goes through the existing `on_row_error` path (`block` or `dead_letter`) with the distinct internal classification `future_updated_at`; timestamps are never clamped, because clamping would make nodes disagree. `hubsync admin backfill` applies the same guard only when the table has an `updated_at` column of type `timestamp with time zone` (the exact type LWW requires) and refuses to emit such rows unless `--allow-future-timestamps` is given. A table whose `updated_at` is another type (text, integer, date, `timestamp without time zone`, and so on) is not cast or guarded; its rows are backfilled as ordinary data.
-- Conflict operability: `hubsync admin conflicts list|show` inspect `hs_conflict_log`; `hubsync admin conflicts accept ID` re-emits the losing incoming row of a `local_won` conflict with a fresh version stamped by the node (and relays it) so it wins everywhere, recording the operator in the conflict row. It locks the local row it reads to stamp the version (and the upsert is version-guarded, retrying against a concurrently inserted row), so a concurrent local write is never overwritten by an older version and local and relayed data stay ordered. The fresh stamp is rounded up to one unit of the `updated_at` column's stored precision (1 µs for the default timestamp, 1 ms for `timestamptz(3)`, 1 s for `timestamptz(0)`), so it remains strictly greater after storage on reduced-precision columns and the emitted outbox row carries the same value as the stored local row; if the conflicting row is still unreadable after three attempts (for example a mismatched conflict primary key or row-level security), accept fails with a clear error instead of retrying forever.
-- Tombstone GC: `hubsync admin lww purge-tombstones --older-than DUR` is a dry run by default. With `--confirm` it hard-deletes LWW rows whose `deleted_at` is older than the retention only when the hub cursor of every store peer that still expects incremental delivery has passed the hub commit that carried the deletion. Active peers always count; `disabled` and `blocked` peers count while within `hub.max_outbox_age` of their `last_seen` (or `created_at`), and a stale one still counts unless its cursor is below the channel's `purge_watermark:<channel>` in `hs_meta` (a missing or non-numeric watermark counts as 0, so it still counts) because below the watermark the delivery-gap check forces a load before incremental rows can resume; `needs_load` and `loading` peers take a fresh snapshot instead. If that commit cannot be proven from retained outbox history the row is refused; the proof decodes both the live tombstone candidate's primary key and the retained outbox `pk` to the table's primary-key column values (`jsonb_populate_record`, preserving a JSON-null `jsonb` key) rather than comparing JSON text, so a `timestamptz` key rendered in a different session `TimeZone`/offset or another non-canonical key spelling still matches its deletion commit. The purge transaction pins `standard_conforming_strings = on`, so quoted primary-key column names in the generated proof and delete statements parse identically regardless of session or role defaults. Hard delete runs with `hubsync.applying = 'on'` and `hs_lww_nodelete` permits it, so it is not captured. Hard-deleting a tombstone discards the version fence for that key, and the cursor check does not see a store's local `store->hub` outbox: a stale or offline store can still hold an older unacked outbox write for the key, and a store about to reload drains its pending local outbox batches for the tables it will replace before taking the snapshot (section 9), so such a write can reach the hub after the tombstone was purged. With no row left at the hub to lose the comparison, the older row is inserted and relayed, resurrecting the deleted row; the same happens whenever any store still has an older unsent outbox write for a purged key. Before `--confirm`, ensure spokes are caught up and drained (or their old outbox rows resolved), especially for shared store-writable LWW tables.
+- Future timestamp guard: the hub rejects an LWW row whose `updated_at` is greater than hub now plus `hub.lww_max_future_skew` (default 5m; 0 disables). Rejection goes through the existing `on_row_error` path (`block` or `dead_letter`) with the distinct internal classification `future_updated_at`; timestamps are never clamped, because clamping would make nodes disagree. `hubsync admin backfill` applies the same guard and refuses to emit such rows unless `--allow-future-timestamps` is given.
+- Conflict operability: `hubsync admin conflicts list|show` inspect `hs_conflict_log`; `hubsync admin conflicts accept ID` re-emits the losing incoming row of a `local_won` conflict with a fresh version stamped by the node (and relays it) so it wins everywhere, recording the operator in the conflict row.
+- Tombstone GC: `hubsync admin lww purge-tombstones --older-than DUR` is a dry run by default. With `--confirm` it hard-deletes LWW rows whose `deleted_at` is older than the retention only when the hub cursor of every store peer that still expects incremental delivery has passed the hub commit that carried the deletion. Active peers always count; `disabled` and `blocked` peers count only while within `hub.max_outbox_age` of their `last_seen` (or `created_at`), matching the janitor purge floor; `needs_load` and `loading` peers take a fresh snapshot instead. If that commit cannot be proven from retained outbox history the row is refused. Hard delete runs with `hubsync.applying = 'on'` and `hs_lww_nodelete` permits it, so it is not captured.
 - Other unique constraints (for example a unique email) can still conflict across nodes. They surface as `apply_failed`; v1 does not resolve them.
 
 ### Failed batches
 
 - A failure rolls back the whole batch transaction. The agent retries with backoff up to `max_attempts` (default 10), then the batch becomes `failed` and the peer `blocked` for that channel. Other channels keep flowing.
 - For a batch pulled by a spoke the batch state lives on the hub, so the spoke reports an apply failure with `POST /v1/ack` result `failed`; the hub counts the attempt, and after `max_attempts` the batch is `failed` and the hub stops serving that channel to that node (`204`) until an operator runs `admin batch retry` or `skip`.
-- `on_row_error` setting: `block` (default) keeps the channel blocked until an operator acts; `dead_letter` bisects the batch by transaction, writes failing transactions whole to `hs_dead_letter`, and applies the rest. A transaction is never partly applied. During bisection, deferrable foreign key, unique and exclusion constraints on permanent tables in schemas the applier role can use are set `IMMEDIATE` per candidate transaction and back to `DEFERRED`, so a deferred violation is attributed to the transaction that caused it; temporary and inaccessible schemas are ignored and constraint triggers are not fired early. Only SQLSTATE class 23 (integrity constraint violation) failures from forcing those constraints are dead-letterable; any other error there (for example an undefined constraint race, permission failure or cancellation) aborts bisection and rolls the whole batch back to retry as in block mode.
+- `on_row_error` setting: `block` (default) keeps the channel blocked until an operator acts; `dead_letter` bisects the batch by transaction, writes failing transactions whole to `hs_dead_letter`, and applies the rest. A transaction is never partly applied. During bisection, deferrable foreign key, unique and exclusion constraints on permanent tables in schemas the applier role can use are set `IMMEDIATE` per candidate transaction and back to `DEFERRED`, so a deferred violation is attributed to the transaction that caused it; temporary and inaccessible schemas are ignored and constraint triggers are not fired early.
 - `hubsync admin batch retry ID` clears `failed` and retries; `hubsync admin batch skip ID` marks it acked and advances the cursor, and records who did it. Skipping loses data on purpose and is logged at `WARN`.
 - `hubsync admin deadletter replay ID` re-applies the stored transaction through the normal applier path with a deterministic replay batch id derived from the dead-letter id (enforcing hub route, origin and `owner_key` checks using the peer from `hs_applied_batch` and relaying on the hub), serialized per dead letter with an advisory lock, and marks it `replayed` with the operator; `hubsync admin deadletter discard ID` marks it `discarded` with the operator. Both refuse a dead letter that is no longer `pending`.
 
@@ -894,35 +867,33 @@ A node enters `needs_load` when it is registered, when it was offline past `max_
 
 ### Hub to spoke: snapshot load
 
-1. The agent calls `/hello`; the hub answers `reload_required` and the node is `needs_load` or `loading`. Load preconditions: the local database needs a local `hs_node` row for the agent's node id (from `admin init`/registration) and the agent's database pool needs at least 2 connections, because the load transaction holds the table locks while drain and cutoff/cursor queries run as short statements on another pool connection. Before calling `/v1/load/begin`, the agent syncs config, reads the tables the load will replace and their channels from its local routes, and first drains those channels on the pool without table locks for up to four passes, each to a fixed per-channel cutoff read up front: the highest `hs_txn.commit_no` above the local `hs_cursor` peer `hub` among transactions with an `hs_outbox` row whose `table_name` is one of the loaded tables, stopping once the cursor reaches it. Repeating the unlocked pass catches loaded-table writes committed during the previous pass without letting a continuously written loaded table loop forever before locking. It then opens one local transaction, sets `SET LOCAL lock_timeout = '2s'`, takes `ACCESS EXCLUSIVE` locks on every such table, resets `lock_timeout` to 0 so TRUNCATE/COPY/deferred constraint checks at commit are not bounded by it, reads a new fixed cutoff per channel on the same loaded-table basis after the locks are held, and drains each channel again to that cutoff on the pool before asking the snapshot. Bounded cutoffs keep a channel shared with a busy `store->hub`-only table (whose writers keep committing) from inflating the locked drain or looping forever: that table's transactions stay above the cutoff and out of the drain's target, one batch can overshoot the cutoff by at most its whole transactions, and a cursor still below the cutoff with no ready batch is an error. If a conflicting lock is held past the lock timeout the load fails with `55P03 lock_not_available` (retryable; nothing is truncated), and if a drain push fails the local transaction rolls back before any local table is touched. The locks are held from before the second drain until the load commits, so no application write can commit between the drain and the snapshot/truncate; writers blocked on the lock run after the commit and are captured normally. Only the loaded user-table locks stay in the load transaction while the drain runs; the cutoff/channel/cursor queries use short pool statements so `hs_txn`/`hs_outbox`/`hs_cursor` are not locked for the whole COPY and janitor partition DETACH under `lock_timeout` is not blocked by a long load. If `/v1/load/begin` returns a table outside the locked set the agent aborts before `TRUNCATE`. An operator can run `hubsync admin node reload --node N --skip-outbox-drain` to set a per-node `hs_meta` override (`reload_skip_outbox_drain:<node>`): while the node is `needs_load`/`loading`, `/v1/hello` adds the `skip_outbox_drain` directive and the agent runs the load without draining a permanently failing local outbox; a successful `/v1/load/finish` deletes the override, and a normal `admin node reload` clears any stale override.
-2. The hub sets the node to `loading` (when it was `needs_load`), opens one `REPEATABLE READ` transaction and exports its snapshot (`pg_export_snapshot()`); all table streams for this load attach to that snapshot (`/v1/load/{table}?snapshot=ID`), so the loaded data is consistent across tables.
+1. The agent calls `/hello`; the hub answers `reload_required` and sets the node to `loading`.
+2. The hub opens one `REPEATABLE READ` transaction and exports its snapshot (`pg_export_snapshot()`); all table streams for this load attach to that snapshot (`/v1/load/{table}?snapshot=ID`), so the loaded data is consistent across tables.
 3. In the same snapshot the hub reads, for each channel with an enabled `hub->store` route (and for a store node, a `store->store` relay route), `K = max(commit_no)` of the retained transactions of that channel, raised to the channel's `purge_watermark:<channel>` in `hs_meta` when the janitor has purged transactions above that maximum (or all of them). Because a snapshot that sees commit number K sees every lower one, the snapshot contains every transaction up to K; transactions up to a purge watermark are already in the hub tables and no longer in the outbox, so starting the cursor at K leaves no gap and no overlap.
-4. For each `hub->store` table and (for a store) each `store->store` relayed table, the hub streams `COPY (SELECT ... WHERE <route filter for the node>) TO STDOUT (FORMAT csv)` through zstd. The filter sees the outbox shape `o.row_data` (`to_jsonb(t)`), `o.pk` (built from the table's catalog primary key columns), `o.op = 'I'`, and `:target` as the node id. When several routes match the table, an unfiltered route loads all rows; otherwise the route filters are ORed. A table with both a `hub->store` and a `store->store` route must use identical filters (section 6), since snapshot rows carry no origin to choose between them. The table's column names are sent in the `X-Columns-JSON` response header as a JSON string array encoded as pure ASCII: quote, backslash and control characters use their JSON escapes and DEL (`0x7f`) and every non-ASCII rune use `\uXXXX` (a UTF-16 surrogate pair above U+FFFF), so names containing commas, leading/trailing whitespace, DEL, control or non-ASCII characters round-trip without malformed-header rejection; the legacy comma-separated `X-Columns` header is also sent for older agents when every column name is unambiguous in it (non-empty, no comma, no surrounding whitespace, no control or DEL byte). The per-table COPY read transaction pins `standard_conforming_strings = on` after importing the snapshot, so generated column-name keys and route-filter literals keep backslashes literal regardless of the hub role or database default.
-5. In the same local transaction that has held the table locks since before the second (locked) drain, the agent sets `hubsync.applying = on`, runs `TRUNCATE` on the loaded tables, and `COPY ... FROM STDIN` into them. The `hs_block_truncate` trigger allows this because `applying` is on. The transaction commits the truncate, copy and lock release together.
-6. In one transaction the hub verifies the node is still `loading`, retires any open `hs_batch` rows (`ready`, `sent`, `failed`) for the node, consumes any `reload_skip_outbox_drain:<node>` override, upserts the node's `hs_cursor` rows with `acked_no = K` per channel and sets the node to `active`. If an operator moved the node to `disabled`, `blocked` or `needs_load` while the load ran, finish is rejected without overwriting that status and the snapshot is released. Transactions after K then flow through the normal path, with no gap and no overlap.
+4. For each `hub->store` table and (for a store) each `store->store` relayed table, the hub streams `COPY (SELECT ... WHERE <route filter for the node>) TO STDOUT (FORMAT csv)` through zstd. The filter sees the outbox shape `o.row_data` (`to_jsonb(t)`), `o.pk` (built from the table's catalog primary key columns), `o.op = 'I'`, and `:target` as the node id. When several routes match the table, an unfiltered route loads all rows; otherwise the route filters are ORed.
+5. The agent, in one transaction, sets `hubsync.applying = on`, runs `TRUNCATE` on the hub-owned tables, and `COPY ... FROM STDIN` into them. The `hs_block_truncate` trigger allows this because `applying` is on.
+6. In one transaction the hub verifies the node is still `loading`, retires any open `hs_batch` rows (`ready`, `sent`, `failed`) for the node, upserts the node's `hs_cursor` rows with `acked_no = K` per channel and sets the node to `active`. If an operator moved the node to `disabled`, `blocked` or `needs_load` while the load ran, finish is rejected without overwriting that status and the snapshot is released. Transactions after K then flow through the normal path, with no gap and no overlap.
 
 ### Spoke to hub: backfill
 
-Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register(channel, rows, bytes)` so it takes a commit number and byte total. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`. It refuses rows whose `updated_at` exceeds now plus `hub.lww_max_future_skew` unless `--allow-future-timestamps` is passed; the guard runs only when `updated_at` is `timestamp with time zone`, so a text, integer, date or `timestamp without time zone` column is neither cast nor checked.
+Existing spoke-owned rows reach the hub through the normal path: `hubsync admin backfill --table T` copies current rows into the spoke's `hs_outbox` as `I` rows, 5,000 rows per transaction, each registered with `hs_register` so it takes a commit number. Each chunk locks its rows `FOR SHARE`, so a concurrent writer waits until the chunk commits and then receives a higher commit number instead of letting a stale backfill image commit last. Backfill runs at the table's channel priority, so backfilling a stocktake table never delays `trading`. It refuses rows whose `updated_at` exceeds now plus `hub.lww_max_future_skew` unless `--allow-future-timestamps` is passed.
 
 ### Resync commands
 
 | Command | Effect |
 | --- | --- |
-| `hubsync admin node reload --node N [--skip-outbox-drain]` | Set `needs_load`; the next `/hello` triggers the snapshot load. The flag asks the loader to skip draining the local outbox (for a permanently failing local batch); normal reload clears the override, and load finish consumes it |
-| `hubsync admin backfill --table T [--node N] [--allow-future-timestamps]` | Re-emit every current row of T from the local node as `I` rows; refuse future `timestamp with time zone` `updated_at` unless allowed |
+| `hubsync admin node reload --node N` | Set `needs_load`; the next `/hello` triggers the snapshot load |
+| `hubsync admin backfill --table T [--node N] [--allow-future-timestamps]` | Re-emit every current row of T from the local node as `I` rows; refuse future `updated_at` unless allowed |
 | `hubsync admin conflicts list\|show\|accept ID` | Inspect LWW conflicts and re-emit a losing incoming row to accept it |
 | `hubsync admin deadletter replay\|discard ID` | Re-apply a dead-lettered transaction or discard it (recording the operator) |
-| `hubsync admin lww purge-tombstones --older-than DUR [--confirm]` | Dry-run or hard-delete old LWW tombstones proven acked by every active peer, and every disabled/blocked peer still within `hub.max_outbox_age` or whose cursor is at or above the channel purge watermark |
+| `hubsync admin lww purge-tombstones --older-than DUR [--confirm]` | Dry-run or hard-delete old LWW tombstones proven acked by every active peer, and every disabled/blocked peer still within `hub.max_outbox_age` |
 | `hubsync admin rewind --node N --to TS` | Run against the hub: move the hub's send cursors for spoke N back to transaction time TS, so the hub re-sends its changes to N (hub restored from backup) |
 | `hubsync admin rewind --local --to TS` | Run against a spoke's own database: move the spoke's push cursor (`hs_cursor` peer `hub`) back to TS so it re-pushes its changes to the hub. Covers only outbox data still retained; older rows need `admin backfill` |
-| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke; both read transactions pin `TimeZone` (UTC), the other value-rendering session GUCs (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`) and `standard_conforming_strings = on` so checksums, key text and generated key-name literals do not depend on either database's defaults; exit 0 equal, 3 differences, 1 error |
+| `hubsync admin verify --table T --node N` | Compare row counts and per-key-range checksums between hub and spoke; both read transactions pin `TimeZone` (UTC) and the other value-rendering session GUCs (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`) so checksums and key text do not depend on either database's defaults; exit 0 equal, 3 differences, 1 error |
 
 ### Rules
 
-- A node in `needs_load` or `loading` does not pull batches and its agent does not run the normal push workers, but it may still push its own pending local outbox batches: the loader drains the channels of the tables it will replace in two bounded steps (before locking to a fixed cutoff, then under the table locks to a new fixed cutoff) so a reload never discards unpushed local writes while concurrent writers on `store->hub`-only tables cannot keep the drain looping. Its outbox keeps growing until the load finishes, bounded by `max_outbox_age`.
-- A local outbox batch that fails permanently (a failed batch past `max_attempts`, a held `schema_mismatch`, or a delivery gap) otherwise aborts every load; `hubsync admin node reload --node N --skip-outbox-drain` is the explicit operator escape: hello advertises `skip_outbox_drain`, the agent skips both drains, and load finish consumes the override so later loads drain normally. A normal reload or node re-registration clears a stale override, and hello on an `active` node deletes a stale override left by a pre-fix/older hub that did not consume it. **Warning:** with `--skip-outbox-drain`, unpushed local rows of the loaded tables are truncated locally; those rows still remain in the outbox and later reach and are applied to the hub once the stuck batch clears (and the hub relays them to other stores), but origin exclusion means the hub never sends them back to this spoke, so the spoke stays diverged on those tables until another reload/backfill or manual copy. Resolve the stuck batch and run a normal reload to recover; if the batch was skipped/discarded, recover the local rows from backup or source.
-- The load transaction has a 2 s `lock_timeout` only for acquiring its `ACCESS EXCLUSIVE` table locks, then resets `lock_timeout` to 0; a conflicting transaction makes the lock acquisition fail with `55P03 lock_not_available` and retry on the next hello/poll instead of queueing new writes behind the load indefinitely, while later TRUNCATE/COPY/deferred checks at commit are not aborted by that lock timeout.
+- A node in `needs_load` or `loading` neither pushes nor pulls batches. Its outbox keeps growing until the load finishes, bounded by `max_outbox_age`.
 - If a load is interrupted, the node stays `loading`; the next `/hello` restarts the load from step 2. The agent loads in one transaction, so the application never sees a partly loaded table.
 - During a load the hub keeps a snapshot transaction open. This holds back vacuum and partition drops but not sync, so `max_concurrent_loads` defaults to 2 and large loads are best scheduled off-peak.
 
@@ -930,7 +901,7 @@ Existing spoke-owned rows reach the hub through the normal path: `hubsync admin 
 
 ### Configuration
 
-One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). An environment override wins over the file: `HUBSYNC_DATABASE_URL` replaces a `database_url_file` in the file (the file is not read), and `HUBSYNC_DATABASE_URL_FILE` replaces a `database_url`; setting both forms in the environment is still rejected. Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, written from the sync config (section 6), not in this file.
+One YAML file per process, with environment variable overrides (`HUBSYNC_` prefix, double underscore for nesting). Secrets are read from files, never inlined. Channels, tables and routes live in the hub database, written from the sync config (section 6), not in this file.
 
 ```yaml
 node_id: store-017
@@ -972,7 +943,7 @@ hub:                             # used when role: hub
   max_compressed_body: 268435456 # 256 MiB wire cap before decompression
   max_uncompressed_body: 1073741824 # 1 GiB decompressed batch cap
   max_decompression_ratio: 500   # decompressed:compressed guard past 64 MiB (0 disables)
-  channel_backlog_limit: 2000000 # one store's unacked hub-outbox rows (all committed channel transactions above its cursor) before its push gets 429 channel_busy
+  channel_backlog_limit: 2000000 # one store's unacked hub-outbox rows on a channel before that store's push gets 429 channel_busy
   max_outbox_age: 168h
   max_concurrent_loads: 2
   load_ttl: 30m                  # release an unfinished load snapshot after this
@@ -992,9 +963,7 @@ hub:                             # used when role: hub
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
-Console reads of growing history tables are bounded so one request cannot scale with the table: the Errors view returns at most the newest 200 dead letters and newest 1000 failed batches, Overview groups at most the newest 1000 failed batches, and a spoke detail event log returns at most the newest 200 events read from at most the newest 200 batches that can produce one (failed, or acked after at least one attempt), ordered by event time (`COALESCE(acked_at, created_at)` for acked batches and `created_at` for failed ones) so an old-created, recently acked batch is not dropped. When more failed batches exist than the 1000 cap, Errors and Overview set `failed_batches_truncated: true`; Errors group `count` and `first` then only cover the newest 1000, and Overview omits the uncovered-spoke "without a failed batch record" item because that spoke's batch may be older than the cap. Older dead letters and failed batches remain in PostgreSQL and are available through the admin CLI.
-
-Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed. Migration 00016 hardens that SECURITY DEFINER refresh path with a fixed `search_path` and schema-qualified objects.
+Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed.
 
 ### PostgreSQL settings
 
@@ -1046,7 +1015,7 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 
 ### Janitor
 
-Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000. If a DEFAULT partition holds rows, the janitor alerts and, for each such day, detaches the DEFAULT partition, creates the day partition, moves the rows with `INSERT ... SELECT` and `DELETE` in one transaction, and reattaches the DEFAULT partition. The janitor creates partitions one day at a time so one blocked day does not stop the others. `hs_ensure_partitions` creates a day's `hs_outbox` partition before its `hs_txn` partition (and repair/purge lock `hs_outbox` before `hs_txn`) so partition DDL takes the parent tables in the same order as capture and does not deadlock with a writing transaction (migration 00014).
+Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbox` up to 3 days ahead; detach and drop partitions that meet the purge rule (section 5); delete `hs_batch` rows acked more than 7 days ago and `hs_applied_batch` rows older than 30 days, in chunks of 10,000. If a DEFAULT partition holds rows, the janitor alerts and, for each such day, detaches the DEFAULT partition, creates the day partition, moves the rows with `INSERT ... SELECT` and `DELETE` in one transaction, and reattaches the DEFAULT partition. The janitor creates partitions one day at a time so one blocked day does not stop the others.
 
 ### High availability and backup
 
@@ -1069,8 +1038,7 @@ Every 5 minutes on every node: create daily partitions of `hs_txn` and `hs_outbo
 - TLS everywhere; the hub's admin listener is bound to localhost or a private interface.
 - The `hubsync` database role owns `hs_*` objects and can write synced tables; application roles cannot touch `hs_*`.
 - Tokens are random, stored hashed on the hub, file-mounted on spokes with mode `0400`.
-- Logs never contain row contents, only table, op, key and ids. Config redaction (`String`, `slog.LogValue` and `Redacted`) removes the agent token and every password form pgx accepts: URL userinfo (using libpq's `@` before the first `/` rule, including URLs with leading whitespace or any scheme case), `password`/`sslpassword` query parameters (after libpq's raw-space trim and percent-decoding of the key), and keyword/value `password`/`sslpassword`. It fails closed by replacing the whole value with `REDACTED` when raw `/` or extra `@` leaves userinfo ambiguous (including any `@` after a first `/` with no userinfo), malformed query pairs, or any other unparseable structure could hide part of a password.
-- Audit log events drop attributes whose key names a credential (password, secret, token, authorization, cookie, hash) and redact any string value holding a run of 43 or more URL-safe base64 characters mixing upper and lower case, whatever its key. The heuristic can also redact long (43+ character) mixed-case identifiers or values with no separator as conservative collateral; single-case hex digests, UUIDs, timestamps and lower-case node ids stay untouched.
+- Logs never contain row contents, only table, op, key and ids.
 
 ## 11. Go project layout and conventions
 
@@ -1211,7 +1179,7 @@ Performance is tracked between runs. Each guardrail test logs its measurements a
 
 - One seed fully determines the run: a hub, 3 to 20 spokes, random sales, catalog changes, shared edits and stocktakes (100,000 lines plus a posting) on random spokes, and a fault schedule.
 - Faults: kill and restart any process at a random point (including between commit and ack); drop, duplicate, delay or cut HTTP requests and responses mid-stream; hold transactions open for minutes; abort transactions after capture; partition a spoke for hours of simulated time; restore the hub from an older snapshot.
-- Invariants checked after faults stop and the system quiesces: (1) every spoke-owned row exists identically on the hub; (2) every hub-owned row exists identically on every active spoke; (3) shared tables are identical on all nodes; (4) every receiver applied each channel's transactions in the origin's commit order, each transaction whole (checked from an apply log the simulator keeps); (5) no batch is stuck; (6) `hs_conflict_log` explains every LWW decision; (7) all outbox partitions older than a day are droppable (the day comparison uses each database's UTC date, which stamps the partitions and `hs_txn` rows); (8) every LWW table has converged identically across nodes while clock skew stays within the 2 s bound (`I8_lww_convergence`).
+- Invariants checked after faults stop and the system quiesces: (1) every spoke-owned row exists identically on the hub; (2) every hub-owned row exists identically on every active spoke; (3) shared tables are identical on all nodes; (4) every receiver applied each channel's transactions in the origin's commit order, each transaction whole (checked from an apply log the simulator keeps); (5) no batch is stuck; (6) `hs_conflict_log` explains every LWW decision; (7) all outbox partitions older than a day are droppable; (8) every LWW table has converged identically across nodes while clock skew stays within the 2 s bound (`I8_lww_convergence`).
 - The real-Postgres simulator is `make sim-db` (`RunDB`): CI's short-simulation job runs 3 seeds against a PostgreSQL 18 service and nightly runs 20 seeds with 6 spokes. `make sim` is the in-memory skeleton: it builds the topology and runs only the invariant stubs, with no workload and no database.
 - A failing seed is printed and replays exactly: `make sim-db SEEDS=1 SEED=<n>`.
 
@@ -1303,7 +1271,6 @@ The M4 gate is a 72-hour soak with 20 simulated spokes, nightly stocktakes and r
 | Capture cannot be silenced by `session_replication_role`; `hubsync.applying` honoured only for the recorded applier role | migration 00009 |
 | LWW convergence: monotonic `hs_touch`, hub relays its winner back to a losing sender, future-timestamp guard | migration 00010, `internal/apply/relay.go` |
 | Applier role check without a per-row table read | migration 00011 |
-| Applying refresh/trigger search_path and schema qualification hardening | migration 00016 |
 | Push ingress spools under deadlines before taking an apply slot; per-class request pools; failed-auth limiter | `internal/hub/push.go`, `pools.go`, `ratelimit.go` |
 | Paused and blocked peers hold the purge floor while online and are excluded once offline past `max_outbox_age`; cutter refuses cursors behind purged history | `sql/janitor_purge_peer_acked.sql`, `sql/janitor_purge_mark_offline.sql`, `internal/outbox/cutter.go` |
 | CI split into 12 parallel integration jobs; performance tracked against `main` history | section 12, `.github/workflows/` |
@@ -1341,7 +1308,7 @@ Design estimates. The measured hub apply rate on the development host was 8,554 
 ### Controls that protect sales
 
 - `stocktake` runs at priority 90 with no reserved workers; `trading` keeps 8 reserved hub workers and priority 20, so its latency target holds during a stocktake night (T-CHAN-1).
-- Hub apply admission paces a store-to-hub burst: when no apply slot is free for a channel, that channel's push gets `429 channel_busy` while other channels keep running. Separately, `channel_backlog_limit` bounds one store's own unacked hub-outbox rows for a channel (rows waiting for its `/pull`); when that store's backlog passes the limit, its pushes on that channel get `429 channel_busy` with a 30 s retry. Other stores' pushes are never counted or throttled, and pulls stay open so the backlog can drain. The count is every committed `hs_txn` of the channel above that store's cursor, including transactions relayed by the hub from rows that store itself originated; if that store's pull on the channel is stuck or blocked, the backlog cannot drain and its pushes on the channel stay rejected until it pulls again. A channel with only `store->hub` routes (stocktake in `deploy/sync.yaml`) has no hub-outbox backlog; it is paced by apply admission and the store outbox. The data waits in the store outbox and is sent later; nothing is lost and order is kept.
+- Hub apply admission paces a store-to-hub burst: when no apply slot is free for a channel, that channel's push gets `429 channel_busy` while other channels keep running. Separately, `channel_backlog_limit` bounds one store's own unacked hub-outbox rows for a channel (rows waiting for its `/pull`); when that store's backlog passes the limit, its pushes on that channel get `429 channel_busy` with a 30 s retry. Other stores' pushes are never counted or throttled, and pulls stay open so the backlog can drain. A channel with only `store->hub` routes (stocktake in `deploy/sync.yaml`) has no hub-outbox backlog; it is paced by apply admission and the store outbox. The data waits in the store outbox and is sent later; nothing is lost and order is kept.
 - Head office can stagger posting times by region. Hubsync does not require it but benefits from it.
 
 ### Integrity guarantees under load
@@ -1359,7 +1326,7 @@ Design estimates. The measured hub apply rate on the development host was 8,554 
 | --- | --- | --- | --- |
 | Ordering logic skips or reorders writes | Silent data loss or wrong final values | Commit ticket (section 5); T-ORD tests; simulator commit-order invariant I4 | mitigated |
 | Commit ticket ceiling reached | Capturing commits queue up | Batched HHT writes; one hub commit per batch; `hubsync_commit_ticket_waiters` alert; ceiling measured at 1,340 to 3,000 commits/s | mitigated |
-| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints or unique indexes and exclusion constraints; automatic fallback; T-APPLY-6 property test | mitigated |
+| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints; automatic fallback; T-APPLY-6 property test | mitigated |
 | Stocktake burst delays sales | Late sales data at head office | Channels, reserved workers, `429 channel_busy` (section 14); T-CHAN-1 | mitigated |
 | Cross-channel transactions rejected | Application errors after rollout | `admin plan` reports the layout; `split` for unrelated channels | depends on the application's channel layout |
 | Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; capture ratio gated in CI | mitigated |

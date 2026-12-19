@@ -47,7 +47,7 @@ run by default; pass --confirm to delete.`,
 				return fmt.Errorf("admin lww purge-tombstones: %w", err)
 			}
 			ctx := cmd.Context()
-			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: !confirm})
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 			if err != nil {
 				return fmt.Errorf("admin lww purge-tombstones: open database: %w", err)
 			}

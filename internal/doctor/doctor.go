@@ -401,13 +401,6 @@ func CheckCapture(drifts []admin.Drift, err error) Check {
 			shown = shown[:maxShown]
 		}
 		parts := make([]string, 0, len(shown))
-		hasOrphan := false
-		for _, d := range drifts {
-			if d.Kind == "orphan_trigger" {
-				hasOrphan = true
-				break
-			}
-		}
 		for _, d := range shown {
 			parts = append(parts, fmt.Sprintf("%s: %s", d.Table, d.Kind))
 		}
@@ -415,15 +408,11 @@ func CheckCapture(drifts []admin.Drift, err error) Check {
 		if len(drifts) > maxShown {
 			more = fmt.Sprintf(" (+%d more)", len(drifts)-maxShown)
 		}
-		fix := "run hubsync admin capture install --all (or --table T for each listed table), then re-run hubsync doctor"
-		if hasOrphan {
-			fix = "run hubsync admin capture install --all for registered tables, and hubsync admin capture remove --table T for orphan triggers on unregistered tables, then re-run hubsync doctor"
-		}
 		return Check{
 			Name:   "capture",
 			Status: StatusFail,
 			Detail: fmt.Sprintf("%d capture drift(s): %s%s", len(drifts), strings.Join(parts, "; "), more),
-			Fix:    fix,
+			Fix:    "run hubsync admin capture install --all (or --table T for each listed table), then re-run hubsync doctor",
 		}
 	}
 	return Check{

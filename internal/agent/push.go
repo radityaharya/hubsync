@@ -26,7 +26,6 @@ const (
 	hubPeer            = "hub"
 	defaultMaxParallel = 2
 	defaultCompression = "zstd"
-	defaultMaxAttempts = 10
 )
 
 type channelLister interface {
@@ -80,7 +79,6 @@ type pushState struct {
 	outbox      outbox.Cutter
 	channels    channelLister
 	maxParallel int
-	maxAttempts int
 	gate        *gate
 	compression wire.Encoding
 	rand        clock.Rand
@@ -119,10 +117,6 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 	if maxParallel <= 0 {
 		maxParallel = defaultMaxParallel
 	}
-	maxAttempts := o.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = defaultMaxAttempts
-	}
 
 	var q metaQuerier
 	if o.Pool != nil {
@@ -155,7 +149,6 @@ func buildPushState(o Options, clk clock.Clock, rnd clock.Rand, reg *prometheus.
 		outbox:      oc,
 		channels:    metaChannelLister{q: q},
 		maxParallel: maxParallel,
-		maxAttempts: maxAttempts,
 		gate:        newGate(maxParallel, clk),
 		compression: enc,
 		rand:        rnd,
@@ -225,13 +218,6 @@ func (a *Agent) pushOne(ctx context.Context, channel string) (sent bool, err err
 		}
 		if b == nil {
 			return false, nil
-		}
-		// A batch past max_attempts is blocked on the sending side too: do not
-		// resend it or flip it back to sent until an operator retries (resets
-		// attempts) or skips it. The hub pull path applies the same guard.
-		if b.Status == "failed" && b.Attempts > a.push.maxAttempts {
-			return false, fmt.Errorf("agent: push %s: batch %s blocked after %d attempts: %w",
-				channel, b.ID, b.Attempts, outbox.ErrBatchBlocked)
 		}
 		rows, err := a.countBatchRows(ctx, b)
 		if err != nil {
@@ -696,7 +682,7 @@ func (a *Agent) recordChannelError(channel string, err error) {
 	var wait time.Duration
 	var we *wire.Error
 	if errors.As(err, &we) && we.RetryAfter > 0 {
-		wait = a.jitterRetryAfter(we.RetryAfter)
+		wait = we.RetryAfter
 	} else {
 		wait = st.backoff.Next()
 	}

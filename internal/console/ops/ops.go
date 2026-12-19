@@ -59,9 +59,6 @@ type Options struct {
 	// ApplyWorkers is the hub's apply_worker count shown by the plan check
 	// "Reserved workers fit the hub". Zero selects the default of 16.
 	ApplyWorkers int
-	// MaxOutboxAge is the hub's max_outbox_age passed to admin plan/apply
-	// for the channel-remove backlog check. Zero selects admin's default of 7d.
-	MaxOutboxAge time.Duration
 }
 
 // Ops implements dto.Writer and the config reads of dto.Reader.
@@ -73,7 +70,6 @@ type Ops struct {
 	publicURL    string
 	tokenGrace   time.Duration
 	applyWorkers int
-	maxOutboxAge time.Duration
 }
 
 var (
@@ -93,7 +89,6 @@ func New(pool *pgxpool.Pool, o Options) *Ops {
 		publicURL:    o.PublicURL,
 		tokenGrace:   o.TokenGrace,
 		applyWorkers: o.ApplyWorkers,
-		maxOutboxAge: o.MaxOutboxAge,
 	}
 	if op.clock == nil {
 		op.clock = clock.Real{}

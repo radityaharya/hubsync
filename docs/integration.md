@@ -84,9 +84,7 @@ under `tables` with one channel and declared in `hs_table` by
 - **Filters.** Columns used in a route `filter_expr` are immutable after
   insert (spec §3, §6). `admin plan` rejects `;`, `--`, `/*` and expressions
   that fail `EXPLAIN` against the generated query, but it is not a sandbox
-  (spec §6; runbook [`sync-config.md`](runbooks/sync-config.md)). A filter
-  without `:target` is validated by the per-table `EXPLAIN` with no bound
-  argument, so it still reaches the seq-scan warning check.
+  (spec §6; runbook [`sync-config.md`](runbooks/sync-config.md)).
 - **Additive schema changes.** New columns must be nullable or have a
   `DEFAULT` (spec §3, §10 "Schema migrations").
 - **Limits.** A captured row may not exceed 1 MiB; one transaction may capture
@@ -184,9 +182,7 @@ every node (spec §8 "Conflict policy by table class"):
   microsecond')`, so a lagging node clock never moves a row's version
   backwards. Application writes must let `hs_touch()` stamp the row;
   `hubsync admin capture install` also installs the touch triggers for an LWW
-  table and removes them when the table no longer has an enabled LWW route;
-  `capture verify` reports stale touch triggers on a non-LWW table as orphan
-  triggers (spec §4, §8).
+  table (spec §8).
 - Shared tables use soft delete (`deleted_at`). A hard `DELETE` on an LWW table
   fails the batch as `apply_failed` (spec §8).
 - Every differing decision is written to `hs_conflict_log` with the local row,
@@ -204,45 +200,12 @@ every node (spec §8 "Conflict policy by table class"):
 - Operate on conflicts with `hubsync admin conflicts list`, `show ID` (add
   `--rows` only when business data is acceptable) and `accept ID --by USER`
   (re-emits the losing incoming row with a fresh version so it wins everywhere
-  and records the operator; it locks the local row read and retries a
-  version-guarded upsert against a concurrent insert, so its fresh version is
-  always newer than a concurrent local write). The fresh stamp is rounded up
-  to one unit of the `updated_at` column's stored timestamp precision (1 µs
-  default, 1 ms for `timestamptz(3)`, 1 s for `timestamptz(0)`) so it stays
-  strictly greater after storage and the emitted outbox row carries the same
-  stored value as the local row, and the retry loop is capped at three
-  attempts with a clear error when the conflicting row remains unreadable
-  (mismatched primary key or row-level security). The apply transaction and
-  the admin conflict, backfill, purge-tombstone, capture install/remove and
-  plan filter-EXPLAIN transactions pin `standard_conforming_strings = on`,
-  and so do the outbox cutter transactions used by hub incremental pull
-  (cut, batch count/content read, ack) and the console spoke-detail batch
-  lookup, so generated column-name and routing-predicate string literals
-  keep backslashes literal under a session, role or database default of off.
-  Old soft-deleted rows are
-  hard-deleted only by
+  and records the operator). Old soft-deleted rows are hard-deleted only by
   `hubsync admin lww purge-tombstones --older-than DUR --confirm` when every
   active peer's cursor, and every disabled/blocked peer still within
-  `hub.max_outbox_age` or whose cursor is at or above the channel
-  `purge_watermark:<channel>` (missing or non-numeric counts as 0), has passed
-  the deletion commit; a stale peer below the watermark is excluded because
-  the delivery-gap check forces a load before incremental rows resume. Without
+  `hub.max_outbox_age`, has passed the deletion commit; offline disabled and
+  blocked peers leave the floor by age like the janitor purge floor. Without
   `--confirm` it is a dry run, and unprovable rows are refused (spec §8).
-  The deletion-commit proof decodes the candidate and outbox primary keys to
-  the table's column values rather than comparing `jsonb` text, so a
-  `timestamptz` key captured in another session `TimeZone` or offset still
-  matches; the purge transaction also pins `standard_conforming_strings = on`
-  so quoted key column names stay literal under any session default.
-- Hard-deleting a tombstone discards the version fence for that key. The
-  cursor check covers hub delivery, not a store's local `store->hub` outbox: a
-  stale or offline store, or one about to reload (the reload drains pending
-  local outbox batches for the tables it will replace before taking the
-  snapshot, spec §9), can still push an older unacked write for the key after
-  the purge. The hub has no row left to reject it, so it inserts and relays the
-  row, resurrecting it; the same applies whenever a store has old unsent outbox
-  writes for a purged key. Before `--confirm`, ensure spokes are caught up and
-  drained, or their old outbox rows resolved, especially for shared
-  store-writable LWW tables.
 - In the sync config, `lww: true` requires `capture: row` for every table in
   the route and flows exactly `store->hub`, `hub->store` and `store->store`
   (spec §6, §8; enforced by `internal/syncconf` and `admin plan`).
@@ -279,9 +242,7 @@ never partly applied (spec §8 "Failed batches"). The failure behaviour is:
   `schema_mismatch`, `bad_batch` and transient database errors still block in
   `dead_letter` mode, and a batch with more than 64 failing transactions still
   blocks; dead-lettered data is not applied and must be repaired or re-entered
-  by hand. Only SQLSTATE class 23 failures from the forced deferred-constraint
-  check are dead-letterable; any other error there aborts bisection and rolls
-  the whole batch back to retry.
+  by hand.
 - Resolve a failed or poison batch with
   `hubsync admin batch list --status failed`,
   `hubsync admin batch retry BATCH_ID` after fixing the cause, or

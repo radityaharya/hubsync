@@ -96,14 +96,6 @@ func TestApply_RelayWritesOutboxWithOriginalOrigin(t *testing.T) {
 	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn WHERE channel = 'trading' AND row_count = 2`); got != 1 {
 		t.Fatalf("hs_txn row_count=2 rows = %d, want 1", got)
 	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn t
-		WHERE t.channel = 'trading' AND t.commit_no IS NOT NULL
-		  AND t.byte_count > 0
-		  AND t.byte_count = (SELECT coalesce(sum(pg_column_size(o.row_data)), 0)
-		                        FROM hs_outbox o
-		                       WHERE o.day = t.day AND o.txid = t.txid AND o.channel = t.channel)`); got != 1 {
-		t.Fatalf("hs_txn byte_count does not match relayed outbox bytes (rows=%d)", got)
-	}
 	if got := mustCount(t, pool, `SELECT count(*) FROM hs_outbox o
 		JOIN hs_txn t ON t.day = o.day AND t.txid = o.txid AND t.channel = o.channel
 		WHERE t.channel = 'trading' AND t.commit_no IS NOT NULL`); got != 2 {
@@ -248,14 +240,6 @@ func TestApply_RelayLWWLoserSendsHubWinnerToSender(t *testing.T) {
 	}
 	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn WHERE channel = 'trading' AND commit_no IS NOT NULL AND row_count = 1`); got != 1 {
 		t.Fatalf("committed hs_txn rows after losing row = %d, want 1", got)
-	}
-	if got := mustCount(t, pool, `SELECT count(*) FROM hs_txn t
-		WHERE t.channel = 'trading' AND t.commit_no IS NOT NULL
-		  AND t.byte_count > 0
-		  AND t.byte_count = (SELECT coalesce(sum(pg_column_size(o.row_data)), 0)
-		                        FROM hs_outbox o
-		                       WHERE o.day = t.day AND o.txid = t.txid AND o.channel = t.channel)`); got != 1 {
-		t.Fatalf("LWW relay hs_txn byte_count does not match outbox bytes (rows=%d)", got)
 	}
 
 	winner := encodeBatch(t, header(batchID2, 0, 1, 1, 1),

@@ -178,24 +178,23 @@ func TestUPG2_RollbackOfTheBinaryAfterMigration(t *testing.T) {
 	f.stopHub()
 
 	// What the old binary says about the newer database.
-	status, statusErr, code := cliRun(t, f.oldBin, "admin", "migrate", "status", "--config", f.hub.cfgPath)
-	t.Logf("old binary: migrate status -> %q (exit %d, stderr %q)", status, code, statusErr)
+	status, code := cli(t, f.oldBin, "admin", "migrate", "status", "--config", f.hub.cfgPath)
+	t.Logf("old binary: migrate status -> %q (exit %d)", status, code)
 	if code != 0 || status != currentSchema {
-		t.Errorf("old migrate status on a schema-%s database = %q (stderr %q) exit %d, want %s exit 0",
-			currentSchema, status, statusErr, code, currentSchema)
+		t.Errorf("old migrate status on a schema-%s database = %q exit %d, want %s exit 0", currentSchema, status, code, currentSchema)
 	}
-	upOut, upErr, code := cliRun(t, f.oldBin, "admin", "migrate", "up", "--config", f.hub.cfgPath)
-	t.Logf("old binary: migrate up -> %q (exit %d, stderr %q)", upOut, code, upErr)
+	upOut, code := cli(t, f.oldBin, "admin", "migrate", "up", "--config", f.hub.cfgPath)
+	t.Logf("old binary: migrate up -> %q (exit %d)", upOut, code)
 	if code != 0 {
-		t.Errorf("old migrate up on a schema-5 database exited %d: stdout %q stderr %q", code, upOut, upErr)
+		t.Errorf("old migrate up on a schema-5 database exited %d: %s", code, upOut)
 	}
-	downOut, downErr, code := cliRun(t, f.oldBin, "admin", "migrate", "down", "--config", f.hub.cfgPath)
-	t.Logf("old binary: migrate down -> exit %d\nstdout: %s\nstderr: %s", code, downOut, downErr)
+	downOut, code := cli(t, f.oldBin, "admin", "migrate", "down", "--config", f.hub.cfgPath)
+	t.Logf("old binary: migrate down -> exit %d\n%s", code, downOut)
 	if code == 0 {
 		t.Errorf("old migrate down on a schema-5 database succeeded; expected a refusal")
 	}
-	if downMsg := downOut + "\n" + downErr; !strings.Contains(downMsg, "version not found") {
-		t.Errorf("old migrate down message %q does not say 'version not found'", downMsg)
+	if !strings.Contains(downOut, "version not found") {
+		t.Errorf("old migrate down message %q does not say 'version not found'", downOut)
 	}
 	if v := mustCLI(t, f.newBin, "admin", "migrate", "status", "--config", f.hub.cfgPath); v != currentSchema {
 		t.Fatalf("hub schema after the refused down = %q, want 5 (a refused down must change nothing)", v)

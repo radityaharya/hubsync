@@ -273,11 +273,11 @@ func aggregateSnapshot(s dto.FleetSnapshot) (median, p99, failing, behind float6
 	lags := make([]float64, 0, len(s.Spokes))
 	for _, sp := range s.Spokes {
 		lags = append(lags, sp.LagSeconds)
-		switch {
-		case behindState(sp.State):
-			behind++
-		case sp.State == dto.StateFailing:
+		switch sp.State {
+		case dto.StateFailing:
 			failing++
+		case dto.StateBehind:
+			behind++
 		}
 	}
 	sort.Float64s(lags)

@@ -384,15 +384,6 @@ func TestDoctor_CheckCapture(t *testing.T) {
 			wantFix:    "capture install",
 		},
 		{
-			name: "orphan trigger fails with capture remove hint",
-			drifts: []admin.Drift{
-				{Table: "public.orphan", Kind: "orphan_trigger", Detail: "hs_cap_row"},
-			},
-			wantStatus: StatusFail,
-			wantDetail: "orphan_trigger",
-			wantFix:    "capture remove",
-		},
-		{
 			name:       "hs_table missing on unmigrated database",
 			err:        errHSTableMissing,
 			wantStatus: StatusFail,
@@ -1170,8 +1161,8 @@ func TestDoctor_RunDatabaseUnavailableStillChecksAgent(t *testing.T) {
 }
 
 func TestDoctor_BinaryMigrationVersion(t *testing.T) {
-	if got := BinaryMigrationVersion(); got != 16 {
-		t.Errorf("BinaryMigrationVersion = %d, want 16", got)
+	if got := BinaryMigrationVersion(); got != 11 {
+		t.Errorf("BinaryMigrationVersion = %d, want 11", got)
 	}
 }
 

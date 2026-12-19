@@ -208,12 +208,6 @@ func (f *File) Validate() error {
 	seen := make(map[routePair]int)
 	hasStoreHub := make(map[string]bool)
 	storeStoreRoute := make(map[string]int)
-	type filterRoute struct {
-		index  int
-		filter string
-	}
-	hubStoreFilter := make(map[string]filterRoute)
-	storeStoreFilter := make(map[string]filterRoute)
 
 	for i, rs := range f.Routes {
 		rpath := fmt.Sprintf("routes[%d]", i)
@@ -285,17 +279,9 @@ func (f *File) Validate() error {
 				if pf.from == "store" && pf.to == "hub" {
 					hasStoreHub[t] = true
 				}
-				if pf.from == "hub" && pf.to == "store" {
-					if _, exists := hubStoreFilter[t]; !exists {
-						hubStoreFilter[t] = filterRoute{index: i, filter: rs.Filter}
-					}
-				}
 				if pf.from == "store" && pf.to == "store" {
 					if _, exists := storeStoreRoute[t]; !exists {
 						storeStoreRoute[t] = i
-					}
-					if _, exists := storeStoreFilter[t]; !exists {
-						storeStoreFilter[t] = filterRoute{index: i, filter: rs.Filter}
 					}
 				}
 			}
@@ -311,27 +297,6 @@ func (f *File) Validate() error {
 		if !hasStoreHub[t] {
 			errs = append(errs, fmt.Errorf("%w: routes[%d].flows: table %s has store->store without store->hub", ErrInvalid, storeStoreRoute[t], t))
 		}
-	}
-
-	// A store initial load has no row origin to choose between the hub->store
-	// and store->store filters, so load_tables.sql ORs them (and an unfiltered
-	// route matches everything). Require the two route filters to agree, so
-	// the snapshot cannot over-deliver rows excluded by the live predicate.
-	bothFlowTables := make([]string, 0, len(storeStoreFilter))
-	for t := range storeStoreFilter {
-		if _, ok := hubStoreFilter[t]; ok {
-			bothFlowTables = append(bothFlowTables, t)
-		}
-	}
-	sort.Strings(bothFlowTables)
-	for _, t := range bothFlowTables {
-		hs := hubStoreFilter[t]
-		ss := storeStoreFilter[t]
-		if normalizeFilterForCompare(hs.filter) == normalizeFilterForCompare(ss.filter) {
-			continue
-		}
-		errs = append(errs, fmt.Errorf("%w: routes[%d].filter: table %s has hub->store filter %q and store->store filter %q at routes[%d].filter; filters must be identical when both routes exist because a store load combines them over rows with no origin",
-			ErrInvalid, hs.index, t, hs.filter, ss.filter, ss.index))
 	}
 
 	return errors.Join(errs...)

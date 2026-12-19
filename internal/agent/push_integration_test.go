@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"hubsync/internal/admin"
 	"hubsync/internal/agent"
 	"hubsync/internal/outbox"
 	"hubsync/internal/testutil"
@@ -563,79 +562,5 @@ func TestAgentPush_MaxAttemptsOptionWired(t *testing.T) {
 	}
 	if got := iQueryInt(t, ctx, pool, `SELECT attempts FROM hs_batch WHERE peer='hub' AND channel='trading'`); got != 3 {
 		t.Fatalf("hs_batch.attempts = %d, want 3", got)
-	}
-}
-
-// A failed batch past max_attempts is blocked on the sending side too: the
-// agent must stop POSTing it and must not flip it back to sent until an
-// operator retries (resetting attempts) or skips it.
-func TestAgentPush_BlockedBatchNotResentUntilRetry(t *testing.T) {
-	pool, ctx := setupCapturedTable(t, "store1", "trading", "t_ord")
-	insertRowsInTxn(t, ctx, pool, "t_ord", 1)
-
-	hub := newIHub(t, func(n int, rec iHubRecord, w http.ResponseWriter) {
-		if n <= 3 {
-			wire.WriteError(w, wire.Errorf(wire.ErrApplyFailed, 0, "poison row"))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-	a := newIntegrationAgent(t, hub.URL(), pool, nil, 0, func(o *agent.Options) {
-		o.MaxAttempts = 2
-	})
-	for i := 0; i < 2; i++ {
-		if _, err := a.PushChannel(ctx, "trading"); err == nil || !errors.Is(err, wire.ErrApplyFailed) {
-			t.Fatalf("PushChannel attempt %d err = %v, want apply_failed", i+1, err)
-		}
-	}
-	if _, err := a.PushChannel(ctx, "trading"); !errors.Is(err, outbox.ErrBatchBlocked) {
-		t.Fatalf("third PushChannel err = %v, want ErrBatchBlocked after max_attempts 2", err)
-	}
-	first := hub.reqs()
-	if len(first) != 3 {
-		t.Fatalf("requests after 3 attempts = %d, want 3", len(first))
-	}
-	batchID := first[0].Hdr.BatchID
-
-	// While blocked the agent keeps returning ErrBatchBlocked without another
-	// request, another attempt, or a status change away from failed.
-	if _, err := a.PushChannel(ctx, "trading"); !errors.Is(err, outbox.ErrBatchBlocked) {
-		t.Fatalf("blocked PushChannel err = %v, want ErrBatchBlocked", err)
-	}
-	if got := len(hub.reqs()); got != 3 {
-		t.Fatalf("requests while blocked = %d, want 3", got)
-	}
-	var status string
-	var attempts int
-	if err := pool.QueryRow(ctx,
-		`SELECT status, attempts FROM hs_batch WHERE batch_id = $1`, batchID).
-		Scan(&status, &attempts); err != nil {
-		t.Fatalf("read blocked batch: %v", err)
-	}
-	if status != "failed" || attempts != 3 {
-		t.Fatalf("blocked batch status=%q attempts=%d, want failed/3", status, attempts)
-	}
-
-	// Operator retry resets attempts; the next push sends it and acks.
-	if err := admin.RetryBatch(ctx, pool, batchID, "tester"); err != nil {
-		t.Fatalf("RetryBatch: %v", err)
-	}
-	sent, err := a.PushChannel(ctx, "trading")
-	if err != nil {
-		t.Fatalf("PushChannel after retry: %v", err)
-	}
-	if sent != 1 {
-		t.Fatalf("sent after retry = %d, want 1", sent)
-	}
-	if got := len(hub.reqs()); got != 4 {
-		t.Fatalf("requests after retry = %d, want 4", got)
-	}
-	if err := pool.QueryRow(ctx,
-		`SELECT status, attempts FROM hs_batch WHERE batch_id = $1`, batchID).
-		Scan(&status, &attempts); err != nil {
-		t.Fatalf("read retried batch: %v", err)
-	}
-	if status != "acked" || attempts != 0 {
-		t.Fatalf("retried batch status=%q attempts=%d, want acked/0", status, attempts)
 	}
 }

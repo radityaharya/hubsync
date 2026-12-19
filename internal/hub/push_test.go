@@ -257,8 +257,8 @@ func TestPush_StatusGate(t *testing.T) {
 		wantCode   string
 	}{
 		{name: "active", status: "active", wantStatus: http.StatusOK},
-		{name: "needs_load", status: "needs_load", wantStatus: http.StatusOK},
-		{name: "loading", status: "loading", wantStatus: http.StatusOK},
+		{name: "needs_load", status: "needs_load", wantStatus: http.StatusConflict, wantCode: "reload_required"},
+		{name: "loading", status: "loading", wantStatus: http.StatusConflict, wantCode: "reload_required"},
 		{name: "blocked", status: "blocked", wantStatus: http.StatusForbidden, wantCode: "node_blocked"},
 		{name: "disabled", status: "disabled", wantStatus: http.StatusForbidden, wantCode: "node_blocked"},
 	}

@@ -45,9 +45,9 @@ func TestInsight_FailingItemDetailPluralises(t *testing.T) {
 	}
 }
 
-// The "behind target" tile counts only spokes in the behind/paced states, so
-// its "worst" line must come from those spokes too. A failing spoke with a huge
-// lag is reported by the failing tile, not as the worst of zero behind spokes.
+// The "behind target" tile counts only spokes in the behind state, so its
+// "worst" line must come from those spokes too. A failing spoke with a huge lag
+// is reported by the failing tile, not as the worst of zero behind spokes.
 func TestInsight_WorstBehindIgnoresFailingSpokes(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clk := &clock.Fake{T: now}

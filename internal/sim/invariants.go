@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"hubsync/internal/apply"
 	"hubsync/internal/db"
 	"hubsync/internal/load"
 	"hubsync/internal/route"
@@ -831,13 +830,9 @@ type partitionRef struct {
 	child  string
 }
 
-func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, time.Time, error) {
+func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, error) {
 	var out []partitionRef
-	var today time.Time
 	err := withReadTx(ctx, pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, invTodaySQL).Scan(&today); err != nil {
-			return fmt.Errorf("read database utc date: %w", err)
-		}
 		rows, err := tx.Query(ctx, invPartitionsSQL)
 		if err != nil {
 			return err
@@ -853,10 +848,9 @@ func loadPartitions(ctx context.Context, pool *pgxpool.Pool) ([]partitionRef, ti
 		return rows.Err()
 	})
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
-	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.UTC)
-	return out, today, nil
+	return out, nil
 }
 
 func partitionDay(parent, child string) (time.Time, bool) {
@@ -957,12 +951,14 @@ func notDroppableReason(ctx context.Context, node nodeRef, day time.Time) (strin
 
 func checkI7(ctx context.Context, w *World) ([]Violation, error) {
 	nodes := worldNodes(w)
-	if len(nodes) == 0 {
+	if len(nodes) == 0 || w.Clock == nil {
 		return nil, nil
 	}
+	now := w.Clock.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	var vs []Violation
 	for _, node := range nodes {
-		parts, today, err := loadPartitions(ctx, node.Pool)
+		parts, err := loadPartitions(ctx, node.Pool)
 		if err != nil {
 			return nil, fmt.Errorf("sim: I7 partitions on %s: %w", node.ID, err)
 		}
@@ -971,10 +967,8 @@ func checkI7(ctx context.Context, w *World) ([]Violation, error) {
 			if !ok {
 				continue
 			}
-			// At least one full day in the past (UTC) according to the
-			// database's clock, which also stamps hs_txn.day and the
-			// partitions themselves: the whole day ended before today's UTC
-			// date.
+			// At least one full day in the past (UTC): the whole day ended
+			// before today's UTC date.
 			if !day.Before(today) {
 				continue
 			}
@@ -1545,7 +1539,7 @@ func buildRowByPKSQL(table string, pkCols []string) (string, error) {
 	for i, col := range pkCols {
 		q := pgx.Identifier{col}.Sanitize()
 		left[i] = "t." + q
-		right[i] = apply.PKColExpr("r", col, "$1::jsonb")
+		right[i] = "r." + q
 	}
 	return fmt.Sprintf(
 		"SELECT to_jsonb(t)::text FROM %s WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",

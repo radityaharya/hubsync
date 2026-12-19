@@ -91,7 +91,7 @@ func startPair(t *testing.T, mode string) (*testutil.Hub, *testutil.Agent) {
 		t.Fatalf("capture install: %v", err)
 	}
 	// An initial load would activate the node; the harness registers it as
-	// needs_load. These tests do not run a load, so mark it active directly.
+	// needs_load, and the hub refuses pushes (409 reload_required) until then.
 	mustExec(t, h.Pool, `UPDATE hs_node SET status = 'active' WHERE node_id = $1`, a.NodeID)
 	testutil.WaitHello(t, 10*time.Second, a)
 	return h, a
@@ -286,7 +286,7 @@ func waitNodeStatus(t *testing.T, p *pgxpool.Pool, nodeID, want string, timeout 
 	}
 }
 
-func TestM1E2E_LoadingNodePushesButDoesNotPull(t *testing.T) {
+func TestM1E2E_NodeNeedsLoadDoesNotPush(t *testing.T) {
 	h := testutil.StartHub(t)
 	// Occupy every load slot before the agent starts: the default
 	// max_concurrent_loads is 2. The agent's own load is rejected with
@@ -301,58 +301,48 @@ func TestM1E2E_LoadingNodePushesButDoesNotPull(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The agent hellos needs_load and attempts its load; the hub moves it to
-	// loading before rejecting the begin because all slots are held. The failed
-	// begin has rolled back its table lock before the insert below can commit.
+	// loading before rejecting the begin because all slots are held.
 	waitNodeStatus(t, h.Pool, a.NodeID, "loading", 10*time.Second)
 
-	// The agent's periodic push workers stay off while loading, so a captured
-	// write is kept in the spoke outbox until the loader drains it or an
-	// explicit push sends it.
+	// A captured write while the load has not completed must not reach the
+	// hub; the spoke outbox keeps the committed transaction.
 	mustExec(t, a.Pool, `INSERT INTO public.sale VALUES (1, 1, 1, 'x')`)
 	if n, _ := tableDigest(t, h.Pool); n != 0 {
-		t.Fatalf("hub received %d rows before the push, want 0", n)
+		t.Fatalf("hub received %d rows while node is loading, want 0", n)
 	}
 	var open int
 	if err := a.Pool.QueryRow(context.Background(), `SELECT count(*) FROM hs_txn WHERE commit_no IS NOT NULL`).Scan(&open); err != nil {
 		t.Fatal(err)
 	}
 	if open != 1 {
-		t.Fatalf("spoke kept %d captured transactions, want 1", open)
+		t.Fatalf("spoke kept %d captured transactions, want 1 (outbox must keep growing)", open)
 	}
-
-	// Pushing is allowed while loading so the loader can drain local writes
-	// before taking the snapshot; pulling is still refused with 409.
-	if _, err := a.Agent.PushChannel(context.Background(), "trading"); err != nil {
-		t.Fatalf("PushChannel while loading: %v", err)
-	}
-	if n, _ := tableDigest(t, h.Pool); n != 1 {
-		t.Fatalf("hub rows after push while loading = %d, want 1", n)
-	}
-	pullReq, err := http.NewRequestWithContext(context.Background(),
-		http.MethodGet, h.URL+"/v1/pull?channel=trading", nil)
+	// The direct push path refuses a node that has not completed its load.
+	pushReq, err := http.NewRequestWithContext(context.Background(),
+		http.MethodPost, h.URL+"/v1/push?channel=trading", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pullReq.Header.Set("Authorization", "Bearer "+a.Token)
-	pullReq.Header.Set("X-Node-Id", a.NodeID)
-	pullResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(pullReq)
+	pushReq.Header.Set("Authorization", "Bearer "+a.Token)
+	pushReq.Header.Set("X-Node-Id", a.NodeID)
+	pushResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(pushReq)
 	if err != nil {
-		t.Fatalf("direct pull: %v", err)
+		t.Fatalf("direct push: %v", err)
 	}
-	defer func() { _ = pullResp.Body.Close() }()
-	if pullResp.StatusCode != http.StatusConflict {
-		t.Fatalf("direct pull status = %d, want 409 reload_required", pullResp.StatusCode)
+	defer func() { _ = pushResp.Body.Close() }()
+	if pushResp.StatusCode != http.StatusConflict {
+		t.Fatalf("direct push status = %d, want 409 reload_required", pushResp.StatusCode)
 	}
 	var env wire.Envelope
-	if err := json.NewDecoder(pullResp.Body).Decode(&env); err != nil {
-		t.Fatalf("decode pull error envelope: %v", err)
+	if err := json.NewDecoder(pushResp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode push error envelope: %v", err)
 	}
 	if env.Error.Code != "reload_required" {
-		t.Fatalf("direct pull error code = %q, want reload_required", env.Error.Code)
+		t.Fatalf("direct push error code = %q, want reload_required", env.Error.Code)
 	}
 
-	// Releasing a load slot lets the agent retry and complete its load; the
-	// snapshot includes the pushed row and the node ends active.
+	// Releasing a load slot lets the agent retry, complete its load and push
+	// the backlog that accumulated while it was loading.
 	if err := finishLoad(context.Background(), h.URL, block1); err != nil {
 		t.Fatalf("release blocker1: %v", err)
 	}

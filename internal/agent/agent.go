@@ -320,18 +320,11 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 			}
 			if loading {
-				loadOpts := loadOptions{
-					skipOutboxDrain: hasDirective(resp, directiveSkipOutboxDrain),
-				}
-				if loadErr := a.load(ctx, loadOpts); loadErr != nil && ctx.Err() == nil {
-					attrs := []any{
+				if loadErr := a.Load(ctx); loadErr != nil && ctx.Err() == nil {
+					a.logger.Warn("load failed",
 						logging.KeyNodeID, a.nodeID,
 						"error", loadErr,
-					}
-					if isLoadLockTimeout(loadErr) {
-						attrs = append(attrs, "retryable", true, "reason", "lock_timeout")
-					}
-					a.logger.Warn("load failed", attrs...)
+					)
 					wait = a.loadRetryWait(loadErr)
 				} else {
 					wait = 0

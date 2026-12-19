@@ -14,11 +14,7 @@ import (
 	sqlfs "hubsync/sql"
 )
 
-var (
-	syncSchemaVersionSQL = sqlfs.Must("db_sync_schema_version.sql")
-	migrationsTableSQL   = sqlfs.Must("db_migrations_table.sql")
-	migrationVersionSQL  = sqlfs.Must("db_migration_version.sql")
-)
+var syncSchemaVersionSQL = sqlfs.Must("db_sync_schema_version.sql")
 
 // Migrate runs embedded migrations on pool. dir is "up" (all), "down" (one step), "reset" (down to 0).
 //
@@ -77,21 +73,17 @@ func syncSchemaVersionMeta(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// MigrationVersion returns the highest migration version recorded in the
-// database, or 0 when goose_db_version is absent. It reads goose_db_version
-// directly instead of using a goose provider: Provider.GetDBVersion creates
-// and seeds the version table when it is missing, which fails on a read-only
-// role or standby (and mutates the database during `admin migrate status`).
+// MigrationVersion returns the highest migration version recorded in the database.
 func MigrationVersion(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
-	var exists bool
-	if err := pool.QueryRow(ctx, migrationsTableSQL).Scan(&exists); err != nil {
-		return 0, fmt.Errorf("db: migration version: %w", err)
+	sqlDB := stdlib.OpenDBFromPool(pool)
+	defer func() { _ = sqlDB.Close() }()
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations.FS)
+	if err != nil {
+		return 0, fmt.Errorf("db: migration version: provider: %w", err)
 	}
-	if !exists {
-		return 0, nil
-	}
-	var v int64
-	if err := pool.QueryRow(ctx, migrationVersionSQL).Scan(&v); err != nil {
+	v, err := provider.GetDBVersion(ctx)
+	if err != nil {
 		return 0, fmt.Errorf("db: migration version: %w", err)
 	}
 	return v, nil

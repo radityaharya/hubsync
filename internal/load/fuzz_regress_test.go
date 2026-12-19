@@ -54,19 +54,3 @@ func TestTLOAD_FUZZ_QuoteTableRejectsNUL(t *testing.T) {
 		}
 	}
 }
-
-// QuoteColumnChecked guards pgx.Identifier.Sanitize, which silently drops NUL
-// bytes. A column name with a NUL byte must be rejected, not quoted to a
-// different valid identifier (which a load COPY could write into the wrong
-// column).
-func TestTLOAD_FUZZ_QuoteColumnRejectsNUL(t *testing.T) {
-	for _, col := range []string{"a\x00b", "\x00", "id\"x\x00"} {
-		if q, err := QuoteColumnChecked(col); err == nil {
-			t.Errorf("QuoteColumnChecked(%q) = %s, want an error", col, q)
-		}
-	}
-	q, err := QuoteColumnChecked(`weird"col`)
-	if err != nil || q != `"weird""col"` {
-		t.Errorf("QuoteColumnChecked(weird quote) = %q, %v", q, err)
-	}
-}

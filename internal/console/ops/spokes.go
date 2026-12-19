@@ -29,20 +29,6 @@ var (
 	deleteAppliedBatchSQL = sqlfs.Must("console_ops_delete_applied_batches.sql")
 )
 
-// Node-scoped hs_meta prefixes written elsewhere: hello telemetry and agent
-// version (internal/hub/hello.go), push_error (internal/hub/pusherror.go),
-// push_skipped (internal/apply/unrouted.go) and the reload skip-drain
-// override (internal/admin/reload.go). Decommissioning a node removes all of
-// them so a removed node cannot keep alerting (hubsync_push_error) or leak
-// stale state into a later node registered with the same id.
-const (
-	telemetryKeyPrefix       = "telemetry:"
-	agentVersionKeyPrefix    = "agent_version:"
-	pushErrorKeyPrefix       = "push_error:"
-	pushSkippedKeyPrefix     = "push_skipped:"
-	skipOutboxDrainKeyPrefix = "reload_skip_outbox_drain:"
-)
-
 // Environment variable names read by internal/config (see collectEnvTargets).
 // HUBSYNC_AGENT__TOKEN_FILE names the file holding the token; internal/config
 // has no environment variable for the token value itself.
@@ -428,17 +414,13 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 		if _, err := tx.Exec(ctx, deleteAppliedBatchSQL, id); err != nil {
 			return fmt.Errorf("delete hs_applied_batch: %w", err)
 		}
-		for _, key := range []string{
-			nodeMetaKey(id),
-			tokenauth.PrevKey(id),
-			tokenauth.RotatedKey(id),
-			tokenauth.LastUsedKey(id),
-			telemetryKeyPrefix + id,
-			agentVersionKeyPrefix + id,
-			pushErrorKeyPrefix + id,
-			pushSkippedKeyPrefix + id,
-			skipOutboxDrainKeyPrefix + id,
-		} {
+		if _, err := tx.Exec(ctx, metaDeleteSQL, nodeMetaKey(id)); err != nil {
+			return fmt.Errorf("delete node metadata: %w", err)
+		}
+		if _, err := tx.Exec(ctx, metaDeleteSQL, tokenauth.PrevKey(id)); err != nil {
+			return fmt.Errorf("delete previous token entry: %w", err)
+		}
+		for _, key := range []string{tokenauth.RotatedKey(id), tokenauth.LastUsedKey(id)} {
 			if _, err := tx.Exec(ctx, metaDeleteSQL, key); err != nil {
 				return fmt.Errorf("delete %s: %w", key, err)
 			}

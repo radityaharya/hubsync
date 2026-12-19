@@ -101,18 +101,3 @@ func TestBackfill_BuildChunkSQLQuotesIdentifiers(t *testing.T) {
 		}
 	}
 }
-
-func TestBackfill_BuildFutureCountSQLQuotesIdentifiers(t *testing.T) {
-	sql := buildBackfillFutureCountSQL("Weird.Schema", `weird"table`)
-	for _, want := range []string{
-		`"Weird.Schema"."weird""table"`,
-		`t."updated_at" > $1::timestamptz`,
-	} {
-		if !strings.Contains(sql, want) {
-			t.Errorf("future count SQL missing %q:\n%s", want, sql)
-		}
-	}
-	if strings.Contains(sql, "to_jsonb") {
-		t.Errorf("future count SQL must compare the typed column, not JSON text:\n%s", sql)
-	}
-}

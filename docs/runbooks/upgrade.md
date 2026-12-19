@@ -4,7 +4,7 @@
 
 Upgrade a running fleet (one hub, many agents) from one hubsync release to the next without losing or duplicating a row, know what to check between steps, and know what a rollback of the binary can and cannot do.
 
-Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `29f52d198e0bd78adcbc7c0d58c1b1ed66f3803e` (merge of M2-e2e, `0f04caa` before the history was rewritten: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 16 (migrations `00005_hs_txn_started_at.sql`, `00006_capture_canonical_table_name.sql`, `00007_capture_fidelity.sql`, `00008_ownership.sql`, `00009_capture_hardening.sql`, `00010_lww_hardening.sql`, `00011_applying_inline.sql`, `00012_hs_txn_bytes.sql`, `00013_capture_delete_fidelity.sql`, `00014_partition_lock_order.sql`, `00015_purge_watermark_seed.sql` and `00016_applying_refresh_search_path.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
+Everything below was observed with real processes by `test/upgrade` (run it with `make upgrade-test`, see "Rehearsal"). The "previous release" in that test is commit `29f52d198e0bd78adcbc7c0d58c1b1ed66f3803e` (merge of M2-e2e, `0f04caa` before the history was rewritten: hub, agents, load, routing, LWW; goose schema version 4, no hello telemetry). The current tree is goose schema version 11 (migrations `00005_hs_txn_started_at.sql`, `00006_capture_canonical_table_name.sql`, `00007_capture_fidelity.sql`, `00008_ownership.sql`, `00009_capture_hardening.sql`, `00010_lww_hardening.sql` and `00011_applying_inline.sql`) and sends hello telemetry (D-027). Behaviour of other release pairs can differ; check the migrations between them (see "Rollback limits").
 
 ## Preconditions
 
@@ -21,11 +21,7 @@ Everything below was observed with real processes by `test/upgrade` (run it with
 
 ## Order of operations
 
-Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one. The new hub also accepts `/v1/push` from `needs_load`/`loading` nodes so a reloading agent can drain pending local writes before its snapshot; an old hub rejects that drain with `409 reload_required`, so upgrade the hub first.
-
-An old hub also does not know the `reload_skip_outbox_drain:<node>` override or the `skip_outbox_drain` directive: it never sends the directive and does not consume the key at `/v1/load/finish`. Upgrade the hub before using `--skip-outbox-drain`; on a new hub, `/v1/hello` on an `active` node clears any stale override key (and a normal `admin node reload` clears it too), so a later automatic `needs_load` does not inherit a skip-drain override left behind by an old hub.
-
-**Behind stores may reload during the upgrade.** Migration `00015_purge_watermark_seed.sql` seeds each channel's `purge_watermark:<channel>` from the highest existing cursor for that channel (capped at the globally oldest retained commit minus one). Any store whose cursor is below that seeded baseline — including a store simply behind another store on the channel, and stale, disabled, blocked or abandoned zero cursors — is treated as behind purged history and marked `needs_load`; its next `/hello` starts a snapshot reload of its hub-to-store tables. This is safe (no changes are skipped), but the reload is a full copy of those tables and can be heavy: expect it after upgrading the hub and schedule the upgrade off-peak if many stores may be behind. Stores at the baseline, and fresh databases with no cursors, are unaffected. See spec section 5 and `docs/runbooks/node-lifecycle.md`.
+Hub first, then agents, one agent at a time (spec section 7 "Hello telemetry (D-027)" and section 10 "Schema migrations"). The new hub accepts the old hello shape; the old hub rejects the new one.
 
 ### 1. Hub
 
@@ -35,7 +31,7 @@ An old hub also does not know the `reload_skip_outbox_drain:<node>` override or 
    ```sh
    hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 4
    hubsync admin migrate up     --config /etc/hubsync/hub.yaml   # no output, exit 0
-   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 16
+   hubsync admin migrate status --config /etc/hubsync/hub.yaml   # 7
    ```
 
    This step is optional in the sense that `hubsync hub` and `hubsync agent` both run `migrate up` themselves at start; running it first lets you see a migration failure before the hub is serving.
@@ -50,7 +46,7 @@ An old hub also does not know the `reload_skip_outbox_drain:<node>` override or 
 
 Check before touching any agent:
 
-- The old agents must keep syncing. Observed with two old agents running through the hub swap: their logs gain no `WARN` or `ERROR` line after the hub is back (while the hub is down they log `hello failed ... connection refused` with growing backoff, which is expected), `hs_node.last_seen` keeps advancing, and both sides converge with zero lost and zero duplicate rows. A store below the seeded watermark may show `needs_load` and reload its hub-to-store tables on its next hello; that is the expected upgrade-time reload described above, not data loss.
+- The old agents must keep syncing. Observed with two old agents running through the hub swap: their logs gain no `WARN` or `ERROR` line after the hub is back (while the hub is down they log `hello failed ... connection refused` with growing backoff, which is expected), `hs_node.last_seen` keeps advancing, and both sides converge with zero lost and zero duplicate rows.
 - Old agents send no telemetry: `SELECT value FROM hs_meta WHERE key = 'telemetry:store-1'` returns no row. The hub still records their version: `agent_version:store-1` = the old version string.
 - `hs_batch` on the hub has no `failed` rows and drains to no `ready`/`sent` rows.
 - The new hub log has no `level=ERROR` line.
@@ -106,25 +102,23 @@ Agents log `hello failed ... connection refused` and back off; their captured ch
 
 ### `hs_meta.schema_version` follows the migrations
 
-Spec section 10 step 6: `hs_meta.schema_version` equals the goose version of the database and is reported in `/hello` and the console. `admin migrate up`, `admin migrate down`, and `hubsync hub` and `hubsync agent` at start (which run the same migrator) set it after the migrations finish, so a database initialised by the previous release (`admin init` wrote `4`) shows `16` after the first start of the new binary. The write is one idempotent `INSERT ... ON CONFLICT DO UPDATE` of the single key `schema_version`; it is a separate statement after goose, not inside a migration, so a binary rollback does not depend on it. `admin migrate status` and `hs_meta.schema_version` give the same number. If a start is interrupted between the last migration and that write, the next `migrate up` or start repairs it. You never need to re-run `admin init` to refresh it. Regression tests: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta` and, in `internal/db`, `TestUPG4_MigrateKeepsSchemaVersionMeta`, `TestUPG4_InitAtV4ThenUp`.
+Spec section 10 step 6: `hs_meta.schema_version` equals the goose version of the database and is reported in `/hello` and the console. `admin migrate up`, `admin migrate down`, and `hubsync hub` and `hubsync agent` at start (which run the same migrator) set it after the migrations finish, so a database initialised by the previous release (`admin init` wrote `4`) shows `11` after the first start of the new binary. The write is one idempotent `INSERT ... ON CONFLICT DO UPDATE` of the single key `schema_version`; it is a separate statement after goose, not inside a migration, so a binary rollback does not depend on it. `admin migrate status` and `hs_meta.schema_version` give the same number. If a start is interrupted between the last migration and that write, the next `migrate up` or start repairs it. You never need to re-run `admin init` to refresh it. Regression tests: `TestUPG4b_MigrateUpBumpsSchemaVersionMeta` and, in `internal/db`, `TestUPG4_MigrateKeepsSchemaVersionMeta`, `TestUPG4_InitAtV4ThenUp`.
 
 After a binary rollback the old binary does not touch the value: a database at the newer schema keeps that number until someone runs `migrate down` with the new binary (which lowers it) or the new binary starts again.
 
 ## Rollback of the binary
 
-Observed after a full upgrade (hub and both agents on schema 16), then every process stopped and the previous release binary started on the already migrated databases, with writers running before, during and after:
+Observed after a full upgrade (hub and both agents on schema 11), then every process stopped and the previous release binary started on the already migrated databases, with writers running before, during and after:
 
-| Step | Old binary result on a schema 16 database |
+| Step | Old binary result on a schema 11 database |
 | --- | --- |
-| `hubsync admin migrate status` | prints `16`, exit 0 (it does not refuse a newer schema) |
+| `hubsync admin migrate status` | prints `11`, exit 0 (it does not refuse a newer schema) |
 | `hubsync admin migrate up` | no output, exit 0 (nothing to do) |
-| `hubsync admin migrate down` | exit 1, `Error: db: migrate down: version not found`, followed by the usage text. It changes nothing: the version stays 16 and `hs_txn.started_at` is still there |
+| `hubsync admin migrate down` | exit 1, `Error: db: migrate down: version not found`, followed by the usage text. It changes nothing: the version stays 11 and `hs_txn.started_at` is still there |
 | `hubsync hub`, `hubsync agent` | start normally and sync. No `ERROR` line in the hub log; both agents kept saying hello; convergence was exact (zero lost, zero duplicate rows) and `admin verify` was clean |
 | roll forward again to the new binary | works; convergence exact again |
 
-So a binary rollback from this release pair preserves the schema and data: do not run `migrate down`, just stop the new processes and start the old ones in the order below. The reason it works is that migrations 00005 through 00016 keep what the old binary relies on: 00005 only adds `hs_txn.started_at` with a `DEFAULT`, 00012 only adds `hs_txn.byte_count` with a `DEFAULT` (an old binary never mentions them, so its inserts still succeed), 00013 only replaces `hs_capture_row` with a compatible stronger delete image, 00014 only replaces `hs_ensure_partitions` with the same signature and return value in capture lock order so the old binary's janitor can call it unchanged, 00015 only inserts `hs_meta` purge-watermark keys (binaries before the purge-watermark feature ignore them; releases that read them may mark peers below a seeded high-water mark `needs_load`, which is safe), and 00016 only hardens the existing `hs_applying_refresh` and `hs_meta_applying_role_changed` definitions with a fixed search path and qualified public objects without changing their signatures or behaviour; the other later migrations replace capture/apply helper functions and triggers or add nullable/defaulted columns and constraints without changing the columns and constraints the old binary reads and writes. Old binary statement-mode capture still calls the kept 2-argument `hs_register`; those transactions record `byte_count = 0` until the new binary's `capture install --all` regenerates the functions. The old agent also kept running with capture functions that the new binary regenerated (`capture install --all`); they are compatible. Rows captured while the new binary ran carry a real `started_at`; rows captured by the old binary get the insert time, which is the same value.
-
-**Roll-forward watermark caveat.** The rehearsal's old binary predates purge-watermark tracking: its janitor purges without updating `hs_meta.purge_watermark:*`, while the sentinel seeded by 00015 stays present. If that janitor purges any partition during the rollback window, rolling forward to the new binary leaves stale under-reporting watermarks, and gaps created during the rollback are never detected. Keep the rollback window free of partition purges, or before resuming incremental delivery on roll-forward clear the sentinel and channel keys (`DELETE FROM hs_meta WHERE key = 'purge_watermark' OR key LIKE 'purge_watermark:%';`) so gap detection falls back to the conservative retained-history check, or reload affected store peers (`hubsync admin node reload --node N`). The fallback can force a safe reload instead of silently skipping; the next janitor purge records exact watermarks again. Rolling back to a release whose janitor does maintain purge watermarks does not need this step.
+So a binary rollback from this release pair is **safe**: do not run `migrate down`, just stop the new processes and start the old ones in the order below. The reason it works is that migrations 00005 through 00011 keep what the old binary relies on: 00005 only adds `hs_txn.started_at` with a `DEFAULT` (an old binary never mentions it, so its inserts still succeed), and the later migrations replace capture/apply helper functions and triggers or add nullable/defaulted columns and constraints without changing the columns and constraints the old binary reads and writes. The old agent also kept running with capture functions that the new binary regenerated (`capture install --all`); they are compatible. Rows captured while the new binary ran carry a real `started_at`; rows captured by the old binary get the insert time, which is the same value.
 
 Order for a rollback: stop agents, stop the hub, start the old hub, start the old agents (the same hub-first rule as the upgrade: the old hub must not meet new agents).
 
@@ -133,23 +127,6 @@ Order for a rollback: stop agents, stop the hub, start the old hub, start the ol
 - 00006 replaces the `hs_capture_row` function so it writes unquoted `schema.relname`. For tables whose names need no quoting the old binary behaves the same. For a table with a reserved word, mixed case or a space in its name, an old binary registered the quoted spelling, so rolling the binary back after upgrading leaves captured rows with a spelling the old hub does not recognise: restore from backup instead of swapping the binary for such schemas. After upgrading, re-run `hubsync admin capture install --all` (see the schema migration runbook).
 - The rehearsal covers the whole 4 to current step (the test derives the current version from `migrations/`); it does not prove rollback for the name-quoting case above. Before relying on a rollback for another release pair, read every migration in between: it is rollback-safe only if it is an expand step (new nullable column or column with a `DEFAULT`, new table or index). A migration that drops or renames a column, adds a `NOT NULL` column without a default, or changes a constraint makes the old binary fail or misbehave, and then the way back is a restore from backup (`docs/runbooks/hub-restore.md`), not a binary swap.
 - Never run the new binary's `admin migrate down` to prepare a rollback: it executes the `Down` section, which for migration 00005 is `ALTER TABLE hs_txn DROP COLUMN started_at` and discards the data in it.
-- Migration `00012_hs_txn_bytes.sql` Down drops `hs_txn.byte_count` but keeps a 3-argument `hs_register(text,bigint,bigint)` compatibility wrapper that ignores `p_bytes` and calls the 2-argument function, so statement-mode capture functions generated by the newer binary keep working after migrating down to 00011 without `capture install --all`. Migrating back up uses `CREATE OR REPLACE FUNCTION` to restore the byte-counting version; rolling all the way down to 00003 drops both signatures.
-- Migration `00014_partition_lock_order.sql` Down restores migration 00002's original `hs_ensure_partitions` table order (`hs_txn` then `hs_outbox`), which reintroduces the partition-creation deadlock with capture; matching Up uses `CREATE OR REPLACE FUNCTION` with no data change.
-- Migration `00015_purge_watermark_seed.sql` Down is a no-op and keeps the `purge_watermark` keys: binaries before the purge-watermark feature ignore them, while releases that read them may flag peers below a seeded high-water baseline as `needs_load` (the safe direction); deleting them could also remove exact watermarks recorded later. The seeded baseline is the highest cursor for the channel, capped at global oldest retained minus one, not below every cursor: stale, disabled or abandoned zero cursors below it are deliberately treated as gaps. If you roll back to a binary whose janitor does not update these keys while it purges (the schema-4 rehearsal release), inspect the rollback result before rolling forward:
-
-  ```sql
-  SELECT key, value FROM hs_meta
-   WHERE key = 'purge_watermark' OR key LIKE 'purge_watermark:%'
-   ORDER BY key;
-  SELECT channel, min(commit_no) AS oldest_retained, max(commit_no) AS newest_retained
-    FROM hs_txn WHERE commit_no IS NOT NULL GROUP BY channel ORDER BY channel;
-  SELECT channel, min(acked_no) AS min_acked, max(acked_no) AS max_acked
-    FROM hs_cursor GROUP BY channel ORDER BY channel;
-  ```
-
-  These rows show the stored watermarks, retained range and cursor spread, but cannot prove whether the old janitor dropped a partition. If it ran with eligible old days or you cannot rule out a purge during the rollback window, clear the sentinel and channel keys as shown above (or reload affected peers) before resuming incremental delivery; do not trust stale high-water keys in that case.
-- Migration `00016_applying_refresh_search_path.sql` Down restores migration 00011's `hs_applying_refresh` and `hs_meta_applying_role_changed` definitions (unqualified names and creation-time search path); re-applying 00016 hardens them again.
-- Migration `00007_capture_fidelity.sql` Down drops `hs_fx_text`, `hs_fx_merge`, `hs_fx_col` and `hs_fx_sql`, but keeps `hs_fx_key()`, `hs_fx_has(regclass)` and `hs_fx_marker(anyelement,jsonb)` as no-op compatibility stubs (`hs_fx_has` false, `hs_fx_marker` NULL) so statement-mode trigger functions generated by newer binaries keep capturing plain `to_jsonb` rows after rolling back below 00007 until an old binary's `capture install` regenerates them. Re-applying 00007 uses `CREATE OR REPLACE FUNCTION` to restore the real helpers.
 - The old binary has no knowledge of anything added after it: rows in new `hs_meta` keys (`telemetry:<node>`, `agent_version:<node>`) are ignored, not removed.
 - The old hub rejects new agents (see "Agent first"). Roll back the hub only together with every agent.
 

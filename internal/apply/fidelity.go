@@ -39,21 +39,6 @@ func fidelityColExpr(alias, col, rowData string) string {
 		rowData, fidelityStringLiteral(fidelityKey), val, rowData, fidelityStringLiteral(col), val)
 }
 
-// PKColExpr renders a primary-key column decoded from pkExpr, the jsonb
-// object capture builds with jsonb_build_object. jsonb_populate_record turns
-// a JSON null into SQL NULL, but primary-key columns are NOT NULL: a JSON null
-// in pk for a jsonb key column is the JSON null literal. hs_fx_col rebuilds
-// that literal when the decoded value's type is jsonb; other column types (and
-// non-null keys) keep the populated value. hs_fx_col is called only for the
-// JSON-null case so ordinary keys avoid the PL/pgSQL function per key column.
-func PKColExpr(alias, col, pkExpr string) string {
-	val := alias + "." + pgx.Identifier{col}.Sanitize()
-	lit := fidelityStringLiteral(col)
-	return fmt.Sprintf(
-		"CASE WHEN jsonb_typeof((%s) -> %s) = 'null' THEN hs_fx_col(%s, jsonb_build_object(hs_fx_key(), jsonb_build_object(%s, 'null')), %s) ELSE %s END",
-		pkExpr, lit, val, lit, lit, val)
-}
-
 // FidelityColExpr is fidelityColExpr for callers outside the package that
 // write row_data through their own upsert (admin conflicts accept), so scalar
 // jsonb nulls and inline replacements survive exactly as on the apply path.

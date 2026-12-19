@@ -136,7 +136,7 @@ func loadSyncFile(path string) (*syncconf.File, error) {
 // runAdminPlan returns the plan and the D-035 table eligibility warnings that
 // admin.Plan now carries in PlanResult.Problems, split out for stderr.
 func runAdminPlan(ctx context.Context, cfg *config.Config, file *syncconf.File) (admin.PlanResult, []admin.Problem, error) {
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: true})
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 	if err != nil {
 		return admin.PlanResult{}, nil, fmt.Errorf("open database: %w", err)
 	}

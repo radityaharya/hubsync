@@ -30,13 +30,6 @@ func TestAdminNodeReloadCmd_Flags(t *testing.T) {
 	if got, err := cmd.Flags().GetString("node"); err != nil || got != "store-017" {
 		t.Errorf("reload --node = %q, %v; want store-017", got, err)
 	}
-	skip := cmd.Flags().Lookup("skip-outbox-drain")
-	if skip == nil {
-		t.Fatal("reload --skip-outbox-drain flag is not defined")
-	}
-	if skip.DefValue != "false" {
-		t.Errorf("reload --skip-outbox-drain default = %q, want false", skip.DefValue)
-	}
 }
 
 func TestAdminNodeReload_ValidationAndOutput(t *testing.T) {

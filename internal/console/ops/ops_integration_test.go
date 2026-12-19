@@ -422,8 +422,6 @@ func TestOpsRemoveSpoke(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, `
 		INSERT INTO hs_meta (key, value) VALUES
 		  ('token_prev:store-a', 'prev-a'), ('token_prev:store-b', 'prev-b'),
-		  ('reload_skip_outbox_drain:store-a', '1'),
-		  ('reload_skip_outbox_drain:store-b', '1'),
 		  ('config_version', '3')
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`); err != nil {
 		t.Fatalf("seed meta: %v", err)
@@ -434,7 +432,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		     + (SELECT count(*) FROM hs_cursor WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_batch WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a')
-		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a'))`)
+		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a'))`)
 
 	if err := f.ops.RemoveSpoke(ctx, "dave", "store-a", false); !errors.Is(err, dto.ErrConfirm) {
 		t.Fatalf("remove without confirm err = %v, want ErrConfirm", err)
@@ -444,7 +442,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		     + (SELECT count(*) FROM hs_cursor WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_batch WHERE peer = 'store-a')
 		     + (SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a')
-		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a'))`); after != beforeA {
+		     + (SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a'))`); after != beforeA {
 		t.Fatalf("remove without confirm changed rows: %d -> %d", beforeA, after)
 	}
 	if err := f.ops.RemoveSpoke(ctx, "dave", "missing", true); !errors.Is(err, dto.ErrNotFound) {
@@ -468,7 +466,7 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		`SELECT count(*) FROM hs_cursor WHERE peer = 'store-a'`,
 		`SELECT count(*) FROM hs_batch WHERE peer = 'store-a'`,
 		`SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-a'`,
-		`SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a', 'reload_skip_outbox_drain:store-a')`,
+		`SELECT count(*) FROM hs_meta WHERE key IN ('node_meta:store-a', 'token_prev:store-a')`,
 	} {
 		if n := countRows(t, f.pool, q); n != 0 {
 			t.Errorf("%s = %d, want 0", q, n)
@@ -486,7 +484,6 @@ func TestOpsRemoveSpoke(t *testing.T) {
 		{`SELECT count(*) FROM hs_applied_batch WHERE peer = 'store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'node_meta:store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'token_prev:store-b'`, 1},
-		{`SELECT count(*) FROM hs_meta WHERE key = 'reload_skip_outbox_drain:store-b'`, 1},
 		{`SELECT count(*) FROM hs_meta WHERE key = 'config_version' AND value = '3'`, 1},
 	} {
 		if n := countRows(t, f.pool, tc.q); n != tc.want {
@@ -694,91 +691,6 @@ func hasCheck(checks []dto.PlanCheck, severity, code, text string) bool {
 		}
 	}
 	return false
-}
-
-const channelOnlySyncYAML = `version: 1
-channels:
-  c: {}
-`
-
-func TestOpsConfig_ChannelRemoveMaxOutboxAge(t *testing.T) {
-	const removeYAML = "version: 1\n"
-	seed := func(t *testing.T, f *fixture, lastSeenHoursAgo int) {
-		t.Helper()
-		ctx := context.Background()
-		if _, err := f.ops.ApplyConfig(ctx, "alice", dto.PlanRequest{YAML: channelOnlySyncYAML}); err != nil {
-			t.Fatalf("ApplyConfig channel: %v", err)
-		}
-		if _, err := f.pool.Exec(ctx,
-			`INSERT INTO hs_node (node_id, node_group, status, last_seen)
-			 VALUES ('store-1', 'store', 'disabled', now() - make_interval(hours => $1))`, lastSeenHoursAgo); err != nil {
-			t.Fatalf("insert disabled node: %v", err)
-		}
-		if _, err := f.pool.Exec(ctx, `
-			INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status)
-			VALUES ($1, 'store-1', 'c', 0, 1, 1, 1, 'failed')`, uuid.New()); err != nil {
-			t.Fatalf("insert open batch: %v", err)
-		}
-	}
-
-	t.Run("stale disabled peer unblocks under custom age", func(t *testing.T) {
-		f := newFixture(t, ops.Options{MaxOutboxAge: 2 * time.Hour})
-		ctx := context.Background()
-		// 3h old is inside admin's 168h default but outside this hub's 2h age.
-		seed(t, f, 3)
-
-		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
-		if err != nil {
-			t.Fatalf("PlanConfig: %v", err)
-		}
-		if !plan.Valid || plan.Blocked || !plan.NeedsConfirm {
-			t.Fatalf("PlanConfig valid=%v blocked=%v needs_confirm=%v err=%q, want valid/unblocked/confirm",
-				plan.Valid, plan.Blocked, plan.NeedsConfirm, plan.Error)
-		}
-		findChange(t, plan.Changes, "channel", "c", "remove channel c")
-
-		if _, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML}); !errors.Is(err, dto.ErrConfirm) {
-			t.Fatalf("ApplyConfig without confirm err = %v, want ErrConfirm (not blocked)", err)
-		}
-		applied, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML, Confirm: true})
-		if err != nil {
-			t.Fatalf("ApplyConfig confirm: %v", err)
-		}
-		if !applied.Applied || applied.NewVersion != 2 {
-			t.Errorf("ApplyConfig = applied=%v version=%d, want true/2", applied.Applied, applied.NewVersion)
-		}
-	})
-
-	t.Run("default age still blocks same stale peer", func(t *testing.T) {
-		f := newFixture(t, ops.Options{})
-		ctx := context.Background()
-		seed(t, f, 3)
-
-		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
-		if err != nil {
-			t.Fatalf("PlanConfig: %v", err)
-		}
-		if !plan.Valid || !plan.Blocked {
-			t.Fatalf("PlanConfig valid=%v blocked=%v, want valid/blocked at default 168h age", plan.Valid, plan.Blocked)
-		}
-		if _, err := f.ops.ApplyConfig(ctx, "bob", dto.PlanRequest{YAML: removeYAML, Confirm: true}); !errors.Is(err, dto.ErrConflict) || !errors.Is(err, admin.ErrBlocked) {
-			t.Fatalf("ApplyConfig confirm err = %v, want ErrConflict wrapping admin.ErrBlocked", err)
-		}
-	})
-
-	t.Run("current disabled peer blocks under custom age", func(t *testing.T) {
-		f := newFixture(t, ops.Options{MaxOutboxAge: 2 * time.Hour})
-		ctx := context.Background()
-		seed(t, f, 0)
-
-		plan, err := f.ops.PlanConfig(ctx, dto.PlanRequest{YAML: removeYAML})
-		if err != nil {
-			t.Fatalf("PlanConfig: %v", err)
-		}
-		if !plan.Valid || !plan.Blocked {
-			t.Fatalf("PlanConfig valid=%v blocked=%v, want valid/blocked for recent disabled peer", plan.Valid, plan.Blocked)
-		}
-	})
 }
 
 func TestOpsConfigPlanApplyRoundTrip(t *testing.T) {
@@ -1060,60 +972,5 @@ func TestOpsCreateSpoke_ConcurrentSameID(t *testing.T) {
 	// No non-winning token authenticates by accident.
 	if n := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key = 'node_meta:store-race'`); n != 1 {
 		t.Errorf("node_meta after concurrent create = %d, want 1", n)
-	}
-}
-
-// TestOpsRemoveSpoke_DeletesAllNodeScopedMeta: RemoveSpoke must delete every
-// node-scoped hs_meta key, not only node_meta and the token keys. Leftover
-// telemetry, agent_version, push_error, push_skipped or skip-drain records
-// would leak into metrics (hubsync_push_error), console/status classification
-// and a re-registered node with the same id.
-func TestOpsRemoveSpoke_DeletesAllNodeScopedMeta(t *testing.T) {
-	f := newFixture(t, ops.Options{})
-	ctx := context.Background()
-	for _, id := range []string{"store-a", "store-b"} {
-		if _, err := f.ops.CreateSpoke(ctx, "alice", dto.NewSpokeRequest{ID: id}, ""); err != nil {
-			t.Fatalf("CreateSpoke %s: %v", id, err)
-		}
-		keys := []string{
-			"token_prev:" + id,
-			"token_rotated:" + id,
-			"token_last_used:" + id,
-			"telemetry:" + id,
-			"agent_version:" + id,
-			"push_error:" + id,
-			"push_skipped:" + id,
-			"reload_skip_outbox_drain:" + id,
-		}
-		for _, key := range keys {
-			if _, err := f.pool.Exec(ctx,
-				`INSERT INTO hs_meta (key, value) VALUES ($1, 'x') ON CONFLICT (key) DO UPDATE SET value = 'x'`,
-				key); err != nil {
-				t.Fatalf("seed %s: %v", key, err)
-			}
-		}
-	}
-	beforeB := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-b'`)
-	if beforeB == 0 {
-		t.Fatal("no node-scoped metadata seeded for store-b")
-	}
-	if err := f.ops.RemoveSpoke(ctx, "dave", "store-a", true); err != nil {
-		t.Fatalf("RemoveSpoke: %v", err)
-	}
-	if n := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-a'`); n != 0 {
-		var keys []string
-		rows, qerr := f.pool.Query(ctx, `SELECT key FROM hs_meta WHERE key LIKE '%:store-a' ORDER BY key`)
-		if qerr == nil {
-			for rows.Next() {
-				var k string
-				_ = rows.Scan(&k)
-				keys = append(keys, k)
-			}
-			rows.Close()
-		}
-		t.Errorf("node-scoped metadata left after RemoveSpoke (%d): %v", n, keys)
-	}
-	if afterB := countRows(t, f.pool, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-b'`); afterB != beforeB {
-		t.Errorf("store-b metadata count = %d, want %d", afterB, beforeB)
 	}
 }

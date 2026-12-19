@@ -1,1 +1,1 @@
-SELECT hs_register($1, $2, $3)
+SELECT hs_register($1, $2)

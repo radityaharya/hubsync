@@ -363,12 +363,11 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 }
 
 func buildFastDeleteSQL(m *tableMeta) string {
-	selectExprs := make([]string, len(m.pkCols))
-	leftCols := make([]string, len(m.pkCols))
-	rightCols := make([]string, len(m.pkCols))
-	for i, c := range m.pkCols {
-		q := m.pkQuoted[i]
-		selectExprs[i] = PKColExpr("r", c, "d.pk") + " AS " + q
+	selectExprs := make([]string, len(m.pkQuoted))
+	leftCols := make([]string, len(m.pkQuoted))
+	rightCols := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		selectExprs[i] = "r." + q
 		leftCols[i] = "t." + q
 		rightCols[i] = "x." + q
 	}

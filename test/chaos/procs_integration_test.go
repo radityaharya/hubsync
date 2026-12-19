@@ -195,40 +195,32 @@ next:
 	return out
 }
 
-// cliRun keeps stdout and stderr apart: stdout carries command results such as
-// a newly registered node token, while audit and error lines go to stderr.
-func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, code int) {
+func cliRun(t testing.TB, bin string, args ...string) (string, int) {
 	t.Helper()
-	const timeout = 3 * time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // test binary
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
+	code := 0
 	if err != nil {
-		if ctx.Err() != nil {
-			// Do not print stdout here: it may carry a node token.
-			t.Fatalf("hubsync %s: timed out after %s (%v)\nstderr:\n%s",
-				strings.Join(args, " "), timeout, ctx.Err(), strings.TrimSpace(errOut.String()))
-		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			code = ee.ExitCode()
 		} else {
-			t.Fatalf("run %s %v: %v\nstderr:\n%s",
-				bin, args, err, strings.TrimSpace(errOut.String()))
+			t.Fatalf("run %v: %v", args, err)
 		}
 	}
-	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), code
+	return strings.TrimSpace(out.String()), code
 }
 
 func mustCLI(t testing.TB, bin string, args ...string) string {
 	t.Helper()
-	out, errOut, code := cliRun(t, bin, args...)
+	out, code := cliRun(t, bin, args...)
 	if code != 0 {
-		t.Fatalf("hubsync %s: exit %d\nstdout:\n%s\nstderr:\n%s", strings.Join(args, " "), code, out, errOut)
+		t.Fatalf("hubsync %s: exit %d\n%s", strings.Join(args, " "), code, out)
 	}
 	return out
 }
@@ -716,8 +708,8 @@ func (f *pfleet) finish(timeout time.Duration, hubWrites bool) {
 			if c.where != "" {
 				args = append(args, "--where", c.where)
 			}
-			if out, errOut, code := cliRun(t, f.bin, args...); code != 0 {
-				t.Errorf("admin verify %s %s: exit %d\nstdout:\n%s\nstderr:\n%s", s.id, c.table, code, out, errOut)
+			if out, code := cliRun(t, f.bin, args...); code != 0 {
+				t.Errorf("admin verify %s %s: exit %d\n%s", s.id, c.table, code, out)
 			}
 		}
 	}

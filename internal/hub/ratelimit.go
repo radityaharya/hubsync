@@ -29,7 +29,7 @@ type tokenBucket struct {
 // short negative cache for unknown node ids. Failure budgets are keyed by
 // remote IP and by (remote IP, node id) pair; a node-id bucket is never global,
 // so unauthenticated traffic from one IP cannot lock out a node behind another
-// IP. Only failures consume tokens, and callers consume a failure budget only
+// IP. Only failures consume tokens, and callers check a failure budget only
 // after the token failed verification, so a request presenting a valid current
 // or grace token always authenticates even when its IP bucket is empty.
 type authLimiter struct {
@@ -70,74 +70,56 @@ func authPairKey(ip, nodeID string) string {
 	return ip + "\x00" + nodeID
 }
 
-// consumeFailure charges one failed authentication from ip for nodeID. It
-// checks both failure budgets and, when neither is exhausted, consumes one
-// token from each in the same critical section; otherwise it consumes nothing
-// and returns retry, the time until a token refills. Doing the check and the
-// charge atomically prevents a concurrent burst of failures from all passing
-// the check before any of them is recorded. Valid tokens never call this.
-func (l *authLimiter) consumeFailure(now time.Time, ip, nodeID string) (bool, time.Duration) {
+// allow reports whether a known-failed request from ip for nodeID may be
+// answered with its failure response, or whether the failure budget is
+// exhausted and the caller should answer 429. It never consumes tokens;
+// recordFailure does. Valid tokens must never call this.
+func (l *authLimiter) allow(now time.Time, ip, nodeID string) (bool, time.Duration) {
 	if l == nil {
 		return true, 0
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var wait time.Duration
-	var ipBucket, pairBucket *tokenBucket
 	if ip != "" {
-		ipBucket = l.refillExistingLocked(l.ips, ip, l.ipCap, l.ipRefill, now)
-		if ipBucket != nil && ipBucket.tokens < 1 {
-			wait = maxDuration(wait, l.retryAfterLocked(ipBucket, l.ipRefill))
+		if b := l.refillLocked(l.ips, ip, l.ipCap, l.ipRefill, now); b.tokens < 1 {
+			wait = maxDuration(wait, l.retryAfterLocked(b, l.ipRefill))
 		}
 	}
-	var pairKey string
 	if ip != "" && nodeID != "" {
-		pairKey = authPairKey(ip, nodeID)
-		pairBucket = l.refillExistingLocked(l.pairs, pairKey, l.pairCap, l.pairRate, now)
-		if pairBucket != nil && pairBucket.tokens < 1 {
-			wait = maxDuration(wait, l.retryAfterLocked(pairBucket, l.pairRate))
+		key := authPairKey(ip, nodeID)
+		if b := l.refillLocked(l.pairs, key, l.pairCap, l.pairRate, now); b.tokens < 1 {
+			wait = maxDuration(wait, l.retryAfterLocked(b, l.pairRate))
 		}
 	}
 	if wait > 0 {
 		return false, wait
 	}
+	return true, 0
+}
+
+func (l *authLimiter) recordFailure(now time.Time, ip, nodeID string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if ip != "" {
-		b := l.takeLocked(l.ips, ip, l.ipCap, l.ipRefill, now)
+		b := l.refillLocked(l.ips, ip, l.ipCap, l.ipRefill, now)
 		if b.tokens > 0 {
 			b.tokens--
 		}
 	}
 	if ip != "" && nodeID != "" {
-		b := l.takeLocked(l.pairs, pairKey, l.pairCap, l.pairRate, now)
+		key := authPairKey(ip, nodeID)
+		b := l.refillLocked(l.pairs, key, l.pairCap, l.pairRate, now)
 		if b.tokens > 0 {
 			b.tokens--
 		}
 	}
-	return true, 0
 }
 
-func refillBucket(b *tokenBucket, cap, rate float64, now time.Time) {
-	elapsed := now.Sub(b.last).Seconds()
-	if elapsed > 0 {
-		b.tokens = math.Min(cap, b.tokens+elapsed*rate)
-		b.last = now
-	}
-}
-
-// refillExistingLocked refills key if it is already tracked and returns its
-// bucket; absent buckets are full and returned as nil without inserting.
-func (l *authLimiter) refillExistingLocked(m map[string]*tokenBucket, key string, cap, rate float64, now time.Time) *tokenBucket {
-	b, ok := m[key]
-	if !ok {
-		return nil
-	}
-	refillBucket(b, cap, rate, now)
-	return b
-}
-
-// takeLocked returns key's bucket, creating it full when absent and evicting
-// old entries when the map is bounded, and refills it at now.
-func (l *authLimiter) takeLocked(m map[string]*tokenBucket, key string, cap, rate float64, now time.Time) *tokenBucket {
+func (l *authLimiter) refillLocked(m map[string]*tokenBucket, key string, cap, rate float64, now time.Time) *tokenBucket {
 	b, ok := m[key]
 	if !ok {
 		if len(m) >= l.maxKeys {
@@ -147,25 +129,12 @@ func (l *authLimiter) takeLocked(m map[string]*tokenBucket, key string, cap, rat
 		m[key] = b
 		return b
 	}
-	refillBucket(b, cap, rate, now)
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens = math.Min(cap, b.tokens+elapsed*rate)
+		b.last = now
+	}
 	return b
-}
-
-func (l *authLimiter) evictLocked(m map[string]*tokenBucket, cap, rate float64, now time.Time) {
-	for k, b := range m {
-		refillBucket(b, cap, rate, now)
-		if b.tokens >= cap {
-			delete(m, k)
-		}
-	}
-	if len(m) < l.maxKeys {
-		return
-	}
-	// Still full: drop one arbitrary entry to keep memory bounded.
-	for k := range m {
-		delete(m, k)
-		break
-	}
 }
 
 func (l *authLimiter) retryAfterLocked(b *tokenBucket, rate float64) time.Duration {
@@ -181,6 +150,27 @@ func (l *authLimiter) retryAfterLocked(b *tokenBucket, rate float64) time.Durati
 		d = time.Second
 	}
 	return d
+}
+
+func (l *authLimiter) evictLocked(m map[string]*tokenBucket, cap, rate float64, now time.Time) {
+	for k, b := range m {
+		elapsed := now.Sub(b.last).Seconds()
+		if elapsed > 0 {
+			b.tokens = math.Min(cap, b.tokens+elapsed*rate)
+			b.last = now
+		}
+		if b.tokens >= cap {
+			delete(m, k)
+		}
+	}
+	if len(m) < l.maxKeys {
+		return
+	}
+	// Still full: drop one arbitrary entry to keep memory bounded.
+	for k := range m {
+		delete(m, k)
+		break
+	}
 }
 
 // isUnknown reports whether nodeID is in the negative cache.

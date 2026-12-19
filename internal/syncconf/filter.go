@@ -118,62 +118,6 @@ func isAllowedCastType(s string) bool {
 	return false
 }
 
-// normalizeFilterForCompare canonicalizes a validated filter for equality:
-// unquoted words are lowercased (PostgreSQL folds unquoted identifiers and
-// keywords), whitespace outside string literals is dropped except where two
-// adjacent word-or-literal tokens need a separator, and literal bytes are
-// preserved. Filters that differ only in formatting compare equal.
-func normalizeFilterForCompare(expr string) string {
-	var b strings.Builder
-	prevAtom := false // previous token was a word or string literal
-	for i := 0; i < len(expr); {
-		c := expr[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			i++
-		case c == '\'':
-			start := i
-			i++
-			for i < len(expr) {
-				if expr[i] == '\'' {
-					if i+1 < len(expr) && expr[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if prevAtom {
-				b.WriteByte(' ')
-			}
-			b.WriteString(expr[start:i])
-			prevAtom = true
-		case isFilterWordByte(c):
-			start := i
-			for i < len(expr) && isFilterWordByte(expr[i]) {
-				i++
-			}
-			if prevAtom {
-				b.WriteByte(' ')
-			}
-			b.WriteString(strings.ToLower(expr[start:i]))
-			prevAtom = true
-		default:
-			b.WriteByte(c)
-			prevAtom = false
-			i++
-		}
-	}
-	return b.String()
-}
-
-func isFilterWordByte(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c >= 0x80
-}
-
 func lexFilter(s string) ([]filterToken, error) {
 	var toks []filterToken
 	for i := 0; i < len(s); {

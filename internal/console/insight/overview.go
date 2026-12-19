@@ -22,27 +22,21 @@ type stateCounts struct {
 	inSync       int
 }
 
-// behindState reports whether state is grouped under "behind" in the console:
-// the Spokes page counts and filters paced spokes with behind spokes.
-func behindState(state string) bool {
-	return state == dto.StateBehind || state == dto.StatePaced
-}
-
 func countStates(rows []dto.SpokeRow) stateCounts {
 	var c stateCounts
 	for _, r := range rows {
-		switch {
-		case behindState(r.State):
-			c.behind++
-		case r.State == dto.StateFailing:
+		switch r.State {
+		case dto.StateFailing:
 			c.failing++
-		case r.State == dto.StateBlocked:
+		case dto.StateBlocked:
 			c.blocked++
-		case r.State == dto.StateSchemaBehind:
+		case dto.StateSchemaBehind:
 			c.schemaBehind++
-		case r.State == dto.StateDisconnected:
+		case dto.StateBehind:
+			c.behind++
+		case dto.StateDisconnected:
 			c.disconnected++
-		case r.State == dto.StateInSync:
+		case dto.StateInSync:
 			c.inSync++
 		}
 	}
@@ -224,7 +218,7 @@ func (i *Insight) Overview(ctx context.Context, r dto.Range) (dto.Overview, erro
 	var worstRow *dto.SpokeRow
 	for idx := range enriched {
 		// Only behind spokes: the tile counts them, so "worst" must come from them.
-		if !behindState(enriched[idx].State) {
+		if enriched[idx].State != dto.StateBehind {
 			continue
 		}
 		if worstRow == nil || enriched[idx].LagSeconds > worstRow.LagSeconds {
@@ -294,20 +288,18 @@ func (i *Insight) Overview(ctx context.Context, r dto.Range) (dto.Overview, erro
 		sortedRows = sortedRows[:5]
 	}
 
-	failing, failedBatchesTruncated := i.failingItems(ctx, snap, rows, now)
 	ov := dto.Overview{
-		GeneratedAt:            now,
-		Range:                  r,
-		Banner:                 banner,
-		Tiles:                  tiles,
-		Lag:                    lag,
-		Failing:                failing,
-		FailedBatchesTruncated: failedBatchesTruncated,
-		Topology:               topology,
-		TopologyCounts:         topologyCounts(rows),
-		Rates:                  i.buildRates(ctx, fams, now, dur),
-		FurthestBehind:         sortedRows,
-		Hub:                    i.hubHealth(ctx, fams),
+		GeneratedAt:    now,
+		Range:          r,
+		Banner:         banner,
+		Tiles:          tiles,
+		Lag:            lag,
+		Failing:        i.failingItems(ctx, snap, rows, now),
+		Topology:       topology,
+		TopologyCounts: topologyCounts(rows),
+		Rates:          i.buildRates(ctx, fams, now, dur),
+		FurthestBehind: sortedRows,
+		Hub:            i.hubHealth(ctx, fams),
 	}
 	return ov, nil
 }
@@ -320,7 +312,7 @@ type failGroup struct {
 	batches   []string
 }
 
-func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows []dto.SpokeRow, now time.Time) ([]dto.FailingItem, bool) {
+func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows []dto.SpokeRow, now time.Time) []dto.FailingItem {
 	items := []dto.FailingItem{}
 	since := snap.At
 	if since.IsZero() {
@@ -328,8 +320,7 @@ func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows
 	}
 	groups := map[string]*failGroup{}
 	covered := map[string]bool{}
-	batches, truncated := i.failedBatches(ctx)
-	for _, b := range batches {
+	for _, b := range i.failedBatches(ctx) {
 		key := b.channel + "\x00" + b.lastError
 		g := groups[key]
 		if g == nil {
@@ -377,27 +368,23 @@ func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows
 		items = append(items, item)
 	}
 
-	// Failing rows with no failed batch row still need to appear, unless the
-	// failed-batch cap was hit: then an uncovered spoke may own an older batch
-	// that was not loaded and must not be reported as missing a record.
-	if !truncated {
-		var uncovered []string
-		for _, row := range rows {
-			if row.State == dto.StateFailing && !covered[row.ID] {
-				uncovered = append(uncovered, row.ID)
-			}
+	// Failing rows with no failed batch row still need to appear.
+	var uncovered []string
+	for _, row := range rows {
+		if row.State == dto.StateFailing && !covered[row.ID] {
+			uncovered = append(uncovered, row.ID)
 		}
-		sort.Strings(uncovered)
-		if len(uncovered) > 0 {
-			items = append(items, dto.FailingItem{
-				Kind:    "apply_failed",
-				Title:   "Apply failed",
-				Detail:  fmt.Sprintf("%d spokes report an apply failure without a failed batch record.", len(uncovered)),
-				Since:   since,
-				Spokes:  uncovered,
-				Actions: []string{"retry", "skip", "open"},
-			})
-		}
+	}
+	sort.Strings(uncovered)
+	if len(uncovered) > 0 {
+		items = append(items, dto.FailingItem{
+			Kind:    "apply_failed",
+			Title:   "Apply failed",
+			Detail:  fmt.Sprintf("%d spokes report an apply failure without a failed batch record.", len(uncovered)),
+			Since:   since,
+			Spokes:  uncovered,
+			Actions: []string{"retry", "skip", "open"},
+		})
 	}
 
 	var schemaBehind []string
@@ -461,7 +448,7 @@ func (i *Insight) failingItems(ctx context.Context, snap dto.FleetSnapshot, rows
 			Actions: []string{"open"},
 		})
 	}
-	return items, truncated
+	return items
 }
 
 func sanitizeErrorText(s string) string {

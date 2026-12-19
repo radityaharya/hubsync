@@ -946,45 +946,19 @@ func TestAgentPushCycle_HonoursRetryAfter(t *testing.T) {
 	if err := a.PushCycle(context.Background()); err == nil {
 		t.Fatal("expected channel_busy error")
 	}
-	// pushTestOptions uses maxRand, so the additive 25% jitter (capped at 30s)
-	// is at its maximum: 30s becomes 37.5s.
-	fcClock.Advance(37 * time.Second)
+	fcClock.Advance(29 * time.Second)
 	if err := a.PushCycle(context.Background()); err != nil {
 		t.Fatalf("PushCycle during retry_after: %v", err)
 	}
 	if got := len(hub.reqs()); got != 1 {
-		t.Fatalf("requests at 37s = %d, want 1", got)
+		t.Fatalf("requests at 29s = %d, want 1", got)
 	}
-	fcClock.Advance(500 * time.Millisecond)
+	fcClock.Advance(time.Second)
 	if err := a.PushCycle(context.Background()); err != nil {
 		t.Fatalf("PushCycle after retry_after: %v", err)
 	}
 	if got := len(hub.reqs()); got != 2 {
 		t.Fatalf("requests after retry_after = %d, want 2", got)
-	}
-}
-
-func TestAgentChannelRetryAfterJitter(t *testing.T) {
-	cases := []struct {
-		name string
-		base time.Duration
-		want time.Duration
-	}{
-		{"small base adds 25%", 2 * time.Second, 2500 * time.Millisecond},
-		{"30s adds 25%", 30 * time.Second, 37500 * time.Millisecond},
-		{"large base caps additive jitter at 30s", 120 * time.Second, 150 * time.Second},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			a, err := New(testOptions("http://example.invalid"))
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
-			a.recordChannelError("trading", wire.Errorf(wire.ErrChannelBusy, tc.base, "busy"))
-			if got := a.channelWait("trading"); got != tc.want {
-				t.Fatalf("channel wait for retry_after %s = %s, want %s", tc.base, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -1651,32 +1625,6 @@ func TestAgentWorkers_MaxParallelChannels(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after cancel")
-	}
-}
-
-func TestAgentPush_BlockedBatchNotSent(t *testing.T) {
-	b := testBatch("trading", 0, 1)
-	b.Status = "failed"
-	b.Attempts = 11
-	fc := newFakeCutter(&fakeBatch{batch: b, count: 1, rows: testRows(0, 1, 1)})
-	hub := newPushHub(t, func(n int, w http.ResponseWriter, r *http.Request, rec pushRecord) {
-		t.Errorf("unexpected push request for blocked batch")
-	})
-	a, err := New(pushTestOptions(hub.URL(), fc))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if _, err := a.PushChannel(context.Background(), "trading"); !errors.Is(err, outbox.ErrBatchBlocked) {
-		t.Fatalf("PushChannel err = %v, want ErrBatchBlocked", err)
-	}
-	if len(hub.reqs()) != 0 {
-		t.Errorf("hub requests = %d, want 0", len(hub.reqs()))
-	}
-	if got := fc.markSent(); len(got) != 0 {
-		t.Errorf("MarkSent called for blocked batch: %v", got)
-	}
-	if got := fc.failed(); len(got) != 0 {
-		t.Errorf("Fail called for already blocked batch: %v", got)
 	}
 }
 

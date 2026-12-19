@@ -23,7 +23,6 @@ import (
 
 var (
 	hubHelloSQL           = sqlfs.Must("hub_hello.sql")
-	hubHelloStateSQL      = sqlfs.Must("hub_hello_state.sql")
 	hubHelloStatusSQL     = sqlfs.Must("hub_hello_status.sql")
 	hubTelemetryUpsertSQL = sqlfs.Must("hub_telemetry_upsert.sql")
 	hubAgentVersionSQL    = sqlfs.Must("hub_hello_agent_version.sql")
@@ -37,11 +36,6 @@ const (
 	maxTelemetryFloat     = 1e12
 	telemetryKeyPrefix    = "telemetry:"
 	agentVersionKeyPrefix = "agent_version:"
-
-	// directiveSkipOutboxDrain tells a reloading agent to run the snapshot
-	// load without draining its local outbox first. It is advertised only
-	// while the node is needs_load/loading and is set by an operator reload.
-	directiveSkipOutboxDrain = "skip_outbox_drain"
 )
 
 func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
@@ -88,15 +82,9 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 
 	now := s.clock.Now().UTC()
 	var status, cfgRaw string
-	var skipOutboxDrain bool
 	err := db.InTx(r.Context(), s.pool, func(tx pgx.Tx) error {
-		updated := false
 		for range 2 {
-			err := tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status)
-			if err == nil {
-				updated = true
-				break
-			}
+			err := tx.QueryRow(r.Context(), hubHelloSQL, now, req.SchemaVersion, nodeID).Scan(&status, &cfgRaw)
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
@@ -109,24 +97,7 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 		}
-		if !updated {
-			return wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "node state changed")
-		}
-		// A pre-fix hub could leave a skip-drain override behind after a load
-		// finished; once hello observes the node active, clear it so the next
-		// automatic needs_load does not skip draining.
-		if status == "active" {
-			if _, err := tx.Exec(r.Context(), loadConsumeSkipDrainSQL, nodeID); err != nil {
-				return fmt.Errorf("clear stale skip outbox drain: %w", err)
-			}
-		}
-		// Read the override in a separate statement after the node UPDATE:
-		// the UPDATE waits for any concurrent reload's row lock, so this
-		// statement's snapshot sees a reload that cleared the override.
-		if err := tx.QueryRow(r.Context(), hubHelloStateSQL, nodeID).Scan(&cfgRaw, &skipOutboxDrain); err != nil {
-			return err
-		}
-		return nil
+		return wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "node state changed")
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -185,9 +156,6 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == "needs_load" || status == "loading" {
 		directives = append(directives, "reload_required")
-		if skipOutboxDrain {
-			directives = append(directives, directiveSkipOutboxDrain)
-		}
 	}
 	resp := wire.HelloResponse{
 		ServerTime:    now,

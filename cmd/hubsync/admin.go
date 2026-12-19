@@ -51,11 +51,7 @@ func newAdminMigrateCmd() *cobra.Command {
 				return fmt.Errorf("admin migrate: unknown target %q (use up, down or status)", target)
 			}
 			ctx := context.Background()
-			open := openAdminPool
-			if target == "status" {
-				open = openAdminReadOnlyPool
-			}
-			pool, err := open(ctx, cmd)
+			pool, err := openAdminPool(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -162,22 +158,12 @@ func adminConfigPath(cmd *cobra.Command) string {
 }
 
 func openAdminPool(ctx context.Context, cmd *cobra.Command) (*pgxpool.Pool, error) {
-	return openAdminPoolWithOptions(ctx, cmd, db.PoolOptions{})
-}
-
-// openAdminReadOnlyPool opens the admin pool without creating hs_stage, so
-// commands that only read work on a read-only connection or role.
-func openAdminReadOnlyPool(ctx context.Context, cmd *cobra.Command) (*pgxpool.Pool, error) {
-	return openAdminPoolWithOptions(ctx, cmd, db.PoolOptions{WithoutStage: true})
-}
-
-func openAdminPoolWithOptions(ctx context.Context, cmd *cobra.Command, opts db.PoolOptions) (*pgxpool.Pool, error) {
 	path := adminConfigPath(cmd)
 	cfg, err := config.Load(path, os.Environ())
 	if err != nil {
 		return nil, fmt.Errorf("admin: load config %s: %w", path, err)
 	}
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, opts)
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("admin: open database: %w", err)
 	}

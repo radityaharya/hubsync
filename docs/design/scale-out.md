@@ -96,14 +96,10 @@ Non-goals:
      (one commit per batch, spec §5), but many small spoke batches or hub
      writes hit the ceiling. Hub apply throughput must be measured as both
      rows/s and commits/s.
-   - `max_bytes` is now enforced by the batch cutter alongside `max_rows`
-     (`internal/outbox/cutter.go`, `sql/outbox_cut_candidates.sql`) using the
-     summed `pg_column_size` captured row images recorded in
-     `hs_txn.byte_count`. Transactions captured by statement-mode functions
-     generated before migration 00012 record 0 bytes until `capture install`
-     regenerates them, so those batches are bounded only by `max_rows`; the
-     stored outbox column's varlena header can differ slightly from the
-     computed image size, which is acceptable for a soft limit.
+   - `max_bytes` is documented but not implemented in the batch cutter: only
+     `max_rows` bounds a batch (`internal/outbox/cutter.go:4-7`, `:195-215`,
+     `sql/outbox_cut_candidates.sql`). Wide rows or large JSON leave byte-size
+     behavior and memory/network cost unpredictable.
 
 3. **Ingest/apply coupling (slow-client pinning).** Before the ingest/apply
    split lands, a slow push occupies an apply worker slot and Postgres

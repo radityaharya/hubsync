@@ -45,7 +45,6 @@ type tableRow struct {
 	CaptureMode string
 	PKCols      []string
 	OwnerKey    string
-	LWW         bool
 }
 
 // configStore replaces the agent's local channel, table and route rows in one
@@ -234,7 +233,7 @@ func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse
 		oldRows := make([]tableRow, 0)
 		for rows.Next() {
 			var r tableRow
-			if err := rows.Scan(&r.Table, &r.Channel, &r.CaptureMode, &r.PKCols, &r.OwnerKey, &r.LWW); err != nil {
+			if err := rows.Scan(&r.Table, &r.Channel, &r.CaptureMode, &r.PKCols, &r.OwnerKey); err != nil {
 				rows.Close()
 				return fmt.Errorf("scan hs_table: %w", err)
 			}
@@ -343,20 +342,13 @@ func (a *Agent) reconcileInstalled(ctx context.Context, old []tableRow, cfg *wir
 	tables := make([]wire.TableConfig, len(cfg.Tables))
 	copy(tables, cfg.Tables)
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Table < tables[j].Table })
-	lwwTables := make(map[string]bool, len(cfg.Routes))
-	for _, r := range cfg.Routes {
-		if r.Enabled && r.LWW {
-			lwwTables[r.Table] = true
-		}
-	}
 	full := a.config.hasDrift()
 	for _, t := range tables {
 		prev, existed := oldByTable[t.Table]
 		changed := !existed ||
 			prev.Channel != t.Channel ||
 			prev.CaptureMode != t.CaptureMode ||
-			!slices.Equal(prev.PKCols, t.PKCols) ||
-			prev.LWW != lwwTables[t.Table]
+			!slices.Equal(prev.PKCols, t.PKCols)
 		if !changed && !full {
 			continue
 		}

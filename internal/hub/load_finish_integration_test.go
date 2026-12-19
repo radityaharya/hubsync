@@ -25,7 +25,7 @@ func TestLoadFinish_RetiresStaleSentBatch(t *testing.T) {
 	_, hubPool, hubURL := startLoadHub(t, nil)
 	setupLoadSchema(t, hubPool)
 	registerLoadConfig(t, hubPool)
-	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('schema_version', '12')
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('schema_version', '11')
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	installer := admin.NewCaptureInstaller(hubPool)
 	for _, table := range []string{"public.product", "public.price"} {
@@ -140,7 +140,7 @@ func TestLoadFinish_RetiresStaleFailedBlockedBatch(t *testing.T) {
 	_, hubPool, hubURL := startLoadHub(t, func(o *hub.Options) { o.MaxAttempts = 2 })
 	setupLoadSchema(t, hubPool)
 	registerLoadConfig(t, hubPool)
-	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('schema_version', '12')
+	loadExec(t, hubPool, `INSERT INTO hs_meta (key, value) VALUES ('schema_version', '11')
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	installer := admin.NewCaptureInstaller(hubPool)
 	for _, table := range []string{"public.product", "public.price"} {

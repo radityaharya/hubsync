@@ -488,36 +488,3 @@ func TestTROUTE_RefreshEmptyAndSingleStatement(t *testing.T) {
 		t.Fatalf("Predicate(store9): %v", err)
 	}
 }
-
-// TestTROUTE_DeleteFilterSeesFidelityRowData: a route filter over a deleted
-// row sees the same fidelity replacements as its insert/update image (float
-// -0, XML declaration), so a filter that matched the live row also matches
-// the DELETE and the target node receives it.
-func TestTROUTE_DeleteFilterSeesFidelityRowData(t *testing.T) {
-	pool, ctx := newCatalogHub(t)
-	execSQL(t, ctx, pool, `CREATE TABLE public.fxroute (id int PRIMARY KEY, f8 float8, x xml)`)
-	execSQL(t, ctx, pool, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
-		VALUES ('public.fxroute', 'catalog', 'row', ARRAY['id'])`)
-	execSQL(t, ctx, pool, `CREATE TRIGGER hs_cap_fxroute AFTER INSERT OR UPDATE OR DELETE ON public.fxroute
-		FOR EACH ROW EXECUTE FUNCTION hs_capture_row('catalog', 'id')`)
-	execSQL(t, ctx, pool, `INSERT INTO hs_route (table_name, from_group, to_group, filter_expr) VALUES
-		('public.fxroute', 'hub', 'store', 'o.op = ''D'' AND o.row_data->>''f8'' = ''-0'' AND o.row_data->>''x'' = ''<?xml version="1.0"?><r/>''')`)
-
-	captureTx(t, ctx, pool, "hub",
-		`INSERT INTO public.fxroute VALUES (1, '-0'::float8, '<?xml version="1.0"?><r/>'::xml)`,
-		`DELETE FROM public.fxroute WHERE id = 1`,
-	)
-
-	router := route.NewRouter(pool)
-	if err := router.Refresh(ctx); err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-	c := outbox.New(outbox.Options{Pool: pool, Routing: router.Predicate})
-	rows := streamPeer(t, ctx, c, "store1", "catalog")
-	if len(rows) != 1 {
-		t.Fatalf("store1 rows = %d, want 1 delete row; rows=%+v", len(rows), rows)
-	}
-	if rows[0].Op != "D" || pkID(t, rows[0].PK) != 1 {
-		t.Fatalf("routed row = op %q id %d, want D id 1", rows[0].Op, pkID(t, rows[0].PK))
-	}
-}

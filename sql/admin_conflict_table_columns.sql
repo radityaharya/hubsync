@@ -1,9 +1,6 @@
 SELECT a.attname::text,
        a.attgenerated <> '' AS generated,
-       a.attidentity = 'a' AS identity_always,
-       a.atttypmod,
-       a.atttypid IN ('timestamp with time zone'::regtype,
-                      'timestamp without time zone'::regtype) AS is_timestamp
+       a.attidentity = 'a' AS identity_always
   FROM pg_attribute a
   JOIN pg_class c ON c.oid = a.attrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace

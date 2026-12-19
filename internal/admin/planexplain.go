@@ -153,10 +153,6 @@ func beginExplainTx(ctx context.Context, q pgxQuerier) (pgx.Tx, error) {
 		if err != nil {
 			return nil, fmt.Errorf("plan explain: begin read-only transaction: %w", err)
 		}
-		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
-			return nil, fmt.Errorf("plan explain: pin standard_conforming_strings: %w", err)
-		}
 		if _, err := tx.Exec(ctx, adminPlanExplainTimeoutSQL); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 			return nil, fmt.Errorf("plan explain: set statement timeout: %w", err)
@@ -170,10 +166,6 @@ func beginExplainTx(ctx context.Context, q pgxQuerier) (pgx.Tx, error) {
 		tx, err := b.Begin(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("plan explain: begin nested transaction: %w", err)
-		}
-		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
-			return nil, fmt.Errorf("plan explain: pin standard_conforming_strings: %w", err)
 		}
 		if _, err := tx.Exec(ctx, adminPlanExplainReadOnlySQL); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
@@ -316,15 +308,13 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
-			// row_data is to_jsonb(t): its keys are the exact column names,
-			// so a wrong-case key silently matches no row and must be reported.
 			known := make(map[string]bool, len(columns[routeKey]))
 			for _, col := range columns[routeKey] {
-				known[col.Name] = true
+				known[strings.ToLower(col.Name)] = true
 			}
 			hasUnknown := false
 			for _, col := range filterCols {
-				if known[col] {
+				if known[strings.ToLower(col)] {
 					continue
 				}
 				hasUnknown = true
@@ -351,7 +341,7 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 			firstCol := filterCols[0]
 			supported := false
 			for _, idxCol := range stat.IndexFirstCols {
-				if idxCol == firstCol {
+				if strings.EqualFold(idxCol, firstCol) {
 					supported = true
 					break
 				}
@@ -360,11 +350,11 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 				continue
 			}
 
-			appQuery, appArgs, err := tableFilterExplainQueryArgs(r.Table, r.Filter)
+			appQuery, err := tableFilterExplainQuery(r.Table, r.Filter)
 			if err != nil {
 				return nil, err
 			}
-			appRaw, err := store.explain(ctx, appQuery, appArgs...)
+			appRaw, err := store.explain(ctx, appQuery, planCheckTarget)
 			if err != nil {
 				var pgErr *pgconn.PgError
 				if errors.As(err, &pgErr) {
@@ -434,11 +424,9 @@ func checkPlanExplainWith(ctx context.Context, store explainStore, d syncconf.De
 			if !relations[key].present {
 				continue
 			}
-			// Apply and hs_touch require these exact column names; a quoted
-			// "Updated_At" is not updated_at.
 			byName := make(map[string]tableColumn, len(columns[key]))
 			for _, col := range columns[key] {
-				byName[col.Name] = col
+				byName[strings.ToLower(col.Name)] = col
 			}
 			for _, req := range required {
 				col, ok := byName[req.name]
@@ -540,79 +528,40 @@ func replaceTargetParam(sql string) (string, bool) {
 }
 
 func tableFilterExplainQuery(table, filter string) (string, error) {
-	query, _, err := tableFilterExplainQueryArgs(table, filter)
-	return query, err
-}
-
-// tableFilterExplainQueryArgs returns the per-table filter EXPLAIN query and
-// the arguments it binds. The generated query has a $1 placeholder only when
-// the filter references :target; passing an argument for a no-:target filter
-// makes pgx reject the query before PostgreSQL runs it.
-func tableFilterExplainQueryArgs(table, filter string) (string, []any, error) {
 	schema, name, err := parseTableName(table)
 	if err != nil {
-		return "", nil, fmt.Errorf("plan explain: table %q: %w", table, err)
+		return "", fmt.Errorf("plan explain: table %q: %w", table, err)
 	}
-	rewritten, usesTarget, err := bindTargetParameterFound(filter)
+	rewritten, err := bindTargetParameter(filter)
 	if err != nil {
-		return "", nil, fmt.Errorf("plan explain: filter for %s: %w", table, err)
+		return "", fmt.Errorf("plan explain: filter for %s: %w", table, err)
 	}
-	// Single pass: a legal table name may itself contain placeholder text such
-	// as {{filter}}, and must not be rewritten by a later replacement.
-	query := strings.NewReplacer(
-		"{{table}}", pgx.Identifier{schema, name}.Sanitize(),
-		planFilterPlaceholder, rewritten,
-	).Replace(adminPlanExplainTableFilterSQL)
-	if !usesTarget {
-		return query, nil, nil
-	}
-	return query, []any{planCheckTarget}, nil
+	query := strings.Replace(adminPlanExplainTableFilterSQL, "{{table}}",
+		pgx.Identifier{schema, name}.Sanitize(), 1)
+	query = strings.Replace(query, planFilterPlaceholder, rewritten, 1)
+	return query, nil
 }
 
 func bindTargetParameter(expr string) (string, error) {
-	rewritten, _, err := bindTargetParameterFound(expr)
-	return rewritten, err
-}
-
-func bindTargetParameterFound(expr string) (string, bool, error) {
 	toks, err := syncconf.FilterTokens(expr)
 	if err != nil {
-		return "", false, fmt.Errorf("invalid filter: %w", err)
+		return "", fmt.Errorf("invalid filter: %w", err)
 	}
 	var b strings.Builder
 	last := 0
-	found := false
 	for _, tok := range toks {
 		if tok.Kind != "param" {
 			continue
 		}
 		if tok.Val != "target" {
-			return "", false, fmt.Errorf("unsupported filter parameter :%s", tok.Val)
+			return "", fmt.Errorf("unsupported filter parameter :%s", tok.Val)
 		}
-		found = true
 		b.WriteString(expr[last:tok.Start])
-		// Keep $1::text a token of its own, matching load.RewriteFilter and
-		// route.substituteTarget: "AND:target" must not become "AND$1" and
-		// ":target'x'" must not become "$1::text'x'".
-		if tok.Start > 0 && filterParamGlues(expr[tok.Start-1]) {
-			b.WriteByte(' ')
-		}
 		b.WriteString("$1::text")
-		if tok.End < len(expr) && filterParamGlues(expr[tok.End]) {
-			b.WriteByte(' ')
-		}
 		last = tok.End
 	}
 	b.WriteString(expr[last:])
-	return b.String(), found, nil
-}
-
-// filterParamGlues reports whether c directly next to a bound parameter
-// placeholder would merge with it into one token (identifier, number, literal
-// quote or cast). Same set as load.RewriteFilter.
-func filterParamGlues(c byte) bool {
-	return c == '_' || c == '.' || c == '\'' || c == '$' || c >= 0x80 ||
-		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return b.String(), nil
 }
 
 func referencedFilterColumns(expr string) ([]string, error) {
@@ -633,7 +582,7 @@ func referencedFilterColumns(expr string) ([]string, error) {
 		if base != "row_data" && base != "pk" {
 			continue
 		}
-		key, ok := jsonKeyAfterField(expr[toks[i+2].End:])
+		key, ok := firstJSONKey(expr[toks[i+2].End:])
 		if !ok || key == "" || seen[key] {
 			continue
 		}
@@ -641,63 +590,6 @@ func referencedFilterColumns(expr string) ([]string, error) {
 		cols = append(cols, key)
 	}
 	return cols, nil
-}
-
-// jsonKeyAfterField finds the first JSON key operator applied to o.row_data or
-// o.pk, skipping parentheses, ::type casts and CAST(... AS type) wrappers
-// around the field reference. The expression lexer does not return tokens for
-// operators or string literals, so this walks the raw expression tail.
-func jsonKeyAfterField(rest string) (string, bool) {
-	for {
-		rest = strings.TrimLeft(rest, " \t\n\r")
-		switch {
-		case strings.HasPrefix(rest, ")"):
-			rest = rest[1:]
-		case strings.HasPrefix(rest, "::"):
-			after := strings.TrimLeft(rest[2:], " \t\n\r")
-			_, tail, ok := cutFilterWord(after)
-			if !ok {
-				return firstJSONKey(rest)
-			}
-			rest = tail
-		case startsFilterWord(rest, "as"):
-			after := strings.TrimLeft(rest[2:], " \t\n\r")
-			_, tail, ok := cutFilterWord(after)
-			if !ok {
-				return firstJSONKey(rest)
-			}
-			rest = tail
-		default:
-			return firstJSONKey(rest)
-		}
-	}
-}
-
-func startsFilterWord(s, word string) bool {
-	if len(s) < len(word) || !strings.EqualFold(s[:len(word)], word) {
-		return false
-	}
-	return len(s) == len(word) || !isFilterIdentByte(s[len(word)])
-}
-
-func cutFilterWord(s string) (word, tail string, ok bool) {
-	i := 0
-	if i >= len(s) || !isFilterIdentStart(s[i]) {
-		return "", s, false
-	}
-	i++
-	for i < len(s) && isFilterIdentByte(s[i]) {
-		i++
-	}
-	return s[:i], s[i:], true
-}
-
-func isFilterIdentStart(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-func isFilterIdentByte(c byte) bool {
-	return isFilterIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 func firstJSONKey(rest string) (string, bool) {

@@ -406,7 +406,7 @@ func newAdminNodeTokenListCmd() *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: true})
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 			if err != nil {
 				return fmt.Errorf("admin node token list: open database: %w", err)
 			}
@@ -468,7 +468,7 @@ func newAdminNodeTokenShowCmd() *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: true})
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 			if err != nil {
 				return fmt.Errorf("admin node token show: open database: %w", err)
 			}
@@ -541,7 +541,7 @@ Exit codes: 0 no issues, 3 issues found, 1 error.`,
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: true})
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 			if err != nil {
 				return fmt.Errorf("admin security check: open database: %w", err)
 			}

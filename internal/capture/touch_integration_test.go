@@ -621,62 +621,12 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion: %v", err)
 	}
-	if version != 16 {
-		t.Errorf("migration version = %d, want 16", version)
+	if version != 11 {
+		t.Errorf("migration version = %d, want 11", version)
 	}
 	functionsExist(true)
 
-	// 00016 (search_path hardening) reverts next and keeps everything else.
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00016: %v", err)
-	}
-	version, err = db.MigrationVersion(ctx, pool)
-	if err != nil {
-		t.Fatalf("MigrationVersion after down 00016: %v", err)
-	}
-	if version != 15 {
-		t.Errorf("migration version after down 00016 = %d, want 15", version)
-	}
-	functionsExist(true)
-
-	// 00015 (watermark seed) down is a no-op and keeps the keys.
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00015: %v", err)
-	}
-	version, err = db.MigrationVersion(ctx, pool)
-	if err != nil {
-		t.Fatalf("MigrationVersion after down 00015: %v", err)
-	}
-	if version != 14 {
-		t.Errorf("migration version after down 00015 = %d, want 14", version)
-	}
-	functionsExist(true)
-	// 00014 (partition lock order) reverts next and keeps everything else.
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00014: %v", err)
-	}
-	version, err = db.MigrationVersion(ctx, pool)
-	if err != nil {
-		t.Fatalf("MigrationVersion after down 00014: %v", err)
-	}
-	if version != 13 {
-		t.Errorf("migration version after down 00014 = %d, want 13", version)
-	}
-	functionsExist(true)
-
-	// 00013 (delete fidelity) reverts next and keeps everything else.
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00013: %v", err)
-	}
-	functionsExist(true)
-
-	// 00012 (byte counting) reverts next and keeps everything else.
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
-		t.Fatalf("migrate down 00012: %v", err)
-	}
-	functionsExist(true)
-
-	// 00011 (inlined hs_applying) reverts next.
+	// 00011 (inlined hs_applying) reverts first and keeps everything else.
 	if err := db.Migrate(ctx, pool, "down"); err != nil {
 		t.Fatalf("migrate down 00011: %v", err)
 	}
@@ -719,8 +669,8 @@ func TestLWW_MigrationUpDownRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion after re-up: %v", err)
 	}
-	if version != 16 {
-		t.Errorf("migration version after re-up = %d, want 16", version)
+	if version != 11 {
+		t.Errorf("migration version after re-up = %d, want 11", version)
 	}
 	functionsExist(true)
 }

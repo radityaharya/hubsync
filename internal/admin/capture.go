@@ -98,9 +98,6 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 	}
 	key := qualifiedKey(schema, name)
 	err = db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-			return fmt.Errorf("pin standard_conforming_strings: %w", err)
-		}
 		channel, mode, pkCols, err := loadTableRegistration(ctx, tx, key)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("table is not registered in hs_table (tables are registered by hubsync admin apply): %w", pgx.ErrNoRows)
@@ -173,8 +170,6 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 			if err := capture.InstallTouch(ctx, tx, key); err != nil {
 				return fmt.Errorf("install touch triggers: %w", err)
 			}
-		} else if err := capture.RemoveTouch(ctx, tx, key); err != nil {
-			return fmt.Errorf("remove stale touch triggers: %w", err)
 		}
 		return nil
 	})
@@ -184,11 +179,8 @@ func (i *PGCaptureInstaller) Install(ctx context.Context, table string) error {
 	return nil
 }
 
-// Remove drops the capture triggers, generated functions and touch triggers
-// for table in one transaction. The table's hs_table row is left in place.
-// If table is no longer registered in hs_table but the relation still exists,
-// its orphan capture objects are removed; an existing table with nothing
-// installed is a no-op. A missing relation is an error.
+// Remove drops the capture triggers and generated functions for table in one
+// transaction. The table's hs_table row remains.
 func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 	schema, name, err := parseTableName(table)
 	if err != nil {
@@ -196,27 +188,13 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 	}
 	key := qualifiedKey(schema, name)
 	err = db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-			return fmt.Errorf("pin standard_conforming_strings: %w", err)
-		}
 		channel, mode, pkCols, err := loadTableRegistration(ctx, tx, key)
-		registered := true
 		if errors.Is(err, pgx.ErrNoRows) {
-			registered = false
-		} else if err != nil {
-			return fmt.Errorf("read hs_table: %w", err)
-		}
-
-		var relkind string
-		var isPartition bool
-		err = tx.QueryRow(ctx, adminCaptureRelationSQL, schema, name).Scan(&relkind, &isPartition)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("table does not exist: %w", pgx.ErrNoRows)
+			return fmt.Errorf("table is not registered in hs_table: %w", pgx.ErrNoRows)
 		}
 		if err != nil {
-			return fmt.Errorf("read relation catalog: %w", err)
+			return fmt.Errorf("read hs_table: %w", err)
 		}
-
 		t := capture.Table{
 			Schema:  schema,
 			Name:    name,
@@ -224,13 +202,7 @@ func (i *PGCaptureInstaller) Remove(ctx context.Context, table string) error {
 			PKCols:  pkCols,
 			Mode:    mode,
 		}
-		stmts := capture.Remove(t)
-		if !registered {
-			// Unknown mode: drop every mode's triggers and all generated
-			// functions left behind by an unregistered statement-mode table.
-			stmts = append(stmts, capture.RemoveFunctions(t)...)
-		}
-		for idx, stmt := range stmts {
+		for idx, stmt := range capture.Remove(t) {
 			if _, err := tx.Exec(ctx, stmt); err != nil {
 				return fmt.Errorf("drop capture object %d: %w", idx+1, err)
 			}
@@ -433,12 +405,7 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 				}
 			}
 
-			handledMode := make(map[string]bool)
 			if lwwTables[key] {
-				// VerifyTouch owns these two triggers for LWW tables, so the
-				// generic orphan check below must not report them again.
-				handledMode["hs_touch"] = true
-				handledMode["hs_lww_nodelete"] = true
 				touch, err := capture.VerifyTouch(ctx, tx, key)
 				if err != nil {
 					return err
@@ -446,6 +413,7 @@ func (i *PGCaptureInstaller) Verify(ctx context.Context) ([]Drift, error) {
 				drifts = append(drifts, touchDrifts(key, touch)...)
 			}
 
+			handledMode := make(map[string]bool)
 			switch row.mode {
 			case "row":
 				var stmtTriggers []string

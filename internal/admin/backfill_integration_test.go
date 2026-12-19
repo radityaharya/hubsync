@@ -181,34 +181,6 @@ func TestBackfill_D037_FidelityEqualsCapture(t *testing.T) {
 	}
 }
 
-// TestBackfill_ByteCountMatchesOutbox: each backfill chunk registers the byte
-// total of the outbox rows it inserted, so max_bytes bounds backfilled batches.
-func TestBackfill_ByteCountMatchesOutbox(t *testing.T) {
-	pool := testutil.NewMigratedDB(t, "store-017")
-	ctx := context.Background()
-	bfExec(t, pool, `CREATE TABLE public.bf_bytes (id int PRIMARY KEY, v text)`)
-	bfExec(t, pool, `INSERT INTO public.bf_bytes VALUES (1, 'a'), (2, 'bb'), (3, repeat('x', 100))`)
-	bfRegisterTable(t, pool, "public.bf_bytes", "trading", "row", []string{"id"})
-	if _, err := admin.Backfill(ctx, pool, admin.BackfillOptions{Table: "public.bf_bytes"}); err != nil {
-		t.Fatalf("Backfill: %v", err)
-	}
-	var rows, bytes, outboxBytes int64
-	if err := pool.QueryRow(ctx, `SELECT t.row_count, t.byte_count,
-		(SELECT coalesce(sum(pg_column_size(o.row_data)), 0)
-		   FROM hs_outbox o
-		  WHERE o.day = t.day AND o.txid = t.txid AND o.channel = t.channel)
-		  FROM hs_txn t
-		 WHERE t.channel = 'trading' AND t.commit_no IS NOT NULL`).Scan(&rows, &bytes, &outboxBytes); err != nil {
-		t.Fatalf("read hs_txn: %v", err)
-	}
-	if rows != 3 {
-		t.Fatalf("row_count = %d, want 3", rows)
-	}
-	if bytes <= 0 || bytes != outboxBytes {
-		t.Fatalf("byte_count = %d, outbox bytes = %d", bytes, outboxBytes)
-	}
-}
-
 func TestBackfill_ChunksAndCommitNumbers(t *testing.T) {
 	pool := testutil.NewMigratedDB(t, "store-017")
 	ctx := context.Background()
@@ -783,88 +755,5 @@ func TestBackfill_FutureTimestampGuard(t *testing.T) {
 	})
 	if err != nil || res.Rows != 1 {
 		t.Fatalf("Backfill within skew = (%+v, %v), want 1 row", res, err)
-	}
-}
-
-func TestBackfill_NonTimestampUpdatedAtNotGuarded(t *testing.T) {
-	pool := testutil.NewMigratedDB(t, "store-017")
-	ctx := context.Background()
-	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	clk := &clock.Fake{T: fixed}
-
-	cases := []struct {
-		name      string
-		table     string
-		colType   string
-		insertSQL string
-		wantAt    []string
-	}{
-		{
-			name:    "text",
-			table:   "public.bf_text_updated",
-			colType: "text",
-			insertSQL: `INSERT INTO public.bf_text_updated (id, name, updated_at)
-				VALUES (1, 'a', 'not-a-date'), (2, 'b', '9999-12-31T23:59:59Z')`,
-			wantAt: []string{"not-a-date", "9999-12-31T23:59:59Z"},
-		},
-		{
-			name:    "integer",
-			table:   "public.bf_int_updated",
-			colType: "integer",
-			insertSQL: `INSERT INTO public.bf_int_updated (id, name, updated_at)
-				VALUES (1, 'a', -1), (2, 'b', 999999999)`,
-			wantAt: []string{"-1", "999999999"},
-		},
-		{
-			name:    "date",
-			table:   "public.bf_date_updated",
-			colType: "date",
-			insertSQL: `INSERT INTO public.bf_date_updated (id, name, updated_at)
-				VALUES (1, 'a', '2026-06-01'), (2, 'b', '9999-12-31')`,
-			wantAt: []string{"2026-06-01", "9999-12-31"},
-		},
-		{
-			name:    "timestamp without time zone",
-			table:   "public.bf_ts_updated",
-			colType: "timestamp without time zone",
-			insertSQL: `INSERT INTO public.bf_ts_updated (id, name, updated_at)
-				VALUES (1, 'a', '2026-06-01 12:00:00'), (2, 'b', '9999-12-31 23:59:59')`,
-			wantAt: []string{"2026-06-01T12:00:00", "9999-12-31T23:59:59"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			bfExec(t, pool, fmt.Sprintf(`CREATE TABLE %s (
-				id int PRIMARY KEY, name text NOT NULL, updated_at %s NOT NULL)`, tc.table, tc.colType))
-			bfRegisterTable(t, pool, tc.table, "trading", "row", []string{"id"})
-			bfExec(t, pool, tc.insertSQL)
-
-			res, err := admin.Backfill(ctx, pool, admin.BackfillOptions{
-				Table: tc.table, Clock: clk, MaxFutureSkew: 5 * time.Minute,
-			})
-			if err != nil {
-				t.Fatalf("Backfill %s updated_at: %v", tc.colType, err)
-			}
-			if res.Rows != 2 || res.Chunks != 1 {
-				t.Fatalf("Backfill result = %+v, want Rows=2 Chunks=1", res)
-			}
-			rows := bfReadOutbox(t, pool, tc.table)
-			if len(rows) != 2 {
-				t.Fatalf("outbox rows = %d, want 2", len(rows))
-			}
-			for i, want := range tc.wantAt {
-				var got string
-				if err := pool.QueryRow(ctx, `
-					SELECT row_data->>'updated_at'
-					  FROM hs_outbox
-					 WHERE table_name = $1 AND (pk->>'id')::int = $2`,
-					tc.table, i+1).Scan(&got); err != nil {
-					t.Fatalf("read outbox updated_at row %d: %v", i+1, err)
-				}
-				if got != want {
-					t.Errorf("row %d updated_at = %q, want %q", i+1, got, want)
-				}
-			}
-		})
 	}
 }

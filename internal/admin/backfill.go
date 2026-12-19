@@ -18,24 +18,22 @@ import (
 )
 
 // ErrBackfillFutureTimestamp is returned when backfill would emit rows whose
-// timestamp with time zone updated_at is further in the future than the
-// configured skew allows and --allow-future-timestamps was not given. The
-// guard applies only to timestamp with time zone updated_at (the LWW type);
-// other updated_at column types are ordinary data and are never cast.
+// updated_at is further in the future than the configured skew allows and
+// --allow-future-timestamps was not given.
 var ErrBackfillFutureTimestamp = errors.New("admin: backfill: rows have updated_at in the future")
 
 const defaultBackfillChunkRows = 5000
 
 var (
-	adminBackfillMaxTxnRowsSQL     = sqlfs.Must("admin_backfill_max_txn_rows.sql")
-	adminBackfillDropCursorSQL     = sqlfs.Must("admin_backfill_drop_cursor.sql")
-	adminBackfillCreateCursor      = sqlfs.Must("admin_backfill_create_cursor.sql")
-	adminBackfillInitCursorSQL     = sqlfs.Must("admin_backfill_init_cursor.sql")
-	adminBackfillApplyingOff       = sqlfs.Must("admin_backfill_applying_off.sql")
-	adminBackfillChunk             = sqlfs.Must("admin_backfill_chunk.sql")
-	adminBackfillRegisterSQL       = sqlfs.Must("admin_backfill_register.sql")
-	adminBackfillHasTimestamptzSQL = sqlfs.Must("admin_backfill_updated_at_timestamptz.sql")
-	adminBackfillFutureCount       = sqlfs.Must("admin_backfill_future_count.sql")
+	adminBackfillMaxTxnRowsSQL = sqlfs.Must("admin_backfill_max_txn_rows.sql")
+	adminBackfillDropCursorSQL = sqlfs.Must("admin_backfill_drop_cursor.sql")
+	adminBackfillCreateCursor  = sqlfs.Must("admin_backfill_create_cursor.sql")
+	adminBackfillInitCursorSQL = sqlfs.Must("admin_backfill_init_cursor.sql")
+	adminBackfillApplyingOff   = sqlfs.Must("admin_backfill_applying_off.sql")
+	adminBackfillChunk         = sqlfs.Must("admin_backfill_chunk.sql")
+	adminBackfillRegisterSQL   = sqlfs.Must("admin_backfill_register.sql")
+	adminBackfillHasUpdatedSQL = sqlfs.Must("admin_backfill_has_updated_at.sql")
+	adminBackfillFutureCount   = sqlfs.Must("admin_backfill_future_count.sql")
 )
 
 // BackfillOptions controls Backfill.
@@ -125,11 +123,7 @@ func buildBackfillChunkSQL(schema, name string, pkCols []string) (string, error)
 
 func buildBackfillFutureCountSQL(schema, name string) string {
 	table := pgx.Identifier{schema, name}.Sanitize()
-	updatedAt := pgx.Identifier{"updated_at"}.Sanitize()
-	return strings.NewReplacer(
-		"{{table}}", table,
-		"{{updated_at_col}}", updatedAt,
-	).Replace(adminBackfillFutureCount)
+	return strings.ReplaceAll(adminBackfillFutureCount, "{{table}}", table)
 }
 
 func buildBackfillCreateCursorSQL(schema, name string, pkCols []string) (string, error) {
@@ -200,11 +194,11 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 	limit := min(int64(opts.ChunkRows), *maxTxnRows)
 
 	if opts.MaxFutureSkew > 0 && !opts.AllowFutureTimestamps {
-		var guardedUpdated bool
-		if err := pool.QueryRow(ctx, adminBackfillHasTimestamptzSQL, schema, name).Scan(&guardedUpdated); err != nil {
+		var hasUpdated bool
+		if err := pool.QueryRow(ctx, adminBackfillHasUpdatedSQL, schema, name).Scan(&hasUpdated); err != nil {
 			return BackfillResult{}, fmt.Errorf("admin: backfill %s: check updated_at column: %w", key, err)
 		}
-		if guardedUpdated {
+		if hasUpdated {
 			cutoff := opts.Clock.Now().Add(opts.MaxFutureSkew).UTC()
 			var futureRows int64
 			if err := pool.QueryRow(ctx, buildBackfillFutureCountSQL(schema, name), cutoff).Scan(&futureRows); err != nil {
@@ -263,17 +257,14 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 		if err := ctx.Err(); err != nil {
 			return result, fmt.Errorf("admin: backfill %s: %w", key, err)
 		}
-		var chunkRows, chunkBytes int64
+		var chunkRows int64
 		err := db.InTx(ctx, conn, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-				return fmt.Errorf("pin standard_conforming_strings: %w", err)
-			}
 			if _, err := tx.Exec(ctx, adminBackfillApplyingOff); err != nil {
 				return fmt.Errorf("set applying off: %w", err)
 			}
-			err := tx.QueryRow(ctx, chunkSQL, limit, channel, schema, name).Scan(&chunkRows, &chunkBytes)
+			err := tx.QueryRow(ctx, chunkSQL, limit, channel, schema, name).Scan(&chunkRows)
 			if errors.Is(err, pgx.ErrNoRows) {
-				chunkRows, chunkBytes = 0, 0
+				chunkRows = 0
 				return nil
 			}
 			if err != nil {
@@ -285,7 +276,7 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, opts BackfillOptions) (Ba
 			if chunkRows > *maxTxnRows {
 				return fmt.Errorf("chunk has %d rows, exceeds hubsync.max_txn_rows %d", chunkRows, *maxTxnRows)
 			}
-			if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, chunkRows, chunkBytes); err != nil {
+			if _, err := tx.Exec(ctx, adminBackfillRegisterSQL, channel, chunkRows); err != nil {
 				return fmt.Errorf("register chunk: %w", err)
 			}
 			return nil

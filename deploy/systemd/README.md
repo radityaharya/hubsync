@@ -68,24 +68,9 @@ unprivileged service can read it.
    ```
 
    For the hub, copy `tls.crt` and `tls.key` to the paths named by
-   `hub.tls_cert_file` and `hub.tls_key_file`. Install the private key as
-   `0600` owned by the `hubsync` service user so it is readable by the service
-   and by nothing else:
-
-   ```sh
-   sudo install -m 0600 -o hubsync -g hubsync tls.key /etc/hubsync/tls.key
-   sudo install -m 0644 -o root -g root tls.crt /etc/hubsync/tls.crt
-   ```
-
-   Do not use a group-readable key mode such as `0640 root:hubsync`:
-   `hubsync doctor` reports `tls_key_mode` as a warning for group-readable or
-   group-accessible keys (exit `1`) and as a failure for world-readable or
-   world-accessible keys (exit `2`). Since `ExecStartPre` treats any non-zero
-   doctor exit as a failed start, even the warning blocks the unit. A `0600`
-   key owned by `root` is unreadable by the `hubsync` service (`tls_keypair`
-   fails instead), so the key's owner must be the user the hub runs as. On a
-   spoke, copy the hub CA bundle to `agent.tls_ca_file` if you use a private CA.
-   Optionally install an env file:
+   `hub.tls_cert_file` and `hub.tls_key_file` and restrict them (for example
+   `0640` owned by `root:hubsync`). On a spoke, copy the hub CA bundle to
+   `agent.tls_ca_file` if you use a private CA. Optionally install an env file:
 
    ```sh
    sudo install -m 0640 -o root -g hubsync deploy/systemd/hubsync-hub.env.example /etc/hubsync/hubsync-hub.env

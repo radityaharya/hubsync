@@ -32,7 +32,7 @@ import (
 // oldSHA is the "previous release": the merge of M2-e2e (29f52d1; 0f04caa before the history rewrite), the last
 // commit before migration 00005 (hs_txn.started_at) and before hello
 // telemetry (D-027) where hub and agent already pass the M2 done-when tests.
-// Its goose schema version is 4; the working tree is at 16.
+// Its goose schema version is 4; the working tree is at 10.
 const oldSHA = "29f52d198e0bd78adcbc7c0d58c1b1ed66f3803e"
 
 const (
@@ -287,24 +287,19 @@ nextLine:
 	return out
 }
 
-// cliRun keeps stdout and stderr apart: stdout carries command results such as
-// a newly registered node token, while audit and error lines go to stderr.
-func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, code int) {
+// cli runs a short hubsync command and returns stdout+stderr and the exit code.
+func cli(t testing.TB, bin string, args ...string) (string, int) {
 	t.Helper()
-	const timeout = 3 * time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // test binary built by this package
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
 	err := cmd.Run()
+	code := 0
 	if err != nil {
-		if ctx.Err() != nil {
-			t.Fatalf("%s %s: timed out after %s (%v)\nstdout:\n%s\nstderr:\n%s",
-				filepath.Base(bin), strings.Join(args, " "), timeout, ctx.Err(),
-				strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()))
-		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			code = ee.ExitCode()
@@ -312,15 +307,14 @@ func cliRun(t testing.TB, bin string, args ...string) (stdout, stderr string, co
 			t.Fatalf("run %s %v: %v", bin, args, err)
 		}
 	}
-	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), code
+	return strings.TrimSpace(out.String()), code
 }
 
 func mustCLI(t testing.TB, bin string, args ...string) string {
 	t.Helper()
-	out, errOut, code := cliRun(t, bin, args...)
+	out, code := cli(t, bin, args...)
 	if code != 0 {
-		t.Fatalf("%s %s: exit %d\nstdout:\n%s\nstderr:\n%s",
-			filepath.Base(bin), strings.Join(args, " "), code, out, errOut)
+		t.Fatalf("%s %s: exit %d\n%s", filepath.Base(bin), strings.Join(args, " "), code, out)
 	}
 	return out
 }
@@ -860,10 +854,9 @@ func (f *fleet) verifyAll(ver string) {
 			if c.where != "" {
 				args = append(args, "--where", c.where)
 			}
-			out, errOut, code := cliRun(f.t, f.bin(ver), args...)
+			out, code := cli(f.t, f.bin(ver), args...)
 			if code != 0 {
-				f.t.Fatalf("admin verify %s %s: exit %d\nstdout:\n%s\nstderr:\n%s",
-					s.id, c.table, code, out, errOut)
+				f.t.Fatalf("admin verify %s %s: exit %d\n%s", s.id, c.table, code, out)
 			}
 		}
 	}

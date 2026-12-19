@@ -31,10 +31,8 @@ var (
 	loadTablesSQL            = sqlfs.Must("load_tables.sql")
 	loadColumnsSQL           = sqlfs.Must("load_columns.sql")
 	loadPKColsSQL            = sqlfs.Must("load_pk_cols.sql")
-	loadPinStringsSQL        = sqlfs.Must("load_standard_conforming_strings.sql")
 	loadCursorUpsertSQL      = sqlfs.Must("load_cursor_upsert.sql")
 	loadDeleteOpenBatchesSQL = sqlfs.Must("load_delete_open_batches.sql")
-	loadConsumeSkipDrainSQL  = sqlfs.Must("hub_load_consume_skip_outbox_drain.sql")
 )
 
 const (
@@ -356,11 +354,6 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load table: snapshot: %w", err))
 		return
 	}
-	if _, err := tx.Exec(ctx, loadPinStringsSQL); err != nil {
-		s.log.Error("load table pin strings failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
-		wire.WriteError(w, fmt.Errorf("hub: load table: standard_conforming_strings: %w", err))
-		return
-	}
 	cols, err := loadTableColumns(ctx, tx, schema, name)
 	if err != nil {
 		s.log.Error("load table columns failed", logging.KeyNodeID, nodeID, logging.KeyTable, table, "error", err)
@@ -386,12 +379,8 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, fmt.Errorf("hub: load table: compression: %w", err))
 		return
 	}
-	colsJSON := marshalLoadColumnsJSON(cols)
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set(loadColumnsJSONHeader, string(colsJSON))
-	if legacyLoadColumnsSafe(cols) {
-		w.Header().Set("X-Columns", strings.Join(cols, ","))
-	}
+	w.Header().Set("X-Columns", strings.Join(cols, ","))
 	if enc != wire.EncIdentity {
 		w.Header().Set("Content-Encoding", string(enc))
 	}
@@ -423,78 +412,7 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 const (
 	loadTrailerRows  = "X-Load-Rows"
 	loadTrailerBytes = "X-Load-Bytes"
-
-	// loadColumnsJSONHeader carries the table's column names as a JSON string
-	// array so names containing commas or surrounding whitespace survive.
-	// The value is pure ASCII (DEL, control and non-ASCII escaped as \uXXXX)
-	// because net/http rejects header values with DEL and proxies may rewrite
-	// non-ASCII bytes. X-Columns stays for older agents when the legacy comma
-	// list is lossless.
-	loadColumnsJSONHeader = "X-Columns-JSON"
 )
-
-// marshalLoadColumnsJSON encodes column names as a JSON string array with
-// every byte outside printable ASCII escaped as \uXXXX (UTF-16 surrogate pairs
-// above U+FFFF), keeping the header value valid for net/http and safe in
-// transit.
-func marshalLoadColumnsJSON(cols []string) []byte {
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, col := range cols {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		writeJSONASCIIString(&b, col)
-	}
-	b.WriteByte(']')
-	return []byte(b.String())
-}
-
-func writeJSONASCIIString(b *strings.Builder, s string) {
-	b.WriteByte('"')
-	for _, r := range s {
-		switch {
-		case r == '"':
-			b.WriteString(`\"`)
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == '\b':
-			b.WriteString(`\b`)
-		case r == '\f':
-			b.WriteString(`\f`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r < 0x20 || r == 0x7f:
-			_, _ = fmt.Fprintf(b, `\u%04x`, r)
-		case r > 0xffff:
-			r -= 0x10000
-			_, _ = fmt.Fprintf(b, `\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
-		case r > 0x7f:
-			_, _ = fmt.Fprintf(b, `\u%04x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte('"')
-}
-
-func legacyLoadColumnsSafe(cols []string) bool {
-	for _, c := range cols {
-		if c == "" || strings.ContainsRune(c, ',') || strings.TrimSpace(c) != c {
-			return false
-		}
-		for _, r := range c {
-			if r < 0x20 || r == 0x7f {
-				return false
-			}
-		}
-	}
-	return true
-}
 
 // loadByteCounter counts the uncompressed CSV bytes written to the
 // compression writer for the integrity trailer.
@@ -562,11 +480,7 @@ func buildLoadCopySQL(schema, name string, cols, pkCols []string, filter, nodeID
 	quotedTable := pgx.Identifier{schema, name}.Sanitize()
 	quotedCols := make([]string, len(cols))
 	for i, col := range cols {
-		q, err := load.QuoteColumnChecked(col)
-		if err != nil {
-			return "", fmt.Errorf("column %q: %w", col, err)
-		}
-		quotedCols[i] = "t." + q
+		quotedCols[i] = "t." + load.QuoteColumn(col)
 	}
 	var b strings.Builder
 	b.WriteString("COPY (SELECT ")
@@ -610,6 +524,14 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
 		return
 	}
+	releaseDB, ok := s.pools.tryAcquire(classPull)
+	if !ok {
+		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
+		return
+	}
+	defer releaseDB()
+	ctx := r.Context()
+
 	req, err := wire.DecodeLoadFinishRequest(http.MaxBytesReader(w, r.Body, maxLoadFinishBody))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -624,13 +546,6 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "load_id required"))
 		return
 	}
-	releaseDB, ok := s.pools.tryAcquire(classPull)
-	if !ok {
-		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy"))
-		return
-	}
-	defer releaseDB()
-	ctx := r.Context()
 
 	err = s.loads.Finish(ctx, req.LoadID, nodeID, func(sess *load.Session) error {
 		txErr := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
@@ -651,11 +566,6 @@ func (s *Server) handleLoadFinish(w http.ResponseWriter, r *http.Request) {
 			// pre-snapshot ranges or stays locked out by a failed batch.
 			if _, err := tx.Exec(ctx, loadDeleteOpenBatchesSQL, nodeID); err != nil {
 				return fmt.Errorf("delete open batches: %w", err)
-			}
-			// A successful load consumes an operator skip-drain override so
-			// later loads drain normally.
-			if _, err := tx.Exec(ctx, loadConsumeSkipDrainSQL, nodeID); err != nil {
-				return fmt.Errorf("clear skip outbox drain: %w", err)
 			}
 			now := s.clock.Now()
 			for channel, k := range sess.Channels {

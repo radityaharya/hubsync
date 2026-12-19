@@ -45,9 +45,6 @@ parents and children, and primary-key columns of a type whose text form differs
 between nodes (timestamp, timestamptz, float4, float8, json, money, and domains
 over them). Warnings never stop the install and never change the exit code.
 With --strict any warning stops before anything is installed and exits 1.
-Tables with an enabled last-write-wins route also get the hs_touch and
-hs_lww_nodelete triggers; a registered table without one has any stale touch
-triggers removed.
 The database schema is migrated up first (as the hub and the agent do at
 start), because the generated capture functions call helpers that ship
 with this binary's migrations.`,
@@ -113,14 +110,8 @@ func newAdminCaptureRemoveCmd() *cobra.Command {
 	var table string
 	cmd := &cobra.Command{
 		Use:   "remove",
-		Short: "Drop capture triggers and generated functions for a table",
-		Long: `Drop the capture triggers, generated functions and touch triggers for a table.
-The table's hs_table row, if present, is left in place. A table that is no
-longer registered in hs_table can still be cleaned up while the relation
-exists, so orphan capture objects left after a table is removed from sync.yaml
-are removed. If the relation does not exist the command fails; an existing
-table with nothing installed is a successful no-op.`,
-		Args: cobra.NoArgs,
+		Short: "Drop capture triggers and generated functions for a registered table",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := validateCaptureRemoveTable(table); err != nil {
 				return err
@@ -147,11 +138,7 @@ func openCapturePool(ctx context.Context, cmd *cobra.Command, verb string) (*pgx
 	if err != nil {
 		return nil, fmt.Errorf("admin capture %s: %w", verb, err)
 	}
-	opts := db.PoolOptions{}
-	if verb == "verify" {
-		opts.WithoutStage = true
-	}
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, opts)
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("admin capture %s: open database: %w", verb, err)
 	}

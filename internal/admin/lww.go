@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"hubsync/internal/apply"
 	"hubsync/internal/clock"
 	"hubsync/internal/db"
 	sqlfs "hubsync/sql"
@@ -25,10 +24,11 @@ var (
 	// ErrTombstoneNotHub is returned when purge-tombstones runs on a spoke.
 	ErrTombstoneNotHub = errors.New("admin: lww purge-tombstones requires the hub database")
 
-	adminLWWTablesSQL      = sqlfs.Must("admin_lww_tables.sql")
-	adminLWWPeerCursorsSQL = sqlfs.Must("admin_lww_peer_cursors.sql")
-	adminLWWApplyingOnSQL  = sqlfs.Must("admin_lww_applying_on.sql")
-	adminLWWIdentitySQL    = sqlfs.Must("admin_rewind_local_identity.sql")
+	adminLWWTablesSQL       = sqlfs.Must("admin_lww_tables.sql")
+	adminLWWDeleteCommitSQL = sqlfs.Must("admin_lww_delete_commit.sql")
+	adminLWWPeerCursorsSQL  = sqlfs.Must("admin_lww_peer_cursors.sql")
+	adminLWWApplyingOnSQL   = sqlfs.Must("admin_lww_applying_on.sql")
+	adminLWWIdentitySQL     = sqlfs.Must("admin_rewind_local_identity.sql")
 )
 
 // defaultMaxOutboxAge mirrors the hub.max_outbox_age default when the caller
@@ -41,11 +41,9 @@ type PurgeTombstonesOptions struct {
 	Confirm   bool // false = dry run (default)
 	By        string
 	Clock     clock.Clock
-	// MaxOutboxAge marks disabled/blocked store peers whose last_seen (or
-	// created_at) is older than now minus this duration as stale. A stale peer
-	// still holds the floor unless its acked cursor is below
-	// purge_watermark:<channel>, which forces a delivery-gap load before
-	// incremental delivery resumes. Zero selects defaultMaxOutboxAge (168h).
+	// MaxOutboxAge excludes disabled/blocked store peers whose last_seen (or
+	// created_at) is older than now minus this duration, matching the janitor
+	// purge floor. Zero selects defaultMaxOutboxAge (168h).
 	MaxOutboxAge time.Duration
 }
 
@@ -76,10 +74,8 @@ type tombstoneCandidate struct {
 
 // PurgeTombstones hard-deletes LWW tombstones older than OlderThan only when
 // every store peer that still expects incremental delivery has passed the hub
-// commit that carried the deletion: active peers always count; disabled and
-// blocked peers count while within MaxOutboxAge, and a stale one still counts
-// unless its cursor is below purge_watermark:<channel> so the cutter will
-// force a needs_load before it can consume incremental rows (needs_load and
+// commit that carried the deletion: active peers always count, while disabled
+// and blocked peers count only while within MaxOutboxAge (needs_load and
 // loading peers take a fresh snapshot and never count). It refuses (skips and
 // counts) rows whose deletion commit cannot be proven from retained
 // hs_outbox/hs_txn history, or whose deletion commit is still ahead of a
@@ -108,10 +104,6 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		res = PurgeTombstonesResult{Refusals: make(map[string]int)}
-
-		if _, err := tx.Exec(ctx, adminStandardStringsSQL); err != nil {
-			return fmt.Errorf("pin standard_conforming_strings: %w", err)
-		}
 
 		var localNode string
 		var hasHubNode, hasHubCursor bool
@@ -171,10 +163,6 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 
 		var safe []tombstoneCandidate
 		for _, tbl := range tables {
-			deleteCommitSQL, err := buildTombstoneDeleteCommitSQL(tbl)
-			if err != nil {
-				return fmt.Errorf("build deletion-commit proof for %s: %w", tbl.name, err)
-			}
 			candidates, err := loadTombstoneCandidates(ctx, tx, tbl, cutoff)
 			if err != nil {
 				return err
@@ -182,7 +170,7 @@ func PurgeTombstones(ctx context.Context, pool *pgxpool.Pool, opts PurgeTombston
 			for _, cand := range candidates {
 				res.Scanned++
 				var commitNo *int64
-				if err := tx.QueryRow(ctx, deleteCommitSQL,
+				if err := tx.QueryRow(ctx, adminLWWDeleteCommitSQL,
 					cand.table.name, cand.pk, cand.updatedAt, cand.updatedBy).Scan(&commitNo); err != nil {
 					return fmt.Errorf("find deletion commit for %s: %w", cand.table.name, err)
 				}
@@ -269,41 +257,6 @@ func loadLWWTableRefs(ctx context.Context, tx pgx.Tx) ([]lwwTableRef, error) {
 	return out, nil
 }
 
-// buildTombstoneDeleteCommitSQL finds the latest hub commit that carried a
-// tombstone's deletion. The candidate pk is rendered in the admin session's
-// TimeZone while the retained outbox pk was rendered when captured, so
-// timestamptz (and other non-canonical text) keys cannot be compared as JSON
-// text; decode both sides to the table's primary-key column types instead,
-// keeping JSON-null jsonb keys as the JSON null literal via apply.PKColExpr.
-func buildTombstoneDeleteCommitSQL(tbl lwwTableRef) (string, error) {
-	if len(tbl.pkCols) == 0 {
-		return "", errors.New("table has no primary key columns")
-	}
-	quoted := pgx.Identifier{tbl.schema, tbl.table}.Sanitize()
-	matches := make([]string, 0, len(tbl.pkCols))
-	for _, col := range tbl.pkCols {
-		matches = append(matches, fmt.Sprintf("%s = %s",
-			apply.PKColExpr("r_outbox", col, "o.pk"),
-			apply.PKColExpr("r_candidate", col, "$2::jsonb")))
-	}
-	return fmt.Sprintf(`WITH proof AS MATERIALIZED (
-  SELECT o.pk, o.day, o.txid, o.channel
-    FROM hs_outbox o
-   WHERE o.table_name = $1
-     AND o.row_data->>'deleted_at' IS NOT NULL
-     AND (o.row_data->>'updated_at')::timestamptz = $3::timestamptz
-     AND o.row_data->>'updated_by' = $4
-)
-SELECT max(t.commit_no)::bigint
-  FROM proof o
-  JOIN hs_txn t ON t.day = o.day AND t.txid = o.txid AND t.channel = o.channel
- CROSS JOIN jsonb_populate_record(NULL::%s, o.pk) AS r_outbox
- CROSS JOIN jsonb_populate_record(NULL::%s, $2::jsonb) AS r_candidate
- WHERE %s
-   AND t.commit_no IS NOT NULL`,
-		quoted, quoted, strings.Join(matches, " AND ")), nil
-}
-
 func buildTombstoneCandidatesSQL(tbl lwwTableRef) string {
 	quoted := pgx.Identifier{tbl.schema, tbl.table}.Sanitize()
 	var keyParts, orderParts []string
@@ -352,7 +305,7 @@ func buildTombstoneDeleteSQL(tbl lwwTableRef) (string, error) {
 	for _, col := range tbl.pkCols {
 		q := pgx.Identifier{col}.Sanitize()
 		left = append(left, "t."+q)
-		right = append(right, apply.PKColExpr("r", col, "$1::jsonb"))
+		right = append(right, "r."+q)
 	}
 	return fmt.Sprintf(`DELETE FROM %s AS t
  USING jsonb_populate_record(NULL::%s, $1::jsonb) AS r

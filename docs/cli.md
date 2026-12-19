@@ -184,7 +184,7 @@ Usage:
 
 Available Commands:
   install     Install capture triggers for a registered table or all registered tables
-  remove      Drop capture triggers and generated functions for a table
+  remove      Drop capture triggers and generated functions for a registered table
   verify      Compare installed capture triggers with hs_table and the catalog
 
 Flags:
@@ -208,9 +208,6 @@ parents and children, and primary-key columns of a type whose text form differs
 between nodes (timestamp, timestamptz, float4, float8, json, money, and domains
 over them). Warnings never stop the install and never change the exit code.
 With --strict any warning stops before anything is installed and exits 1.
-Tables with an enabled last-write-wins route also get the hs_touch and
-hs_lww_nodelete triggers; a registered table without one has any stale touch
-triggers removed.
 The database schema is migrated up first (as the hub and the agent do at
 start), because the generated capture functions call helpers that ship
 with this binary's migrations.
@@ -231,12 +228,7 @@ Global Flags:
 ## `hubsync admin capture remove --help`
 
 ```text
-Drop the capture triggers, generated functions and touch triggers for a table.
-The table's hs_table row, if present, is left in place. A table that is no
-longer registered in hs_table can still be cleaned up while the relation
-exists, so orphan capture objects left after a table is removed from sync.yaml
-are removed. If the relation does not exist the command fails; an existing
-table with nothing installed is a successful no-op.
+Drop capture triggers and generated functions for a registered table
 
 Usage:
   hubsync admin capture remove [flags]
@@ -589,9 +581,8 @@ Usage:
   hubsync admin node reload [flags]
 
 Flags:
-  -h, --help                help for reload
-      --node string         node id
-      --skip-outbox-drain   load without draining the node's local outbox (for a stuck failed batch)
+  -h, --help          help for reload
+      --node string   node id
 
 Global Flags:
       --config string   path to config file (default $HUBSYNC_CONFIG or /etc/hubsync/config.yaml)

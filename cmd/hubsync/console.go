@@ -209,7 +209,6 @@ func buildConsole(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, r
 		PublicURL:    cons.PublicURL,
 		TokenGrace:   cfg.Hub.TokenGrace,
 		ApplyWorkers: cfg.Hub.ApplyWorkers,
-		MaxOutboxAge: cfg.Hub.MaxOutboxAge,
 	})
 	reader := &consoleReader{insight: ins, store: st, ops: op, pool: pool}
 	handler := newConsoleHandler(reader, op, a, logger, clk)

@@ -196,44 +196,6 @@ func TestAdminOwnership_NoRouteInfo(t *testing.T) {
 	}
 }
 
-func TestAdminOwnership_QuotedTableNames(t *testing.T) {
-	pool := migratedPool(t)
-	ctx := context.Background()
-	ownershipEnsureRole(t, ctx, pool, `CREATE ROLE hubsync`)
-	ownershipEnsureRole(t, ctx, pool, `CREATE ROLE app_rw`)
-
-	stmts := []string{
-		`CREATE SCHEMA IF NOT EXISTS "select"`,
-		`CREATE TABLE "select"."order" (id int PRIMARY KEY)`,
-		`CREATE TABLE public."Mixed Case" (id int PRIMARY KEY)`,
-		`ALTER TABLE "select"."order" OWNER TO hubsync`,
-		`ALTER TABLE public."Mixed Case" OWNER TO hubsync`,
-		`GRANT INSERT, UPDATE, DELETE, TRUNCATE ON "select"."order", public."Mixed Case" TO app_rw`,
-		`INSERT INTO hs_channel (channel) VALUES ('catalog')`,
-		`INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols) VALUES
-			('public.Mixed Case', 'catalog', 'row', ARRAY['id']),
-			('select.order', 'catalog', 'row', ARRAY['id'])`,
-		`INSERT INTO hs_route (table_name, from_group, to_group) VALUES
-			('public.Mixed Case', 'hub', 'store'),
-			('select.order', 'hub', 'store')`,
-	}
-	for _, s := range stmts {
-		ownershipExec(t, ctx, pool, s)
-	}
-
-	want := append(writeIssuesFor("public.Mixed Case", "app_rw"), writeIssuesFor("select.order", "app_rw")...)
-	for _, opts := range []admin.OwnershipOptions{
-		{NodeGroup: "store"},
-		{NodeGroup: "store", AppRoles: []string{"app_rw"}},
-	} {
-		issues, err := admin.OwnershipCheck(ctx, pool, opts)
-		if err != nil {
-			t.Fatalf("OwnershipCheck(%+v): %v", opts, err)
-		}
-		assertOwnershipIssues(t, issues, want)
-	}
-}
-
 func TestAdminOwnership_UnknownExplicitRoleRejected(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()

@@ -31,36 +31,29 @@ const (
 	defaultMaxAttempts       = 10
 	maxCompareValueRunes     = 200
 	maxErrorRunes            = 1000
-	// Caps for console views that read history tables with no natural per-row
-	// bound (dead letters, failed batches, a spoke's batch events). Each keeps
-	// one admin-pool request and its JSON answer bounded.
-	maxDeadLetters    = 200
-	maxErrorBatches   = 1000
-	maxSpokeEvents    = 200
-	queueNote         = "spoke-to-hub lag is reported by agents in hello telemetry when available; otherwise lag is hub-to-spoke only."
-	clockLimitSeconds = 2.0
+	queueNote                = "spoke-to-hub lag is reported by agents in hello telemetry when available; otherwise lag is hub-to-spoke only."
+	clockLimitSeconds        = 2.0
 )
 
 var (
-	sqlMeta            = sqlfs.Must("console_store_meta.sql")
-	sqlNodes           = sqlfs.Must("console_store_nodes.sql")
-	sqlChannels        = sqlfs.Must("console_store_channels.sql")
-	sqlDirections      = sqlfs.Must("console_store_directions.sql")
-	sqlOpenBatches     = sqlfs.Must("console_store_open_batches.sql")
-	sqlCursors         = sqlfs.Must("console_store_cursors.sql")
-	sqlLag             = sqlfs.Must("console_store_lag.sql")
-	sqlBacklog         = sqlfs.Must("console_store_backlog.sql")
-	sqlPeerBatches     = sqlfs.Must("console_store_peer_batches.sql")
-	sqlQueuedBehind    = sqlfs.Must("console_store_queued_behind.sql")
-	sqlMetaValue       = sqlfs.Must("console_store_meta_value.sql")
-	sqlFailedBatches   = sqlfs.Must("console_store_failed_batches.sql")
-	sqlDeadLetters     = sqlfs.Must("console_store_dead_letters.sql")
-	sqlConflictsCount  = sqlfs.Must("console_store_conflicts_count.sql")
-	sqlConflicts       = sqlfs.Must("console_store_conflicts.sql")
-	sqlPeerConflicts   = sqlfs.Must("console_store_peer_conflicts.sql")
-	sqlChangesToday    = sqlfs.Must("console_store_changes_today.sql")
-	sqlBatchContent    = sqlfs.Must("outbox_batch_content.sql")
-	sqlStandardStrings = sqlfs.Must("standard_conforming_strings_on.sql")
+	sqlMeta           = sqlfs.Must("console_store_meta.sql")
+	sqlNodes          = sqlfs.Must("console_store_nodes.sql")
+	sqlChannels       = sqlfs.Must("console_store_channels.sql")
+	sqlDirections     = sqlfs.Must("console_store_directions.sql")
+	sqlOpenBatches    = sqlfs.Must("console_store_open_batches.sql")
+	sqlCursors        = sqlfs.Must("console_store_cursors.sql")
+	sqlLag            = sqlfs.Must("console_store_lag.sql")
+	sqlBacklog        = sqlfs.Must("console_store_backlog.sql")
+	sqlPeerBatches    = sqlfs.Must("console_store_peer_batches.sql")
+	sqlQueuedBehind   = sqlfs.Must("console_store_queued_behind.sql")
+	sqlMetaValue      = sqlfs.Must("console_store_meta_value.sql")
+	sqlFailedBatches  = sqlfs.Must("console_store_failed_batches.sql")
+	sqlDeadLetters    = sqlfs.Must("console_store_dead_letters.sql")
+	sqlConflictsCount = sqlfs.Must("console_store_conflicts_count.sql")
+	sqlConflicts      = sqlfs.Must("console_store_conflicts.sql")
+	sqlPeerConflicts  = sqlfs.Must("console_store_peer_conflicts.sql")
+	sqlChangesToday   = sqlfs.Must("console_store_changes_today.sql")
+	sqlBatchContent   = sqlfs.Must("outbox_batch_content.sql")
 )
 
 // Options configures a Store. Zero values select the defaults noted below.
@@ -1153,15 +1146,7 @@ func (s *Store) firstBatchRow(ctx context.Context, peer, channel string, fromNo,
 	args := make([]any, 0, 3+len(predArgs))
 	args = append(args, channel, fromNo, toNo)
 	args = append(args, predArgs...)
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return "", nil, fmt.Errorf("console/store: begin batch content read: %w", err)
-	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	if _, err := tx.Exec(ctx, sqlStandardStrings); err != nil {
-		return "", nil, fmt.Errorf("console/store: pin standard_conforming_strings: %w", err)
-	}
-	rows, err := tx.Query(ctx, query, args...)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return "", nil, fmt.Errorf("console/store: read batch content: %w", err)
 	}
@@ -1185,7 +1170,7 @@ func (s *Store) firstBatchRow(ctx context.Context, peer, channel string, fromNo,
 }
 
 func (s *Store) loadPeerBatches(ctx context.Context, peer string) ([]batchInfo, error) {
-	rows, err := s.pool.Query(ctx, sqlPeerBatches, peer, maxSpokeEvents)
+	rows, err := s.pool.Query(ctx, sqlPeerBatches, peer)
 	if err != nil {
 		return nil, fmt.Errorf("console/store: read peer batches: %w", err)
 	}
@@ -1349,9 +1334,6 @@ func (s *Store) buildEvents(ctx context.Context, data *storeData, si *spokeInfo)
 		}
 		return events[i].Message < events[j].Message
 	})
-	if len(events) > maxSpokeEvents {
-		events = events[:maxSpokeEvents]
-	}
 	return events, nil
 }
 
@@ -1511,7 +1493,7 @@ func (s *Store) SpokeDetail(ctx context.Context, id string) (dto.SpokeDetail, er
 		retriesCount = copyInt64(tel.Retries)
 		timeoutsCount = copyInt64(tel.Timeouts)
 		pushMs, pullMs, applyMs = copyFloat64(tel.PushMeanMs), copyFloat64(tel.PullMeanMs), copyFloat64(tel.ApplyMeanMs)
-		retryPct = tel.RetryRate()
+		retryPct = retryRate(tel.AttemptsTotal, tel.RetriesTotal)
 		pacedSec = copyFloat64(tel.PacedSeconds)
 		if tel.ClockOffsetMs != nil {
 			v := float64(*tel.ClockOffsetMs) / 1000
@@ -1559,7 +1541,7 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	if err := s.check(); err != nil {
 		return dto.ErrorsPage{}, err
 	}
-	rows, err := s.pool.Query(ctx, sqlFailedBatches, maxErrorBatches+1)
+	rows, err := s.pool.Query(ctx, sqlFailedBatches)
 	if err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read failed batches: %w", err)
 	}
@@ -1584,12 +1566,8 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read failed batches rows: %w", err)
 	}
 	rows.Close()
-	failedBatchesTruncated := len(failed) > maxErrorBatches
-	if failedBatchesTruncated {
-		failed = failed[:maxErrorBatches]
-	}
 
-	deadRows, err := s.pool.Query(ctx, sqlDeadLetters, maxDeadLetters)
+	deadRows, err := s.pool.Query(ctx, sqlDeadLetters)
 	if err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read dead letters: %w", err)
 	}
@@ -1621,9 +1599,8 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	groups = append(groups, pushSkippedGroups(pushSkips)...)
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].First.After(groups[j].First) })
 	return dto.ErrorsPage{
-		Groups:                 groups,
-		DeadLetters:            dead,
-		FailedBatchesTruncated: failedBatchesTruncated,
+		Groups:      groups,
+		DeadLetters: dead,
 	}, nil
 }
 

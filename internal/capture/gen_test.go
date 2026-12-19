@@ -642,26 +642,8 @@ func TestCaptureGen_RemoveDropsTriggersBeforeFunctions(t *testing.T) {
 	if countPrefix(row, "DROP FUNCTION IF EXISTS ") != 0 {
 		t.Errorf("row mode Remove should not drop shared functions: %v", row)
 	}
-	if countPrefix(row, "DROP TRIGGER IF EXISTS ") != 5 {
-		t.Errorf("row mode Remove triggers = %d, want 5 (both modes plus no_truncate)", countPrefix(row, "DROP TRIGGER IF EXISTS "))
-	}
-}
-
-func TestCaptureGen_RemoveFunctionsForOrphan(t *testing.T) {
-	tbl := Table{Schema: "select", Name: "Mixed Case"}
-	stmts := RemoveFunctions(tbl)
-	want := []string{
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_ins"();`,
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_upd"();`,
-		`DROP FUNCTION IF EXISTS "hs_cap_select.Mixed Case_del"();`,
-	}
-	if len(stmts) != len(want) {
-		t.Fatalf("RemoveFunctions statements = %d, want %d: %v", len(stmts), len(want), stmts)
-	}
-	for i := range want {
-		if stmts[i] != want[i] {
-			t.Errorf("RemoveFunctions[%d] = %q, want %q", i, stmts[i], want[i])
-		}
+	if countPrefix(row, "DROP TRIGGER IF EXISTS ") != 2 {
+		t.Errorf("row mode Remove triggers = %d, want 2", countPrefix(row, "DROP TRIGGER IF EXISTS "))
 	}
 }
 

@@ -118,11 +118,12 @@ func authMiddleware(l NodeLookup, log *slog.Logger, clk clock.Clock, lim *authLi
 			ip := clientIP(r.RemoteAddr)
 			fail := func(nodeID, reason string) {
 				now := clk.Now().UTC()
-				if ok, retry := lim.consumeFailure(now, ip, nodeID); !ok {
+				if ok, retry := lim.allow(now, ip, nodeID); !ok {
 					log.Debug("auth rate limited", logging.KeyNodeID, nodeID)
 					wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retry, "too many failed auth attempts"))
 					return
 				}
+				lim.recordFailure(now, ip, nodeID)
 				log.Warn("auth failed", logging.KeyNodeID, nodeID, "reason", reason)
 				wire.WriteError(w, wire.Errorf(wire.ErrUnauthorized, 0, "unauthorized"))
 			}

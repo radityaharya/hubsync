@@ -13,19 +13,13 @@ import (
 )
 
 // Relay (spec section 8): on the hub, after the data steps, the applier copies
-// the relay rows of each relay table into hs_outbox with their original origin
+// the collapsed rows of relay tables into hs_outbox with their original origin
 // and calls hs_register once per channel touched, so the hub transaction takes
 // the hub commit ticket.
 //
-// Non-LWW tables normally relay each collapsed staged row (last change per
-// primary key) verbatim: op, pk, row_data and origin exactly as capture would
-// have written them, except the row is inserted by the applier rather than by a
-// trigger.
-// A non-LWW table with a secondary unique or exclusion constraint is applied
-// sequentially (intermediate states can matter, for example a unique-value
-// swap), so its whole staged stream is relayed in commit/seq order instead of
-// being collapsed; the receiving store's sequential path replays the same
-// states.
+// Non-LWW tables relay each collapsed staged row (last change per primary key)
+// verbatim: op, pk, row_data and origin exactly as capture would have written
+// them, except the row is inserted by the applier rather than by a trigger.
 //
 // LWW tables relay rows whose incoming version took effect with their original
 // origin; when an incoming row loses at the hub (local_won), the hub's winning
@@ -48,7 +42,6 @@ var (
 	relayTableChannelSQL = sqlfs.Must("apply_relay_table_channel.sql")
 	relayRoutesSQL       = sqlfs.Must("apply_relay_routes.sql")
 	relayInsertSQL       = sqlfs.Must("apply_relay_insert.sql")
-	relayStreamSQL       = sqlfs.Must("apply_relay_stream.sql")
 	relayRegisterSQL     = sqlfs.Must("apply_relay_register.sql")
 	relayMaxTxnRowsSQL   = sqlfs.Must("apply_relay_max_txn_rows.sql")
 )
@@ -123,7 +116,6 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 	}
 
 	channelRows := make(map[string]int64)
-	channelBytes := make(map[string]int64)
 	var counts []relayCount
 	for _, name := range tables {
 		meta, err := a.metaFor(ctx, tx, name)
@@ -139,25 +131,18 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		stmt := string(relayInsertSQL)
 		if meta.LWW {
 			stmt = buildLWWRelaySQL(meta)
-		} else if meta.secondaryConstraint {
-			// The hub applied this table sequentially because a secondary
-			// unique or exclusion constraint makes intermediate states matter
-			// (for example a swap of two unique values). Collapsing to the last
-			// change per key would drop the intermediate states the receiver
-			// needs to replay the same sequence; relay the whole staged stream.
-			stmt = string(relayStreamSQL)
 		} else if meta.pkTyped {
 			stmt = buildRelaySQL(meta)
 		}
-		var n, bytes int64
-		if err := tx.QueryRow(ctx, stmt, name, meta.channel).Scan(&n, &bytes); err != nil {
+		tag, err := tx.Exec(ctx, stmt, name, meta.channel)
+		if err != nil {
 			return nil, fmt.Errorf("apply: relay table %s: %w", name, err)
 		}
+		n := tag.RowsAffected()
 		if n == 0 {
 			continue
 		}
 		channelRows[meta.channel] += n
-		channelBytes[meta.channel] += bytes
 		counts = append(counts, relayCount{channel: meta.channel, table: name, rows: n})
 	}
 	if len(counts) == 0 {
@@ -192,7 +177,7 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 		if n == 0 {
 			continue
 		}
-		if _, err := tx.Exec(ctx, relayRegisterSQL, channel, n, channelBytes[channel]); err != nil {
+		if _, err := tx.Exec(ctx, relayRegisterSQL, channel, n); err != nil {
 			return nil, fmt.Errorf("apply: register relayed rows for channel %s: %w", channel, err)
 		}
 	}
@@ -208,12 +193,11 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 // sender receives the winning row and converges. row_data is always the
 // post-apply local row.
 func buildLWWRelaySQL(m *tableMeta) string {
-	keySelects := make([]string, len(m.pkCols))
-	pkLeft := make([]string, len(m.pkCols))
-	pkRight := make([]string, len(m.pkCols))
-	for i, c := range m.pkCols {
-		q := m.pkQuoted[i]
-		keySelects[i] = fidelityColExpr("r", c, "l.row_data") + fmt.Sprintf(" AS k%d", i)
+	keySelects := make([]string, len(m.pkQuoted))
+	pkLeft := make([]string, len(m.pkQuoted))
+	pkRight := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
 		pkLeft[i] = "t." + q
 		pkRight[i] = fmt.Sprintf("i.k%d", i)
 	}
@@ -241,15 +225,11 @@ func buildLWWRelaySQL(m *tableMeta) string {
      AND ((t.updated_at, t.updated_by COLLATE "C") > (i.updated_at, i.updated_by COLLATE "C")
           OR ((t.updated_at, t.updated_by COLLATE "C") = (i.updated_at, i.updated_by COLLATE "C")
               AND to_jsonb(t) IS DISTINCT FROM i.inc_row))
-),
-ins AS (
+)
 INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
 SELECT $2, origin, table_name, op, pk, row_data
   FROM relayed
- ORDER BY commit_no, seq, branch
-RETURNING pg_column_size(row_data) AS sz
-)
-SELECT count(*)::bigint, coalesce(sum(sz), 0)::bigint FROM ins`,
+ ORDER BY commit_no, seq, branch`,
 		m.stageCollapse().lwwLastPerKey("origin", "table_name", "op", "pk", "row_data", "commit_no", "seq"),
 		strings.Join(keySelects, ", "),
 		m.quoted,

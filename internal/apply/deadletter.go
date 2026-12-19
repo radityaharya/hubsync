@@ -5,10 +5,7 @@ package apply
 // When hs_meta on_row_error is dead_letter and a batch fails with an error
 // classified apply_failed (not schema_mismatch, bad_batch or a transient
 // database/transport error, which stay retryable as before), the applier does
-// not roll back the whole batch. Only SQLSTATE class 23 failures from the
-// forced deferred-constraint check are dead-letterable; other errors from
-// that check abort bisection and roll the whole batch back. It bisects the
-// batch by transaction (all
+// not roll back the whole batch. It bisects the batch by transaction (all
 // staged rows with the same commit_no; a batch has one channel), writing each
 // failing transaction WHOLE to hs_dead_letter in wire row shape and applying
 // the remaining transactions in commit_no order. A transaction is never
@@ -32,9 +29,9 @@ package apply
 // The whole batch is still ONE database transaction: the hs_applied_batch row,
 // the applied data, the dead-letter rows (if any) and relay rows commit
 // together, and are acknowledged as applied. A batch with more than
-// DeadLetterCap failing transactions (default 64), or a non-apply_failed or
-// non-integrity deferred-constraint failure while bisecting, reverts to block
-// behaviour: the whole batch rolls back and the error is returned as before.
+// DeadLetterCap failing transactions (default 64), or a non-apply_failed
+// failure while bisecting, reverts to block behaviour: the whole batch rolls
+// back and the error is returned as before.
 //
 // Mode is read from hs_meta key on_row_error (or the Options.OnRowError hook),
 // cached for 10 s using the injected clock. Values block and dead_letter are
@@ -194,13 +191,8 @@ func (a *Applier) recordDeadLettered(h *wire.Header, peer string, items []deadLe
 // isDeadLetterable reports whether err is classified apply_failed, i.e. a
 // permanent row/apply failure. schema_mismatch, bad_batch and transient
 // database errors are not dead-letterable and keep their existing handling.
-// A bisectFatalError aborts the whole batch instead of dead-lettering.
 func isDeadLetterable(err error) bool {
 	if err == nil {
-		return false
-	}
-	var fatal *bisectFatalError
-	if errors.As(err, &fatal) {
 		return false
 	}
 	status, _ := wire.Status(classifyError(err))
@@ -296,26 +288,9 @@ func (t *conflictTally) merge(o *conflictTally) {
 
 func checkDeferredConstraints(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, checkConstraintsSQL); err != nil {
-		return classifyDeferredConstraintError(err)
-	}
-	return nil
-}
-
-// classifyDeferredConstraintError keeps SQLSTATE class 23 (integrity constraint
-// violation, for example a deferred FK or CHECK) dead-letterable, while any
-// other failure of the forced constraint check (undefined constraint race,
-// permission error, cancellation) aborts bisection so the whole batch rolls
-// back and retries as in block mode. Only real data integrity failures are a
-// property of a transaction that dead-lettering can isolate.
-func classifyDeferredConstraintError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "23") {
 		return err
 	}
-	return &bisectFatalError{err: err}
+	return nil
 }
 
 // applyDeadLettered runs the bisection, records dead-letter rows and relays
@@ -384,10 +359,6 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 		if applyErr != nil {
 			if rerr := rollbackRelease(); rerr != nil {
 				return rerr
-			}
-			var fatal *bisectFatalError
-			if errors.As(applyErr, &fatal) {
-				return applyErr
 			}
 			if isDeadLetterable(applyErr) {
 				if lo == hi {

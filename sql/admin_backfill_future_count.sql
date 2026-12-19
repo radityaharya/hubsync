@@ -1,3 +1,3 @@
 SELECT count(*)::bigint
   FROM {{table}} AS t
- WHERE t.{{updated_at_col}} > $1::timestamptz
+ WHERE (to_jsonb(t)->>'updated_at')::timestamptz > $1::timestamptz

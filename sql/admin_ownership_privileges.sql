@@ -1,12 +1,5 @@
--- Table names are canonical unquoted "schema.table" (D-028), so resolve them
--- through pg_namespace/pg_class instead of passing them to
--- has_table_privilege as regclass text, which fails on names that need
--- quoting (reserved words, mixed case, spaces) or misreads them.
 SELECT t.table_name, r.rolname, p.priv
   FROM unnest($1::text[], $2::text[]) AS t(table_name, owner)
-  JOIN pg_namespace n ON n.nspname = split_part(t.table_name, '.', 1)
-  JOIN pg_class c ON c.relnamespace = n.oid
-                 AND c.relname = substr(t.table_name, length(split_part(t.table_name, '.', 1)) + 2)
  CROSS JOIN (
        SELECT rolname
          FROM pg_roles
@@ -19,5 +12,5 @@ SELECT t.table_name, r.rolname, p.priv
        ) r
  CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) WITH ORDINALITY AS p(priv, ord)
  WHERE r.rolname <> t.owner
-   AND has_table_privilege(r.rolname, c.oid, p.priv)
+   AND has_table_privilege(r.rolname, t.table_name, p.priv)
  ORDER BY t.table_name, r.rolname, p.ord

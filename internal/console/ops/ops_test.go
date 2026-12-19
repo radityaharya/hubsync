@@ -134,9 +134,6 @@ func randomDesired(rng *rand.Rand, iter int) syncconf.Desired {
 			}
 			continue
 		}
-		// hub->store and store->store filters must agree for one table, so
-		// store->store copies whatever filter hub->store chose above.
-		hubStoreFilter := ""
 		for _, fl := range allFlows {
 			if rng.IntN(2) == 0 {
 				continue
@@ -149,10 +146,6 @@ func randomDesired(rng *rand.Rand, iter int) syncconf.Desired {
 			filter := ""
 			if fl.from == "hub" && fl.to == "store" && rng.IntN(2) == 0 {
 				filter = "o.row_data->>'store_id' = :target"
-				hubStoreFilter = filter
-			}
-			if fl.from == "store" && fl.to == "store" {
-				filter = hubStoreFilter
 			}
 			edges = append(edges, edge{table: name, from: fl.from, to: fl.to, filter: filter, en: enabled})
 		}

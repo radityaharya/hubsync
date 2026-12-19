@@ -280,7 +280,7 @@ error: sync.yaml line 6: unknown key "chanel" in a table entry
   fix: did you mean "channel"? Keys allowed here: channel, capture
 ```
 
-A token file with group or other permission bits (for example world- or group-readable) is a warning printed before `hubsync agent` starts, not an error:
+A world-readable token file is a warning printed before `hubsync agent` starts, not an error:
 
 ```text
 warning: token file store-017/token is readable by other users (mode 0644)

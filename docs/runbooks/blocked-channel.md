@@ -47,9 +47,9 @@ Status: `hubsync admin deadletter replay` and `discard` — implemented (`--by`)
    - `schema_mismatch` (409): the receiver lacks a column in the payload. The batch is held and retried, never dropped; roll the schema (runbook `schema-migration.md`), then retry.
    - `apply_failed` (422): apply failed after the in-transaction sequential fallback. Counts an attempt; at `max_attempts` (default 10) the batch becomes `failed` and the peer `blocked` for that channel.
    - `too_large` (413): body over 1 GiB uncompressed; cannot happen within `max_txn_rows`; alert and investigate.
-   - `channel_busy` (429) is admission control backpressure, not a failed batch; the agent waits `retry_after_s` and data waits safely in the sending outbox. The per-store `hub.channel_backlog_limit` gate counts all committed hub `hs_txn` `row_count` on the channel above that store's `acked_no`, including relayed transactions from rows that store itself originated; other stores are not counted. If that store's pull on the channel is stuck or blocked, its backlog cannot drain and its pushes on the channel are rejected with 429 too until pulls resume.
+   - `channel_busy` (429) is admission control backpressure, not a failed batch; the agent waits `retry_after_s` and data waits safely in the sending outbox.
 
-   Note: the agent retries with backoff up to `max_attempts` before the batch becomes `failed`; other channels keep flowing (spec sections 7, 8). Once the batch is past `max_attempts`, the sending side stops re-sending it and leaves it `failed` (the agent's push reports `blocked`, the hub's pull answers `204`) until you `retry` or `skip` it.
+   Note: the agent retries with backoff up to `max_attempts` before the batch becomes `failed`; other channels keep flowing (spec sections 7, 8).
 
 3. Decide the action for the failed batch ID:
 

@@ -1,8 +1,5 @@
 -- Remove
 DROP TRIGGER IF EXISTS "hs_cap_row" ON "public"."sale";
-DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."sale";
-DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."sale";
-DROP TRIGGER IF EXISTS "hs_cap_del" ON "public"."sale";
 DROP TRIGGER IF EXISTS "hs_no_truncate" ON "public"."sale";
 
 -- ExpectedTriggerNames

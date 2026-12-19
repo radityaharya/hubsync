@@ -1,10 +1,10 @@
 // Package outbox implements the commit-ticket cursor, batch cutter and resend
 // stream described in spec section 5.
 //
-// Notes:
-//   - A batch is bounded by the channel's max_rows (default 20000 when the
-//     channel has no hs_channel row) and max_bytes (default 32 MiB), the sum of
-//     the captured row images' pg_column_size recorded in hs_txn.byte_count.
+// M1 notes:
+//   - max_bytes is approximated by row counts: a batch is bounded by the
+//     channel's max_rows (default 20000 when the channel has no hs_channel
+//     row); per-row byte sizes are not measured yet.
 //   - Next may return a batch whose routed content is empty (Stream returns 0);
 //     callers may Ack such a batch without sending it.
 //   - The Routing predicate SQL is appended after the fixed $1..$3 arguments
@@ -33,7 +33,6 @@ import (
 
 const (
 	defaultMaxRows        = int64(20000)
-	defaultMaxBytes       = int64(33554432)
 	defaultMaxAttempt int = 10
 	maxLastErrorRunes     = 1000
 
@@ -69,21 +68,7 @@ var (
 	sqlBatchStatus   = sqlfs.Must("outbox_batch_status.sql")
 	sqlDeliveryGap   = sqlfs.Must("outbox_delivery_gap.sql")
 	sqlMarkNeedsLoad = sqlfs.Must("outbox_mark_needs_load.sql")
-
-	sqlStandardStrings = sqlfs.Must("standard_conforming_strings_on.sql")
 )
-
-// pinStandardStrings runs sql/standard_conforming_strings_on.sql as the first
-// statement of a cutter transaction. The routing predicate embeds table names
-// and route-filter literals as single-quoted strings; SET LOCAL keeps
-// backslashes literal and stays scoped to this transaction (including
-// read-only ones).
-func pinStandardStrings(ctx context.Context, tx pgx.Tx) error {
-	if _, err := tx.Exec(ctx, sqlStandardStrings); err != nil {
-		return fmt.Errorf("outbox: pin standard_conforming_strings: %w", err)
-	}
-	return nil
-}
 
 // QueryRower is the query surface needed by ReadGap; *pgxpool.Pool and
 // pgx.Tx implement it.
@@ -94,43 +79,33 @@ type QueryRower interface {
 // GapInfo is the cursor and retained-history state used to detect a delivery
 // gap (cursor behind purged history) for one peer and channel.
 type GapInfo struct {
-	AckedNo           int64
-	HasCursor         bool
-	OldestRetained    *int64 // oldest retained commit_no for this channel
-	OldestRetainedAny *int64 // oldest retained commit_no over all channels
-	PurgeSeen         bool
-	PurgedThrough     int64
+	AckedNo        int64
+	HasCursor      bool
+	OldestRetained *int64
+	PurgeSeen      bool
+	PurgedThrough  int64
 }
 
 // Gapped reports whether the cursor sits behind purged history. When the
-// purge_watermark sentinel exists, the per-channel watermark is authoritative:
-// any purged transaction for the channel above acked_no is a gap. Migration
-// 00015 seeds the sentinel and per-channel high-water watermarks from existing
-// cursors on upgrade (highest cursor, capped at global oldest retained - 1),
-// so stale/disabled/abandoned low cursors gap while caught-up peers do not.
-// Only a fresh database before its first purge (no sentinel) or manually
-// damaged metadata reaches the fallback: an advanced cursor (acked_no > 0)
-// compares acked_no+1 with the channel's oldest retained commit_no so a lower
-// retained commit_no on another channel does not mask purged history on this
-// channel. For a cursor still at zero or absent there is no established
-// channel history to distinguish a fresh sparse channel from a behind one, so
-// the fallback uses the global oldest retained commit_no; a fresh channel with
-// no cursor row is not treated as a gap. The fallback is heuristic when the
-// sentinel was deleted after purges; the seeded path is exact.
+// janitor has recorded purge watermarks, the per-channel watermark is exact:
+// any purged transaction for the channel above acked_no is a gap. Before any
+// purge watermark exists (an upgraded or manually damaged database), it falls
+// back to comparing acked_no+1 with the oldest retained commit_no over all
+// channels. Commit numbers come from one sequence shared by every channel, so a
+// channel's own oldest commit_no can be above acked_no+1 without any purge
+// (the lower numbers went to other channels); the global minimum cannot. A
+// fresh channel with no cursor row is not treated as a gap.
 func (g GapInfo) Gapped() bool {
 	if g.PurgeSeen {
 		return g.PurgedThrough > g.AckedNo
 	}
-	if g.AckedNo > 0 && g.OldestRetained != nil {
-		return g.AckedNo+1 < *g.OldestRetained
-	}
-	if g.OldestRetainedAny == nil {
+	if g.OldestRetained == nil {
 		return false
 	}
 	if !g.HasCursor && g.AckedNo == 0 {
 		return false
 	}
-	return g.AckedNo+1 < *g.OldestRetainedAny
+	return g.AckedNo+1 < *g.OldestRetained
 }
 
 // ReadGap reads the gap check inputs for peer and channel.
@@ -140,8 +115,7 @@ func ReadGap(ctx context.Context, q QueryRower, peer, channel string) (GapInfo, 
 	}
 	var g GapInfo
 	if err := q.QueryRow(ctx, sqlDeliveryGap, peer, channel).Scan(
-		&g.AckedNo, &g.HasCursor, &g.OldestRetained, &g.OldestRetainedAny,
-		&g.PurgeSeen, &g.PurgedThrough,
+		&g.AckedNo, &g.HasCursor, &g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
 	); err != nil {
 		return GapInfo{}, fmt.Errorf("outbox: gap check: %w", err)
 	}
@@ -280,9 +254,6 @@ func (c *cutter) Next(ctx context.Context, peer, channel string) (*Batch, error)
 func (c *cutter) markGap(ctx context.Context, peer, channel string, gap GapInfo) error {
 	gerr := deliveryGapError(peer, channel, gap)
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := pinStandardStrings(ctx, tx); err != nil {
-			return err
-		}
 		if _, err := tx.Exec(ctx, sqlMarkNeedsLoad, peer); err != nil {
 			return fmt.Errorf("mark node needs_load: %w", err)
 		}
@@ -310,9 +281,6 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 	var out *Batch
 	var gap *GapInfo
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := pinStandardStrings(ctx, tx); err != nil {
-			return err
-		}
 		// One statement returns the cursor, max_rows, gap inputs and candidates
 		// (sql/outbox_cut_candidates.sql). The gap is re-checked in this same
 		// transaction so a concurrent purge or rewind cannot leave a batch that
@@ -326,28 +294,23 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		var ackedNo, lastNo, lastRows int64
 		var g GapInfo
 		maxRows := defaultMaxRows
-		maxBytes := defaultMaxBytes
 		count := 0
 		for rows.Next() {
-			var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
-			if err := rows.Scan(&ackedNo, &chMaxRows, &chMaxBytes,
-				&g.OldestRetained, &g.OldestRetainedAny,
-				&g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
-				&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
+			var chMaxRows, commitNo, rowsSoFar *int64
+			if err := rows.Scan(&ackedNo, &chMaxRows,
+				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
+				&commitNo, &rowsSoFar); err != nil {
 				return fmt.Errorf("outbox: scan candidate: %w", err)
 			}
 			g.AckedNo = ackedNo
 			if chMaxRows != nil {
 				maxRows = *chMaxRows
 			}
-			if chMaxBytes != nil {
-				maxBytes = *chMaxBytes
-			}
 			if commitNo == nil { // no candidate after the cursor
 				break
 			}
 			// Always take at least the first transaction, however large.
-			if count > 0 && (*rowsSoFar > maxRows || *bytesSoFar > maxBytes) {
+			if count > 0 && *rowsSoFar > maxRows {
 				break
 			}
 			lastNo = *commitNo
@@ -428,9 +391,6 @@ func (c *cutter) Stream(ctx context.Context, b *Batch, w wire.RowWriter) (int, e
 	err = db.InTxOpts(ctx, c.pool,
 		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
-			if err := pinStandardStrings(ctx, tx); err != nil {
-				return err
-			}
 			rows, err := tx.Query(ctx, query, args...)
 			if err != nil {
 				return fmt.Errorf("outbox: content query: %w", err)
@@ -486,9 +446,6 @@ func (c *cutter) countRows(ctx context.Context, b *Batch) (int, error) {
 	err = db.InTxOpts(ctx, c.pool,
 		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
-			if err := pinStandardStrings(ctx, tx); err != nil {
-				return err
-			}
 			if err := tx.QueryRow(ctx, query, args...).Scan(&count); err != nil {
 				return fmt.Errorf("outbox: count query: %w", err)
 			}
@@ -532,17 +489,13 @@ func (c *cutter) Ack(ctx context.Context, id uuid.UUID) error {
 	var gap *GapInfo
 	var gapPeer, gapChannel string
 	err := db.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := pinStandardStrings(ctx, tx); err != nil {
-			return err
-		}
 		var peer, channel, status string
 		var toNo int64
 		var g GapInfo
 		err := tx.QueryRow(ctx, sqlBatchForAck, id).Scan(
 			&peer, &channel, &toNo, &status,
 			&g.AckedNo, &g.HasCursor,
-			&g.OldestRetained, &g.OldestRetainedAny,
-			&g.PurgeSeen, &g.PurgedThrough,
+			&g.OldestRetained, &g.PurgeSeen, &g.PurgedThrough,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrBatchNotFound, id)

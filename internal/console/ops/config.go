@@ -196,7 +196,7 @@ func readKnownTables(ctx context.Context, q pgx.Tx, synced map[string]bool) ([]d
 	return out, nil
 }
 
-// PlanConfig parses and validates req.YAML, runs admin plan and renders the
+// PlanConfig parses and validates req.YAML, runs admin.Plan and renders the
 // changes and checks for the config editor. A YAML that does not parse or
 // validate returns Valid=false with Error and a nil Go error.
 func (o *Ops) PlanConfig(ctx context.Context, req dto.PlanRequest) (dto.PlanResult, error) {
@@ -207,7 +207,7 @@ func (o *Ops) PlanConfig(ctx context.Context, req dto.PlanRequest) (dto.PlanResu
 	if err != nil {
 		return invalidConfigResult(err), nil
 	}
-	plan, err := admin.PlanWithOptions(ctx, o.pool, file, admin.PlanOptions{MaxOutboxAge: o.maxOutboxAge})
+	plan, err := admin.Plan(ctx, o.pool, file)
 	if err != nil {
 		if errors.Is(err, syncconf.ErrInvalid) {
 			return invalidConfigResult(err), nil
@@ -254,7 +254,7 @@ func (o *Ops) ApplyConfig(ctx context.Context, actor string, req dto.PlanRequest
 	if err != nil {
 		return invalidConfigResult(err), nil
 	}
-	plan, err := admin.PlanWithOptions(ctx, o.pool, file, admin.PlanOptions{MaxOutboxAge: o.maxOutboxAge})
+	plan, err := admin.Plan(ctx, o.pool, file)
 	if err != nil {
 		if errors.Is(err, syncconf.ErrInvalid) {
 			return invalidConfigResult(err), nil
@@ -272,7 +272,7 @@ func (o *Ops) ApplyConfig(ctx context.Context, actor string, req dto.PlanRequest
 	if res.NeedsConfirm && !req.Confirm {
 		return res, fmt.Errorf("%w: %w", dto.ErrConfirm, admin.ErrNeedsConfirm)
 	}
-	applied, err := admin.Apply(ctx, o.pool, file, admin.ApplyOptions{Confirm: req.Confirm, MaxOutboxAge: o.maxOutboxAge})
+	applied, err := admin.Apply(ctx, o.pool, file, admin.ApplyOptions{Confirm: req.Confirm})
 	if err != nil {
 		return dto.PlanResult{}, fmt.Errorf("apply config: %w", mapAdminError(err))
 	}

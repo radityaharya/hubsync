@@ -38,8 +38,6 @@ func TestD027_Insight_PerformanceTelemetry_Integration(t *testing.T) {
 		"rtt_ms":              50,
 		"retries":             4,
 		"timeouts":            2,
-		"attempts_total":      200,
-		"retries_total":       10,
 		"sent_today_rows":     120,
 		"received_today_rows": 10,
 		"compression":         "zstd",
@@ -52,8 +50,6 @@ func TestD027_Insight_PerformanceTelemetry_Integration(t *testing.T) {
 		"rtt_ms":           80,
 		"retries":          1,
 		"timeouts":         0,
-		"attempts_total":   100,
-		"retries_total":    0,
 		"sent_today_rows":  80,
 		"disk_free_bytes":  200,
 		"disk_total_bytes": 1000,
@@ -103,13 +99,12 @@ func TestD027_Insight_PerformanceTelemetry_Integration(t *testing.T) {
 	}
 	n1, n2 := perf.Network[0], perf.Network[1]
 	if n1.Spoke != "store1" || n1.SentTodayRows != 120 || n1.RTTMs == nil || *n1.RTTMs != 50 ||
-		n1.Timeouts == nil || *n1.Timeouts != 2 ||
-		n1.RetryRate == nil || *n1.RetryRate != 0.05 || n1.Compression != nil {
-		t.Errorf("Network[0] = %+v, want store1 filled with retry_rate 0.05 and compression nil", n1)
+		n1.Timeouts == nil || *n1.Timeouts != 2 || n1.RetryRate != nil || n1.Compression != nil {
+		t.Errorf("Network[0] = %+v, want store1 filled with retry_rate/compression nil", n1)
 	}
 	if n2.Spoke != "store2" || n2.SentTodayRows != 80 || n2.RTTMs == nil || *n2.RTTMs != 80 ||
-		n2.Timeouts == nil || *n2.Timeouts != 0 || n2.RetryRate == nil || *n2.RetryRate != 0 {
-		t.Errorf("Network[1] = %+v, want store2 with real zero retry_rate", n2)
+		n2.Timeouts == nil || *n2.Timeouts != 0 {
+		t.Errorf("Network[1] = %+v, want store2", n2)
 	}
 
 	var disk *dto.CapacityItem

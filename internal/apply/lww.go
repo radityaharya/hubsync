@@ -361,9 +361,9 @@ RETURNING decision`,
 }
 
 func buildLWWConflictFastSQL(m *tableMeta) string {
-	keySelects := make([]string, len(m.pkCols))
-	for i, c := range m.pkCols {
-		keySelects[i] = fidelityColExpr("r", c, "l.row_data") + fmt.Sprintf(" AS k%d", i)
+	keySelects := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
 	}
 	return fmt.Sprintf(
 		"WITH last AS ("+
@@ -376,9 +376,9 @@ func buildLWWConflictFastSQL(m *tableMeta) string {
 }
 
 func buildLWWConflictRowSQL(m *tableMeta) string {
-	keySelects := make([]string, len(m.pkCols))
-	for i, c := range m.pkCols {
-		keySelects[i] = fidelityColExpr("r", c, "$5::jsonb") + fmt.Sprintf(" AS k%d", i)
+	keySelects := make([]string, len(m.pkQuoted))
+	for i, q := range m.pkQuoted {
+		keySelects[i] = fmt.Sprintf("r.%s AS k%d", q, i)
 	}
 	// The sequential cursor does not carry origin, so read it from the staged
 	// row by its unique (table_name, commit_no, seq, pk) key in this statement.

@@ -15,8 +15,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"hubsync/internal/apply"
-	"hubsync/internal/load"
 	"hubsync/internal/testutil"
 )
 
@@ -551,90 +549,6 @@ func TestSimDB_FaultsActuallyFire(t *testing.T) {
 	}
 }
 
-// buildDeleteRowByPKSQL builds the direct delete used by the I6 negative
-// test. PK columns decode through apply.PKColExpr so a jsonb primary key
-// holding the JSON null literal matches its row.
-func buildDeleteRowByPKSQL(table string, pkCols []string) (string, error) {
-	from, err := tableFromClause(table)
-	if err != nil {
-		return "", err
-	}
-	tableIdent := strings.TrimSuffix(from, " AS t")
-	if tableIdent == from {
-		return "", fmt.Errorf("unexpected table clause %q", from)
-	}
-	left := make([]string, len(pkCols))
-	right := make([]string, len(pkCols))
-	for i, col := range pkCols {
-		q := pgx.Identifier{col}.Sanitize()
-		left[i] = "t." + q
-		right[i] = apply.PKColExpr("r", col, "$1::jsonb")
-	}
-	return fmt.Sprintf(
-		"DELETE FROM %s AS t WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
-		tableIdent, strings.Join(left, ", "), strings.Join(right, ", "), tableIdent), nil
-}
-
-// buildInsertRestoredRowSQL builds the direct insert used by the I6 negative
-// test to restore a deleted row: PK columns decode with apply.PKColExpr (the
-// JSON null literal) and other columns keep apply's fidelity expression over
-// an explicit writable column list.
-func buildInsertRestoredRowSQL(ctx context.Context, pool *pgxpool.Pool, table string, pkCols []string) (string, error) {
-	schema, name, err := load.SplitTableName(table)
-	if err != nil {
-		return "", fmt.Errorf("sim: %w", err)
-	}
-	tableIdent := pgx.Identifier{schema, name}.Sanitize()
-	rows, err := pool.Query(ctx, `SELECT a.attname::text, a.attidentity = 'a'
-		FROM pg_attribute a
-		JOIN pg_class c ON c.oid = a.attrelid
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relname = $2
-		  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
-		ORDER BY a.attnum`, schema, name)
-	if err != nil {
-		return "", fmt.Errorf("read columns of %s: %w", table, err)
-	}
-	defer rows.Close()
-	pkSet := make(map[string]bool, len(pkCols))
-	for _, col := range pkCols {
-		pkSet[col] = true
-	}
-	var quotedCols, selectExprs []string
-	identityAlways := false
-	for rows.Next() {
-		var col string
-		var colIdentityAlways bool
-		if err := rows.Scan(&col, &colIdentityAlways); err != nil {
-			return "", fmt.Errorf("scan column of %s: %w", table, err)
-		}
-		q := pgx.Identifier{col}.Sanitize()
-		quotedCols = append(quotedCols, q)
-		if pkSet[col] {
-			selectExprs = append(selectExprs, apply.PKColExpr("r", col, "$1::jsonb"))
-		} else {
-			selectExprs = append(selectExprs, apply.FidelityColExpr("r", col, "$1::jsonb"))
-		}
-		if colIdentityAlways {
-			identityAlways = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("read columns of %s: %w", table, err)
-	}
-	if len(quotedCols) == 0 {
-		return "", fmt.Errorf("table %s has no writable columns", table)
-	}
-	override := ""
-	if identityAlways {
-		override = " OVERRIDING SYSTEM VALUE"
-	}
-	return fmt.Sprintf(
-		"INSERT INTO %s (%s)%s SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r",
-		tableIdent, strings.Join(quotedCols, ", "), override,
-		strings.Join(selectExprs, ", "), tableIdent), nil
-}
-
 func TestSimDB_I4I6NegativeDetection(t *testing.T) {
 	t.Setenv("HS_SIM_STOCKTAKE_LINES", "2500")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -794,17 +708,27 @@ func TestSimDB_I4I6NegativeDetection(t *testing.T) {
 		if err := c.node.Pool.QueryRow(ctx, selSQL, c.pk).Scan(&rowJSON); err != nil {
 			t.Fatalf("read winner row: %v", err)
 		}
-		delSQL, err := buildDeleteRowByPKSQL(c.table, pkCols)
-		if err != nil {
-			t.Fatalf("build delete: %v", err)
+		parts := strings.SplitN(c.table, ".", 2)
+		if len(parts) != 2 {
+			t.Fatalf("bad table name %q", c.table)
 		}
+		tableIdent := pgx.Identifier{parts[0], parts[1]}.Sanitize()
+		left := make([]string, len(pkCols))
+		right := make([]string, len(pkCols))
+		for i, col := range pkCols {
+			q := pgx.Identifier{col}.Sanitize()
+			left[i] = "t." + q
+			right[i] = "r." + q
+		}
+		delSQL := fmt.Sprintf(
+			"DELETE FROM %s AS t WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
+			tableIdent, strings.Join(left, ", "), strings.Join(right, ", "), tableIdent)
 		execNoCapture(t, c.node.Pool, delSQL, c.pk)
 		hasI6Violation(t, ctx, env.world,
 			"node="+c.node.ID, "table="+c.table, "key="+c.pk, "decision="+c.decision)
-		insSQL, err := buildInsertRestoredRowSQL(ctx, c.node.Pool, c.table, pkCols)
-		if err != nil {
-			t.Fatalf("build insert: %v", err)
-		}
+		insSQL := fmt.Sprintf(
+			"INSERT INTO %s SELECT * FROM jsonb_populate_record(NULL::%s, $1::jsonb)",
+			tableIdent, tableIdent)
 		execNoCapture(t, c.node.Pool, insSQL, rowJSON)
 		if vs, err := findInvariant(t, "I6_conflict_log_explains_lww").Check(ctx, env.world); err != nil || len(vs) != 0 {
 			t.Fatalf("I6 after restore = (%v, %v)", vs, err)

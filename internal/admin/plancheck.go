@@ -345,30 +345,26 @@ func cascadeForeignKeyMessage(conname, parent, action string) string {
 func checkUniqueSecondary(ctx context.Context, q pgxQuerier, keys []string) ([]Problem, error) {
 	rows, err := q.Query(ctx, adminPlancheckUniqueSQL, keys)
 	if err != nil {
-		return nil, fmt.Errorf("read secondary constraints and indexes: %w", err)
+		return nil, fmt.Errorf("read unique constraints: %w", err)
 	}
 	defer rows.Close()
 	var problems []Problem
 	for rows.Next() {
-		var table, name, kind string
-		if err := rows.Scan(&table, &name, &kind); err != nil {
-			return nil, fmt.Errorf("scan secondary constraint or index: %w", err)
+		var table, conname string
+		if err := rows.Scan(&table, &conname); err != nil {
+			return nil, fmt.Errorf("scan unique constraint: %w", err)
 		}
 		problems = append(problems, Problem{
 			Severity: SeverityWarning,
 			Code:     "unique_secondary",
 			Table:    table,
-			Message:  secondaryConstraintMessage(kind, name),
+			Message:  fmt.Sprintf("unique constraint %q is not the primary key; the applier uses the sequential path for it", conname),
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read secondary constraints and indexes: %w", err)
+		return nil, fmt.Errorf("read unique constraints: %w", err)
 	}
 	return problems, nil
-}
-
-func secondaryConstraintMessage(kind, name string) string {
-	return fmt.Sprintf("%s %q is not the primary key; the applier uses the sequential path for it", kind, name)
 }
 
 // checkOwnerKeys validates tables.<name>.owner_key: the column must exist,

@@ -114,16 +114,10 @@ func Install(t Table) (Script, error) {
 			statementUpdateFunction(t),
 			statementDeleteFunction(t),
 		}
-	}
-	// Drop both modes' capture triggers before creating the current mode's
-	// triggers. A table can change capture_mode without being removed from
-	// hs_table; leaving the old mode's triggers installed would capture every
-	// write twice, make verify report mode_mismatch, and keep the
-	// statement-mode primary-key guard alive after a switch back to row mode.
-	for _, name := range []string{"hs_cap_row", "hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
-		s.Triggers = append(s.Triggers, dropTriggerSQL(name, t))
-	}
-	if t.Mode == "statement" {
+		// All drops before all creates so reinstalling is safe and idempotent.
+		for _, name := range []string{"hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
+			s.Triggers = append(s.Triggers, dropTriggerSQL(name, t))
+		}
 		s.Triggers = append(s.Triggers,
 			createStatementTrigger(t, "hs_cap_ins", "INSERT", "NEW TABLE AS new_rows", "ins"),
 			createStatementTrigger(t, "hs_cap_upd", "UPDATE", "OLD TABLE AS old_rows NEW TABLE AS new_rows", "upd"),
@@ -133,10 +127,11 @@ func Install(t Table) (Script, error) {
 			s.Triggers = append(s.Triggers, enableAlwaysSQL(name, t))
 		}
 	} else {
-		s.Triggers = append(s.Triggers,
+		s.Triggers = []string{
+			dropTriggerSQL("hs_cap_row", t),
 			createRowTrigger(t),
 			enableAlwaysSQL("hs_cap_row", t),
-		)
+		}
 	}
 	s.NoTruncate = noTruncateSQL(t)
 	return s, nil
@@ -145,29 +140,20 @@ func Install(t Table) (Script, error) {
 // Remove returns idempotent statements that drop the capture triggers and, in
 // statement mode, the generated functions for t. Triggers are dropped before
 // functions because functions cannot be dropped while a trigger depends on them.
-// For an unregistered table whose mode is unknown, callers pair Remove with
-// RemoveFunctions.
 func Remove(t Table) []string {
 	var out []string
-	// Drop every capture trigger name, not just the current mode's, so removal
-	// also cleans up a trigger left behind by an interrupted mode change.
-	for _, name := range []string{"hs_cap_row", "hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
-		out = append(out, dropTriggerSQL(name, t))
+	if t.Mode == "statement" {
+		for _, name := range []string{"hs_cap_ins", "hs_cap_upd", "hs_cap_del"} {
+			out = append(out, dropTriggerSQL(name, t))
+		}
+	} else {
+		out = append(out, dropTriggerSQL("hs_cap_row", t))
 	}
 	out = append(out, dropTriggerSQL("hs_no_truncate", t))
 	if t.Mode == "statement" {
-		out = append(out, RemoveFunctions(t)...)
-	}
-	return out
-}
-
-// RemoveFunctions returns idempotent statements that drop the generated
-// statement-mode functions for t, independent of t.Mode. It lets orphan
-// cleanup remove functions without an hs_table row to tell the mode.
-func RemoveFunctions(t Table) []string {
-	var out []string
-	for _, suffix := range []string{"ins", "upd", "del"} {
-		out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS %s();", quoteIdent(FunctionName(t, suffix))))
+		for _, suffix := range []string{"ins", "upd", "del"} {
+			out = append(out, fmt.Sprintf("DROP FUNCTION IF EXISTS %s();", quoteIdent(FunctionName(t, suffix))))
+		}
 	}
 	return out
 }
@@ -301,7 +287,6 @@ const (
 	cteIns   = hsPrefix + "ins"
 	varCnt   = hsPrefix + "cnt"
 	varMax   = hsPrefix + "max"
-	varBytes = hsPrefix + "bytes"
 )
 
 // rowLimitBytes is what hs_capture_row measures (pg_column_size of the row as
@@ -311,7 +296,7 @@ const rowLimitBytes = 1048576
 // GeneratorAliases lists every identifier the generated statement-mode SQL
 // introduces. Tests build a table whose columns are all of them.
 func GeneratorAliases() []string {
-	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax, varBytes,
+	return []string{aliasNew, aliasOld, aliasJ, cteSrc, cteIns, varCnt, varMax,
 		hsPrefix + "pk", hsPrefix + "row", hsPrefix + "j0", hsPrefix + "m", hsPrefix + "sz",
 		"new_rows", "old_rows"}
 }
@@ -346,7 +331,7 @@ func statementInsertFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
@@ -358,15 +343,13 @@ BEGIN
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
-         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
-    INTO %[8]s, %[9]s, %[15]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "ins")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
 		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t), varBytes)
+		channelLit, tableLit, oversizeCheck(t))
 }
 
 func statementUpdateFunction(t Table) string {
@@ -384,7 +367,7 @@ func statementUpdateFunction(t Table) string {
 	filter = fmt.Sprintf("(%s OR %s.%sm IS DISTINCT FROM (CASE WHEN %s THEN hs_fx_marker(%s.*::%s, to_jsonb(%s.*)) END))",
 		filter, aliasJ, hsPrefix, fxExpr(t), aliasOld, qualifiedTable(t), aliasOld)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint; %[20]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows %[15]s WHERE NOT EXISTS (
@@ -404,40 +387,36 @@ BEGIN
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
-         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
-    INTO %[8]s, %[9]s, %[20]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[20]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
 		quoteIdent(FunctionName(t, "upd")), aliasNew, rowJSON(t, aliasNew, aliasJ), aliasJ,
 		pkObjectExpr(aliasNew, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t), aliasOld, newPK, oldPK, errMsg, filter, varBytes)
+		channelLit, tableLit, oversizeCheck(t), aliasOld, newPK, oldPK, errMsg, filter)
 }
 
 func statementDeleteFunction(t Table) string {
 	tableLit := sqlLiteral(canonicalTableName(t))
 	channelLit := sqlLiteral(t.Channel)
 	return fmt.Sprintf(`CREATE OR REPLACE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE %[8]s bigint; %[9]s bigint; %[15]s bigint;
+DECLARE %[8]s bigint; %[9]s bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH %[10]s AS MATERIALIZED (
-    SELECT %[5]s AS %[7]spk, %[6]s AS %[7]srow, pg_column_size(%[4]s.%[7]sj0) AS %[7]ssz
-    FROM old_rows %[2]s, %[3]s
+    SELECT %[5]s AS %[7]spk, to_jsonb(%[2]s.*) AS %[7]srow, pg_column_size(to_jsonb(%[2]s.*)) AS %[7]ssz
+    FROM old_rows %[2]s
   ), %[11]s AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT %[12]s, current_setting('hubsync.node_id'), %[13]s, 'D', %[10]s.%[7]spk, %[10]s.%[7]srow
     FROM %[10]s
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s),
-         (SELECT coalesce(sum(%[10]s.%[7]ssz), 0) FROM %[10]s)
-    INTO %[8]s, %[9]s, %[15]s;
-%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s, %[15]s); END IF;
+  SELECT (SELECT count(*) FROM %[11]s), (SELECT max(%[10]s.%[7]ssz) FROM %[10]s) INTO %[8]s, %[9]s;
+%[14]s  IF %[8]s > 0 THEN PERFORM hs_register(%[12]s, %[8]s); END IF;
   RETURN NULL;
 END $$;`,
-		quoteIdent(FunctionName(t, "del")), aliasOld, rowJSON(t, aliasOld, aliasJ), aliasJ,
-		pkObjectExpr(aliasOld, t.PKCols), payload(aliasJ), hsPrefix, varCnt, varMax, cteSrc, cteIns,
-		channelLit, tableLit, oversizeCheck(t), varBytes)
+		quoteIdent(FunctionName(t, "del")), aliasOld, "", "",
+		pkObjectExpr(aliasOld, t.PKCols), "", hsPrefix, varCnt, varMax, cteSrc, cteIns,
+		channelLit, tableLit, oversizeCheck(t))
 }

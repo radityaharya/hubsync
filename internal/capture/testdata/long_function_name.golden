@@ -1,6 +1,6 @@
 -- Functions
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_9f9882c6a0e2f216"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
@@ -12,18 +12,16 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
-         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
-    INTO hs__cnt, hs__max, hs__bytes;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_e9abe83c4fa22499"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   IF EXISTS (SELECT 1 FROM old_rows hs__o WHERE NOT EXISTS (
@@ -43,42 +41,36 @@ BEGIN
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
-         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
-    INTO hs__cnt, hs__max, hs__bytes;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION "hs_cap_very_long_table_name_that_makes_the_gen_5414e51982f2e80b"() RETURNS trigger LANGUAGE plpgsql SET jit = off AS $$
-DECLARE hs__cnt bigint; hs__max bigint; hs__bytes bigint;
+DECLARE hs__cnt bigint; hs__max bigint;
 BEGIN
   IF hs_applying() THEN RETURN NULL; END IF;
   WITH hs__src AS MATERIALIZED (
-    SELECT jsonb_build_object('id', hs__o."id") AS hs__pk, CASE WHEN hs__j.hs__m IS NULL THEN hs__j.hs__j0 ELSE hs__j.hs__j0 || (hs__j.hs__m -> 'i') || CASE WHEN hs__j.hs__m -> 's' = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object(hs_fx_key(), hs__j.hs__m -> 's') END END AS hs__row, pg_column_size(hs__j.hs__j0) AS hs__sz
-    FROM old_rows hs__o, LATERAL (SELECT to_jsonb(hs__o.*) AS hs__j0, CASE WHEN (SELECT hs_fx_has('"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes"'::regclass)) THEN hs_fx_marker(hs__o.*::"public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes", to_jsonb(hs__o.*)) END AS hs__m) hs__j
+    SELECT jsonb_build_object('id', hs__o."id") AS hs__pk, to_jsonb(hs__o.*) AS hs__row, pg_column_size(to_jsonb(hs__o.*)) AS hs__sz
+    FROM old_rows hs__o
   ), hs__ins AS (
     INSERT INTO hs_outbox (channel, origin, table_name, op, pk, row_data)
     SELECT 'trading', current_setting('hubsync.node_id'), 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes', 'D', hs__src.hs__pk, hs__src.hs__row
     FROM hs__src
     RETURNING 1
   )
-  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src),
-         (SELECT coalesce(sum(hs__src.hs__sz), 0) FROM hs__src)
-    INTO hs__cnt, hs__max, hs__bytes;
+  SELECT (SELECT count(*) FROM hs__ins), (SELECT max(hs__src.hs__sz) FROM hs__src) INTO hs__cnt, hs__max;
   IF hs__max > 1048576 THEN
     RAISE EXCEPTION 'hubsync: row in % exceeds 1 MiB', 'public.very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes';
   END IF;
-  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt, hs__bytes); END IF;
+  IF hs__cnt > 0 THEN PERFORM hs_register('trading', hs__cnt); END IF;
   RETURN NULL;
 END $$;
 
 -- Triggers
-DROP TRIGGER IF EXISTS "hs_cap_row" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
-
 DROP TRIGGER IF EXISTS "hs_cap_ins" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";
 
 DROP TRIGGER IF EXISTS "hs_cap_upd" ON "public"."very_long_table_name_that_makes_the_generated_function_name_exceed_sixty_three_bytes";

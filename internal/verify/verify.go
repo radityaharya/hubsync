@@ -192,9 +192,6 @@ func pinSessionRendering(ctx context.Context, tx pgx.Tx) error {
 		"SET LOCAL extra_float_digits = '1'",
 		"SET LOCAL bytea_output = 'hex'",
 		"SET LOCAL lc_monetary = 'C'",
-		// Generated primary-key literals quote column names; keep backslashes
-		// literal so a legal identifier such as "a\b" renders the same on both.
-		"SET LOCAL standard_conforming_strings = 'on'",
 	} {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("%s: %w", stmt, err)
@@ -285,9 +282,6 @@ func parseTable(raw string) (schema, name, key string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", "", "", errors.New("table name is empty")
-	}
-	if strings.IndexByte(raw, 0) >= 0 {
-		return "", "", "", errors.New("table name contains a NUL byte")
 	}
 	parts := strings.Split(raw, ".")
 	switch len(parts) {
@@ -468,13 +462,10 @@ func buildTableSQL(tmpl, schema, name, pkExpr, where string) string {
 	if w := strings.TrimSpace(where); w != "" {
 		whereClause = "WHERE (" + w + ")"
 	}
-	// Single pass: a legal identifier may itself contain placeholder text such
-	// as /*where*/, and must not be rewritten by a later replacement.
-	return strings.NewReplacer(
-		"/*table*/", pgx.Identifier{schema, name}.Sanitize(),
-		"/*pk_expr*/", pkExpr,
-		"/*where*/", whereClause,
-	).Replace(tmpl)
+	sqlText := strings.ReplaceAll(tmpl, "/*table*/", pgx.Identifier{schema, name}.Sanitize())
+	sqlText = strings.ReplaceAll(sqlText, "/*pk_expr*/", pkExpr)
+	sqlText = strings.ReplaceAll(sqlText, "/*where*/", whereClause)
+	return sqlText
 }
 
 type keyRow struct {

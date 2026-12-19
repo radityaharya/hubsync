@@ -161,7 +161,6 @@ export const OverviewSchema = z.object({
   tiles: TilesSchema,
   lag: LagChartSchema,
   failing: z.array(FailingItemSchema),
-  failed_batches_truncated: z.boolean(),
   topology: z.array(TopoSpokeSchema),
   topology_counts: z.array(BucketSchema),
   rates: RatesSchema,
@@ -426,7 +425,6 @@ export type DeadLetter = z.infer<typeof DeadLetterSchema>
 export const ErrorsPageSchema = z.object({
   groups: z.array(ErrorGroupSchema),
   dead_letters: z.array(DeadLetterSchema),
-  failed_batches_truncated: z.boolean(),
 })
 export type ErrorsPage = z.infer<typeof ErrorsPageSchema>
 
