@@ -902,25 +902,28 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 					}
 				}
 			}
+			// Per spec section 7, an agent that polls /hello while disabled enters a
+			// 5-minute node_blocked backoff. Restarting the agent after resuming or
+			// requesting a reload clears that backoff so the test's 45s/60s deadlines
+			// do not race against nodeBlockedWait.
+			restartAgent := func(i int) {
+				if err := env.stopAgent(env.agents[i]); err != nil {
+					t.Fatalf("stop agent %s: %v", w.Spokes[i].ID, err)
+				}
+				if err := env.startAgent(env.agents[i]); err != nil {
+					t.Fatalf("restart agent %s: %v", w.Spokes[i].ID, err)
+				}
+				stop[i] = false
+			}
 			resumeAll := func() {
 				for i, s := range w.Spokes {
-					if stop[i] {
-						if err := env.startAgent(env.agents[i]); err != nil {
-							t.Fatalf("restart agent %s: %v", s.ID, err)
-						}
-						stop[i] = false
-					}
 					// Ensure node is active; ResumeSpoke does active when
 					// cursors exist, otherwise leave needs_load for the load
 					// trigger from hello.
 					if err := op.ResumeSpoke(ctx, "sim", s.ID); err != nil {
 						t.Fatalf("ResumeSpoke %s: %v", s.ID, err)
 					}
-					if !env.agents[i].isRunning() {
-						if err := env.startAgent(env.agents[i]); err != nil {
-							t.Fatalf("start agent %s: %v", s.ID, err)
-						}
-					}
+					restartAgent(i)
 				}
 				waitUntil(t, 45*time.Second, "all spokes active", func() (bool, error) {
 					for _, s := range w.Spokes {
@@ -968,22 +971,12 @@ func TestAdversarial_LifecycleFuzz(t *testing.T) {
 					if err := op.ResumeSpoke(ctx, "sim", spoke.ID); err != nil {
 						t.Fatalf("ResumeSpoke: %v", err)
 					}
-					if stop[spokeIdx] {
-						if err := env.startAgent(env.agents[spokeIdx]); err != nil {
-							t.Fatalf("restart agent: %v", err)
-						}
-						stop[spokeIdx] = false
-					}
+					restartAgent(spokeIdx)
 				case LifecycleNeedsLoad:
-					if stop[spokeIdx] {
-						if err := env.startAgent(env.agents[spokeIdx]); err != nil {
-							t.Fatalf("restart agent before reload: %v", err)
-						}
-						stop[spokeIdx] = false
-					}
 					if err := admin.ReloadNode(ctx, w.Hub.Pool, spoke.ID); err != nil {
 						t.Fatalf("ReloadNode: %v", err)
 					}
+					restartAgent(spokeIdx)
 					waitUntil(t, 45*time.Second, "reload completes", func() (bool, error) {
 						var st string
 						if err := w.Hub.Pool.QueryRow(ctx,
