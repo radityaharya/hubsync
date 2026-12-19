@@ -96,3 +96,34 @@ func TestD037_PushErrorRecordJSON(t *testing.T) {
 		t.Fatalf("record lacks %s: %s", want, raw)
 	}
 }
+
+func TestD037_PushErrorPayloadDropsInvalidChannel(t *testing.T) {
+	at := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	bad := []string{
+		"",
+		"BAD",
+		"trading\ninjected",
+		"a b",
+		"trading'; DROP TABLE hs_meta;--",
+		"<script>alert(1)</script>",
+		"1trading",
+		strings.Repeat("a", 32),
+	}
+	for _, ch := range bad {
+		raw := pushErrorPayload(at, ch, "bad_batch", "invalid channel")
+		var got struct {
+			Channel string `json:"channel"`
+		}
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("decode %s: %v", raw, err)
+		}
+		if got.Channel != "" || strings.Contains(raw, `"channel"`) {
+			t.Errorf("pushErrorPayload(%q) kept channel field: %s", ch, raw)
+		}
+	}
+	valid := "a" + strings.Repeat("b", 30)
+	raw := pushErrorPayload(at, valid, "apply_failed", "boom")
+	if !strings.Contains(raw, `"channel":"`+valid+`"`) {
+		t.Fatalf("valid channel %q dropped: %s", valid, raw)
+	}
+}

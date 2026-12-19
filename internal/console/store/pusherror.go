@@ -39,7 +39,11 @@ func pushErrorDetail(r *pushErrorRecord) string {
 }
 
 func (r *pushErrorRecord) dto() *dto.PushError {
-	out := &dto.PushError{Code: r.Code, Message: sanitizeDisplay(r.Message, maxPushErrorDisplayRunes), Channel: r.Channel}
+	out := &dto.PushError{
+		Code:    r.Code,
+		Message: sanitizeDisplay(r.Message, maxPushErrorDisplayRunes),
+		Channel: sanitizeDisplay(r.Channel, maxPushErrorDisplayRunes),
+	}
 	if r.At != nil {
 		at := r.At.UTC()
 		out.At = &at
@@ -85,7 +89,8 @@ func pushErrorGroups(recs map[string]*pushErrorRecord) []dto.ErrorGroup {
 	sort.Strings(ids)
 	for _, id := range ids {
 		r := recs[id]
-		k := key{r.Code, normalizeError(r.Message), r.Channel}
+		ch := sanitizeDisplay(r.Channel, maxPushErrorDisplayRunes)
+		k := key{r.Code, normalizeError(r.Message), ch}
 		g := acc[k]
 		var at time.Time
 		if r.At != nil {
@@ -96,7 +101,7 @@ func pushErrorGroups(recs map[string]*pushErrorRecord) []dto.ErrorGroup {
 				Kind:    "push_rejected",
 				Title:   "hub rejected push (" + r.Code + ")",
 				Detail:  sanitizeDisplay(r.Message, maxErrorRunes),
-				Channel: r.Channel,
+				Channel: ch,
 				Spokes:  []string{},
 				Batches: []string{},
 				First:   at,
@@ -162,7 +167,7 @@ func (r *pushSkippedRecord) dto() *dto.PushSkipped {
 	out := &dto.PushSkipped{
 		Code:    r.Code,
 		Message: sanitizeDisplay(r.Message, maxPushErrorDisplayRunes),
-		Channel: r.Channel,
+		Channel: sanitizeDisplay(r.Channel, maxPushErrorDisplayRunes),
 		Tables:  append([]string(nil), r.Tables...),
 		Rows:    r.Rows,
 	}
@@ -217,7 +222,7 @@ func pushSkippedGroups(recs map[string]*pushSkippedRecord) []dto.ErrorGroup {
 			Kind:    "push_skipped",
 			Title:   "rows skipped: no route to hub",
 			Detail:  pushSkippedDetail(r),
-			Channel: r.Channel,
+			Channel: sanitizeDisplay(r.Channel, maxPushErrorDisplayRunes),
 			Spokes:  []string{id},
 			Batches: []string{},
 			Count:   1,

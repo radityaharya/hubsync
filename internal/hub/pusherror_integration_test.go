@@ -3,9 +3,11 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +101,64 @@ func TestD037_Hub_PushErrorNotRecordedForTransient(t *testing.T) {
 	}
 	if _, ok := pushErrorRecord(t, env); !ok {
 		t.Fatal("bad_batch not recorded")
+	}
+}
+
+func TestD037_Hub_InvalidChannelDoesNotRecordOrOverwritePushError(t *testing.T) {
+	env := newPushIntegrationEnv(t)
+	postWithChannel := func(ch string, body []byte) (int, string) {
+		t.Helper()
+		client := &http.Client{Timeout: 10 * time.Second}
+		req, err := http.NewRequest(http.MethodPost,
+			env.hub.URL+"/v1/push?channel="+url.QueryEscape(ch), bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		req.Header.Set("X-Node-Id", pushNodeID)
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("push request: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var envl struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&envl); err != nil {
+			t.Fatalf("decode error envelope: %v", err)
+		}
+		return resp.StatusCode, envl.Error.Code
+	}
+
+	const badChannel = "BAD\nchannel"
+	status, code := postWithChannel(badChannel, nil)
+	if status != http.StatusBadRequest || code != "bad_batch" {
+		t.Fatalf("invalid channel push = %d %s, want 400 bad_batch", status, code)
+	}
+	if rec, ok := pushErrorRecord(t, env); ok {
+		t.Fatalf("invalid channel recorded push_error on clean node: %s", rec)
+	}
+
+	pushExec(t, env.hub, `ALTER TABLE public.items ADD CONSTRAINT items_name_not_bad CHECK (name <> 'forbidden-secret-value')`)
+	body := pushBuildBody(t, pushNodeID, pushChannel, pushNodeID, "public.items",
+		`{"id":1}`, `{"id":1,"name":"forbidden-secret-value"}`)
+	if st, _, envl, raw := pushPostResult(t, env, body); st != http.StatusUnprocessableEntity || envl.Error.Code != "apply_failed" {
+		t.Fatalf("seed apply_failed push = %d %s: %s", st, envl.Error.Code, raw)
+	}
+	before, ok := pushErrorRecord(t, env)
+	if !ok {
+		t.Fatal("expected seeded apply_failed push_error record")
+	}
+
+	status, code = postWithChannel(badChannel, nil)
+	if status != http.StatusBadRequest || code != "bad_batch" {
+		t.Fatalf("invalid channel push over existing error = %d %s, want 400 bad_batch", status, code)
+	}
+	after, ok := pushErrorRecord(t, env)
+	if !ok || after != before {
+		t.Fatalf("invalid channel overwrote push_error:\nbefore: %s\nafter:  %s", before, after)
 	}
 }

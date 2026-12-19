@@ -51,14 +51,14 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w, recordOutcome := s.watchPushOutcome(w, r, nodeID) // D-037: record or clear push_error:<node>
-	defer recordOutcome()
-
 	channel := r.URL.Query().Get("channel")
 	if !pushChannelPattern.MatchString(channel) {
 		wire.WriteError(w, wire.Errorf(wire.ErrBadBatch, 0, "invalid channel"))
 		return
 	}
+
+	w, recordOutcome := s.watchPushOutcome(w, r, nodeID, channel) // D-037: record or clear push_error:<node>
+	defer recordOutcome()
 
 	if err := s.checkPushNode(r.Context(), nodeID); err != nil {
 		wire.WriteError(w, err)

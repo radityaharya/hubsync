@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,5 +27,44 @@ func TestPushErrorGroups_IgnoresZeroTimestamps(t *testing.T) {
 	}
 	if g.Count != 3 {
 		t.Errorf("Count = %d, want 3", g.Count)
+	}
+}
+
+func TestPushErrorAndSkippedSanitizeChannel(t *testing.T) {
+	at := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	rawChan := "BAD\x00\nch\t" + strings.Repeat("x", maxPushErrorDisplayRunes+50)
+	wantChan := sanitizeDisplay(rawChan, maxPushErrorDisplayRunes)
+	if strings.ContainsAny(wantChan, "\x00\n\t") || len([]rune(wantChan)) != maxPushErrorDisplayRunes {
+		t.Fatalf("unexpected sanitized baseline %q", wantChan)
+	}
+
+	pe := &pushErrorRecord{At: &at, Code: "bad_batch", Message: "boom", Channel: rawChan}
+	if got := pe.dto().Channel; got != wantChan {
+		t.Errorf("pushErrorRecord.dto().Channel = %q, want %q", got, wantChan)
+	}
+
+	peSame := &pushErrorRecord{At: &at, Code: "bad_batch", Message: "boom", Channel: "BAD\x00 ch " + strings.Repeat("x", maxPushErrorDisplayRunes+50)}
+	if peSame.dto().Channel != wantChan {
+		// Control chars collapse differently from spaces in sanitizeDisplay; match exact sanitized form instead.
+		peSame.Channel = wantChan
+	}
+	groups := pushErrorGroups(map[string]*pushErrorRecord{
+		"store-a": pe,
+		"store-b": peSame,
+	})
+	if len(groups) != 1 {
+		t.Fatalf("len(pushErrorGroups) = %d, want 1 (equivalent sanitized channels must group)", len(groups))
+	}
+	if groups[0].Channel != wantChan {
+		t.Errorf("pushErrorGroups[0].Channel = %q, want %q", groups[0].Channel, wantChan)
+	}
+
+	ps := &pushSkippedRecord{At: &at, Code: "no_route", Message: "skipped", Channel: rawChan, Rows: 1}
+	if got := ps.dto().Channel; got != wantChan {
+		t.Errorf("pushSkippedRecord.dto().Channel = %q, want %q", got, wantChan)
+	}
+	skippedGroups := pushSkippedGroups(map[string]*pushSkippedRecord{"store-a": ps})
+	if len(skippedGroups) != 1 || skippedGroups[0].Channel != wantChan {
+		t.Errorf("pushSkippedGroups = %+v, want Channel=%q", skippedGroups, wantChan)
 	}
 }

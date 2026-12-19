@@ -99,6 +99,9 @@ func sanitizePushError(raw string) string {
 }
 
 func pushErrorPayload(at time.Time, channel, code, msg string) string {
+	if !pushChannelPattern.MatchString(channel) {
+		channel = ""
+	}
 	b, err := json.Marshal(struct {
 		At      time.Time `json:"at"`
 		Code    string    `json:"code"`
@@ -158,9 +161,8 @@ func (s *Server) recordsPushErrors() bool {
 // watchPushOutcome wraps w and returns the function handlePush defers to
 // record or clear the node's push_error once the response is final. Storage
 // failures are logged at DEBUG and never change the response.
-func (s *Server) watchPushOutcome(w http.ResponseWriter, r *http.Request, nodeID string) (http.ResponseWriter, func()) {
+func (s *Server) watchPushOutcome(w http.ResponseWriter, r *http.Request, nodeID, channel string) (http.ResponseWriter, func()) {
 	ow := &outcomeWriter{ResponseWriter: w}
-	channel := r.URL.Query().Get("channel")
 	return ow, func() {
 		status := ow.status
 		if status == 0 {
