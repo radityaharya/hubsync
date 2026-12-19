@@ -618,10 +618,46 @@ func (c *Config) validateHub(add func(path, format string, args ...any)) {
 	if h.Console.LagTarget <= 0 {
 		add("hub.console.lag_target", "must be positive")
 	}
+	if h.Console.PublicURL != "" {
+		validateConsolePublicURL(add, h.Console.PublicURL)
+	}
 	for i, raw := range h.Console.TrustedProxies {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
 			add(fmt.Sprintf("hub.console.trusted_proxies[%d]", i), "must be a CIDR prefix (got %q)", raw)
 		}
+	}
+}
+
+func validateConsolePublicURL(add func(path, format string, args ...any), raw string) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			add("hub.console.public_url", "must not contain control characters")
+			return
+		}
+	}
+	if strings.ContainsAny(raw, " \t\r\n'\"`$;&|<>\\") {
+		add("hub.console.public_url", "must not contain whitespace or shell metacharacters")
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		add("hub.console.public_url", "invalid URL: %v", err)
+		return
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		add("hub.console.public_url", "scheme must be http or https (got %q)", u.Scheme)
+		return
+	}
+	if u.Host == "" {
+		add("hub.console.public_url", "missing host")
+		return
+	}
+	if u.User != nil {
+		add("hub.console.public_url", "must not contain userinfo")
+		return
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		add("hub.console.public_url", "must not contain query or fragment")
 	}
 }
 

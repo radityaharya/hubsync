@@ -903,6 +903,47 @@ func TestConfig_HubConsole_Validation(t *testing.T) {
 			}
 		})
 	}
+
+	urlTests := []struct {
+		name      string
+		publicURL string
+		wantErr   bool
+	}{
+		{name: "empty valid", publicURL: "", wantErr: false},
+		{name: "https valid", publicURL: "https://hub.example.com", wantErr: false},
+		{name: "https with port and path", publicURL: "https://hub.example.com:8443/sync", wantErr: false},
+		{name: "http valid", publicURL: "http://127.0.0.1:8080", wantErr: false},
+		{name: "bad scheme", publicURL: "javascript:alert(1)", wantErr: true},
+		{name: "missing host", publicURL: "https://", wantErr: true},
+		{name: "newline injection", publicURL: "https://hub.example.com\nExecStart=/bin/sh", wantErr: true},
+		{name: "shell metacharacters", publicURL: "https://hub.example.com;id", wantErr: true},
+		{name: "whitespace", publicURL: "https://hub.example.com --privileged", wantErr: true},
+		{name: "userinfo", publicURL: "https://user:pass@hub.example.com", wantErr: true},
+		{name: "query", publicURL: "https://hub.example.com?a=1", wantErr: true},
+		{name: "fragment", publicURL: "https://hub.example.com#frag", wantErr: true},
+	}
+	for _, tc := range urlTests {
+		t.Run("public_url_"+tc.name, func(t *testing.T) {
+			c := validHubConfig()
+			c.Hub.Console.PublicURL = tc.publicURL
+			err := c.Validate()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Validate for %q = nil, want error", tc.publicURL)
+				}
+				if !errors.Is(err, ErrInvalid) {
+					t.Errorf("error %v does not wrap ErrInvalid", err)
+				}
+				if !strings.Contains(err.Error(), "hub.console.public_url") {
+					t.Errorf("error %q does not mention hub.console.public_url", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate for %q: %v", tc.publicURL, err)
+			}
+		})
+	}
 }
 
 func TestConfig_ConsolePlaintextRemote(t *testing.T) {
