@@ -586,7 +586,7 @@ func referencedFilterColumns(expr string) ([]string, error) {
 		if base != "row_data" && base != "pk" {
 			continue
 		}
-		key, ok := firstJSONKey(expr[toks[i+2].End:])
+		key, ok := jsonKeyAfterField(expr[toks[i+2].End:])
 		if !ok || key == "" || seen[key] {
 			continue
 		}
@@ -594,6 +594,63 @@ func referencedFilterColumns(expr string) ([]string, error) {
 		cols = append(cols, key)
 	}
 	return cols, nil
+}
+
+// jsonKeyAfterField finds the first JSON key operator applied to o.row_data or
+// o.pk, skipping parentheses, ::type casts and CAST(... AS type) wrappers
+// around the field reference. The expression lexer does not return tokens for
+// operators or string literals, so this walks the raw expression tail.
+func jsonKeyAfterField(rest string) (string, bool) {
+	for {
+		rest = strings.TrimLeft(rest, " \t\n\r")
+		switch {
+		case strings.HasPrefix(rest, ")"):
+			rest = rest[1:]
+		case strings.HasPrefix(rest, "::"):
+			after := strings.TrimLeft(rest[2:], " \t\n\r")
+			_, tail, ok := cutFilterWord(after)
+			if !ok {
+				return firstJSONKey(rest)
+			}
+			rest = tail
+		case startsFilterWord(rest, "as"):
+			after := strings.TrimLeft(rest[2:], " \t\n\r")
+			_, tail, ok := cutFilterWord(after)
+			if !ok {
+				return firstJSONKey(rest)
+			}
+			rest = tail
+		default:
+			return firstJSONKey(rest)
+		}
+	}
+}
+
+func startsFilterWord(s, word string) bool {
+	if len(s) < len(word) || !strings.EqualFold(s[:len(word)], word) {
+		return false
+	}
+	return len(s) == len(word) || !isFilterIdentByte(s[len(word)])
+}
+
+func cutFilterWord(s string) (word, tail string, ok bool) {
+	i := 0
+	if i >= len(s) || !isFilterIdentStart(s[i]) {
+		return "", s, false
+	}
+	i++
+	for i < len(s) && isFilterIdentByte(s[i]) {
+		i++
+	}
+	return s[:i], s[i:], true
+}
+
+func isFilterIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isFilterIdentByte(c byte) bool {
+	return isFilterIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 func firstJSONKey(rest string) (string, bool) {

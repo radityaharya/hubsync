@@ -194,6 +194,53 @@ func TestM2Explain_FilterUnknownColumn(t *testing.T) {
 			columns:  []tableColumn{{Name: "Store_Id", Type: "text", NotNull: true}},
 			wantCode: "",
 		},
+		{
+			name:     "parenthesized row_data typo",
+			table:    "public.price",
+			filter:   `(o.row_data)->>'store_id' = :target`,
+			columns:  []tableColumn{{Name: "product_id", Type: "uuid", NotNull: true}},
+			wantCols: []string{"store_id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "cast parenthesized row_data typo",
+			table:    "public.price",
+			filter:   `(o.row_data::text)->>'store_id' = :target`,
+			columns:  []tableColumn{{Name: "product_id", Type: "uuid", NotNull: true}},
+			wantCols: []string{"store_id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "postfix cast row_data typo",
+			table:    "public.price",
+			filter:   `o.row_data::text->>'store_id' = :target`,
+			columns:  []tableColumn{{Name: "product_id", Type: "uuid", NotNull: true}},
+			wantCols: []string{"store_id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "CAST expression typo",
+			table:    "public.price",
+			filter:   `CAST(o.row_data AS text)->>'store_id' = :target`,
+			columns:  []tableColumn{{Name: "product_id", Type: "uuid", NotNull: true}},
+			wantCols: []string{"store_id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "parenthesized pk typo",
+			table:    "public.price",
+			filter:   `(o.pk)->>'product_id' = :target`,
+			columns:  []tableColumn{{Name: "price_id", Type: "int", NotNull: true}},
+			wantCols: []string{"product_id"},
+			wantCode: "filter_unknown_column",
+		},
+		{
+			name:     "cast parenthesized known column",
+			table:    "public.price",
+			filter:   `(o.row_data::text)->>'store_id' = :target`,
+			columns:  []tableColumn{{Name: "store_id", Type: "text", NotNull: true}},
+			wantCode: "",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

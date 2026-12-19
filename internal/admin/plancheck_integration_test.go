@@ -628,6 +628,23 @@ routes:
 			},
 		},
 		{
+			name: "secondary exclusion constraint warning",
+			ddl:  `CREATE TABLE public.excl (id int PRIMARY KEY, during int4range NOT NULL, EXCLUDE USING gist (during WITH &&))`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.excl:
+    channel: c
+routes:
+  - tables: [public.excl]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "unique_secondary", table: "public.excl", contains: []string{"exclusion constraint"}},
+			},
+		},
+		{
 			name: "table without enabled route warning",
 			ddl:  `CREATE TABLE public.nr (id int PRIMARY KEY)`,
 			yaml: `version: 1
@@ -678,6 +695,50 @@ tables:
 				t.Errorf("problems are not sorted: %+v", got)
 			}
 		})
+	}
+}
+
+func TestM2Plancheck_ExclusionConstraintWarningAllowsApply(t *testing.T) {
+	pool := testutil.NewMigratedDB(t, "hub")
+	ctx := context.Background()
+	plancheckExec(t, pool,
+		`CREATE TABLE public.excl_apply (id int PRIMARY KEY, during int4range NOT NULL, EXCLUDE USING gist (during WITH &&))`)
+	f := syncParse(t, `version: 1
+channels:
+  c: {}
+tables:
+  public.excl_apply:
+    channel: c
+routes:
+  - tables: [public.excl_apply]
+    flows: [hub->store]
+`)
+	plan, err := admin.Plan(ctx, pool, f)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	assertProblems(t, plan.Problems, []wantProblem{{
+		severity: admin.SeverityWarning,
+		code:     "unique_secondary",
+		table:    "public.excl_apply",
+		contains: []string{"exclusion constraint", "sequential path"},
+	}})
+	if plan.Blocked || !plan.NeedsConfirm {
+		t.Fatalf("Plan Blocked/NeedsConfirm = %v/%v, want false/true (new route to store only)", plan.Blocked, plan.NeedsConfirm)
+	}
+
+	res, err := admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+	if err != nil {
+		t.Fatalf("Apply with warning: %v", err)
+	}
+	if res.NoChange || res.ConfigVersion != 1 {
+		t.Errorf("Apply result = %+v, want change at version 1", res)
+	}
+	if v := syncVersion(t, pool); v != 1 {
+		t.Errorf("config_version = %d, want 1", v)
+	}
+	if ch, tb, rt := syncCounts(t, pool); ch != 1 || tb != 1 || rt != 1 {
+		t.Errorf("counts after apply = %d/%d/%d, want 1/1/1", ch, tb, rt)
 	}
 }
 
