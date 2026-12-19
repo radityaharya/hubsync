@@ -17,6 +17,7 @@ import (
 	"hubsync/internal/clock"
 	"hubsync/internal/console/dto"
 	"hubsync/internal/console/insight"
+	"hubsync/internal/db"
 	"hubsync/internal/testutil"
 )
 
@@ -357,6 +358,63 @@ func TestConsoleInsight_Performance_PgStatStatementsAbsent(t *testing.T) {
 	}
 	if !strings.Contains(perf.DB.Source, "pg_stat_statements not installed") {
 		t.Errorf("DB.Source = %q, want mention of pg_stat_statements not installed", perf.DB.Source)
+	}
+}
+
+func TestConsoleInsight_ChangesByHour_NonWholeHourTimeZone(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.NewMigratedDB(t, "hub")
+	now := time.Date(2026, 12, 18, 12, 45, 0, 0, time.UTC)
+	execSQL(t, base, `SELECT hs_ensure_partitions($1::date, 2)`, now.Add(-24*time.Hour).Format("2006-01-02"))
+	tx, err := base.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin hs_txn insert: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.commit_no', '1', true)`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("set commit_no: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('hubsync.rows_trading', '42', true)`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("set rows_trading: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hs_txn (day, channel, started_at) VALUES ($1::date, 'trading', $2)`,
+		now.Format("2006-01-02"), now.Add(-2*time.Hour)); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("insert hs_txn: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit hs_txn: %v", err)
+	}
+
+	// Reconnect with a half-hour offset TimeZone (Asia/Kolkata, UTC+05:30).
+	dsn := testutil.DSN(t, base) + "&TimeZone=Asia/Kolkata"
+	tzPool, err := db.NewPool(ctx, dsn, db.PoolOptions{WithoutStage: true})
+	if err != nil {
+		t.Fatalf("NewPool Asia/Kolkata: %v", err)
+	}
+	defer tzPool.Close()
+
+	rows := []dto.SpokeRow{{ID: "store1", State: dto.StateInSync, LagSeconds: 1}}
+	fleet := &fakeFleet{snap: snapshotFrom(now, 1, rows), rows: rows}
+	ins := insight.New(insight.Options{
+		Pool:      tzPool,
+		Fleet:     fleet,
+		Clock:     &clock.Fake{T: now},
+		Config:    insight.SettingsInput{ApplyWorkers: 4, MaxOutboxAge: 7 * 24 * time.Hour},
+		LagTarget: 30 * time.Second,
+	})
+	perf, err := ins.Performance(ctx, dto.Range24h)
+	if err != nil {
+		t.Fatalf("Performance: %v", err)
+	}
+	tr := findHeatRow(t, perf.ChangesByHour, "trading")
+	var sum int64
+	for _, v := range tr.Values {
+		sum += v
+	}
+	if sum != 42 {
+		t.Fatalf("trading heatmap sum under Asia/Kolkata = %d, want 42 (values=%v)", sum, tr.Values)
 	}
 }
 
