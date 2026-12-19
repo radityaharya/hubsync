@@ -106,7 +106,7 @@ type relayCount struct {
 // applyRelay writes relay rows for every relay table present in hs_stage and
 // registers each channel once. It must run inside the apply transaction after
 // the data steps.
-func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, error) {
+func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx, cfgVer string) ([]relayCount, error) {
 	if !a.relay {
 		return nil, nil
 	}
@@ -118,7 +118,7 @@ func (a *Applier) applyRelay(ctx context.Context, tx pgx.Tx) ([]relayCount, erro
 	channelRows := make(map[string]int64)
 	var counts []relayCount
 	for _, name := range tables {
-		meta, err := a.metaFor(ctx, tx, name)
+		meta, err := a.metaFor(ctx, tx, name, cfgVer)
 		if err != nil {
 			return nil, err
 		}

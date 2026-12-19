@@ -31,7 +31,7 @@ var (
 // applied sequentially, all tables in commit order: a sequential parent's
 // replayed DELETE would otherwise cascade away rows that a fast child table
 // wrote for a later transaction (D-028.1).
-func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff time.Time) (string, *conflictTally, error) {
+func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff time.Time, cfgVer string) (string, *conflictTally, error) {
 	tally := newConflictTally()
 	tables, err := stagedTables(ctx, tx)
 	if err != nil {
@@ -44,7 +44,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		return "fast", tally, nil
 	}
 	if a.forceSequential {
-		if err := a.applySequentialWithTally(ctx, tx, tables, tally, futureCutoff); err != nil {
+		if err := a.applySequentialWithTally(ctx, tx, tables, tally, futureCutoff, cfgVer); err != nil {
 			return "", tally, err
 		}
 		tally.markSequential(tables...)
@@ -62,7 +62,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 	var fastPlans []fastPlan
 	needSequential := false
 	for _, name := range tables {
-		meta, err := a.metaFor(ctx, tx, name)
+		meta, err := a.metaFor(ctx, tx, name, cfgVer)
 		if err != nil {
 			return "", tally, err
 		}
@@ -121,7 +121,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 	}
 
 	if needSequential {
-		if err := a.applySequentialWithTally(ctx, tx, tables, tally, futureCutoff); err != nil {
+		if err := a.applySequentialWithTally(ctx, tx, tables, tally, futureCutoff, cfgVer); err != nil {
 			return "", tally, err
 		}
 		tally.markSequential(tables...)
@@ -138,7 +138,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		}
 		if _, err := tx.Exec(ctx, fp.deleteSQL, fp.name); err != nil {
 			if isFastConflict(err) {
-				return a.fallbackSequential(ctx, tx, tables, futureCutoff)
+				return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 			}
 			return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 		}
@@ -147,14 +147,14 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		if fp.lww {
 			if err := logLWWConflictsFast(ctx, tx, fp.name, fp.lwwConflictSQL, tally); err != nil {
 				if isFastConflict(err) {
-					return a.fallbackSequential(ctx, tx, tables, futureCutoff)
+					return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 				}
 				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
 			if fp.upsertSQL != "" {
 				if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
 					if isFastConflict(err) {
-						return a.fallbackSequential(ctx, tx, tables, futureCutoff)
+						return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 					}
 					return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 				}
@@ -164,7 +164,7 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 		if fp.upsertSQL != "" {
 			if _, err := tx.Exec(ctx, fp.upsertSQL, fp.name); err != nil {
 				if isFastConflict(err) {
-					return a.fallbackSequential(ctx, tx, tables, futureCutoff)
+					return a.fallbackSequential(ctx, tx, tables, futureCutoff, cfgVer)
 				}
 				return "", tally, fmt.Errorf("apply: table %s: %w", fp.name, err)
 			}
@@ -173,13 +173,13 @@ func (a *Applier) applyStagedBatch(ctx context.Context, tx pgx.Tx, futureCutoff 
 	return "fast", tally, nil
 }
 
-func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string, futureCutoff time.Time) (string, *conflictTally, error) {
+func (a *Applier) fallbackSequential(ctx context.Context, tx pgx.Tx, allTables []string, futureCutoff time.Time, cfgVer string) (string, *conflictTally, error) {
 	if _, err := tx.Exec(ctx, rollbackSavepointSQL); err != nil {
 		return "", newConflictTally(), fmt.Errorf("apply: rollback to savepoint: %w", err)
 	}
 	a.invalidateTables()
 	tally := newConflictTally()
-	if err := a.applySequentialWithTally(ctx, tx, allTables, tally, futureCutoff); err != nil {
+	if err := a.applySequentialWithTally(ctx, tx, allTables, tally, futureCutoff, cfgVer); err != nil {
 		return "", tally, err
 	}
 	tally.markSequential(allTables...)

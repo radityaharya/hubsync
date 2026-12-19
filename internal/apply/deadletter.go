@@ -321,7 +321,7 @@ func classifyDeferredConstraintError(err error) error {
 // applyDeadLettered runs the bisection, records dead-letter rows and relays
 // applied rows for a batch that failed as a whole with rootErr. It must be
 // called after rolling back and releasing the whole-batch savepoint hs_fast.
-func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Header, rootErr error, futureCutoff time.Time) (string, *conflictTally, []relayCount, []deadLetterItem, error) {
+func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Header, rootErr error, futureCutoff time.Time, cfgVer string) (string, *conflictTally, []relayCount, []deadLetterItem, error) {
 	failTally := newConflictTally()
 	if _, err := tx.Exec(ctx, snapshotStageSQL); err != nil {
 		return "", failTally, nil, nil, fmt.Errorf("apply: snapshot staged rows: %w", err)
@@ -374,7 +374,7 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 			return abortFatal("apply: dead-letter fast savepoint", err)
 		}
 
-		_, tally, applyErr := a.applyStagedBatch(ctx, tx, futureCutoff)
+		_, tally, applyErr := a.applyStagedBatch(ctx, tx, futureCutoff, cfgVer)
 		if isStaleCatalogError(applyErr) {
 			a.invalidateTables()
 		}
@@ -461,7 +461,7 @@ func (a *Applier) applyDeadLettered(ctx context.Context, tx pgx.Tx, h *wire.Head
 			if _, err := tx.Exec(ctx, loadStageSQL, applied); err != nil {
 				return "", failTally, nil, nil, fmt.Errorf("apply: load staged rows for relay: %w", err)
 			}
-			relayed, err = a.applyRelay(ctx, tx)
+			relayed, err = a.applyRelay(ctx, tx, cfgVer)
 			if err != nil {
 				return "", failTally, nil, nil, err
 			}

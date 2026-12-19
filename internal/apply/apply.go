@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ var (
 	savepointSQL           = sqlfs.Must("apply_savepoint.sql")
 	rollbackSavepointSQL   = sqlfs.Must("apply_rollback_savepoint.sql")
 	setSequentialTablesSQL = sqlfs.Must("apply_set_sequential_tables.sql")
+	configVersionSQL       = sqlfs.Must("apply_config_version.sql")
 )
 
 const (
@@ -79,7 +81,8 @@ const (
 )
 
 // Applier applies batches to one local database. It caches table metadata
-// from the catalog; the cache is invalidated on a schema mismatch.
+// from the catalog; the cache is invalidated on a config version change or
+// schema mismatch.
 type Applier struct {
 	pool              *pgxpool.Pool
 	log               *slog.Logger
@@ -101,8 +104,10 @@ type Applier struct {
 	spec              *specMetrics // spec section 10 batches, rows and duration metrics; nil without a Registry
 	dl                deadLetterState
 
-	mu     sync.RWMutex
-	tables map[string]*tableMeta
+	mu                  sync.RWMutex
+	tables              map[string]*tableMeta
+	cachedConfigVersion string
+	cacheGen            uint64
 
 	pathMu   sync.RWMutex
 	lastPath string
@@ -342,6 +347,14 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			return errDuplicateBatch
 		}
 
+		// Read hs_meta.config_version once per batch so live admin apply changes
+		// (LWW, relay routes, channel) invalidate cached tableMeta without a restart.
+		cfgVer, err := readConfigVersion(ctx, tx)
+		if err != nil {
+			return err
+		}
+		a.syncConfigVersion(cfgVer)
+
 		src := &decoderCopySource{dec: dec}
 		staged = src
 		copied, err := tx.CopyFrom(ctx,
@@ -404,7 +417,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
 			return fmt.Errorf("apply: savepoint: %w", err)
 		}
-		p, t, err := a.applyStagedBatch(ctx, tx, futureCutoff)
+		p, t, err := a.applyStagedBatch(ctx, tx, futureCutoff, cfgVer)
 		if isStaleCatalogError(err) {
 			// The cached column list or primary key no longer matches the
 			// local catalog. Drop the cache before anything else (including
@@ -462,7 +475,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 			if _, rerr := tx.Exec(ctx, releaseSavepointSQL); rerr != nil {
 				return fmt.Errorf("apply: release savepoint: %w", rerr)
 			}
-			dp, dt, dr, items, derr := a.applyDeadLettered(ctx, tx, h, err, futureCutoff)
+			dp, dt, dr, items, derr := a.applyDeadLettered(ctx, tx, h, err, futureCutoff, cfgVer)
 			if derr != nil {
 				return derr
 			}
@@ -476,7 +489,7 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 		path = p
 		tally = t
 		if a.relay {
-			relayed, err = a.applyRelay(ctx, tx)
+			relayed, err = a.applyRelay(ctx, tx, cfgVer)
 			if err != nil {
 				return err
 			}
@@ -546,15 +559,15 @@ func (a *Applier) Apply(ctx context.Context, peer string, dec *wire.Decoder) (Re
 }
 
 func (a *Applier) applySequential(ctx context.Context, tx pgx.Tx, tables []string) error {
-	return a.applySequentialWithTally(ctx, tx, tables, newConflictTally(), time.Time{})
+	return a.applySequentialWithTally(ctx, tx, tables, newConflictTally(), time.Time{}, "")
 }
 
-func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, tables []string, tally *conflictTally, futureCutoff time.Time) error {
+func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, tables []string, tally *conflictTally, futureCutoff time.Time, cfgVer string) error {
 	if len(tables) == 0 {
 		return nil
 	}
 	for _, name := range tables {
-		meta, err := a.metaFor(ctx, tx, name)
+		meta, err := a.metaFor(ctx, tx, name, cfgVer)
 		if err != nil {
 			return err
 		}
@@ -600,15 +613,15 @@ func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, table
 			return nil
 		}
 		for _, r := range chunk {
-			if err := a.applyRow(ctx, tx, r, tally); err != nil {
+			if err := a.applyRow(ctx, tx, r, tally, cfgVer); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *conflictTally) error {
-	meta, err := a.metaFor(ctx, tx, r.tableName)
+func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *conflictTally, cfgVer string) error {
+	meta, err := a.metaFor(ctx, tx, r.tableName, cfgVer)
 	if err != nil {
 		return err
 	}
@@ -665,9 +678,45 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *c
 	return nil
 }
 
-func (a *Applier) metaFor(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta, error) {
+func readConfigVersion(ctx context.Context, tx pgx.Tx) (string, error) {
+	var ver string
+	if err := tx.QueryRow(ctx, configVersionSQL).Scan(&ver); err != nil {
+		return "", fmt.Errorf("apply: read config version: %w", err)
+	}
+	return ver, nil
+}
+
+func (a *Applier) syncConfigVersion(ver string) {
 	a.mu.RLock()
-	m := a.tables[tableName]
+	same := a.cachedConfigVersion == ver
+	a.mu.RUnlock()
+	if same {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cachedConfigVersion == ver {
+		return
+	}
+	// Do not regress the cache when a concurrent batch read an older version
+	// before a config bump committed.
+	if cur, err1 := strconv.ParseInt(a.cachedConfigVersion, 10, 64); err1 == nil {
+		if next, err2 := strconv.ParseInt(ver, 10, 64); err2 == nil && next < cur {
+			return
+		}
+	}
+	a.tables = make(map[string]*tableMeta)
+	a.cachedConfigVersion = ver
+	a.cacheGen++
+}
+
+func (a *Applier) metaFor(ctx context.Context, tx pgx.Tx, tableName, cfgVer string) (*tableMeta, error) {
+	a.mu.RLock()
+	var m *tableMeta
+	if a.cachedConfigVersion == cfgVer {
+		m = a.tables[tableName]
+	}
+	gen := a.cacheGen
 	a.mu.RUnlock()
 	if m != nil {
 		return m, nil
@@ -677,7 +726,9 @@ func (a *Applier) metaFor(ctx context.Context, tx pgx.Tx, tableName string) (*ta
 		return nil, err
 	}
 	a.mu.Lock()
-	a.tables[tableName] = m
+	if a.cacheGen == gen && a.cachedConfigVersion == cfgVer {
+		a.tables[tableName] = m
+	}
 	a.mu.Unlock()
 	return m, nil
 }
@@ -702,6 +753,7 @@ func isStaleCatalogError(err error) bool {
 func (a *Applier) invalidateTables() {
 	a.mu.Lock()
 	a.tables = make(map[string]*tableMeta)
+	a.cacheGen++
 	a.mu.Unlock()
 }
 
