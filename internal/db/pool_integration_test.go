@@ -4,6 +4,8 @@ package db_test
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -113,5 +115,43 @@ func TestNewPool_StageExists(t *testing.T) {
 	}
 	if after != 0 {
 		t.Errorf("hs_stage rows after rollback = %d, want 0", after)
+	}
+}
+
+// TestNewPool_WithoutStageOnReadOnlyConnection covers commands that only read:
+// the default pool creates hs_stage on every connection, which PostgreSQL
+// refuses in a read-only transaction (a read-only role or a standby). Without
+// the stage the same pool connects and answers queries without creating it.
+func TestNewPool_WithoutStageOnReadOnlyConnection(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.NewMigratedDB(t, "hub")
+	u, err := url.Parse(testutil.DSN(t, base))
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	q := u.Query()
+	q.Set("options", "-c default_transaction_read_only=on")
+	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
+	roDSN := u.String()
+
+	if _, err := db.NewPool(ctx, roDSN, db.PoolOptions{MaxConns: 1}); err == nil {
+		t.Fatal("default NewPool succeeded on a read-only connection, want create hs_stage failure")
+	}
+
+	pool, err := db.NewPool(ctx, roDSN, db.PoolOptions{MaxConns: 1, WithoutStage: true})
+	if err != nil {
+		t.Fatalf("NewPool WithoutStage on read-only connection: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	var stage bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('pg_temp.hs_stage') IS NOT NULL`).Scan(&stage); err != nil {
+		t.Fatalf("to_regclass: %v", err)
+	}
+	if stage {
+		t.Error("pg_temp.hs_stage exists on a WithoutStage pool")
+	}
+	var one int
+	if err := pool.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("SELECT 1 on read-only pool = %d, %v", one, err)
 	}
 }

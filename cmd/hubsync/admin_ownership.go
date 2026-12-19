@@ -39,7 +39,7 @@ func newAdminOwnershipCheckCmd() *cobra.Command {
 				return fmt.Errorf("admin ownership check: %w", err)
 			}
 			ctx := cmd.Context()
-			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
+			pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{WithoutStage: true})
 			if err != nil {
 				return fmt.Errorf("admin ownership check: open database: %w", err)
 			}

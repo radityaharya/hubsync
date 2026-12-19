@@ -72,7 +72,7 @@ with "hubsync admin plan -f sync.yaml".`,
 }
 
 func fetchDiscover(ctx context.Context, cfg *config.Config, opt admin.DiscoverOptions) (admin.DiscoverResult, error) {
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{MaxConns: 2})
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{MaxConns: 2, WithoutStage: true})
 	if err != nil {
 		return admin.DiscoverResult{}, fmt.Errorf("admin tables discover: open database: %w", err)
 	}

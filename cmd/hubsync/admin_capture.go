@@ -147,7 +147,11 @@ func openCapturePool(ctx context.Context, cmd *cobra.Command, verb string) (*pgx
 	if err != nil {
 		return nil, fmt.Errorf("admin capture %s: %w", verb, err)
 	}
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL, db.PoolOptions{})
+	opts := db.PoolOptions{}
+	if verb == "verify" {
+		opts.WithoutStage = true
+	}
+	pool, err := db.NewPool(ctx, cfg.DatabaseURL, opts)
 	if err != nil {
 		return nil, fmt.Errorf("admin capture %s: open database: %w", verb, err)
 	}

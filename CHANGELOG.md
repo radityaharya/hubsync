@@ -79,6 +79,13 @@ First public version.
   delete matched no row and the LWW conflict/relay/admin paths silently found
   no row. The decode calls `hs_fx_col` only when the JSON key value is null,
   so ordinary key columns avoid the PL/pgSQL function.
+- Read-only CLI commands (`status`, `admin tables discover`, `admin plan`,
+  `admin verify`, `admin capture verify`, `admin migrate status`, the admin
+  list/show/check commands and a dry-run `admin lww purge-tombstones`) open
+  the database without creating the apply temp table `hs_stage`. Before, they
+  failed with `cannot execute CREATE TABLE in a read-only transaction` on a
+  read-only role or standby connection although they document that they only
+  read.
 - `admin conflicts accept` locks the current local row (`FOR UPDATE`) before
   reading its version and guards its upsert on `(updated_at, updated_by)`,
   retrying against a row inserted concurrently. Before, a concurrent local

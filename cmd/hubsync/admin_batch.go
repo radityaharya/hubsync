@@ -38,7 +38,7 @@ func newAdminBatchListCmd() *cobra.Command {
 		Short: "List batches, newest first",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ops, closeFn, err := openAdminBatchOps(cmd)
+			ops, closeFn, err := openAdminBatchOpsReadOnly(cmd)
 			if err != nil {
 				return fmt.Errorf("admin batch list: %w", err)
 			}
@@ -166,7 +166,7 @@ func newAdminDeadletterListCmd() *cobra.Command {
 		Short: "List dead-lettered transactions, newest first",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ops, closeFn, err := openAdminBatchOps(cmd)
+			ops, closeFn, err := openAdminBatchOpsReadOnly(cmd)
 			if err != nil {
 				return fmt.Errorf("admin deadletter list: %w", err)
 			}
@@ -193,7 +193,7 @@ func newAdminDeadletterShowCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("admin deadletter show: invalid id %q: %w", args[0], err)
 			}
-			ops, closeFn, err := openAdminBatchOps(cmd)
+			ops, closeFn, err := openAdminBatchOpsReadOnly(cmd)
 			if err != nil {
 				return fmt.Errorf("admin deadletter show: %w", err)
 			}
@@ -270,6 +270,14 @@ func newAdminDeadletterDiscardCmd() *cobra.Command {
 }
 
 func openAdminBatchOps(cmd *cobra.Command) (*admin.BatchOps, func(), error) {
+	return openAdminBatchOpsWithOptions(cmd, db.PoolOptions{})
+}
+
+func openAdminBatchOpsReadOnly(cmd *cobra.Command) (*admin.BatchOps, func(), error) {
+	return openAdminBatchOpsWithOptions(cmd, db.PoolOptions{WithoutStage: true})
+}
+
+func openAdminBatchOpsWithOptions(cmd *cobra.Command, opts db.PoolOptions) (*admin.BatchOps, func(), error) {
 	cfg, err := loadConfig(cmd)
 	if err != nil {
 		return nil, nil, err
@@ -278,7 +286,7 @@ func openAdminBatchOps(cmd *cobra.Command) (*admin.BatchOps, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	pool, err := db.NewPool(cmd.Context(), cfg.DatabaseURL, db.PoolOptions{})
+	pool, err := db.NewPool(cmd.Context(), cfg.DatabaseURL, opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open database: %w", err)
 	}
