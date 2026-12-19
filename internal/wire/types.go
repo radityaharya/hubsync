@@ -9,9 +9,10 @@ import (
 // MaxUncompressedBody is the maximum uncompressed batch body size (1 GiB).
 const MaxUncompressedBody = 1 << 30
 
-// MaxLineBytes is the maximum NDJSON line size. A row is at most 1 MiB of
-// jsonb, so 4 MiB covers JSON escaping.
-const MaxLineBytes = 4 << 20
+// MaxLineBytes is the maximum NDJSON line size. Capture limits a row to 1 MiB
+// of jsonb, but a control character is 1 byte in jsonb and 6 (\u0000) in its
+// text form, so 8 MiB covers the worst case with room for the pk and framing.
+const MaxLineBytes = 8 << 20
 
 // Header is the first NDJSON line of a batch body.
 type Header struct {

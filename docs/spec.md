@@ -131,7 +131,7 @@ CREATE TABLE hs_channel (
   channel     text PRIMARY KEY CHECK (channel ~ '^[a-z][a-z0-9_]{0,30}$'),
   priority    int NOT NULL DEFAULT 100,          -- lower is served first
   max_rows    int NOT NULL DEFAULT 20000,        -- soft batch size
-  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed
+  max_bytes   bigint NOT NULL DEFAULT 33554432,  -- soft batch size, 32 MiB uncompressed (stored jsonb size plus framing)
   reserved_workers int NOT NULL DEFAULT 0,       -- hub apply workers kept for this channel
   enabled     boolean NOT NULL DEFAULT true
 );
@@ -500,7 +500,7 @@ Cost: the lock serializes the commit step, including the WAL flush, of transacti
 ### Cutting a batch: `Next(peer, channel)`
 
 1. If an unacked batch exists for the peer and channel (`ready`, `sent` or `failed`), return it unchanged for resend.
-2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Always take at least one transaction, however large.
+2. Read the cursor `acked_no`. Select the following transactions of the channel in commit-number order, adding up `row_count`, until the next one would pass the channel's `max_rows` or `max_bytes`. Bytes are measured per candidate as the stored `pg_column_size` of `row_data` and `pk` plus 96 bytes of line framing, only for transactions that still fit under `max_rows`. Always take at least one transaction, however large.
 3. If none, return nothing. Otherwise insert an `hs_batch` row with `from_no = acked_no` and `to_no` = the last commit number taken.
 4. On the hub, if routing leaves the batch with zero rows for this peer, mark it acked without sending it.
 
