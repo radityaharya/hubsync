@@ -135,6 +135,7 @@ func (a *Agent) pullOne(ctx context.Context, channel string) (applied int, more 
 	req.Header.Set("X-Node-Id", a.nodeID)
 	req.Header.Set("Accept-Encoding", a.loadCompression())
 	req.Header.Set("User-Agent", "hubsync/"+a.version)
+	req.Header.Set(wire.HeaderFeatures, wire.FeatureEpoch)
 
 	resp, err := a.client.Do(req)
 	if err != nil {

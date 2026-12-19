@@ -328,7 +328,11 @@ func (s *Server) streamPullBatch(
 		ToNo:          b.ToNo,
 		TxnCount:      txns,
 		RowCount:      rows,
-		Epoch:         b.Epoch,
+	}
+	// Agents that predate the position guard decode headers strictly and
+	// refuse the unknown field, so only agents that ask for it get the epoch.
+	if wire.HasFeature(r.Header.Get(wire.HeaderFeatures), wire.FeatureEpoch) {
+		hdr.Epoch = b.Epoch
 	}
 	if err := encr.WriteHeader(hdr); err != nil {
 		abort("write header", err)

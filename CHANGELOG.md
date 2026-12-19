@@ -223,11 +223,17 @@ First public version.
   range. Admin rewind, node reload and operator skip bump the sender's cursor
   epoch (migration 00013, `hs_peer_position`, header field `epoch`), which makes
   the deliberate re-send legal.
+  The hub sends `epoch` only to agents that announce it (`X-Hubsync-Features`),
+  so agents of the previous release keep pulling during a rolling upgrade.
 - The batch cutter now honours the channel's `max_bytes` (default 32 MiB),
   measured from the stored jsonb sizes of the candidate transactions, so a
   channel of large rows no longer builds batches near the body cap. The NDJSON
   line limit is 8 MiB, because a 1 MiB row full of control characters expands
   about 6x in its text form and was refused on every retry at 4 MiB.
+- `hubsync hub` records the WAL timeline in `hs_meta` and, on the first start
+  after a standby promotion, moves every send cursor to a new epoch so spokes
+  accept commit ranges the promoted standby numbered below ones they already
+  applied (asynchronous failover).
 
 ### Known limitations
 

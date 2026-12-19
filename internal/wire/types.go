@@ -23,8 +23,8 @@ type Header struct {
 	FromNo        int64     `json:"from_no"` // exclusive
 	ToNo          int64     `json:"to_no"`   // inclusive
 	TxnCount      int       `json:"txn_count"`
-	RowCount      int       `json:"row_count"` // rows in THIS body (after routing)
-	Epoch         int64     `json:"epoch"`     // sender cursor epoch; bumped by every deliberate cursor reset (0 = unguarded)
+	RowCount      int       `json:"row_count"`       // rows in THIS body (after routing)
+	Epoch         int64     `json:"epoch,omitempty"` // sender cursor epoch; bumped by every deliberate cursor reset (0 or absent = unguarded)
 }
 
 // Row is one NDJSON row line of a batch body. PK and Row are passed through
