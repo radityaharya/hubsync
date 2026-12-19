@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hubsync/internal/clock"
 	"hubsync/internal/db"
 	"hubsync/internal/syncconf"
 	sqlfs "hubsync/sql"
@@ -60,15 +61,19 @@ type PlanResult struct {
 }
 
 // PlanOptions controls PlanWithOptions. Zero MaxOutboxAge selects the 7-day
-// default, matching the janitor and LWW purge floor.
+// default, matching the janitor and LWW purge floor. A nil Clock defaults to
+// clock.Real{}.
 type PlanOptions struct {
 	MaxOutboxAge time.Duration
+	Clock        clock.Clock
 }
 
-// ApplyOptions controls Apply.
+// ApplyOptions controls Apply. Zero MaxOutboxAge selects the 7-day default.
+// A nil Clock defaults to clock.Real{}.
 type ApplyOptions struct {
 	Confirm      bool
 	MaxOutboxAge time.Duration
+	Clock        clock.Clock
 }
 
 // ApplyResult describes what Apply did.
@@ -217,7 +222,7 @@ func pkColsDisplay(cols []string) string {
 // planChanges returns syncconf.Diff plus one informational (no-risk) change
 // for each existing table whose stored pk_cols differs from the database
 // catalog.
-func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.Desired, problems []Problem, maxOutboxAge time.Duration) ([]syncconf.Change, error) {
+func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.Desired, problems []Problem, maxOutboxAge time.Duration, clk clock.Clock) ([]syncconf.Change, error) {
 	changes := syncconf.Diff(current, desired)
 	currentTables := make(map[string]bool, len(current.Tables))
 	for _, t := range current.Tables {
@@ -258,7 +263,7 @@ func planChanges(ctx context.Context, q pgxQuerier, current, desired syncconf.De
 		})
 	}
 	sortChanges(changes)
-	changes, err = blockChannelRemovesWithBacklog(ctx, q, changes, maxOutboxAge)
+	changes, err = blockChannelRemovesWithBacklog(ctx, q, changes, maxOutboxAge, clk)
 	if err != nil {
 		return nil, err
 	}
@@ -294,11 +299,14 @@ func channelBacklogReason(b channelBacklog) string {
 // blocked when the hub still has an open hs_batch or an unacked hs_txn for the
 // channel. A channel remove already blocked by a table reference keeps its
 // reason.
-func blockChannelRemovesWithBacklog(ctx context.Context, q pgxQuerier, changes []syncconf.Change, maxOutboxAge time.Duration) ([]syncconf.Change, error) {
+func blockChannelRemovesWithBacklog(ctx context.Context, q pgxQuerier, changes []syncconf.Change, maxOutboxAge time.Duration, clk clock.Clock) ([]syncconf.Change, error) {
 	if maxOutboxAge <= 0 {
 		maxOutboxAge = defaultMaxOutboxAge
 	}
-	cutoff := time.Now().UTC().Add(-maxOutboxAge)
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	cutoff := clk.Now().UTC().Add(-maxOutboxAge)
 	for i := range changes {
 		c := changes[i]
 		if c.Kind != syncconf.Remove || c.Object != "channel" || c.Risk != syncconf.RiskConfirm {
@@ -397,7 +405,7 @@ func PlanWithOptions(ctx context.Context, pool *pgxpool.Pool, file *syncconf.Fil
 		}
 		return a.Message < b.Message
 	})
-	changes, err := planChanges(ctx, pool, current, desired, problems, opts.MaxOutboxAge)
+	changes, err := planChanges(ctx, pool, current, desired, problems, opts.MaxOutboxAge, opts.Clock)
 	if err != nil {
 		return PlanResult{}, fmt.Errorf("admin: sync plan: %w", err)
 	}
@@ -455,7 +463,10 @@ func parseRouteKey(key string) (table, from, to string, err error) {
 // plans first, refuses blocked changes even with Confirm, requires Confirm for
 // risky changes, and leaves config_version untouched when there is no change.
 func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts ApplyOptions) (ApplyResult, error) {
-	plan, err := PlanWithOptions(ctx, pool, file, PlanOptions{MaxOutboxAge: opts.MaxOutboxAge})
+	if opts.Clock == nil {
+		opts.Clock = clock.Real{}
+	}
+	plan, err := PlanWithOptions(ctx, pool, file, PlanOptions{MaxOutboxAge: opts.MaxOutboxAge, Clock: opts.Clock})
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -494,7 +505,7 @@ func Apply(ctx context.Context, pool *pgxpool.Pool, file *syncconf.File, opts Ap
 		if err != nil {
 			return err
 		}
-		changes, err := planChanges(ctx, tx, current, desired, problems, opts.MaxOutboxAge)
+		changes, err := planChanges(ctx, tx, current, desired, problems, opts.MaxOutboxAge, opts.Clock)
 		if err != nil {
 			return err
 		}

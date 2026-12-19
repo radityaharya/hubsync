@@ -8,11 +8,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/admin"
+	"hubsync/internal/clock"
 	"hubsync/internal/syncconf"
 )
 
@@ -238,5 +240,148 @@ func TestAdminSync_ChannelRemove_UnackedTxnBlocked(t *testing.T) {
 	}
 	if res.NoChange || res.Removed != 1 {
 		t.Errorf("Apply after all acked result = %+v, want removed 1", res)
+	}
+}
+
+func TestAdminSync_ChannelRemove_PeerStatusAndWatermark(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	maxAge := 7 * 24 * time.Hour
+	fresh := now.Add(-maxAge)
+	stale := now.Add(-maxAge - time.Second)
+	clk := &clock.Fake{T: now}
+	ptr := func(v int64) *int64 { return &v }
+	ptrS := func(v string) *string { return &v }
+
+	cases := []struct {
+		name        string
+		status      string
+		recent      bool
+		cursor      *int64
+		watermark   *string
+		wantBlocked bool
+	}{
+		{
+			name:   "recent disabled within max_outbox_age blocks",
+			status: "disabled", recent: true, cursor: ptr(2), watermark: ptrS("10"),
+			wantBlocked: true,
+		},
+		{
+			name:   "recent blocked within max_outbox_age blocks",
+			status: "blocked", recent: true, cursor: ptr(2), watermark: ptrS("10"),
+			wantBlocked: true,
+		},
+		{
+			name:   "stale disabled no cursor no watermark blocks",
+			status: "disabled", cursor: nil, watermark: nil,
+			wantBlocked: true,
+		},
+		{
+			name:   "stale blocked no watermark blocks",
+			status: "blocked", cursor: ptr(2), watermark: nil,
+			wantBlocked: true,
+		},
+		{
+			name:   "stale disabled cursor at watermark blocks",
+			status: "disabled", cursor: ptr(3), watermark: ptrS("3"),
+			wantBlocked: true,
+		},
+		{
+			name:   "stale blocked cursor above watermark blocks",
+			status: "blocked", cursor: ptr(4), watermark: ptrS("3"),
+			wantBlocked: true,
+		},
+		{
+			name:   "stale disabled malformed watermark blocks",
+			status: "disabled", cursor: ptr(0), watermark: ptrS("not-a-number"),
+			wantBlocked: true,
+		},
+		{
+			name:   "stale disabled cursor below watermark allows remove",
+			status: "disabled", cursor: ptr(2), watermark: ptrS("3"),
+			wantBlocked: false,
+		},
+		{
+			name:   "stale blocked cursor below watermark allows remove",
+			status: "blocked", cursor: ptr(2), watermark: ptrS("3"),
+			wantBlocked: false,
+		},
+		{
+			name:   "stale disabled no cursor below watermark allows remove",
+			status: "disabled", cursor: nil, watermark: ptrS("3"),
+			wantBlocked: false,
+		},
+		{
+			name:   "needs_load store allows remove",
+			status: "needs_load", cursor: nil, watermark: nil,
+			wantBlocked: false,
+		},
+		{
+			name:   "loading store allows remove",
+			status: "loading", cursor: nil, watermark: nil,
+			wantBlocked: false,
+		},
+	}
+
+	desired := syncParse(t, "version: 1\n")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := syncPool(t)
+			ctx := context.Background()
+			if _, err := admin.Apply(ctx, pool, syncParse(t, channelOnlyConfig), admin.ApplyOptions{}); err != nil {
+				t.Fatalf("Apply channel: %v", err)
+			}
+			syncExec(t, pool, `INSERT INTO hs_node (node_id, node_group, status) VALUES ('store-1', 'store', $1)`, tc.status)
+			seen := stale
+			if tc.recent {
+				seen = fresh
+			}
+			syncExec(t, pool, `UPDATE hs_node SET last_seen = $1, created_at = $1 WHERE node_id = 'store-1'`, seen)
+			if tc.cursor != nil {
+				syncExec(t, pool, `INSERT INTO hs_cursor (peer, channel, acked_no) VALUES ('store-1', 'c', $1)`, *tc.cursor)
+			}
+			if tc.watermark != nil {
+				syncExec(t, pool, `INSERT INTO hs_meta (key, value) VALUES
+					('purge_watermark', '1'), ('purge_watermark:c', $1)`, *tc.watermark)
+			}
+			syncSeedTxn(t, pool, "c", 5, 1)
+
+			plan, err := admin.PlanWithOptions(ctx, pool, desired, admin.PlanOptions{
+				MaxOutboxAge: maxAge,
+				Clock:        clk,
+			})
+			if err != nil {
+				t.Fatalf("PlanWithOptions: %v", err)
+			}
+			if tc.wantBlocked {
+				if !plan.Blocked {
+					t.Fatalf("Plan.Blocked = false, want true")
+				}
+				if _, err := admin.Apply(ctx, pool, desired, admin.ApplyOptions{
+					Confirm:      true,
+					MaxOutboxAge: maxAge,
+					Clock:        clk,
+				}); !errors.Is(err, admin.ErrBlocked) {
+					t.Fatalf("Apply with confirm err = %v, want ErrBlocked", err)
+				}
+				if cur := syncReadCurrent(t, pool); len(cur.Channels) != 1 {
+					t.Errorf("channels after blocked apply = %+v, want c still present", cur.Channels)
+				}
+				return
+			}
+			if plan.Blocked || !plan.NeedsConfirm {
+				t.Fatalf("Plan Blocked/NeedsConfirm = %v/%v, want false/true", plan.Blocked, plan.NeedsConfirm)
+			}
+			res, err := admin.Apply(ctx, pool, desired, admin.ApplyOptions{
+				Confirm:      true,
+				MaxOutboxAge: maxAge,
+				Clock:        clk,
+			})
+			if err != nil {
+				t.Fatalf("Apply with confirm: %v", err)
+			}
+			if res.NoChange || res.Removed != 1 {
+				t.Errorf("Apply result = %+v, want removed 1", res)
+			}
+		})
 	}
 }
