@@ -256,6 +256,9 @@ func (s *Server) controlLookup() NodeLookup {
 func (l *limitedLookup) TokenHash(ctx context.Context, nodeID string) ([]byte, string, error) {
 	rel, ok := l.pools.acquireWait(ctx, classControl, controlWait)
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		return nil, "", wire.Errorf(wire.ErrChannelBusy, dbClassBusyRetry, "hub busy")
 	}
 	defer rel()

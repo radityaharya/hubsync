@@ -164,6 +164,12 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 
 	release, ok, retryAfter := s.admission.AcquireWait(ctx, nodeID, channel, admissionMaxWait)
 	if !ok {
+		if ctx.Err() != nil {
+			// The client left or the push ran out of time while waiting: that
+			// is not a busy channel, and a retry hint would be wrong.
+			wire.WriteError(w, wire.Errorf(wire.ErrUnavailable, 0, "unavailable"))
+			return
+		}
 		wire.WriteError(w, wire.Errorf(wire.ErrChannelBusy, retryAfter, "channel busy"))
 		return
 	}

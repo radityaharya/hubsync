@@ -257,6 +257,9 @@ First public version.
   from the clock and the cursors only, so an open batch whose epoch was ahead of
   the clock (a clock stepped back) stayed at or above the floor and was not
   moved, and the receiver refused it as a re-cut range.
+- A hub push or auth lookup whose caller left (or whose push ran out of time)
+  while it waited for a slot no longer answers `429 channel_busy` with a retry
+  hint; the push gets `503 unavailable` and the lookup returns the cancellation.
 - A batch whose rows omit a column (a partial row) is applied with
   `INSERT ... ON CONFLICT` again. The faster `UPDATE ... FROM` form never builds
   the proposed row, so it accepted a partial row that left a `NOT NULL` or
