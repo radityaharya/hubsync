@@ -99,6 +99,53 @@ func TestApply_PositionGuard(t *testing.T) {
 	}
 }
 
+// A node removed while its push waits on the node row lock must be refused: the
+// hub would otherwise skip every row as unrouted, ack the batch and write
+// position and applied-batch rows for a node that no longer exists.
+func TestApply_PushFromRemovedNodeIsRefused(t *testing.T) {
+	pool := unroutedSetup(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	addStoreToHubRoute(t, pool, "app.items")
+	a := enforcingApplier(t, pool, false, nil)
+	ctx := context.Background()
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hs_node WHERE node_id = $1 FOR UPDATE`, testPeer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM hs_node WHERE node_id = $1`, testPeer); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		body := positionBatch(t, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e81"), 100, 0, 5, "1")
+		_, err := applyBatch(t, a, body)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("apply finished while the removal held the node row: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, wire.ErrNodeBlocked) {
+		t.Fatalf("apply after removal = %v, want node_blocked", err)
+	}
+	for _, q := range []string{`hs_peer_position`, `hs_applied_batch`} {
+		if n := mustCount(t, pool, `SELECT count(*) FROM `+q); n != 0 {
+			t.Fatalf("%s rows = %d after a refused push, want 0", q, n)
+		}
+	}
+}
+
 // Once the 30-day retention purge has removed a batch's hs_applied_batch row,
 // the batch id no longer dedupes. A late redelivery of the same batch must then
 // be stopped by the position guard, and must not change any row.

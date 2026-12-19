@@ -257,6 +257,10 @@ First public version.
   from the clock and the cursors only, so an open batch whose epoch was ahead of
   the clock (a clock stepped back) stayed at or above the floor and was not
   moved, and the receiver refused it as a re-cut range.
+- A hub push whose node was removed while it waited on the node lock is now
+  refused with `node_blocked`. It used to skip every row as unrouted, ack the
+  batch and write applied-batch and position rows for a node that no longer
+  exists.
 - A hub push in flight while `admin node reload` runs can no longer commit after
   it and restore the position row the reload deleted: the apply transaction
   share-locks the node's `hs_node` row and re-reads its status.

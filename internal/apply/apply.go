@@ -782,6 +782,7 @@ func (a *Applier) runSetup(ctx context.Context, tx pgx.Tx, setup *pgx.Batch, pee
 		var status string
 		switch err := br.QueryRow().Scan(&status); {
 		case errors.Is(err, pgx.ErrNoRows):
+			return "", wire.Errorf(wire.ErrNodeBlocked, 0, "node is not registered")
 		case err != nil:
 			return "", fmt.Errorf("apply: lock node: %w", err)
 		case status == "needs_load" || status == "loading":
