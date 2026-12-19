@@ -35,36 +35,46 @@ Routes:
 ## Registration workflow
 
 Run the commands inside the Compose containers (for example
-`docker compose -f deploy/docker-compose.yml exec -T hub-1 /hubsync admin ...`);
-the container config already points at the right database and secret files.
-The Compose file and `deploy/sync.yaml` are not applied automatically on startup.
+`docker compose -f deploy/docker-compose.yml exec -T hub-1 /hubsync admin ...`
+from the host, then `hubsync admin ...` inside `hub-1`); the container config
+already points at the right database and secret files. Inside `hub-1`,
+`deploy/sync.yaml` is mounted read-only at `/etc/hubsync/sync.yaml`; use that
+path for `admin plan` and `admin apply` (if you run the CLI directly on the
+host instead, use the host path `deploy/sync.yaml` and your own host config).
+The Compose file and the sync config are not applied automatically on startup.
 
-1. Initialise every node database once. `admin init` sets the database-level
-   `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000) and
-   `hubsync.cross_channel` (default `reject`) settings, writes `hs_meta` and
+1. Initialise every node database once. On the host, run
+   `docker compose -f deploy/docker-compose.yml exec -T hub-1 /hubsync admin init`
+   for the hub and
+   `docker compose -f deploy/docker-compose.yml exec -T agent-store1 /hubsync admin init`
+   (and the same for `agent-store2`) for each store. `admin init` sets the
+   database-level `hubsync.node_id`, `hubsync.max_txn_rows` (default 500,000)
+   and `hubsync.cross_channel` (default `reject`) settings, writes `hs_meta` and
    inserts the node's own `hs_node` row:
 
    ```sh
-   # hub (config role hub, node_id hub)
+   # inside hub-1 (config role hub, node_id hub)
    hubsync admin init
-   # each store agent container (config role agent, node_id store1 / store2)
+   # inside each store agent container (config role agent, node_id store1 / store2)
    hubsync admin init
    ```
 
-2. Register the spokes and their file-mounted tokens on the hub:
+2. Register the spokes and their file-mounted tokens on the hub (inside
+   `hub-1`):
 
    ```sh
    hubsync admin node register --node store1 --group store --token-file /etc/hubsync/secrets/store1.token
    hubsync admin node register --node store2 --group store --token-file /etc/hubsync/secrets/store2.token
    ```
 
-3. Validate and apply the declarative sync config on the hub. Channels,
-   tables and routes are written in one transaction; applying the demo file
-   adds store-targeting routes, which requires `--confirm`:
+3. Validate and apply the declarative sync config on the hub (inside `hub-1`;
+   the file is mounted at `/etc/hubsync/sync.yaml`). Channels, tables and
+   routes are written in one transaction; applying the demo file adds
+   store-targeting routes, which requires `--confirm`:
 
    ```sh
-   hubsync admin plan -f deploy/sync.yaml
-   hubsync admin apply -f deploy/sync.yaml --confirm
+   hubsync admin plan -f /etc/hubsync/sync.yaml
+   hubsync admin apply -f /etc/hubsync/sync.yaml --confirm
    ```
 
    `admin channel set`, `admin route set` and `admin channel check` are not
