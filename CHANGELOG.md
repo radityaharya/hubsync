@@ -227,6 +227,8 @@ First public version.
   so agents of the previous release keep pulling during a rolling upgrade.
 - A pulled batch the position guard refuses is reported to the hub as failed, so
   it no longer stays `sent` and is re-streamed forever.
+- `admin rewind` and `admin rewind --local` also move unacked batches and
+  channels without a cursor row into the new epoch.
 - The batch cutter now honours the channel's `max_bytes` (default 32 MiB),
   measured from the stored jsonb sizes of the candidate transactions, so a
   channel of large rows no longer builds batches near the body cap. The NDJSON

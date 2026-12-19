@@ -164,8 +164,8 @@ func RewindLocal(ctx context.Context, pool *pgxpool.Pool, to time.Time, by strin
 				res.TruncatedChannels = append(res.TruncatedChannels, c.channel)
 			}
 		}
-		if _, err := tx.Exec(ctx, adminRewindBumpEpochSQL, "hub"); err != nil {
-			return fmt.Errorf("bump epochs: %w", err)
+		if err := bumpPeerEpochs(ctx, tx, "hub"); err != nil {
+			return err
 		}
 		return nil
 	})
