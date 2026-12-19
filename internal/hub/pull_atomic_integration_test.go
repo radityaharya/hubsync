@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"hubsync/internal/admin"
 	"hubsync/internal/hub"
 	"hubsync/internal/outbox"
@@ -227,5 +229,62 @@ func TestPull_PostHeaderAbortRollsBackCleanly(t *testing.T) {
 			t.Fatalf("after pull abort: idle_in_tx=%d acquired_conns=%d, want 0/0", idleInTx, acquired)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestPull_MaxConnsOneDoesNotDeadlock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	basePool := testutil.NewMigratedDB(t, "hub")
+	cfg := basePool.Config().Copy()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	h := testutil.StartHub(t, testutil.WithHubPool(pool))
+	if err := admin.RegisterNodeWithToken(ctx, pool, pullITNode1, "store", pullITToken1); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	pushExec(t, h, `UPDATE hs_node SET status = 'active' WHERE node_id = $1`, pullITNode1)
+	pushExec(t, h, `INSERT INTO hs_meta (key, value) VALUES ('schema_version', '7')
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	pushExec(t, h, `INSERT INTO hs_channel (channel, priority) VALUES ('catalog', 10)`)
+	pushExec(t, h, `CREATE TABLE public.product (id int PRIMARY KEY, name text NOT NULL)`)
+	pushExec(t, h, `INSERT INTO hs_table (table_name, channel, capture_mode, pk_cols)
+		VALUES ('public.product', 'catalog', 'row', ARRAY['id'])`)
+	pushExec(t, h, `INSERT INTO hs_route (table_name, from_group, to_group)
+		VALUES ('public.product', 'hub', 'store')`)
+	if err := admin.NewCaptureInstaller(pool).Install(ctx, "public.product"); err != nil {
+		t.Fatalf("install product capture: %v", err)
+	}
+	pushExec(t, h, `INSERT INTO public.product (id, name) VALUES (1, 'p1')`)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.URL+"/v1/pull?channel=catalog", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+pullITToken1)
+	req.Header.Set("X-Node-Id", pullITNode1)
+	req.Header.Set("Accept-Encoding", "zstd")
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("pull on MaxConns=1: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("pull status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	hdr, rows := pullITDecode(t, resp)
+	if hdr.RowCount != 1 || hdr.TxnCount != 1 || len(rows) != 1 {
+		t.Fatalf("header row_count=%d txn_count=%d rows=%d, want 1/1/1", hdr.RowCount, hdr.TxnCount, len(rows))
+	}
+	if got := pushCount(t, h, `SELECT count(*) FROM hs_batch WHERE batch_id = $1 AND status = 'sent'`, hdr.BatchID); got != 1 {
+		t.Fatalf("batch status='sent' count = %d, want 1", got)
 	}
 }

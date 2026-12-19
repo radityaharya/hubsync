@@ -270,37 +270,46 @@ type preparedPush struct {
 	err    error
 }
 
-type writerStart struct {
-	pw            *io.PipeWriter
-	schemaVersion int64
-}
-
 var errPushAborted = errors.New("agent: push aborted before streaming")
 
 func (a *Agent) pushOneAtomic(ctx context.Context, channel string, b *outbox.Batch) (empty bool, sent bool, err error) {
+	// Read schema_version before entering StreamAtomic so pushOneAtomic never
+	// acquires a second pool connection while holding the transaction.
+	schemaVersion, _, err := a.metaVersions(ctx)
+	if err != nil {
+		sendErr := fmt.Errorf("agent: push %s: read meta: %w", channel, err)
+		a.recordPushFailure(channel, b, pushResultRetry, sendErr)
+		return false, false, sendErr
+	}
+
 	prepared := make(chan preparedPush, 1)
-	startWriter := make(chan writerStart)
+	startWriter := make(chan *io.PipeWriter)
 	done := make(chan struct{})
 
 	var atomicErr error
 	go func() {
 		defer close(done)
 		sentPrepared := false
-		atomicErr = outbox.StreamAtomic(ctx, a.push.outbox, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
-			prepared <- preparedPush{counts: counts}
-			sentPrepared = true
+		atomicErr = outbox.StreamAtomic(ctx, a.push.outbox, b, func(counts outbox.StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error {
 			if counts.Rows == 0 {
+				prepared <- preparedPush{counts: counts}
+				sentPrepared = true
 				return nil
 			}
-			ws, ok := <-startWriter
-			if !ok || ws.pw == nil {
+			if err := markSent(); err != nil {
+				return fmt.Errorf("mark sent %s: %w", b.ID, err)
+			}
+			prepared <- preparedPush{counts: counts}
+			sentPrepared = true
+			pw, ok := <-startWriter
+			if !ok || pw == nil {
 				return errPushAborted
 			}
-			werr := a.writeBatchBody(ctx, ws.pw, channel, b, counts.Rows, counts.Txns, ws.schemaVersion, stream)
+			werr := a.writeBatchBody(ctx, pw, channel, b, counts.Rows, counts.Txns, schemaVersion, stream)
 			if werr != nil {
-				_ = ws.pw.CloseWithError(werr)
+				_ = pw.CloseWithError(werr)
 			} else {
-				_ = ws.pw.Close()
+				_ = pw.Close()
 			}
 			return werr
 		})
@@ -324,7 +333,7 @@ func (a *Agent) pushOneAtomic(ctx context.Context, channel string, b *outbox.Bat
 	p := <-prepared
 	if p.err != nil {
 		abortBeforeStart()
-		return false, false, fmt.Errorf("agent: push %s: count batch %s: %w", channel, b.ID, p.err)
+		return false, false, fmt.Errorf("agent: push %s: batch %s: %w", channel, b.ID, p.err)
 	}
 	if p.counts.Rows == 0 {
 		// Wait for the goroutine to exit StreamAtomic so the REPEATABLE READ
@@ -340,16 +349,6 @@ func (a *Agent) pushOneAtomic(ctx context.Context, channel string, b *outbox.Bat
 		return true, false, nil
 	}
 
-	if err := a.push.outbox.MarkSent(ctx, b.ID); err != nil {
-		return false, false, fmt.Errorf("agent: push %s: mark sent %s: %w", channel, b.ID, err)
-	}
-	schemaVersion, _, err := a.metaVersions(ctx)
-	if err != nil {
-		sendErr := fmt.Errorf("agent: push %s: read meta: %w", channel, err)
-		a.recordPushFailure(channel, b, pushResultRetry, sendErr)
-		return false, false, sendErr
-	}
-
 	pr, pw := io.Pipe()
 	req, err := a.newPushRequest(ctx, channel, pr)
 	if err != nil {
@@ -362,8 +361,9 @@ func (a *Agent) pushOneAtomic(ctx context.Context, channel string, b *outbox.Bat
 
 	// Once pw is handed to the streaming goroutine, it writes the header and
 	// rows, closes pw, and exits StreamAtomic immediately so the REPEATABLE
-	// READ tx closes before client.Do waits for the hub's response.
-	startWriter <- writerStart{pw: pw, schemaVersion: schemaVersion}
+	// READ tx commits markSent and closes before client.Do waits for the hub's
+	// response.
+	startWriter <- pw
 	started = true
 
 	var finishOnce sync.Once

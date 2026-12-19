@@ -3,12 +3,15 @@
 package agent_test
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/outbox"
 )
@@ -226,5 +229,36 @@ func TestAgentPush_ClosesReadTxWhileHubPausesBefore200(t *testing.T) {
 	}
 	if got := sent.Load(); got != 1 {
 		t.Fatalf("sent = %d, want 1", got)
+	}
+}
+
+func TestAgentPush_MaxConnsOneDoesNotDeadlock(t *testing.T) {
+	basePool, baseCtx := setupCapturedTable(t, "store1", "trading", "t_ord")
+	insertRowsInTxn(t, baseCtx, basePool, "t_ord", 1)
+
+	ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+	cfg := basePool.Config().Copy()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	hub := newIHub(t, func(n int, rec iHubRecord, w http.ResponseWriter) {
+		w.WriteHeader(http.StatusOK)
+	})
+	a := newIntegrationAgent(t, hub.URL(), pool, nil, 0)
+	sent, err := a.PushChannel(ctx, "trading")
+	if err != nil {
+		t.Fatalf("PushChannel on MaxConns=1: %v", err)
+	}
+	if sent != 1 {
+		t.Fatalf("sent = %d, want 1", sent)
+	}
+	if got := iQueryInt(t, ctx, pool, `SELECT count(*) FROM hs_batch WHERE peer='hub' AND channel='trading' AND status='acked'`); got != 1 {
+		t.Fatalf("acked batch count = %d, want 1", got)
 	}
 }

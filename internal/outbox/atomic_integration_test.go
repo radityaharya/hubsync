@@ -4,11 +4,14 @@ package outbox_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hubsync/internal/outbox"
 	"hubsync/internal/wire"
@@ -64,7 +67,9 @@ func TestStreamAtomic_SinglePredicateAndPostRoutingCounts(t *testing.T) {
 	}
 
 	var leakedStream func(wire.RowWriter) (int, error)
-	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+	var leakedMarkSent func() error
+	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error {
+		leakedMarkSent = markSent
 		leakedStream = stream
 		if counts.Rows != 2 || counts.Txns != 2 {
 			t.Fatalf("StreamCounts = %+v, want Rows=2 Txns=2", counts)
@@ -100,6 +105,9 @@ func TestStreamAtomic_SinglePredicateAndPostRoutingCounts(t *testing.T) {
 	if _, err := leakedStream(rowFunc(func(*wire.Row) error { return nil })); err == nil {
 		t.Fatal("calling stream after callback returned should fail")
 	}
+	if err := leakedMarkSent(); err == nil {
+		t.Fatal("calling markSent after callback returned should fail")
+	}
 }
 
 func TestStreamAtomic_RepeatableReadSnapshotIgnoresConcurrentRouteUpdate(t *testing.T) {
@@ -129,7 +137,7 @@ func TestStreamAtomic_RepeatableReadSnapshotIgnoresConcurrentRouteUpdate(t *test
 		t.Fatalf("Next = (%+v, %v)", b, err)
 	}
 
-	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, _ func() error, stream func(wire.RowWriter) (int, error)) error {
 		if counts.Rows != 2 || counts.Txns != 2 {
 			t.Fatalf("StreamCounts = %+v, want Rows=2 Txns=2", counts)
 		}
@@ -166,7 +174,7 @@ func TestStreamAtomic_EmptyAndErrorsAndPanicRollback(t *testing.T) {
 	if err != nil || b == nil {
 		t.Fatalf("Next = (%+v, %v)", b, err)
 	}
-	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, _ func() error, stream func(wire.RowWriter) (int, error)) error {
 		if counts.Rows != 0 || counts.Txns != 0 {
 			t.Fatalf("empty StreamCounts = %+v, want 0/0", counts)
 		}
@@ -180,7 +188,7 @@ func TestStreamAtomic_EmptyAndErrorsAndPanicRollback(t *testing.T) {
 	var panicked any
 	func() {
 		defer func() { panicked = recover() }()
-		_ = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+		_ = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, _ func() error, stream func(wire.RowWriter) (int, error)) error {
 			panic(http.ErrAbortHandler)
 		})
 	}()
@@ -206,10 +214,10 @@ func TestStreamAtomic_EmptyAndErrorsAndPanicRollback(t *testing.T) {
 	}
 
 	// Error cases.
-	if err := outbox.StreamAtomic(ctx, notACounter{}, b, func(outbox.StreamCounts, func(wire.RowWriter) (int, error)) error { return nil }); err == nil {
+	if err := outbox.StreamAtomic(ctx, notACounter{}, b, func(outbox.StreamCounts, func() error, func(wire.RowWriter) (int, error)) error { return nil }); err == nil {
 		t.Fatal("unsupported cutter returned nil error")
 	}
-	if err := outbox.StreamAtomic(ctx, c, nil, func(outbox.StreamCounts, func(wire.RowWriter) (int, error)) error { return nil }); err == nil {
+	if err := outbox.StreamAtomic(ctx, c, nil, func(outbox.StreamCounts, func() error, func(wire.RowWriter) (int, error)) error { return nil }); err == nil {
 		t.Fatal("nil batch returned nil error")
 	}
 	if err := outbox.StreamAtomic(ctx, c, b, nil); err == nil {
@@ -220,14 +228,77 @@ func TestStreamAtomic_EmptyAndErrorsAndPanicRollback(t *testing.T) {
 		Pool:    pool,
 		Routing: func(string, string) (string, []any, error) { return "", nil, predErr },
 	})
-	if err := outbox.StreamAtomic(ctx, bad, b, func(outbox.StreamCounts, func(wire.RowWriter) (int, error)) error { return nil }); !errors.Is(err, predErr) {
+	if err := outbox.StreamAtomic(ctx, bad, b, func(outbox.StreamCounts, func() error, func(wire.RowWriter) (int, error)) error { return nil }); !errors.Is(err, predErr) {
 		t.Fatalf("predicate error = %v, want wrapped %v", err, predErr)
 	}
-	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, _ func() error, stream func(wire.RowWriter) (int, error)) error {
 		_, serr := stream(nil)
 		return serr
 	})
 	if err == nil {
 		t.Fatal("stream(nil) returned nil error")
+	}
+}
+
+func TestStreamAtomic_MarkSentOnMaxConnsOne(t *testing.T) {
+	basePool, baseCtx := setup(t)
+	insertOne(t, baseCtx, basePool, 1, "keep")
+
+	ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+	cfg := basePool.Config().Copy()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	c := outbox.New(outbox.Options{Pool: pool})
+	b, err := c.Next(ctx, "hub", testChannel)
+	if err != nil || b == nil {
+		t.Fatalf("Next = (%+v, %v)", b, err)
+	}
+	var leakedMarkSent func() error
+	err = outbox.StreamAtomic(ctx, c, b, func(counts outbox.StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error {
+		leakedMarkSent = markSent
+		if counts.Rows != 1 {
+			t.Fatalf("StreamCounts.Rows = %d, want 1", counts.Rows)
+		}
+		if merr := markSent(); merr != nil {
+			return merr
+		}
+		n, serr := stream(rowFunc(func(*wire.Row) error { return nil }))
+		if serr != nil {
+			return serr
+		}
+		if n != 1 {
+			t.Fatalf("streamed %d rows, want 1", n)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamAtomic on MaxConns=1: %v", err)
+	}
+	if err := leakedMarkSent(); err == nil {
+		t.Fatal("calling markSent after callback returned should fail")
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM hs_batch WHERE batch_id = $1`, b.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "sent" {
+		t.Fatalf("batch status = %q, want sent", status)
+	}
+
+	if err := c.Ack(ctx, b.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	err = outbox.StreamAtomic(ctx, c, b, func(_ outbox.StreamCounts, markSent func() error, _ func(wire.RowWriter) (int, error)) error {
+		return markSent()
+	})
+	if err == nil {
+		t.Fatal("markSent on acked batch returned nil error, want non-open error")
 	}
 }

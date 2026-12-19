@@ -376,20 +376,29 @@ type StreamCounts struct {
 	Txns int
 }
 
-type atomicStreamer interface {
-	streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error
+type batchExecQuerier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// SupportsStreamAtomic reports whether c implements atomic count+stream in a
-// single REPEATABLE READ transaction.
+type atomicStreamer interface {
+	streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error) error
+}
+
+// SupportsStreamAtomic reports whether c implements atomic count+markSent+stream
+// in a single REPEATABLE READ transaction without acquiring a second pool connection.
 func SupportsStreamAtomic(c Cutter) bool {
 	_, ok := c.(atomicStreamer)
 	return ok
 }
 
-// StreamAtomic counts and streams a batch inside one REPEATABLE READ,
-// read-only transaction using a single evaluation of the routing predicate.
-func StreamAtomic(ctx context.Context, c Cutter, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error {
+// StreamAtomic counts, optionally marks sent, and streams a batch inside one
+// REPEATABLE READ transaction using a single evaluation of the routing
+// predicate. Callers must use the provided markSent callback instead of
+// calling MarkSent on the outer Cutter to avoid nested pool acquisition.
+// If markSent is not called (for example on an empty routed batch), the
+// transaction performs no writes.
+func StreamAtomic(ctx context.Context, c Cutter, b *Batch, fn func(counts StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error) error {
 	s, ok := c.(atomicStreamer)
 	if !ok {
 		return errors.New("outbox: cutter does not support StreamAtomic")
@@ -397,7 +406,7 @@ func StreamAtomic(ctx context.Context, c Cutter, b *Batch, fn func(counts Stream
 	return s.streamAtomic(ctx, b, fn)
 }
 
-func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, stream func(wire.RowWriter) (int, error)) error) error {
+func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error) error {
 	if b == nil {
 		return errors.New("outbox: stream atomic: nil batch")
 	}
@@ -415,7 +424,7 @@ func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts Stre
 	args = append(args, predArgs...)
 
 	return db.InTxOpts(ctx, c.pool,
-		pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		pgx.TxOptions{IsoLevel: pgx.RepeatableRead},
 		func(tx pgx.Tx) error {
 			var rowCount, txnCount int64
 			if err := tx.QueryRow(ctx, countsQuery, args...).Scan(&rowCount, &txnCount); err != nil {
@@ -423,6 +432,12 @@ func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts Stre
 			}
 			closed := false
 			defer func() { closed = true }()
+			markSent := func() error {
+				if closed {
+					return errors.New("outbox: markSent called after callback returned")
+				}
+				return markSentOn(ctx, tx, b.ID)
+			}
 			stream := func(w wire.RowWriter) (int, error) {
 				if closed {
 					return 0, errors.New("outbox: stream called after callback returned")
@@ -432,7 +447,7 @@ func (c *cutter) streamAtomic(ctx context.Context, b *Batch, fn func(counts Stre
 				}
 				return streamBatchRows(ctx, tx, contentQuery, args, w)
 			}
-			return fn(StreamCounts{Rows: int(rowCount), Txns: int(txnCount)}, stream)
+			return fn(StreamCounts{Rows: int(rowCount), Txns: int(txnCount)}, markSent, stream)
 		})
 }
 
@@ -547,12 +562,16 @@ func CountRows(ctx context.Context, c Cutter, b *Batch) (int, error) {
 // MarkSent moves a ready, sent or failed batch to status sent. Attempts is
 // unchanged.
 func (c *cutter) MarkSent(ctx context.Context, id uuid.UUID) error {
-	tag, err := c.pool.Exec(ctx, sqlMarkSent, id)
+	return markSentOn(ctx, c.pool, id)
+}
+
+func markSentOn(ctx context.Context, q batchExecQuerier, id uuid.UUID) error {
+	tag, err := q.Exec(ctx, sqlMarkSent, id)
 	if err != nil {
 		return fmt.Errorf("outbox: mark sent: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return c.notOpen(ctx, id, "mark sent")
+		return notOpenOn(ctx, q, id, "mark sent")
 	}
 	return nil
 }
@@ -627,8 +646,12 @@ func (c *cutter) Fail(ctx context.Context, id uuid.UUID, cause error) error {
 }
 
 func (c *cutter) notOpen(ctx context.Context, id uuid.UUID, op string) error {
+	return notOpenOn(ctx, c.pool, id, op)
+}
+
+func notOpenOn(ctx context.Context, q batchExecQuerier, id uuid.UUID, op string) error {
 	var status string
-	err := c.pool.QueryRow(ctx, sqlBatchStatus, id).Scan(&status)
+	err := q.QueryRow(ctx, sqlBatchStatus, id).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: %s", ErrBatchNotFound, id)
 	}

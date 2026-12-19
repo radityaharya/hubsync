@@ -174,23 +174,25 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if outbox.SupportsStreamAtomic(s.pullOutbox) {
+			// Read schema_version before entering StreamAtomic so handlePull
+			// never acquires a second pool connection while holding the tx.
+			schemaVersion, err := s.pullSchemaVersion(ctx)
+			if err != nil {
+				s.log.Error("pull schema version read failed",
+					logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
+					logging.KeyChannel, channel, "error", err)
+				wire.WriteError(w, pullWriteError(err))
+				return
+			}
 			empty := false
 			logged := false
 			streamed := false
-			err := outbox.StreamAtomic(ctx, s.pullOutbox, b, func(counts outbox.StreamCounts, stream func(wire.RowWriter) (int, error)) error {
+			err = outbox.StreamAtomic(ctx, s.pullOutbox, b, func(counts outbox.StreamCounts, markSent func() error, stream func(wire.RowWriter) (int, error)) error {
 				if counts.Rows == 0 {
 					empty = true
 					return nil
 				}
-				schemaVersion, err := s.pullSchemaVersion(ctx)
-				if err != nil {
-					logged = true
-					s.log.Error("pull schema version read failed",
-						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
-						logging.KeyChannel, channel, "error", err)
-					return err
-				}
-				if err := s.pullOutbox.MarkSent(ctx, b.ID); err != nil {
+				if err := markSent(); err != nil {
 					logged = true
 					s.log.Error("pull mark sent failed",
 						logging.KeyNodeID, nodeID, logging.KeyBatchID, b.ID.String(),
