@@ -49,6 +49,29 @@ const (
 // 12). Rows per spoke default to 300; 130,000 when HS_BENCH_FULL=1, overridable
 // with HS_BENCH_STOCKTAKE_ROWS. HS_BENCH_SPOKES overrides the spoke count.
 func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
+	r := runHubApply(b)
+	b.ReportMetric(r.rowsPerSec, "rows/s")
+	b.ReportMetric(float64(r.p50Req.Microseconds())/1000, "p50-ms")
+	b.ReportMetric(float64(r.p95Req.Microseconds())/1000, "p95-ms")
+}
+
+// TestHubApply_Throughput runs the same 100-spoke push through the hub as the
+// benchmark and reports rows/s and 429 count as PERF lines, so make bench-check
+// tracks them. Informational: hub apply is bound by a shared runner's Postgres.
+func TestHubApply_Throughput(t *testing.T) {
+	r := runHubApply(t)
+	perfMetric(t, "hub_apply_rows_per_s", r.rowsPerSec, "rows/s", higherIsBetter, false)
+	perfMetric(t, "hub_apply_p95_request_ms", float64(r.p95Req.Microseconds())/1000, "ms", lowerIsBetter, false)
+	perfMetric(t, "hub_apply_busy_429", float64(r.busy), "requests", lowerIsBetter, false)
+}
+
+type hubApplyResult struct {
+	rowsPerSec     float64
+	p50Req, p95Req time.Duration
+	busy           int64
+}
+
+func runHubApply(b testing.TB) hubApplyResult {
 	ctx := context.Background()
 	spokes := envInt(b, "HS_BENCH_SPOKES", hubApplyDefaultSpokes)
 	rowsPerSpoke := hubApplyDefaultRows
@@ -163,9 +186,6 @@ func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
 	if rowsPerSec < hubApplyThresholdRowsPer {
 		verdict = bench.VerdictMiss
 	}
-	b.ReportMetric(rowsPerSec, "rows/s")
-	b.ReportMetric(float64(p50Req.Microseconds())/1000, "p50-ms")
-	b.ReportMetric(float64(p95Req.Microseconds())/1000, "p95-ms")
 	b.Logf("machine_end: %s", bench.MachineInfo())
 	b.Logf("HUB_APPLY spokes=%d rows_per_spoke=%d total_rows=%d workers=%d setup_s=%.2f elapsed_s=%.2f rows_per_sec=%.1f threshold_rows_per_sec=%.0f verdict=%s busy_429=%d p50_req_ms=%.2f p95_req_ms=%.2f max_req_ms=%.2f p50_spoke_ms=%.2f p95_spoke_ms=%.2f max_spoke_ms=%.2f",
 		spokes, rowsPerSpoke, totalRows, hubApplyWorkers, setupDur.Seconds(),
@@ -187,6 +207,7 @@ func BenchmarkHubApply_16Workers_100Spokes(b *testing.B) {
 		Settings:  benchSettingsLine(pgSettings),
 		Date:      todayUTC(),
 	})
+	return hubApplyResult{rowsPerSec: rowsPerSec, p50Req: p50Req, p95Req: p95Req, busy: busyTotal.Load()}
 }
 
 type spokeBatch struct {
