@@ -42,7 +42,7 @@ Status: `hubsync hub` — implemented; `hubsync admin batch list` — implemente
    SELECT pg_is_in_recovery();   -- must return f
    ```
 
-   `hs_commit_seq` is replicated with the database. After promotion a gap in commit numbers is possible and harmless; a number already acked by a peer is never reused (spec section 10).
+   `hs_commit_seq` is replicated with the database. After promotion a gap in commit numbers is possible and harmless. With asynchronous replication the promoted standby can also hand out numbers below ones a spoke already applied; the first hub that starts on the new WAL timeline detects it (`hs_meta.hub_timeline`), logs `database is on a new WAL timeline`, and moves every send cursor to a new epoch so spokes accept the re-numbered ranges (spec sections 8 and 10). Rows a spoke acked but the standby never received still need `rewind` as described in step 5.
 
 3. Re-point every hub process at the promoted standby by changing `database_url` in the hub config (or `HUBSYNC_DATABASE_URL`) to the new primary DSN, and start the stateless hub processes. In the HA test the hub is an in-process server restarted on the standby DSN at the same listener address:
 
