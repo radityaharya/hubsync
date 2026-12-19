@@ -18,6 +18,7 @@ import (
 
 	"hubsync/internal/admin"
 	"hubsync/internal/agent"
+	"hubsync/internal/capture"
 	"hubsync/internal/syncconf"
 	"hubsync/internal/testutil"
 	"hubsync/internal/wire"
@@ -450,5 +451,228 @@ routes:
 	}
 	if len(routeTables) != 1 || routeTables[0] != "public.item_a" {
 		t.Errorf("agent hs_route tables = %v, want [public.item_a]", routeTables)
+	}
+}
+
+func cfAllCaptureTriggerCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, table string) int {
+	t.Helper()
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		  FROM pg_trigger tg
+		  JOIN pg_class c ON c.oid = tg.tgrelid
+		  JOIN pg_namespace ns ON ns.oid = c.relnamespace
+		 WHERE ns.nspname = 'public' AND c.relname = $1 AND NOT tg.tgisinternal
+		   AND tg.tgname IN ('hs_cap_row', 'hs_cap_ins', 'hs_cap_upd', 'hs_cap_del', 'hs_no_truncate')`, table).Scan(&n)
+	if err != nil {
+		t.Fatalf("count capture triggers on %s: %v", table, err)
+	}
+	return n
+}
+
+func cfStmtFunctionCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tableName string) int {
+	t.Helper()
+	tbl := capture.Table{Schema: "public", Name: tableName}
+	names := []string{
+		capture.FunctionName(tbl, "ins"),
+		capture.FunctionName(tbl, "upd"),
+		capture.FunctionName(tbl, "del"),
+	}
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		  FROM pg_proc p
+		  JOIN pg_namespace ns ON ns.oid = p.pronamespace
+		 WHERE ns.nspname = 'public' AND p.proname = ANY($1)`, names).Scan(&n)
+	if err != nil {
+		t.Fatalf("count statement functions for %s: %v", tableName, err)
+	}
+	return n
+}
+
+func TestAgentConfig_MaxConnsOneRemovesRowAndStatementTables(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	basePool := testutil.NewMigratedDB(t, "store1")
+	if _, err := basePool.Exec(ctx, `
+		CREATE TABLE public.row_tbl (id int PRIMARY KEY, v text);
+		CREATE TABLE public.stmt_tbl (id int PRIMARY KEY, v text);
+	`); err != nil {
+		t.Fatalf("create tables: %v", err)
+	}
+
+	poolCfg := basePool.Config().Copy()
+	poolCfg.MaxConns = 1
+	poolCfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	var mu sync.Mutex
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 1,
+		Channels: []wire.ChannelConfig{{
+			Channel: "trading", Priority: 20, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 4, Enabled: true,
+		}},
+		Tables: []wire.TableConfig{
+			{Table: "public.row_tbl", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+			{Table: "public.stmt_tbl", Channel: "trading", CaptureMode: "statement", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{
+			{Table: "public.row_tbl", FromGroup: "store", ToGroup: "hub", Enabled: true},
+			{Table: "public.stmt_tbl", FromGroup: "store", ToGroup: "hub", Enabled: true},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		snap := *cfg
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := wire.EncodeConfig(w, &snap); err != nil {
+			t.Errorf("EncodeConfig: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a, err := agent.New(agent.Options{
+		NodeID:       "store1",
+		HubURL:       srv.URL,
+		Token:        "tok",
+		HTTPClient:   &http.Client{},
+		Pool:         pool,
+		Logger:       cfLogger(),
+		Version:      "test",
+		PollInterval: time.Second,
+		Registry:     prometheus.NewRegistry(),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, basePool, "row_tbl"); n != 2 {
+		t.Fatalf("row_tbl triggers after install = %d, want 2", n)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, basePool, "stmt_tbl"); n != 4 {
+		t.Fatalf("stmt_tbl triggers after install = %d, want 4", n)
+	}
+	if n := cfStmtFunctionCount(t, ctx, basePool, "stmt_tbl"); n != 3 {
+		t.Fatalf("stmt_tbl functions after install = %d, want 3", n)
+	}
+
+	mu.Lock()
+	cfg.ConfigVersion = 2
+	cfg.Tables = nil
+	cfg.Routes = nil
+	mu.Unlock()
+
+	removeCtx, removeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer removeCancel()
+	if err := a.SyncConfig(removeCtx); err != nil {
+		t.Fatalf("second SyncConfig (remove on MaxConns=1): %v", err)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, basePool, "row_tbl"); n != 0 {
+		t.Errorf("row_tbl triggers after remove = %d, want 0", n)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, basePool, "stmt_tbl"); n != 0 {
+		t.Errorf("stmt_tbl triggers after remove = %d, want 0", n)
+	}
+	if n := cfStmtFunctionCount(t, ctx, basePool, "stmt_tbl"); n != 0 {
+		t.Errorf("stmt_tbl functions after remove = %d, want 0", n)
+	}
+	if n := cfQueryCount(t, ctx, basePool, `SELECT count(*) FROM hs_table`); n != 0 {
+		t.Errorf("hs_table rows after remove = %d, want 0", n)
+	}
+}
+
+func TestAgentConfig_RollbackPreservesLiveTriggers(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "store1")
+	if _, err := pool.Exec(ctx, `CREATE TABLE public.keep_trig (id int PRIMARY KEY, v text)`); err != nil {
+		t.Fatalf("create public.keep_trig: %v", err)
+	}
+
+	var mu sync.Mutex
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 1,
+		Channels: []wire.ChannelConfig{{
+			Channel: "trading", Priority: 20, MaxRows: 20000, MaxBytes: 33554432, ReservedWorkers: 4, Enabled: true,
+		}},
+		Tables: []wire.TableConfig{
+			{Table: "public.keep_trig", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{
+			{Table: "public.keep_trig", FromGroup: "store", ToGroup: "hub", Enabled: true},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		snap := *cfg
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := wire.EncodeConfig(w, &snap); err != nil {
+			t.Errorf("EncodeConfig: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a, err := agent.New(agent.Options{
+		NodeID:       "store1",
+		HubURL:       srv.URL,
+		Token:        "tok",
+		HTTPClient:   &http.Client{},
+		Pool:         pool,
+		Logger:       cfLogger(),
+		Version:      "test",
+		PollInterval: time.Second,
+		Registry:     prometheus.NewRegistry(),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := a.SyncConfig(ctx); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, pool, "keep_trig"); n != 2 {
+		t.Fatalf("keep_trig triggers after v1 = %d, want 2", n)
+	}
+
+	// Cause applyConfig's transaction to fail at COMMIT time after all DML (and
+	// pre-fix onPreRemove) has already executed.
+	if _, err := pool.Exec(ctx, `
+		CREATE FUNCTION hs_test_reject_v2() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.key = 'config_version' AND NEW.value = '2' THEN
+				RAISE EXCEPTION 'simulated commit failure';
+			END IF;
+			RETURN NEW;
+		END;
+		$$;
+		CREATE CONSTRAINT TRIGGER hs_test_reject_v2_trg
+			AFTER INSERT OR UPDATE ON hs_meta
+			DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW EXECUTE FUNCTION hs_test_reject_v2();
+	`); err != nil {
+		t.Fatalf("install deferred commit failure trigger: %v", err)
+	}
+
+	mu.Lock()
+	cfg.ConfigVersion = 2
+	cfg.Tables = nil
+	cfg.Routes = nil
+	mu.Unlock()
+
+	if err := a.SyncConfig(ctx); err == nil {
+		t.Fatal("second SyncConfig succeeded despite deferred commit failure")
+	}
+	if n := cfQueryCount(t, ctx, pool, `SELECT count(*) FROM hs_table WHERE table_name = 'public.keep_trig'`); n != 1 {
+		t.Errorf("hs_table rows after rollback = %d, want 1", n)
+	}
+	if n := cfAllCaptureTriggerCount(t, ctx, pool, "keep_trig"); n != 2 {
+		t.Errorf("keep_trig triggers after rolled-back applyConfig = %d, want 2", n)
 	}
 }

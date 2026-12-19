@@ -49,11 +49,21 @@ type tableRow struct {
 }
 
 // configStore replaces the agent's local channel, table and route rows in one
-// transaction. onPreRemove is called before the transaction commits with the
-// tables that vanished from hs_table, so a CaptureInstaller that reads the
-// old hs_table registration can still drop their triggers.
+// transaction and returns the previous hs_table snapshot.
 type configStore interface {
-	applyConfig(ctx context.Context, cfg *wire.ConfigResponse, onPreRemove func(context.Context, []tableRow)) ([]tableRow, error)
+	applyConfig(ctx context.Context, cfg *wire.ConfigResponse) ([]tableRow, error)
+}
+
+type driftOp int
+
+const (
+	driftInstall driftOp = iota + 1
+	driftRemove
+)
+
+type driftedTable struct {
+	table string
+	op    driftOp
 }
 
 type configState struct {
@@ -62,7 +72,7 @@ type configState struct {
 	drift   *prometheus.GaugeVec
 
 	mu          sync.Mutex
-	driftTables map[string]bool
+	driftTables map[string]driftOp
 }
 
 type pgConfigStore struct {
@@ -71,7 +81,7 @@ type pgConfigStore struct {
 
 func newConfigState(o Options, reg *prometheus.Registry) (*configState, error) {
 	st := &configState{
-		driftTables: map[string]bool{},
+		driftTables: map[string]driftOp{},
 	}
 	if o.Pool != nil {
 		st.store = pgConfigStore{pool: o.Pool}
@@ -105,12 +115,12 @@ func registerGaugeVec(reg *prometheus.Registry, gv *prometheus.GaugeVec) (*prome
 	return gv, nil
 }
 
-func (s *configState) noteFailure(table string) {
+func (s *configState) noteFailure(table string, op driftOp) {
 	s.mu.Lock()
 	if s.driftTables == nil {
-		s.driftTables = make(map[string]bool)
+		s.driftTables = make(map[string]driftOp)
 	}
-	s.driftTables[table] = true
+	s.driftTables[table] = op
 	s.mu.Unlock()
 	if s.drift != nil {
 		s.drift.WithLabelValues(table).Set(1)
@@ -132,10 +142,33 @@ func (s *configState) hasDrift() bool {
 	return len(s.driftTables) > 0
 }
 
+func (s *configState) hasInstallDrift() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, op := range s.driftTables {
+		if op == driftInstall {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *configState) driftedOps() []driftedTable {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]driftedTable, 0, len(s.driftTables))
+	for table, op := range s.driftTables {
+		out = append(out, driftedTable{table: table, op: op})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].table < out[j].table })
+	return out
+}
+
 // SyncConfig fetches GET /v1/config?since=<local config_version> and, on 200,
 // replaces local hs_channel, hs_table and hs_route in one transaction. A 304
-// response does nothing. Capture reconciliation runs after the config commit;
-// install failures keep the config and set the hubsync_capture_drift gauge.
+// response skips the config transaction and retries any previously drifted
+// capture operations. Capture reconciliation runs after the config commit;
+// failures keep the config and set the hubsync_capture_drift gauge.
 func (a *Agent) SyncConfig(ctx context.Context) error {
 	if a.config == nil {
 		return errors.New("agent: config not initialized")
@@ -161,6 +194,9 @@ func (a *Agent) SyncConfig(ctx context.Context) error {
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
+		if a.config.hasDrift() {
+			a.reconcileDrifted(ctx)
+		}
 		return nil
 	case http.StatusOK:
 	default:
@@ -178,12 +214,20 @@ func (a *Agent) SyncConfig(ctx context.Context) error {
 	if a.config.store == nil {
 		return errors.New("agent: sync config: no database configured")
 	}
-	old, err := a.config.store.applyConfig(ctx, cfg, func(cbCtx context.Context, removed []tableRow) {
-		a.reconcileRemoved(cbCtx, removed)
-	})
+	old, err := a.config.store.applyConfig(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("agent: sync config: apply: %w", err)
 	}
+	// Trigger DDL runs after commit so we never hold control-table locks across
+	// DROP TRIGGER, never drop live triggers on rollback, and never deadlock a
+	// MaxConns=1 pool. PGCaptureInstaller.Remove cleans up unregistered tables
+	// and generated statement-mode functions.
+	removed := computeRemoved(old, cfg.Tables)
+	currentTables := make(map[string]bool, len(cfg.Tables))
+	for _, t := range cfg.Tables {
+		currentTables[t.Table] = true
+	}
+	a.reconcileRemoved(ctx, removed, currentTables)
 	a.reconcileInstalled(ctx, old, cfg)
 	return nil
 }
@@ -224,7 +268,7 @@ func computeRemoved(old []tableRow, tables []wire.TableConfig) []tableRow {
 	return removed
 }
 
-func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse, onPreRemove func(context.Context, []tableRow)) ([]tableRow, error) {
+func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse) ([]tableRow, error) {
 	var old []tableRow
 	err := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, agentConfigReadTablesSQL)
@@ -301,11 +345,6 @@ func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse
 		if _, err := tx.Exec(ctx, agentConfigSetConfigVersionSQL, cfg.ConfigVersion); err != nil {
 			return fmt.Errorf("set config_version: %w", err)
 		}
-		if onPreRemove != nil {
-			if removed := computeRemoved(oldRows, cfg.Tables); len(removed) > 0 {
-				onPreRemove(ctx, removed)
-			}
-		}
 		return nil
 	})
 	if err != nil {
@@ -314,21 +353,71 @@ func (s pgConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse
 	return old, nil
 }
 
-func (a *Agent) reconcileRemoved(ctx context.Context, removed []tableRow) {
+func (a *Agent) hasCaptureDrift() bool {
+	return a.config != nil && a.config.capture != nil && a.config.hasDrift()
+}
+
+func (a *Agent) reconcileDrifted(ctx context.Context) {
 	if a.config == nil || a.config.capture == nil {
 		return
 	}
+	for _, d := range a.config.driftedOps() {
+		switch d.op {
+		case driftRemove:
+			if err := a.config.capture.Remove(ctx, d.table); err != nil {
+				a.logger.Error("capture remove failed",
+					logging.KeyNodeID, a.nodeID,
+					logging.KeyTable, d.table,
+					"error", err,
+				)
+				a.config.noteFailure(d.table, driftRemove)
+				continue
+			}
+			a.config.noteSuccess(d.table)
+		case driftInstall:
+			if err := a.config.capture.Install(ctx, d.table); err != nil {
+				a.logger.Error("capture install failed",
+					logging.KeyNodeID, a.nodeID,
+					logging.KeyTable, d.table,
+					"error", err,
+				)
+				a.config.noteFailure(d.table, driftInstall)
+				continue
+			}
+			a.config.noteSuccess(d.table)
+		}
+	}
+}
+
+func (a *Agent) reconcileRemoved(ctx context.Context, removed []tableRow, currentTables map[string]bool) {
+	if a.config == nil || a.config.capture == nil {
+		return
+	}
+	targets := make(map[string]struct{}, len(removed))
 	for _, row := range removed {
-		if err := a.config.capture.Remove(ctx, row.Table); err != nil {
+		targets[row.Table] = struct{}{}
+	}
+	for _, d := range a.config.driftedOps() {
+		if d.op == driftRemove && !currentTables[d.table] {
+			targets[d.table] = struct{}{}
+		}
+	}
+	tables := make([]string, 0, len(targets))
+	for table := range targets {
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		if err := a.config.capture.Remove(ctx, table); err != nil {
 			a.logger.Error("capture remove failed",
 				logging.KeyNodeID, a.nodeID,
-				logging.KeyTable, row.Table,
+				logging.KeyTable, table,
 				"error", err,
 			)
-			a.config.noteFailure(row.Table)
+			a.config.noteFailure(table, driftRemove)
 			continue
 		}
-		a.config.noteSuccess(row.Table)
+		a.config.noteSuccess(table)
 	}
 }
 
@@ -349,7 +438,7 @@ func (a *Agent) reconcileInstalled(ctx context.Context, old []tableRow, cfg *wir
 			lwwTables[r.Table] = true
 		}
 	}
-	full := a.config.hasDrift()
+	full := a.config.hasInstallDrift()
 	for _, t := range tables {
 		prev, existed := oldByTable[t.Table]
 		changed := !existed ||
@@ -366,7 +455,7 @@ func (a *Agent) reconcileInstalled(ctx context.Context, old []tableRow, cfg *wir
 				logging.KeyTable, t.Table,
 				"error", err,
 			)
-			a.config.noteFailure(t.Table)
+			a.config.noteFailure(t.Table, driftInstall)
 			continue
 		}
 		a.config.noteSuccess(t.Table)

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"hubsync/internal/clock"
@@ -72,21 +73,15 @@ type fakeConfigStore struct {
 	callCount int
 }
 
-func (f *fakeConfigStore) applyConfig(ctx context.Context, cfg *wire.ConfigResponse, onPreRemove func(context.Context, []tableRow)) ([]tableRow, error) {
+func (f *fakeConfigStore) applyConfig(_ context.Context, cfg *wire.ConfigResponse) ([]tableRow, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.callCount++
 	old := append([]tableRow(nil), f.old...)
 	if f.applyErr != nil {
-		err := f.applyErr
-		f.mu.Unlock()
-		return nil, err
+		return nil, f.applyErr
 	}
 	f.applied = append(f.applied, cfg)
-	removed := computeRemoved(old, cfg.Tables)
-	f.mu.Unlock()
-	if onPreRemove != nil && len(removed) > 0 {
-		onPreRemove(ctx, removed)
-	}
 	return old, nil
 }
 
@@ -583,5 +578,273 @@ func TestAgentConfig_RunHookSyncsBeforeWorkers(t *testing.T) {
 				t.Errorf("request paths = %v, want [/v1/hello]", paths)
 			}
 		})
+	}
+}
+
+type staticMeta struct {
+	rows [][2]string
+}
+
+func (m *staticMeta) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+	return &fakeRows{rows: append([][2]string(nil), m.rows...)}, nil
+}
+
+func TestAgentConfig_RunHealsInstallDriftWithoutVersionBump(t *testing.T) {
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 5,
+		Channels:      []wire.ChannelConfig{},
+		Tables: []wire.TableConfig{
+			{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{},
+	}
+	hub := newConfigHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/hello":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(wire.HelloResponse{
+				ServerTime:    time.Date(2026, 12, 16, 1, 2, 3, 0, time.UTC),
+				ConfigVersion: 5,
+				NodeStatus:    "active",
+				RetryAfterS:   map[string]int{},
+			})
+		case "/v1/config":
+			writeConfigOK(t, w, cfg)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	store := &fakeConfigStore{}
+	cap := &fakeCapture{installErrs: map[string]error{"public.a": errors.New("transient ddl error")}}
+	opts := testOptions(hub.URL())
+	opts.Capture = cap
+	sl := &recordSleeper{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sl.onSleep = cancelAfter(cancel, 2)
+	opts.Sleeper = sl
+	opts.Clock = &clock.Fake{T: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.config.store = store
+	a.meta = &staticMeta{rows: [][2]string{{"config_version", "5"}}}
+
+	// Seed install drift via a failed Install during SyncConfig.
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.a"); !ok || v != 1 {
+		t.Fatalf("gauge public.a after failed install = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Clear the injected error; next Run tick has the same config_version and
+	// no config_changed directive, so it must self-heal without calling /v1/config.
+	cap.mu.Lock()
+	cap.installErrs = nil
+	cap.mu.Unlock()
+	if err := a.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	installs, removes := cap.calls()
+	if !reflect.DeepEqual(installs, []string{"public.a", "public.a"}) {
+		t.Errorf("installs = %v, want [public.a public.a]", installs)
+	}
+	if len(removes) != 0 {
+		t.Errorf("removes = %v, want none", removes)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.a"); !ok || v != 0 {
+		t.Errorf("gauge public.a after Run self-heal = (%v, %v), want (0, true)", v, ok)
+	}
+	for _, req := range hub.requests()[1:] {
+		if req.Path == "/v1/config" {
+			t.Errorf("Run fetched /v1/config unexpectedly when config_version was unchanged")
+		}
+	}
+}
+
+func TestAgentConfig_RemoveDriftHealsWithoutChurningHealthyTables(t *testing.T) {
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 2,
+		Channels:      []wire.ChannelConfig{},
+		Tables: []wire.TableConfig{
+			{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{},
+	}
+	hub := newConfigHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		writeConfigOK(t, w, cfg)
+	})
+	store := &fakeConfigStore{old: []tableRow{
+		{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		{Table: "public.b", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+	}}
+	cap := &fakeCapture{removeErrs: map[string]error{"public.b": errors.New("lock timeout")}}
+	a := newConfigTestAgent(t, hub.URL(), store, cap)
+
+	// First sync removes public.b and fails; public.a is unchanged.
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.b"); !ok || v != 1 {
+		t.Fatalf("gauge public.b after failed remove = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Simulate committed config from first sync: public.b is no longer in hs_table.
+	store.mu.Lock()
+	store.old = []tableRow{
+		{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+	}
+	store.mu.Unlock()
+	cap.mu.Lock()
+	cap.removeErrs = nil
+	cap.mu.Unlock()
+
+	// Second sync (200 OK) must retry public.b removal without reinstalling healthy public.a.
+	cfg.ConfigVersion = 3
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("second SyncConfig: %v", err)
+	}
+	installs, removes := cap.calls()
+	if len(installs) != 0 {
+		t.Errorf("installs = %v, want none (healthy table must not churn on remove drift)", installs)
+	}
+	if !reflect.DeepEqual(removes, []string{"public.b", "public.b"}) {
+		t.Errorf("removes = %v, want [public.b public.b]", removes)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.b"); !ok || v != 0 {
+		t.Errorf("gauge public.b after retry = (%v, %v), want (0, true)", v, ok)
+	}
+	if a.config.hasDrift() {
+		t.Errorf("driftTables still non-empty after remove drift healed")
+	}
+}
+
+func TestAgentConfig_RemoveDriftSkippedWhenTableReAdded(t *testing.T) {
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 2,
+		Channels:      []wire.ChannelConfig{},
+		Tables: []wire.TableConfig{
+			{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{},
+	}
+	hub := newConfigHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		writeConfigOK(t, w, cfg)
+	})
+	store := &fakeConfigStore{old: []tableRow{
+		{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		{Table: "public.b", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+	}}
+	cap := &fakeCapture{removeErrs: map[string]error{"public.b": errors.New("lock timeout")}}
+	a := newConfigTestAgent(t, hub.URL(), store, cap)
+
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+
+	// Re-add public.b in the next config; reconcileRemoved must not drop it,
+	// and reconcileInstalled must install it and clear its drift.
+	store.mu.Lock()
+	store.old = []tableRow{
+		{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+	}
+	store.mu.Unlock()
+	cap.mu.Lock()
+	cap.removeErrs = nil
+	cap.mu.Unlock()
+	cfg.ConfigVersion = 3
+	cfg.Tables = append(cfg.Tables, wire.TableConfig{
+		Table: "public.b", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"},
+	})
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("second SyncConfig: %v", err)
+	}
+	installs, removes := cap.calls()
+	if !reflect.DeepEqual(removes, []string{"public.b"}) {
+		t.Errorf("removes = %v, want [public.b] (re-added table must not be dropped)", removes)
+	}
+	if !reflect.DeepEqual(installs, []string{"public.b"}) {
+		t.Errorf("installs = %v, want [public.b]", installs)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.b"); !ok || v != 0 {
+		t.Errorf("gauge public.b after re-add = (%v, %v), want (0, true)", v, ok)
+	}
+	if a.config.hasDrift() {
+		t.Errorf("driftTables still non-empty after re-add install succeeded")
+	}
+}
+
+func TestAgentConfig_304HealsDriftedOps(t *testing.T) {
+	status := http.StatusOK
+	cfg := &wire.ConfigResponse{
+		ConfigVersion: 4,
+		Channels:      []wire.ChannelConfig{},
+		Tables: []wire.TableConfig{
+			{Table: "public.a", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+		},
+		Routes: []wire.RouteConfig{},
+	}
+	hub := newConfigHub(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		if status == http.StatusNotModified {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		writeConfigOK(t, w, cfg)
+	})
+	store := &fakeConfigStore{old: []tableRow{
+		{Table: "public.b", Channel: "trading", CaptureMode: "row", PKCols: []string{"id"}},
+	}}
+	cap := &fakeCapture{
+		installErrs: map[string]error{"public.a": errors.New("table missing")},
+		removeErrs:  map[string]error{"public.b": errors.New("lock timeout")},
+	}
+	a := newConfigTestAgent(t, hub.URL(), store, cap)
+	a.meta = &staticMeta{rows: [][2]string{{"config_version", "4"}}}
+
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("first SyncConfig: %v", err)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.a"); !ok || v != 1 {
+		t.Fatalf("gauge public.a = (%v, %v), want (1, true)", v, ok)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.b"); !ok || v != 1 {
+		t.Fatalf("gauge public.b = (%v, %v), want (1, true)", v, ok)
+	}
+
+	status = http.StatusNotModified
+	cap.mu.Lock()
+	cap.installErrs = nil
+	cap.removeErrs = nil
+	cap.mu.Unlock()
+
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("second SyncConfig (304): %v", err)
+	}
+	installs, removes := cap.calls()
+	if !reflect.DeepEqual(installs, []string{"public.a", "public.a"}) {
+		t.Errorf("installs = %v, want [public.a public.a]", installs)
+	}
+	if !reflect.DeepEqual(removes, []string{"public.b", "public.b"}) {
+		t.Errorf("removes = %v, want [public.b public.b]", removes)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.a"); !ok || v != 0 {
+		t.Errorf("gauge public.a after 304 = (%v, %v), want (0, true)", v, ok)
+	}
+	if v, ok := gaugeValue(t, a.registry, "hubsync_capture_drift", "public.b"); !ok || v != 0 {
+		t.Errorf("gauge public.b after 304 = (%v, %v), want (0, true)", v, ok)
+	}
+	if a.config.hasDrift() {
+		t.Errorf("driftTables still non-empty after 304 heal")
+	}
+
+	// Third 304 with no drift should perform no capture operations.
+	if err := a.SyncConfig(context.Background()); err != nil {
+		t.Fatalf("third SyncConfig (304): %v", err)
+	}
+	installs, removes = cap.calls()
+	if len(installs) != 2 || len(removes) != 2 {
+		t.Errorf("after clean 304: installs=%v removes=%v, want 2 each", installs, removes)
 	}
 }

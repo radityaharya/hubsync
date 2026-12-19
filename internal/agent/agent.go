@@ -318,6 +318,8 @@ func (a *Agent) Run(ctx context.Context) error {
 						"error", syncErr,
 					)
 				}
+			} else if a.hasCaptureDrift() {
+				a.reconcileDrifted(ctx)
 			}
 			if loading {
 				if loadErr := a.Load(ctx); loadErr != nil && ctx.Err() == nil {
