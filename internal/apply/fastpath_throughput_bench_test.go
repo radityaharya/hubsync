@@ -13,7 +13,7 @@ import (
 )
 
 // TestApply_FastPathThroughput is a performance assertion (fast path at least
-// 2x sequential on 100,000 rows). It needs a quiet machine, so it builds only
+// 1.2x sequential on 100,000 rows). It needs a quiet machine, so it builds only
 // with -tags 'integration bench' and runs in the Benchmarks workflow, not in
 // make itest.
 func TestApply_FastPathThroughput(t *testing.T) {
@@ -66,7 +66,7 @@ func TestApply_FastPathThroughput(t *testing.T) {
 	t.Logf("PERF name=apply_fast_path_speedup value=%.6g unit=x better=higher gate=true", fastRate/seqRate)
 	t.Logf("PERF name=apply_fast_path_rows_per_s value=%.6g unit=rows/s better=higher gate=false", fastRate)
 	t.Logf("PERF name=apply_sequential_rows_per_s value=%.6g unit=rows/s better=higher gate=false", seqRate)
-	if fastRate < 2*seqRate {
-		t.Fatalf("fast path %.0f rows/s < 2x sequential %.0f rows/s", fastRate, seqRate)
+	if fastRate < 1.2*seqRate {
+		t.Fatalf("fast path %.0f rows/s < 1.2x sequential %.0f rows/s", fastRate, seqRate)
 	}
 }

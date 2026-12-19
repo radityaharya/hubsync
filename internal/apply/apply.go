@@ -312,6 +312,8 @@ type tableMeta struct {
 
 	fastMu sync.RWMutex
 	fast   map[string]string // column-set signature -> upsert SQL
+
+	seqUpsert map[string]string // column-set signature -> single-row upsert SQL (sequential path)
 }
 
 // Apply applies ONE batch from dec in ONE transaction (spec section 8). The
@@ -615,15 +617,59 @@ func (a *Applier) applySequentialWithTally(ctx context.Context, tx pgx.Tx, table
 			}
 			return nil
 		}
+		pend := &rowBatch{tx: tx}
 		for _, r := range chunk {
-			if err := a.applyRow(ctx, tx, r, tally, cfgVer); err != nil {
+			if err := a.applyRow(ctx, tx, r, tally, cfgVer, pend); err != nil {
+				// Rows queued before this one must fail first if they fail, so
+				// the error a caller sees is the same as with row-at-a-time apply.
+				if ferr := pend.flush(ctx); ferr != nil {
+					return ferr
+				}
 				return err
 			}
+		}
+		if err := pend.flush(ctx); err != nil {
+			return err
 		}
 	}
 }
 
-func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *conflictTally, cfgVer string) error {
+// rowBatch pipelines the plain upsert and delete statements of consecutive
+// rows through one round trip. Statements run in queue order on the same
+// connection, so the result equals row-at-a-time execution; the first error
+// stops the rest exactly as it would have.
+type rowBatch struct {
+	tx     pgx.Tx
+	batch  pgx.Batch
+	tables []string
+}
+
+func (b *rowBatch) add(table, stmt, arg string) {
+	b.batch.Queue(stmt, arg)
+	b.tables = append(b.tables, table)
+}
+
+func (b *rowBatch) flush(ctx context.Context) error {
+	if len(b.tables) == 0 {
+		return nil
+	}
+	br := b.tx.SendBatch(ctx, &b.batch)
+	var first error
+	for _, table := range b.tables {
+		if _, err := br.Exec(); err != nil {
+			first = fmt.Errorf("apply: table %s: %w", table, err)
+			break
+		}
+	}
+	if cerr := br.Close(); first == nil && cerr != nil {
+		first = fmt.Errorf("apply: batch close: %w", cerr)
+	}
+	b.batch = pgx.Batch{}
+	b.tables = b.tables[:0]
+	return first
+}
+
+func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *conflictTally, cfgVer string, pend *rowBatch) error {
 	meta, err := a.metaFor(ctx, tx, r.tableName, cfgVer)
 	if err != nil {
 		return err
@@ -638,6 +684,10 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *c
 	}
 
 	if meta.LWW {
+		// LWW decisions depend on each statement's result: drain the queue.
+		if err := pend.flush(ctx); err != nil {
+			return err
+		}
 		if r.op == "D" {
 			return lwwDeleteError(r.tableName, r.pk)
 		}
@@ -688,9 +738,7 @@ func (a *Applier) applyRow(ctx context.Context, tx pgx.Tx, r stagedRow, tally *c
 	default:
 		return fmt.Errorf("%w: invalid op %q", wire.ErrBadBatch, r.op)
 	}
-	if _, err := tx.Exec(ctx, stmt, arg); err != nil {
-		return fmt.Errorf("apply: table %s: %w", r.tableName, err)
-	}
+	pend.add(r.tableName, stmt, arg)
 	return nil
 }
 
@@ -925,6 +973,24 @@ func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error
 	if len(cols) == 0 {
 		return "", fmt.Errorf("%w: row has no writable columns", wire.ErrApplyFailed)
 	}
+	sig := strings.Join(cols, "\x00")
+	m.fastMu.RLock()
+	q := m.seqUpsert[sig]
+	m.fastMu.RUnlock()
+	if q != "" {
+		return q, nil
+	}
+	q = m.buildUpsertSQL(cols)
+	m.fastMu.Lock()
+	if m.seqUpsert == nil {
+		m.seqUpsert = make(map[string]string)
+	}
+	m.seqUpsert[sig] = q
+	m.fastMu.Unlock()
+	return q, nil
+}
+
+func (m *tableMeta) buildUpsertSQL(cols []string) string {
 	quotedCols := make([]string, len(cols))
 	selectExprs := make([]string, len(cols))
 	setExprs := make([]string, 0, len(cols))
@@ -950,7 +1016,7 @@ func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error
 		b.WriteString("DO UPDATE SET ")
 		b.WriteString(strings.Join(setExprs, ", "))
 	}
-	return b.String(), nil
+	return b.String()
 }
 
 // updatable reports whether column c belongs in an ON CONFLICT DO UPDATE SET

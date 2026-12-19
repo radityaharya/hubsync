@@ -26,7 +26,7 @@ Run it: Actions tab, Benchmarks, "Run workflow", or `gh workflow run bench.yml -
 | --- | --- | --- |
 | `capture_row_ratio` (row capture vs plain insert), median of 5 alternating rounds | at most 3.75x | The spec target is 3x on a quiet host. The same unchanged code measured 2.65x to 3.32x on runners, so 3.75x keeps real regressions visible without flaking. |
 | `hs_applying_vs_flag_only` | at most 1.5x | Migration 00011 made `hs_applying()` inlinable: measured 1.03x to 1.24x, and about 7.7x faster than the table lookup before. |
-| `apply_fast_path_speedup` (fast vs sequential) | at least 2x | |
+| `apply_fast_path_speedup` (fast vs sequential) | at least 1.2x | Sequential path pipelines row statements (SendBatch): 992 to 16,100 rows/s, fast path 22,300 rows/s, speedup 1.4x on two runs. |
 | `commit_ticket_overhead_ratio` | history-gated at 25% | Median of 3 alternating rounds of 16 workers: deferred-lock bare insert rate divided by captured commit-ticket rate. Self-normalized so shared runner VM speed does not trip the gate. |
 | `commit_ticket_commits_per_s` | above 100 (fixed) | Informational in `perfreport`: raw commits/s varies >2x across GitHub runner VMs, so only the fixed >100 guardrail fails on it. |
 
