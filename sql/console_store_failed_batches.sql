@@ -22,4 +22,5 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) ft ON true
 WHERE b.status = 'failed'
-ORDER BY b.created_at, b.batch_id
+ORDER BY b.created_at DESC, b.batch_id DESC
+LIMIT $1

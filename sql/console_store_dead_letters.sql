@@ -6,3 +6,4 @@ SELECT id,
        jsonb_array_length(rows)::int AS row_count
 FROM hs_dead_letter
 ORDER BY id DESC
+LIMIT $1

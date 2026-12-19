@@ -23,4 +23,6 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) ft ON true
 WHERE b.peer = $1
+  AND (b.status = 'failed' OR (b.status = 'acked' AND b.attempts > 0))
 ORDER BY b.created_at DESC, b.batch_id DESC
+LIMIT $2

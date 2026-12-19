@@ -31,8 +31,14 @@ const (
 	defaultMaxAttempts       = 10
 	maxCompareValueRunes     = 200
 	maxErrorRunes            = 1000
-	queueNote                = "spoke-to-hub lag is reported by agents in hello telemetry when available; otherwise lag is hub-to-spoke only."
-	clockLimitSeconds        = 2.0
+	// Caps for console views that read history tables with no natural per-row
+	// bound (dead letters, failed batches, a spoke's batch events). Each keeps
+	// one admin-pool request and its JSON answer bounded.
+	maxDeadLetters    = 200
+	maxErrorBatches   = 1000
+	maxSpokeEvents    = 200
+	queueNote         = "spoke-to-hub lag is reported by agents in hello telemetry when available; otherwise lag is hub-to-spoke only."
+	clockLimitSeconds = 2.0
 )
 
 var (
@@ -1170,7 +1176,7 @@ func (s *Store) firstBatchRow(ctx context.Context, peer, channel string, fromNo,
 }
 
 func (s *Store) loadPeerBatches(ctx context.Context, peer string) ([]batchInfo, error) {
-	rows, err := s.pool.Query(ctx, sqlPeerBatches, peer)
+	rows, err := s.pool.Query(ctx, sqlPeerBatches, peer, maxSpokeEvents)
 	if err != nil {
 		return nil, fmt.Errorf("console/store: read peer batches: %w", err)
 	}
@@ -1334,6 +1340,9 @@ func (s *Store) buildEvents(ctx context.Context, data *storeData, si *spokeInfo)
 		}
 		return events[i].Message < events[j].Message
 	})
+	if len(events) > maxSpokeEvents {
+		events = events[:maxSpokeEvents]
+	}
 	return events, nil
 }
 
@@ -1541,7 +1550,7 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	if err := s.check(); err != nil {
 		return dto.ErrorsPage{}, err
 	}
-	rows, err := s.pool.Query(ctx, sqlFailedBatches)
+	rows, err := s.pool.Query(ctx, sqlFailedBatches, maxErrorBatches)
 	if err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read failed batches: %w", err)
 	}
@@ -1567,7 +1576,7 @@ func (s *Store) Errors(ctx context.Context) (dto.ErrorsPage, error) {
 	}
 	rows.Close()
 
-	deadRows, err := s.pool.Query(ctx, sqlDeadLetters)
+	deadRows, err := s.pool.Query(ctx, sqlDeadLetters, maxDeadLetters)
 	if err != nil {
 		return dto.ErrorsPage{}, fmt.Errorf("console/store: read dead letters: %w", err)
 	}

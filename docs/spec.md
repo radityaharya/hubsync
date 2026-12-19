@@ -964,6 +964,8 @@ hub:                             # used when role: hub
 
 The hub's `node_id` is always `hub`; spoke node ids must differ from it.
 
+Console reads of growing history tables are bounded so one request cannot scale with the table: the Errors view returns at most the newest 200 dead letters and newest 1000 failed batches, Overview groups at most the newest 1000 failed batches, and a spoke detail event log returns at most the newest 200 events read from at most the newest 200 batches that can produce one (failed, or acked after at least one attempt). Older dead letters and failed batches remain in PostgreSQL and are available through the admin CLI.
+
 Database-level settings written by `hubsync admin init`: `hubsync.node_id`, `hubsync.max_txn_rows` (500000), `hubsync.cross_channel` (`reject`). `admin init` also records `hs_meta.applying_role` (the role running init), which limits `hubsync.applying = on` to that role; migration 00009 records it for fresh installs, and re-running `admin init` upgrades existing installs (doctor warns until then). Since migration 00011 the role is compiled into `hs_applying()`; a trigger on `hs_meta` regenerates the function whenever `applying_role` changes, so no restart or reconnect is needed.
 
 ### PostgreSQL settings
