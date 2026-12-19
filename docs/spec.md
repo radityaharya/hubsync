@@ -815,7 +815,7 @@ The column list is cached per table from `pg_attribute`, excluding generated and
 
 Rows are applied one statement per row, in commit-number and `seq` order, exactly as the origin wrote them. The applier uses it:
 
-- always for tables with a unique constraint or exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
+- always for tables with a unique constraint, a unique index (including a partial unique index) or an exclusion constraint besides the primary key, because the order of intermediate states can matter there (for example two rows swapping a unique code);
 - for the whole batch, once, when the fast path raises `unique_violation` or `exclusion_violation`: roll back, then retry the batch on the sequential path in a new transaction.
 
 If any table in a batch needs the sequential path, the whole batch (all tables) is applied sequentially in commit order. Mixing the paths is not allowed: a sequential parent's replayed `DELETE` could cascade away rows that a fast child table wrote for a later transaction.
@@ -1330,7 +1330,7 @@ Design estimates. The measured hub apply rate on the development host was 8,554 
 | --- | --- | --- | --- |
 | Ordering logic skips or reorders writes | Silent data loss or wrong final values | Commit ticket (section 5); T-ORD tests; simulator commit-order invariant I4 | mitigated |
 | Commit ticket ceiling reached | Capturing commits queue up | Batched HHT writes; one hub commit per batch; `hubsync_commit_ticket_waiters` alert; ceiling measured at 1,340 to 3,000 commits/s | mitigated |
-| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints; automatic fallback; T-APPLY-6 property test | mitigated |
+| Fast path differs from sequential apply | Wrong final state in rare constraint cases | Sequential path for tables with secondary unique constraints or unique indexes and exclusion constraints; automatic fallback; T-APPLY-6 property test | mitigated |
 | Stocktake burst delays sales | Late sales data at head office | Channels, reserved workers, `429 channel_busy` (section 14); T-CHAN-1 | mitigated |
 | Cross-channel transactions rejected | Application errors after rollout | `admin plan` reports the layout; `split` for unrelated channels | depends on the application's channel layout |
 | Trigger overhead on hot tables | Slower application writes | Statement mode for bulk tables; capture ratio gated in CI | mitigated |

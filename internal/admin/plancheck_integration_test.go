@@ -645,6 +645,42 @@ routes:
 			},
 		},
 		{
+			name: "secondary unique index warning",
+			ddl: `CREATE TABLE public.uq_idx (id int PRIMARY KEY, code text);
+CREATE UNIQUE INDEX uq_idx_code_key ON public.uq_idx (code);`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.uq_idx:
+    channel: c
+routes:
+  - tables: [public.uq_idx]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "unique_secondary", table: "public.uq_idx", contains: []string{"unique index", "uq_idx_code_key"}},
+			},
+		},
+		{
+			name: "partial secondary unique index warning",
+			ddl: `CREATE TABLE public.uq_partial (id int PRIMARY KEY, code text, active boolean NOT NULL);
+CREATE UNIQUE INDEX uq_partial_active_code ON public.uq_partial (code) WHERE active;`,
+			yaml: `version: 1
+channels:
+  c: {}
+tables:
+  public.uq_partial:
+    channel: c
+routes:
+  - tables: [public.uq_partial]
+    flows: [store->hub]
+`,
+			want: []wantProblem{
+				{severity: admin.SeverityWarning, code: "unique_secondary", table: "public.uq_partial", contains: []string{"partial unique index", "uq_partial_active_code"}},
+			},
+		},
+		{
 			name: "table without enabled route warning",
 			ddl:  `CREATE TABLE public.nr (id int PRIMARY KEY)`,
 			yaml: `version: 1
@@ -739,6 +775,77 @@ routes:
 	}
 	if ch, tb, rt := syncCounts(t, pool); ch != 1 || tb != 1 || rt != 1 {
 		t.Errorf("counts after apply = %d/%d/%d, want 1/1/1", ch, tb, rt)
+	}
+}
+
+func TestM2Plancheck_UniqueIndexWarningAllowsApply(t *testing.T) {
+	tests := []struct {
+		name         string
+		ddl          string
+		table        string
+		wantKind     string
+		wantIndexKey string
+	}{
+		{
+			name: "plain unique index",
+			ddl: `CREATE TABLE public.uq_idx_apply (id int PRIMARY KEY, code text);
+CREATE UNIQUE INDEX uq_idx_apply_code_key ON public.uq_idx_apply (code);`,
+			table:        "public.uq_idx_apply",
+			wantKind:     "unique index",
+			wantIndexKey: "uq_idx_apply_code_key",
+		},
+		{
+			name: "partial unique index",
+			ddl: `CREATE TABLE public.uq_partial_apply (id int PRIMARY KEY, code text, active boolean NOT NULL);
+CREATE UNIQUE INDEX uq_partial_apply_code ON public.uq_partial_apply (code) WHERE active;`,
+			table:        "public.uq_partial_apply",
+			wantKind:     "partial unique index",
+			wantIndexKey: "uq_partial_apply_code",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testutil.NewMigratedDB(t, "hub")
+			ctx := context.Background()
+			plancheckExec(t, pool, tc.ddl)
+			f := syncParse(t, `version: 1
+channels:
+  c: {}
+tables:
+  `+tc.table+`:
+    channel: c
+routes:
+  - tables: [`+tc.table+`]
+    flows: [hub->store]
+`)
+			plan, err := admin.Plan(ctx, pool, f)
+			if err != nil {
+				t.Fatalf("Plan: %v", err)
+			}
+			assertProblems(t, plan.Problems, []wantProblem{{
+				severity: admin.SeverityWarning,
+				code:     "unique_secondary",
+				table:    tc.table,
+				contains: []string{tc.wantKind, tc.wantIndexKey, "sequential path"},
+			}})
+			if plan.Blocked || !plan.NeedsConfirm {
+				t.Fatalf("Plan Blocked/NeedsConfirm = %v/%v, want false/true (new route to store only)", plan.Blocked, plan.NeedsConfirm)
+			}
+
+			res, err := admin.Apply(ctx, pool, f, admin.ApplyOptions{Confirm: true})
+			if err != nil {
+				t.Fatalf("Apply with warning: %v", err)
+			}
+			if res.NoChange || res.ConfigVersion != 1 {
+				t.Errorf("Apply result = %+v, want change at version 1", res)
+			}
+			if v := syncVersion(t, pool); v != 1 {
+				t.Errorf("config_version = %d, want 1", v)
+			}
+			if ch, tb, rt := syncCounts(t, pool); ch != 1 || tb != 1 || rt != 1 {
+				t.Errorf("counts after apply = %d/%d/%d, want 1/1/1", ch, tb, rt)
+			}
+		})
 	}
 }
 

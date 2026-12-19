@@ -145,6 +145,13 @@ First public version.
   `CAST(... AS ...)`) before a JSON key operator, so a filter such as
   `(o.row_data)->>'missing'` is rejected with `filter_unknown_column` instead
   of bypassing the check.
+- `admin plan` warns (`unique_secondary`) about plain secondary unique
+  indexes, including partial unique indexes (`CREATE UNIQUE INDEX`), in
+  addition to unique and exclusion constraints
+  (`sql/admin_plancheck_unique.sql`). The applier already takes the sequential
+  path for any non-primary unique index; before, a table whose only secondary
+  uniqueness came from a unique index got no plan warning. Backing indexes of
+  unique and exclusion constraints are not reported twice.
 
 ### Upgrade notes
 
