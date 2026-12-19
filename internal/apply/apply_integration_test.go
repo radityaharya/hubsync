@@ -7,12 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -841,5 +843,98 @@ func TestApply_ContextCancelIsUnavailable(t *testing.T) {
 	}
 	if got := mustCount(t, pool, `SELECT count(*) FROM app.items`); got != 0 {
 		t.Fatalf("items count = %d, want 0", got)
+	}
+}
+
+// TestApply_ConcurrentFastPathBatchesOnSharedKeys applies several batches that
+// all write the same keys, staged in different orders, at the same time on the
+// fast path (UPDATE then INSERT in one statement). In local runs no attempt was
+// aborted: the staged rows are collapsed with DISTINCT ON (pk), so every batch
+// reaches the UPDATE in key order whatever order it arrived in. The test guards
+// that: if a change makes two batches lock in different orders, a deadlock must
+// only ever be reported as unavailable, retrying must finish every batch, and no
+// row may end up with a value no batch wrote.
+func TestApply_ConcurrentFastPathBatchesOnSharedKeys(t *testing.T) {
+	const (
+		nBatches = 6
+		nKeys    = 1500
+	)
+	pool := setupDB(t)
+	mustExec(t, pool, `CREATE TABLE app.shared (id bigint PRIMARY KEY, name text NOT NULL)`)
+	mustExec(t, pool, `INSERT INTO app.shared SELECT g, 'seed' FROM generate_series(1, $1) g`, nKeys)
+	registerTable(t, pool, "app.shared", "trading", "id")
+
+	bodies := make([][]byte, nBatches)
+	for b := 0; b < nBatches; b++ {
+		rows := make([]batchRow, 0, nKeys)
+		for i := 0; i < nKeys; i++ {
+			// Batch 0 ascending, batch 1 descending, the rest strided.
+			var id int
+			switch {
+			case b == 0:
+				id = i + 1
+			case b == 1:
+				id = nKeys - i
+			default:
+				id = (i*(2*b+1))%nKeys + 1
+			}
+			rows = append(rows, batchRow{c: 1, seq: int64(i + 1), table: "app.shared", op: "U",
+				pk:  fmt.Sprintf(`{"id":%d}`, id),
+				row: fmt.Sprintf(`{"id":%d,"name":"b%d"}`, id, b)})
+		}
+		bodies[b] = encodeBatch(t, header(uuid.New(), 0, 1, 1, nKeys), rows...)
+	}
+
+	var wg sync.WaitGroup
+	var fast, retries atomic.Int64
+	errs := make(chan error, nBatches)
+	start := make(chan struct{})
+	for b := 0; b < nBatches; b++ {
+		wg.Add(1)
+		go func(b int) {
+			defer wg.Done()
+			ap := newApplier(t, pool)
+			<-start
+			for attempt := 0; attempt < 20; attempt++ {
+				res, err := ap.Apply(context.Background(), testPeer, wire.NewDecoder(bytes.NewReader(bodies[b])))
+				if err == nil {
+					if res != apply.Applied {
+						errs <- fmt.Errorf("batch %d result %q, want applied", b, res)
+					}
+					if ap.LastPath() == "fast" {
+						fast.Add(1)
+					}
+					return
+				}
+				if !errors.Is(err, wire.ErrUnavailable) || errors.Is(err, wire.ErrApplyFailed) {
+					errs <- fmt.Errorf("batch %d: %w, want only unavailable (deadlock) errors", b, err)
+					return
+				}
+				retries.Add(1)
+			}
+			errs <- fmt.Errorf("batch %d still unavailable after 20 attempts", b)
+		}(b)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	t.Logf("%d of %d batches took the fast path; %d attempts were aborted as unavailable", fast.Load(), nBatches, retries.Load())
+	if fast.Load() == 0 {
+		t.Fatal("no batch took the fast path, so this test did not exercise its lock order")
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM hs_applied_batch`); got != nBatches {
+		t.Fatalf("hs_applied_batch rows = %d, want %d", got, nBatches)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.shared`); got != nKeys {
+		t.Fatalf("rows = %d, want %d", got, nKeys)
+	}
+	if got := mustCount(t, pool, `SELECT count(*) FROM app.shared WHERE name !~ '^b[0-5]$'`); got != 0 {
+		t.Fatalf("%d rows hold a value no batch wrote", got)
 	}
 }
