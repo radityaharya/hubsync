@@ -56,6 +56,11 @@ First public version.
 - CI's short simulation runs the real-Postgres simulator (`make sim-db`, 3
   seeds) against a PostgreSQL 18 service; `make sim` remains the in-memory
   skeleton.
+- The simulator's I7 partition check decides which daily partitions are old
+  from each database's UTC date instead of the simulated world clock (which
+  stays at 2026-01-01). Before, partitions and `hs_txn` rows stamped with the
+  database's current date were treated as future and skipped, so I7 passed
+  without checking real old partitions.
 - A last-write-wins row relayed by the hub keeps float `-0`, a JSON null in a
   `jsonb` column and an XML declaration, as a captured row does. Before, the
   relay wrote plain `to_jsonb` of the hub's row and the other stores lost them.
