@@ -205,7 +205,11 @@ func (a *Admission) TryAcquire(node, channel string) (release func(), ok bool, r
 // at once, since waiting cannot help it. Metrics count one result per call, not
 // one per wake-up.
 func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWait time.Duration) (release func(), ok bool, retryAfter time.Duration) {
-	deadline := a.clk.Now().Add(maxWait)
+	// The wait itself runs on real time: the injected clock only dates the
+	// priority markers, and a frozen test clock must not turn the wait into a
+	// loop that never ends.
+	expired := time.NewTimer(maxWait)
+	defer expired.Stop()
 	parked := false
 	defer func() {
 		if parked {
@@ -225,8 +229,7 @@ func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWa
 			a.noteResult(channel, "admitted")
 			return release, true, 0
 		}
-		left := deadline.Sub(a.clk.Now())
-		if retryAfter == pairBusyRetry || left <= 0 {
+		if retryAfter == pairBusyRetry || maxWait <= 0 {
 			a.noteResult(channel, admissionRejection(retryAfter))
 			return nil, false, retryAfter
 		}
@@ -238,13 +241,23 @@ func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWa
 		}
 		// A release wakes the wait, but a priority marker expiring or the pool
 		// growing does not, so the wait also re-checks every admissionRecheck.
-		timer := time.NewTimer(min(left, admissionRecheck))
+		recheck := time.NewTimer(admissionRecheck)
 		select {
 		case <-changed:
-			timer.Stop()
-		case <-timer.C:
+			recheck.Stop()
+		case <-recheck.C:
+		case <-expired.C:
+			recheck.Stop()
+			// One last try: a slot may have freed, or a marker expired, in the
+			// instant the deadline passed.
+			if release, ok, retryAfter = a.tryAcquire(node, channel, false); ok {
+				a.noteResult(channel, "admitted")
+				return release, true, 0
+			}
+			a.noteResult(channel, admissionRejection(retryAfter))
+			return nil, false, retryAfter
 		case <-ctx.Done():
-			timer.Stop()
+			recheck.Stop()
 			return nil, false, retryAfter
 		}
 	}
