@@ -86,7 +86,8 @@ func TestJanitorIsLockTimeout(t *testing.T) {
 		{name: "plain error", err: errors.New("boom"), want: false},
 		{name: "lock timeout", err: lock, want: true},
 		{name: "wrapped lock timeout", err: fmt.Errorf("step: %w", lock), want: true},
-		{name: "other pg error", err: &pgconn.PgError{Code: "40P01"}, want: false},
+		{name: "deadlock", err: &pgconn.PgError{Code: "40P01"}, want: true},
+		{name: "other pg error", err: &pgconn.PgError{Code: "23505"}, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

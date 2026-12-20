@@ -440,7 +440,11 @@ func (j *Janitor) logDayError(op string, day time.Time, err error) {
 		"day", day.Format(dateLayout), "error", err)
 }
 
+// isLockTimeout reports lock contention that a later pass can retry: the lock
+// timeout (55P03), or a deadlock (40P01) with a reader that takes hs_txn and
+// then hs_outbox, the opposite of the janitor's order. The janitor's transaction
+// is rolled back in both cases, so the day is untouched.
 func isLockTimeout(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
+	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01")
 }

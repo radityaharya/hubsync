@@ -782,3 +782,59 @@ func TestRunOnce_OrderAndErrorIsolation(t *testing.T) {
 		t.Errorf("%d acked hs_batch rows remain after cleanup", remaining)
 	}
 }
+
+// A reader that locks hs_txn and then hs_outbox (the pull poll does) crosses the
+// janitor, which holds hs_outbox exclusively once its first detach ran and then
+// waits for hs_txn. PostgreSQL ends the cycle with 40P01; the janitor must treat
+// that as contention and retry the day next pass, like a lock timeout, not fail
+// the whole purge.
+func TestPurge_DeadlockWithReaderRetainsDay(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.NewMigratedDB(t, "hub")
+	base := dbToday(t, pool)
+	fake := &clock.Fake{T: base}
+	j := newJanitor(t, pool, fake, 3)
+
+	day := base.AddDate(0, 0, -2)
+	purgeEnsureDay(t, ctx, pool, day)
+	purgeSeedDay(t, ctx, pool, day, "trading", 10, 1)
+	seen := base
+	purgeAddPeer(t, ctx, pool, "store1", "store", "active", &seen)
+	purgeSetCursor(t, ctx, pool, "store1", "trading", 10)
+
+	reader := concConnect(t, ctx, testutil.DSN(t, pool))
+	if _, err := reader.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatalf("begin reader: %v", err)
+	}
+	t.Cleanup(func() { _, _ = reader.Exec(context.Background(), "ROLLBACK") })
+	if _, err := reader.Exec(ctx, `SELECT count(*) FROM hs_txn`); err != nil {
+		t.Fatalf("reader hs_txn: %v", err)
+	}
+
+	type result struct {
+		retained map[string]string
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, retained, err := j.PurgePartitions(ctx)
+		done <- result{retained, err}
+	}()
+	// Let the janitor reach its second detach and block on the reader's hs_txn
+	// lock before the reader asks for hs_outbox, so the janitor is the one whose
+	// deadlock check fires first.
+	time.Sleep(500 * time.Millisecond)
+	go func() { _, _ = reader.Exec(ctx, `SELECT count(*) FROM hs_outbox`) }()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("PurgePartitions = %v, want the deadlocked day retained for the next pass", r.err)
+		}
+		if got := r.retained[dayKey(day)]; got != "lock_timeout" {
+			t.Fatalf("Retained[%s] = %q, want lock_timeout", dayKey(day), got)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("PurgePartitions never returned")
+	}
+}

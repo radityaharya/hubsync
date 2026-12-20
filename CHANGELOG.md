@@ -215,6 +215,13 @@ First public version.
   epoch is exactly what the receiver wanted. It now goes back to `ready` with
   its attempts cleared in the same statement.
 
+- The janitor treats a deadlock (40P01) with a reader like a lock timeout: the
+  day rolls back and is retried on the next pass instead of failing the purge.
+  The pull cut locks `hs_txn` then `hs_outbox`, the janitor's detach the other
+  way round; this is the likely cause of the one `detach hs_txn_...: deadlock
+  detected` failure seen on PG16 CI. The test holds a reader on `hs_txn` and
+  asks for `hs_outbox` while the janitor waits.
+
 - The apply collapse groups every table by the decoded key columns, not only
   tables whose key type was known to spell one value several ways. With the
   `UPDATE ... FROM` split, an `int` key spelled `1` in one change and `"1"` in
