@@ -824,7 +824,14 @@ func TestPurge_DeadlockWithReaderRetainsDay(t *testing.T) {
 	// lock before the reader asks for hs_outbox, so the janitor is the one whose
 	// deadlock check fires first.
 	time.Sleep(500 * time.Millisecond)
-	go func() { _, _ = reader.Exec(ctx, `SELECT count(*) FROM hs_outbox`) }()
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = reader.Exec(ctx, `SELECT count(*) FROM hs_outbox`)
+	}()
+	// The connection is not safe to share: wait for this use before the cleanup
+	// rolls it back, whichever way the test ends.
+	defer func() { <-readerDone }()
 
 	select {
 	case r := <-done:
