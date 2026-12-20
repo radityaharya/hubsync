@@ -1411,3 +1411,37 @@ func TestNext_SingleStatementCutEdges(t *testing.T) {
 		t.Fatalf("drained after cursor: Next = (%+v, %v), want (nil, nil)", b, err)
 	}
 }
+
+// The candidate query looks at a small window first and widens it only while
+// the window ends before max_rows does; the batch must be the same whatever the
+// window, including a limit that falls past the first window and a backlog that
+// ends exactly on a window edge.
+func TestCutter_WindowedCandidatesGiveTheSameBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		txns    int
+		maxRows int64
+		want    int
+	}{
+		{"limit_past_first_window", 700, 500, 500},
+		{"backlog_ends_on_window_edge", 256, 20000, 256},
+		{"backlog_inside_window", 40, 20000, 40},
+		{"limit_inside_first_window", 700, 100, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, ctx := setup(t)
+			mustExec(t, ctx, pool, `INSERT INTO hs_channel (channel, max_rows) VALUES ($1, $2)`, testChannel, tc.maxRows)
+			for i := 1; i <= tc.txns; i++ {
+				seedTxn(t, ctx, pool, testChannel, int64(i), 1)
+			}
+			c := outbox.New(outbox.Options{Pool: pool})
+			b, err := c.Next(ctx, "hub", testChannel)
+			if err != nil || b == nil {
+				t.Fatalf("Next = (%+v, %v)", b, err)
+			}
+			if b.TxnCount != tc.want || b.ToNo != int64(tc.want) || b.FromNo != 0 {
+				t.Fatalf("batch from=%d to=%d txns=%d, want 0..%d with %d txns", b.FromNo, b.ToNo, b.TxnCount, tc.want, tc.want)
+			}
+		})
+	}
+}

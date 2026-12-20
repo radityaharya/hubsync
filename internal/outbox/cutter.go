@@ -36,7 +36,13 @@ const (
 	defaultMaxRows        = int64(20000)
 	defaultMaxBytes       = int64(32 << 20)
 	defaultMaxAttempt int = 10
-	maxLastErrorRunes     = 1000
+
+	// The candidate window of a cut: it starts small and grows by cutWindowGrow
+	// while the window ends before max_rows or max_bytes do.
+	cutWindowStart    = 256
+	cutWindowGrow     = 8
+	cutWindowMax      = 10000
+	maxLastErrorRunes = 1000
 
 	predicateMarker = "/* routing_predicate */"
 )
@@ -282,6 +288,61 @@ func (c *cutter) openBatch(ctx context.Context, peer, channel string) (*Batch, e
 	return &b, nil
 }
 
+// candidateRead is what one run of the candidate query yields.
+type candidateRead struct {
+	ackedNo, lastNo, lastRows int64
+	count                     int
+	gap                       GapInfo
+	// windowSpent: every candidate of the window fit under max_rows and
+	// max_bytes, so the transactions after the window were not looked at.
+	windowSpent bool
+}
+
+func (c *cutter) readCandidates(ctx context.Context, tx pgx.Tx, peer, channel string, window int) (candidateRead, error) {
+	var cr candidateRead
+	rows, err := tx.Query(ctx, sqlCutCandidates, peer, channel, window)
+	if err != nil {
+		return cr, fmt.Errorf("outbox: candidate query: %w", err)
+	}
+	defer rows.Close()
+
+	maxRows, maxBytes := defaultMaxRows, defaultMaxBytes
+	returned := 0
+	limited := false
+	for rows.Next() {
+		var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
+		if err := rows.Scan(&cr.ackedNo, &chMaxRows, &chMaxBytes,
+			&cr.gap.OldestRetained, &cr.gap.HasCursor, &cr.gap.PurgeSeen, &cr.gap.PurgedThrough,
+			&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
+			return cr, fmt.Errorf("outbox: scan candidate: %w", err)
+		}
+		cr.gap.AckedNo = cr.ackedNo
+		if chMaxRows != nil {
+			maxRows = *chMaxRows
+		}
+		if chMaxBytes != nil {
+			maxBytes = *chMaxBytes
+		}
+		if commitNo == nil { // no candidate after the cursor
+			break
+		}
+		returned++
+		// Always take at least the first transaction, however large.
+		if cr.count > 0 && (*rowsSoFar > maxRows || (bytesSoFar != nil && *bytesSoFar > maxBytes)) {
+			limited = true
+			break
+		}
+		cr.lastNo = *commitNo
+		cr.lastRows = *rowsSoFar
+		cr.count++
+	}
+	if err := rows.Err(); err != nil {
+		return cr, fmt.Errorf("outbox: candidate rows: %w", err)
+	}
+	cr.windowSpent = !limited && returned >= window
+	return cr, nil
+}
+
 func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) {
 	var out *Batch
 	var gap *GapInfo
@@ -290,45 +351,19 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		// (sql/outbox_cut_candidates.sql). The gap is re-checked in this same
 		// transaction so a concurrent purge or rewind cannot leave a batch that
 		// skips purged history.
-		rows, err := tx.Query(ctx, sqlCutCandidates, peer, channel)
-		if err != nil {
-			return fmt.Errorf("outbox: candidate query: %w", err)
-		}
-		defer rows.Close()
-
-		var ackedNo, lastNo, lastRows int64
-		var g GapInfo
-		maxRows, maxBytes := defaultMaxRows, defaultMaxBytes
-		count := 0
-		for rows.Next() {
-			var chMaxRows, chMaxBytes, commitNo, rowsSoFar, bytesSoFar *int64
-			if err := rows.Scan(&ackedNo, &chMaxRows, &chMaxBytes,
-				&g.OldestRetained, &g.HasCursor, &g.PurgeSeen, &g.PurgedThrough,
-				&commitNo, &rowsSoFar, &bytesSoFar); err != nil {
-				return fmt.Errorf("outbox: scan candidate: %w", err)
+		var cr candidateRead
+		for window := cutWindowStart; ; window = min(window*cutWindowGrow, cutWindowMax) {
+			var err error
+			if cr, err = c.readCandidates(ctx, tx, peer, channel, window); err != nil {
+				return err
 			}
-			g.AckedNo = ackedNo
-			if chMaxRows != nil {
-				maxRows = *chMaxRows
-			}
-			if chMaxBytes != nil {
-				maxBytes = *chMaxBytes
-			}
-			if commitNo == nil { // no candidate after the cursor
+			// A window that ran out before a limit may hide more transactions
+			// that still fit; a gap or the end of the backlog needs no more.
+			if !cr.windowSpent || window >= cutWindowMax || cr.gap.Gapped() {
 				break
 			}
-			// Always take at least the first transaction, however large.
-			if count > 0 && (*rowsSoFar > maxRows || (bytesSoFar != nil && *bytesSoFar > maxBytes)) {
-				break
-			}
-			lastNo = *commitNo
-			lastRows = *rowsSoFar
-			count++
 		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("outbox: candidate rows: %w", err)
-		}
-		rows.Close()
+		ackedNo, lastNo, lastRows, count, g := cr.ackedNo, cr.lastNo, cr.lastRows, cr.count, cr.gap
 
 		if g.Gapped() {
 			gap = &g

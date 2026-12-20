@@ -215,6 +215,11 @@ First public version.
   epoch is exactly what the receiver wanted. It now goes back to `ready` with
   its attempts cleared in the same statement.
 
+- The batch cut measures the size of 256 candidate transactions first and widens
+  the window only while every candidate fits. It used to measure up to 10,000
+  per cut, which on a backlog of 20 KB rows cost about 570 ms for a batch of 52
+  transactions (a local run on seeded data).
+
 - The fast upsert's `UPDATE` plus `INSERT` split is used only where it gives the
   same rows as `INSERT ... ON CONFLICT DO UPDATE`. A table with a row-level
   `BEFORE INSERT` or `BEFORE UPDATE` trigger, or a `CHECK` or domain on a key

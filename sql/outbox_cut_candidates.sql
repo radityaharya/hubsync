@@ -6,9 +6,12 @@
 -- stored size is TOAST-compressed and can be 70x smaller) plus 96 bytes of line
 -- framing per row; only transactions that can still fit under max_rows are measured, so
 -- the extra outbox read is bounded by one batch.
--- $1 peer, $2 channel. Every output row repeats the cursor, max_rows and gap
--- inputs; when there is no candidate a single row with NULL commit_no is
--- returned so the caller still learns them.
+-- $1 peer, $2 channel, $3 candidate window: the cut asks for a small one first
+-- and a larger one only when the small one ended before max_rows or max_bytes
+-- did, so a backlog of wide rows is not measured past the one batch it yields.
+-- Every output row repeats the cursor, max_rows and gap inputs; when there is
+-- no candidate a single row with NULL commit_no is returned so the caller still
+-- learns them.
 -- The cursor row is read FOR SHARE and so held until the cut commits: a rewind
 -- (which updates it) waits for the batch to be inserted and then deletes it,
 -- instead of committing between this read and the insert and leaving a batch
@@ -51,7 +54,7 @@ cand AS (
   FROM hs_txn t, cur
   WHERE t.channel = $2 AND t.commit_no > cur.acked_no AND t.commit_no IS NOT NULL
   ORDER BY t.commit_no
-  LIMIT 10000
+  LIMIT $3
 ),
 sized AS (
   SELECT c.commit_no, c.rows_so_far,
