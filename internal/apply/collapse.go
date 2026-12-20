@@ -12,7 +12,9 @@ import "strings"
 // insert wrote, an insert plus an update made one statement touch a row twice
 // (21000), and UPDATE ... FROM kept whichever of two rows the join met first.
 // The sequential path compares decoded column values and was always right, so
-// every table groups by the decoded key columns.
+// every table groups by the decoded key columns. The key is decoded with the key
+// columns alone (jsonb_to_record): populating the whole table row from it would
+// give every other column NULL and run its domain NOT NULL and CHECK on it.
 type stageCollapse struct {
 	from string // FROM clause, hs_stage with a lateral decode of pk
 	q    string // qualifier for hs_stage columns: "s."
@@ -25,7 +27,7 @@ func (m *tableMeta) stageCollapse() stageCollapse {
 		cols[i] = "k." + q
 	}
 	return stageCollapse{
-		from: "hs_stage s, LATERAL jsonb_populate_record(NULL::" + m.quoted + ", s.pk) k",
+		from: "hs_stage s, LATERAL jsonb_to_record(s.pk) AS k(" + m.pkRecordDef + ")",
 		q:    "s.",
 		key:  strings.Join(cols, ", "),
 	}

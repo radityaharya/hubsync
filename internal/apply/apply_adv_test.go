@@ -30,6 +30,8 @@ func reservedMeta() *tableMeta {
 		pkSet:    map[string]struct{}{},
 		writable: cols,
 		fast:     map[string]string{},
+
+		pkRecordDef: `"select" int, "Order" text`,
 	}
 	for _, c := range pk {
 		m.pkQuoted = append(m.pkQuoted, `"`+strings.ReplaceAll(c, `"`, `""`)+`"`)

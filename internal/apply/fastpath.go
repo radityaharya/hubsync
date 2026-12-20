@@ -511,11 +511,11 @@ func buildFastDeleteSQL(m *tableMeta) string {
 		"DELETE FROM %s AS t USING ("+
 			"SELECT DISTINCT %s FROM ("+
 			"SELECT pk FROM hs_stage WHERE table_name = $1 AND op = 'D'"+
-			") d, LATERAL jsonb_populate_record(NULL::%s, d.pk) r"+
+			") d, LATERAL jsonb_to_record(d.pk) AS r(%s)"+
 			") AS x WHERE (%s) = (%s)",
 		m.quoted,
 		strings.Join(selectExprs, ", "),
-		m.quoted,
+		m.pkRecordDef,
 		strings.Join(leftCols, ", "),
 		strings.Join(rightCols, ", "))
 }

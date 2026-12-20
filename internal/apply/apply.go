@@ -297,6 +297,7 @@ type tableMeta struct {
 	quoted                 string // sanitized schema.table
 	channel                string // hs_table.channel
 	pkCols                 []string
+	pkRecordDef            string // "col type, ..." for jsonb_to_record over a staged key
 	pkQuoted               []string
 	pkSet                  map[string]struct{}
 	localSet               map[string]struct{}
@@ -919,14 +920,15 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 	if err != nil {
 		return nil, fmt.Errorf("apply: read primary key: %w", err)
 	}
-	var pkCols []string
+	var pkCols, pkDefs []string
 	for pkRows.Next() {
-		var name string
-		if err := pkRows.Scan(&name); err != nil {
+		var name, typ string
+		if err := pkRows.Scan(&name, &typ); err != nil {
 			pkRows.Close()
 			return nil, fmt.Errorf("apply: scan primary key: %w", err)
 		}
 		pkCols = append(pkCols, name)
+		pkDefs = append(pkDefs, pgx.Identifier{name}.Sanitize()+" "+typ)
 	}
 	if err := pkRows.Err(); err != nil {
 		pkRows.Close()
@@ -998,6 +1000,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		quoted:                 pgx.Identifier{schema, table}.Sanitize(),
 		channel:                channel,
 		pkCols:                 pkCols,
+		pkRecordDef:            strings.Join(pkDefs, ", "),
 		pkQuoted:               make([]string, len(pkCols)),
 		pkSet:                  make(map[string]struct{}, len(pkCols)),
 		localSet:               localSet,
@@ -1024,8 +1027,8 @@ func buildDeleteSQL(m *tableMeta) string {
 		right[i] = "r." + q
 	}
 	return fmt.Sprintf(
-		"DELETE FROM %s WHERE (%s) = (SELECT %s FROM jsonb_populate_record(NULL::%s, $1::jsonb) AS r)",
-		m.quoted, strings.Join(m.pkQuoted, ", "), strings.Join(right, ", "), m.quoted)
+		"DELETE FROM %s WHERE (%s) = (SELECT %s FROM jsonb_to_record($1::jsonb) AS r(%s))",
+		m.quoted, strings.Join(m.pkQuoted, ", "), strings.Join(right, ", "), m.pkRecordDef)
 }
 
 func (m *tableMeta) upsertSQL(present map[string]json.RawMessage) (string, error) {

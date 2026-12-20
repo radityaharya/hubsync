@@ -18,7 +18,7 @@ func TestStageCollapse_EveryKeyGroupsByDecodedColumns(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, want := range []string{
 				`DISTINCT ON (k."select", k."Order")`,
-				`LATERAL jsonb_populate_record(NULL::"Sch ema"."group", s.pk) k`,
+				`LATERAL jsonb_to_record(s.pk) AS k("select" int, "Order" text)`,
 				`ORDER BY k."select", k."Order", `,
 			} {
 				if !strings.Contains(s, want) {

@@ -222,6 +222,11 @@ First public version.
   spelled `"1"` missed an insert spelled `1`, so the fast path resurrected the
   row. The sequential path was always right. Cost: about 50 ms of a 100k-row
   batch in a local SQL measurement. `apply_pk_text_unstable.sql` is gone.
+  The key is decoded with its own columns only (`jsonb_to_record` with the
+  catalog types and collations). The first version populated the whole table
+  row from the key, so a domain `NOT NULL` or `CHECK` on a non-key column ran
+  on NULL and failed every insert with 23502 or 23514; deletes decode the key
+  the same way.
 
 - The agent waits up to 10 minutes for the hub's response header so large
   batches queued behind other spokes can land.
