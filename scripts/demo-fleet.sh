@@ -424,7 +424,8 @@ cmd_start() {
     -c synchronous_commit=off \
     -c full_page_writes=off \
     -c max_connections=500 \
-    -c shared_buffers=256MB >/dev/null
+    -c shared_buffers=256MB \
+    -c shared_preload_libraries=pg_stat_statements >/dev/null
   deadline=$((SECONDS + 60))
   until docker exec "$CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -435,6 +436,8 @@ cmd_start() {
 
   say "creating hub database $HUB_DB and $SPOKES spoke databases"
   psql_q postgres "CREATE DATABASE ${HUB_DB}" >/dev/null
+  # The console's "slowest statements" panel reads it on the hub database.
+  psql_q "$HUB_DB" "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" >/dev/null
   for i in $(seq 1 "$SPOKES"); do
     psql_q postgres "CREATE DATABASE $(node_db "store-$i")" >/dev/null
   done

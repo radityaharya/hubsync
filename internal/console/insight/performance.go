@@ -214,17 +214,29 @@ func (i *Insight) dbPressure(ctx context.Context) dto.DBPressure {
 	dp := dto.DBPressure{Statements: []dto.StatementStat{}}
 	if i.pool == nil {
 		dp.Source = "database unavailable"
+		dp.StatementsNote = "database unavailable"
 		return dp
 	}
 	hasPgss, err := i.hasPgStatStatements(ctx)
 	if err != nil {
 		i.queryWarn("pg_extension", err)
 		dp.Source = "pg_stat_database, pg_stat_activity"
+		dp.StatementsNote = "could not check for pg_stat_statements"
 	} else if hasPgss {
 		dp.Source = "pg_stat_database, pg_stat_activity, pg_stat_statements"
-		dp.Statements = i.slowStatements(ctx)
+		var ok bool
+		dp.Statements, ok = i.slowStatements(ctx)
+		switch {
+		case !ok:
+			// The usual cause: CREATE EXTENSION ran but the library is not in
+			// shared_preload_libraries, so reading the view raises an error.
+			dp.StatementsNote = "pg_stat_statements installed but not readable; check shared_preload_libraries"
+		case len(dp.Statements) == 0:
+			dp.StatementsNote = "no statements recorded yet"
+		}
 	} else {
 		dp.Source = "pg_stat_database, pg_stat_activity; pg_stat_statements not installed"
+		dp.StatementsNote = "pg_stat_statements not installed"
 	}
 	if hit, read, ok := i.dbStats(ctx); ok {
 		var ratio float64

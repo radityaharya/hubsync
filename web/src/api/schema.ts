@@ -223,6 +223,7 @@ export const DBPressureSchema = z.object({
   lock_waits_per_min: z.number().nullable(),
   cache_hit: z.number().nullable(),
   statements: z.array(StatementStatSchema),
+  statements_note: z.string(),
 })
 export type DBPressure = z.infer<typeof DBPressureSchema>
 

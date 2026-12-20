@@ -269,7 +269,7 @@ export default function PerformancePage() {
             <div className="lbl mb-2">slowest statements, total time</div>
             {db.statements.length === 0 ? (
               <div className="border border-[#1E2624] bg-[#0C100F] px-3 py-3 font-mono text-xs text-[#7F8B87]">
-                pg_stat_statements not installed
+                {db.statements_note || "no statements recorded yet"}
               </div>
             ) : (
               db.statements.map((st) => (

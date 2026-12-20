@@ -47,6 +47,11 @@ First public version.
   (`retries_total / attempts_total`, clamped to 0..1, null when either count
   is missing or `attempts_total` is 0) from fresh `/v1/hello` telemetry. Before,
   the row always reported `retry_rate` as not collected.
+- The console Performance "slowest statements" panel says why it is empty
+  (`statements_note`): extension not installed, installed but not readable
+  (library missing from `shared_preload_libraries`), or no statements recorded
+  yet. Before, every empty list read "pg_stat_statements not installed". The
+  demo fleet now loads and creates `pg_stat_statements` on the hub database.
 - A paced spoke (fresh telemetry with `paced_seconds > 0`) is counted with
   behind spokes in the Overview banner/tile/worst-behind and in-memory behind
   history, matching the Spokes page filter/counts. Before, only the Spokes page

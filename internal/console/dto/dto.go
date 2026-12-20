@@ -252,8 +252,9 @@ type DBPressure struct {
 	Source          string          `json:"source"`
 	CommitQueueP99  *float64        `json:"commit_queue_p99_ms"`
 	LockWaitsPerMin *float64        `json:"lock_waits_per_min"`
-	CacheHit        *float64        `json:"cache_hit"`  // 0..1
-	Statements      []StatementStat `json:"statements"` // empty when pg_stat_statements is missing
+	CacheHit        *float64        `json:"cache_hit"`       // 0..1
+	Statements      []StatementStat `json:"statements"`      // empty when pg_stat_statements is missing
+	StatementsNote  string          `json:"statements_note"` // why Statements is empty; "" when it has entries
 }
 
 // CaptureCost is "capture cost on spokes". Agents report only a mean per

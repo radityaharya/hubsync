@@ -359,6 +359,9 @@ func TestConsoleInsight_Performance_PgStatStatementsAbsent(t *testing.T) {
 	if !strings.Contains(perf.DB.Source, "pg_stat_statements not installed") {
 		t.Errorf("DB.Source = %q, want mention of pg_stat_statements not installed", perf.DB.Source)
 	}
+	if perf.DB.StatementsNote != "pg_stat_statements not installed" {
+		t.Errorf("DB.StatementsNote = %q, want pg_stat_statements not installed", perf.DB.StatementsNote)
+	}
 }
 
 func TestConsoleInsight_ChangesByHour_NonWholeHourTimeZone(t *testing.T) {
