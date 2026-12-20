@@ -114,7 +114,9 @@ func TestDBPools_AcquireWaitTakesASlotFreedWhileWaiting(t *testing.T) {
 	if !ok {
 		t.Fatal("first acquire failed")
 	}
+	held := make(chan struct{})
 	go func() {
+		defer close(held)
 		time.Sleep(50 * time.Millisecond)
 		hold()
 	}()
@@ -124,6 +126,9 @@ func TestDBPools_AcquireWaitTakesASlotFreedWhileWaiting(t *testing.T) {
 	}
 	rel()
 	rel()
+	// hold frees the slot before it lowers the counter, so read the counter
+	// only once hold has returned.
+	<-held
 	if got := pools.limits[classControl].inUse.Load(); got != 0 {
 		t.Fatalf("in use = %d after release, want 0", got)
 	}
