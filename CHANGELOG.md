@@ -215,6 +215,11 @@ First public version.
   epoch is exactly what the receiver wanted. It now goes back to `ready` with
   its attempts cleared in the same statement.
 
+- The batch cut reads the cursor row `FOR SHARE`, so `admin rewind` cannot
+  commit between the cut's read and its batch insert. Before, a cut that had
+  already read the old cursor inserted a batch starting after the rewound
+  cursor; its ack then moved the cursor forward again and undid the rewind.
+
 - A snapshot load on a spoke resets its own `failed` batches to the hub to
   `ready` with attempts cleared, in the load transaction. `admin node reload`
   cleared the hub's position for the node but left the spoke's refused batch

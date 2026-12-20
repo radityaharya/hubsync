@@ -414,3 +414,96 @@ func TestAdminRewind_Refusals(t *testing.T) {
 		t.Fatalf("hub rewind err = %v, want ErrNodeNotFound", err)
 	}
 }
+
+// A cut reads its candidates, then inserts the batch. A rewind that commits in
+// between must not leave a batch with the old range (it would skip the rewound
+// transactions and, acked, push the cursor forward again). The open batch must
+// always start at the cursor.
+func TestAdminRewind_ConcurrentCutDoesNotKeepStaleRange(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const peer = "store-017"
+	rewindRegisterNode(t, ctx, pool, peer)
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`); err != nil {
+		t.Fatalf("insert channel: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rewindSeedTxn(t, ctx, pool, "trading", 1, 1, "one", now.Add(-10*24*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 2, 2, "two", now.Add(-24*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 3, 3, "three", now.Add(-time.Hour))
+
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	for i := 0; i < 2; i++ {
+		b, err := cutter.Next(ctx, peer, "trading")
+		if err != nil || b == nil {
+			t.Fatalf("Next %d = (%+v, %v)", i, b, err)
+		}
+		if err := cutter.Ack(ctx, b.ID); err != nil {
+			t.Fatalf("Ack %d: %v", i, err)
+		}
+	}
+
+	// An uncommitted open batch for the same peer and channel makes the cut's
+	// insert wait on the unique index after its candidate query has run.
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts)
+		VALUES (gen_random_uuid(), $1, 'trading', 2, 3, 1, 1, 'ready', 0)`, peer); err != nil {
+		t.Fatalf("holder insert: %v", err)
+	}
+
+	cutDone := make(chan error, 1)
+	go func() {
+		_, err := cutter.Next(ctx, peer, "trading")
+		cutDone <- err
+	}()
+	waitForBlockedInsert(t, ctx, pool)
+
+	rewindDone := make(chan error, 1)
+	go func() {
+		_, err := admin.Rewind(ctx, pool, peer, now.Add(-5*24*time.Hour), "tester")
+		rewindDone <- err
+	}()
+	time.Sleep(500 * time.Millisecond)
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("holder rollback: %v", err)
+	}
+	for _, ch := range []chan error{cutDone, rewindDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("concurrent op: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("concurrent op never returned")
+		}
+	}
+
+	var fromNo *int64
+	if err := pool.QueryRow(ctx, `SELECT (SELECT from_no FROM hs_batch WHERE peer = $1 AND channel = 'trading' AND status IN ('ready','sent','failed'))`, peer).Scan(&fromNo); err != nil {
+		t.Fatalf("read open batch: %v", err)
+	}
+	if cur := rewindCursor(t, ctx, pool, peer, "trading"); fromNo != nil && *fromNo != cur {
+		t.Fatalf("open batch starts at %d but the cursor is %d: the cut kept a range from before the rewind", *fromNo, cur)
+	}
+}
+
+func waitForBlockedInsert(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'INSERT INTO hs_batch%'`).Scan(&n); err != nil {
+			t.Fatalf("read pg_stat_activity: %v", err)
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the cut's insert never blocked on the open batch")
+}

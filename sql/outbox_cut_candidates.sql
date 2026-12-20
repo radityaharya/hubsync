@@ -9,8 +9,12 @@
 -- $1 peer, $2 channel. Every output row repeats the cursor, max_rows and gap
 -- inputs; when there is no candidate a single row with NULL commit_no is
 -- returned so the caller still learns them.
+-- The cursor row is read FOR SHARE and so held until the cut commits: a rewind
+-- (which updates it) waits for the batch to be inserted and then deletes it,
+-- instead of committing between this read and the insert and leaving a batch
+-- that starts after the rewound cursor.
 WITH cur AS (
-  SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = $2), 0) AS acked_no,
+  SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = $2 FOR SHARE), 0) AS acked_no,
          EXISTS (SELECT 1 FROM hs_cursor WHERE peer = $1 AND channel = $2) AS has_cursor
 ),
 ch AS (
