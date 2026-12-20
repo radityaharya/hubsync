@@ -13,7 +13,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart"
 import type { Annotation, Point } from "@/api/schema"
-import { niceTimeAxis } from "@/lib/charts"
+import { niceTimeAxis, tooltipTime } from "@/lib/charts"
 import { fmtAxisDuration, fmtClock, fmtDuration } from "@/lib/format"
 
 type Row = { t: number; median: number | null; p99: number | null }
@@ -87,7 +87,10 @@ export function OverviewLagChart({
           <ChartTooltip
             content={
               <ChartTooltipContent
-                labelFormatter={(label) => fmtClock(new Date(Number(label) * 1000))}
+                labelFormatter={(_, payload) => {
+                  const d = tooltipTime(payload)
+                  return d ? fmtClock(d) : ""
+                }}
                 formatter={(value, name) => (
                   <div className="flex w-full justify-between gap-3 font-mono text-xs">
                     <span className="text-[#9AA6A2]">{String(name)}</span>
