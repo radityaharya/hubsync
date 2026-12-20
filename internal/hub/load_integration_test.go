@@ -1094,3 +1094,41 @@ func TestTLOAD_LoadClearsHubPosition(t *testing.T) {
 		t.Fatalf("hub positions after load = %d, want 0", n)
 	}
 }
+
+// A spoke whose batch to the hub was refused (and given up on) before a reload
+// must be able to push again once the load has cleared the hub's record of it:
+// the load resets the failed batch instead of leaving the channel blocked until
+// an operator runs `batch retry`.
+func TestTLOAD_ReloadUnblocksFailedBatchToHub(t *testing.T) {
+	ctx := context.Background()
+	_, hubPool, hubURL := startLoadHub(t, nil)
+	spokePool := testutil.NewMigratedDB(t, "store1")
+	setupLoadSchema(t, hubPool)
+	setupLoadSchema(t, spokePool)
+	registerLoadConfig(t, hubPool)
+	if err := admin.RegisterNodeWithToken(ctx, hubPool, "store1", "store", loadTestToken); err != nil {
+		t.Fatalf("register store1: %v", err)
+	}
+	loadExec(t, spokePool, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts, last_error, epoch)
+		VALUES (gen_random_uuid(), 'hub', 'orders', 0, 5, 1, 1, 'failed', 9, 'bad_batch: position', 1)`)
+	loadExec(t, spokePool, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts, epoch)
+		VALUES (gen_random_uuid(), 'other', 'orders', 0, 5, 1, 1, 'failed', 9, 1)`)
+
+	a := newLoadAgent(t, hubURL, spokePool, "store1", loadTestToken, nil)
+	if err := a.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var status string
+	var attempts int
+	var lastErr *string
+	if err := spokePool.QueryRow(ctx, `SELECT status, attempts, last_error FROM hs_batch WHERE peer = 'hub'`).Scan(&status, &attempts, &lastErr); err != nil {
+		t.Fatalf("read batch: %v", err)
+	}
+	if status != "ready" || attempts != 0 || lastErr != nil {
+		t.Fatalf("batch to hub = %s attempts=%d last_error=%v, want ready 0 nil", status, attempts, lastErr)
+	}
+	var other string
+	if err := spokePool.QueryRow(ctx, `SELECT status FROM hs_batch WHERE peer = 'other'`).Scan(&other); err != nil || other != "failed" {
+		t.Fatalf("batch to another peer = %q (%v), want untouched failed", other, err)
+	}
+}

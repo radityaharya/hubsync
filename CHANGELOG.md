@@ -215,6 +215,12 @@ First public version.
   epoch is exactly what the receiver wanted. It now goes back to `ready` with
   its attempts cleared in the same statement.
 
+- A snapshot load on a spoke resets its own `failed` batches to the hub to
+  `ready` with attempts cleared, in the load transaction. `admin node reload`
+  cleared the hub's position for the node but left the spoke's refused batch
+  failed, so the channel stayed blocked until `admin batch retry` or
+  `rewind --local`, while the runbook said reload recovers it.
+
 - The janitor treats a deadlock (40P01) with a reader like a lock timeout: the
   day rolls back and is retried on the next pass instead of failing the purge.
   The pull cut locks `hs_txn` then `hs_outbox`, the janitor's detach the other

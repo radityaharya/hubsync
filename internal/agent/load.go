@@ -29,6 +29,7 @@ var (
 	loadTxSetupSQL          = sqlfs.Must("load_tx_setup.sql")
 	loadDeferConstraintsSQL = sqlfs.Must("load_defer_constraints.sql")
 	loadDeleteHubPosSQL     = sqlfs.Must("load_delete_hub_position.sql")
+	loadResetFailedSQL      = sqlfs.Must("load_reset_failed_batches.sql")
 	loadAgentNodeStatusSQL  = sqlfs.Must("load_node_set_status.sql")
 )
 
@@ -155,6 +156,9 @@ func (a *Agent) Load(ctx context.Context) error {
 		}
 		if _, err := tx.Exec(ctx, loadDeleteHubPosSQL); err != nil {
 			return fmt.Errorf("agent: load: clear hub position: %w", err)
+		}
+		if _, err := tx.Exec(ctx, loadResetFailedSQL); err != nil {
+			return fmt.Errorf("agent: load: reset failed batches: %w", err)
 		}
 		if len(truncateParts) > 0 {
 			if _, err := tx.Exec(ctx, "TRUNCATE TABLE "+strings.Join(truncateParts, ", ")); err != nil {
