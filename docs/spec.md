@@ -191,6 +191,7 @@ CREATE TABLE hs_cursor (             -- kept by the SENDING side
   peer        text NOT NULL,         -- target node_id on the hub; 'hub' on an agent
   channel     text NOT NULL,
   acked_no    bigint NOT NULL DEFAULT 0,   -- every transaction with commit_no <= acked_no is acked
+  epoch       bigint NOT NULL DEFAULT 1,   -- bumped by a rewind, a reload or a batch skip; batches carry it (migration 00013)
   updated_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (peer, channel)
 );
@@ -1025,7 +1026,7 @@ Starting points; `docs/benchmarks/TUNING.md` records the measured effect of each
 | `hubsync_batches_total{channel,direction,result}` | counter | Batches sent, applied, duplicate, failed |
 | `hubsync_rows_applied_total{channel,table,path}` | counter | Rows applied, by fast or sequential path |
 | `hubsync_rows_skipped_total{channel,table,reason}` | counter | Pushed rows the hub skipped (`reason=no_route`) |
-| `hubsync_rows_rejected_total{channel,reason}` | counter | Pushed rows rejected by hub validation (`origin_mismatch`, `owner_violation`); the whole batch is rejected |
+| `hubsync_rows_rejected_total{channel,reason}` | counter | Pushed rows rejected by hub validation (`origin_mismatch`, `owner_violation`, `position_mismatch`); the whole batch is rejected |
 | `hubsync_apply_duration_seconds{channel}` | histogram | Time to apply one batch |
 | `hubsync_commit_ticket_waiters` | gauge | Sessions waiting on the commit ticket lock, sampled from `pg_locks` |
 | `hubsync_conflicts_total{table,decision}` | counter | Rows written to `hs_conflict_log` |
