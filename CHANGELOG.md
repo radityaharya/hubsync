@@ -194,6 +194,15 @@ First public version.
 
 ### Behaviour worth knowing
 
+- The hub's apply gate admits a push only from a node whose status is `active`.
+  It used to refuse `needs_load`, `loading`, `blocked` and `disabled` by name, so
+  a status a later release adds would have passed.
+- A request that gives up while waiting for an apply slot (its client went away)
+  removes its channel's priority marker and wakes the other waiters. The marker
+  used to stay for up to 2 s and turn lower-priority channels away on a pool that
+  had free slots.
+- Removing a spoke deletes its `epoch_floor:<id>` row in `hs_meta` too.
+
 - A table with a non-key `GENERATED ALWAYS AS IDENTITY` column keeps the
   `INSERT ... ON CONFLICT` form on the fast path. The split `UPDATE` never
   writes that column, so a change that put NULL or a CHECK-violating value in

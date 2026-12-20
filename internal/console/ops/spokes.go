@@ -459,6 +459,7 @@ func (o *Ops) RemoveSpoke(ctx context.Context, actor, id string, confirm bool) e
 			"agent_version:" + id,
 			"push_error:" + id,
 			"push_skipped:" + id,
+			"epoch_floor:" + id,
 		} {
 			if _, err := tx.Exec(ctx, metaDeleteSQL, key); err != nil {
 				return fmt.Errorf("delete %s: %w", key, err)

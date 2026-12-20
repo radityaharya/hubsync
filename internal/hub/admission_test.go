@@ -804,6 +804,54 @@ func TestAcquireWait_ExpiredPriorityMarkerAdmitsOnAnIdlePool(t *testing.T) {
 	}
 }
 
+// A waiter that gives up (its client went away) must not leave its priority
+// marker behind: for up to poolBusyRetry the lower channels would be turned
+// away on a pool that has free slots.
+func TestAcquireWait_CancelledWaiterClearsItsPriorityMarker(t *testing.T) {
+	a, _, _ := newTestAdmission(t, 1, &clock.Fake{T: admissionTestTime(t)}, map[string]ChannelSettings{
+		"trading":   {Priority: 20},
+		"stocktake": {Priority: 90},
+	})
+	hold, ok, _ := a.TryAcquire("s1", "stocktake")
+	if !ok {
+		t.Fatal("could not fill the pool")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.AcquireWait(ctx, "t1", "trading", time.Hour)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		a.mu.Lock()
+		n := a.waiters["trading"]
+		a.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the trading waiter never parked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	hold()
+
+	a.mu.Lock()
+	_, marked := a.waiting["trading"]
+	a.mu.Unlock()
+	if marked {
+		t.Fatal("a cancelled waiter left its priority marker: lower channels stay blocked on a free pool")
+	}
+	rel, ok, retry := a.TryAcquire("s2", "stocktake")
+	if !ok {
+		t.Fatalf("stocktake on a free pool = (ok=false retry=%v), want admitted", retry)
+	}
+	rel()
+}
+
 func admissionRegValue(t *testing.T, reg *prometheus.Registry, channel, result string) float64 {
 	t.Helper()
 	mfs, err := reg.Gather()

@@ -785,7 +785,9 @@ func (a *Applier) runSetup(ctx context.Context, tx pgx.Tx, setup *pgx.Batch, pee
 			return "", fmt.Errorf("apply: lock node: %w", err)
 		case status == "needs_load" || status == "loading":
 			return "", wire.Errorf(wire.ErrReloadRequired, 0, "node must load before pushing")
-		case status == "blocked" || status == "disabled":
+		case status != "active":
+			// Blocked, disabled, or a status a later release added: only the
+			// one state known to be safe may push.
 			return "", wire.Errorf(wire.ErrNodeBlocked, 0, "node is blocked")
 		}
 	}

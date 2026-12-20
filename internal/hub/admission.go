@@ -211,14 +211,25 @@ func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWa
 	expired := time.NewTimer(maxWait)
 	defer expired.Stop()
 	parked := false
+	cancelled := false
 	defer func() {
-		if parked {
-			a.mu.Lock()
-			if a.waiters[channel]--; a.waiters[channel] <= 0 {
-				delete(a.waiters, channel)
-			}
-			a.mu.Unlock()
+		if !parked {
+			return
 		}
+		a.mu.Lock()
+		if a.waiters[channel]--; a.waiters[channel] <= 0 {
+			delete(a.waiters, channel)
+			// The last waiter of the channel is gone, so the priority it held
+			// is too. A client that went away will not retry, and its marker
+			// would turn lower channels away for up to poolBusyRetry.
+			if cancelled {
+				delete(a.waiting, channel)
+			}
+			// Waiters of lower channels were held back by it: wake them.
+			close(a.changed)
+			a.changed = make(chan struct{})
+		}
+		a.mu.Unlock()
 	}()
 	for {
 		a.mu.Lock()
@@ -258,6 +269,7 @@ func (a *Admission) AcquireWait(ctx context.Context, node, channel string, maxWa
 			return nil, false, retryAfter
 		case <-ctx.Done():
 			recheck.Stop()
+			cancelled = true
 			return nil, false, retryAfter
 		}
 	}

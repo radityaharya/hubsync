@@ -146,6 +146,26 @@ func TestApply_PushFromRemovedNodeIsRefused(t *testing.T) {
 	}
 }
 
+// A node status this build does not know (a later release added one) must not
+// be let through: the gate admits only the states it knows are safe.
+func TestApply_UnknownNodeStatusIsRefused(t *testing.T) {
+	pool := unroutedSetup(t)
+	mustExec(t, pool, `CREATE TABLE app.items (id bigint PRIMARY KEY, name text NOT NULL)`)
+	registerTable(t, pool, "app.items", "trading", "id")
+	addStoreToHubRoute(t, pool, "app.items")
+	mustExec(t, pool, `ALTER TABLE hs_node DROP CONSTRAINT hs_node_status_check`)
+	mustExec(t, pool, `UPDATE hs_node SET status = 'quarantined' WHERE node_id = $1`, testPeer)
+	a := enforcingApplier(t, pool, false, nil)
+
+	body := positionBatch(t, uuid.MustParse("0191f2c0-6e1a-7c3b-9d0e-5a1b2c3d4e82"), 100, 0, 5, "1")
+	if _, err := applyBatch(t, a, body); !errors.Is(err, wire.ErrNodeBlocked) {
+		t.Fatalf("apply from a node in an unknown status = %v, want node_blocked", err)
+	}
+	if n := mustCount(t, pool, `SELECT count(*) FROM app.items`); n != 0 {
+		t.Fatalf("rows = %d after a refused push, want 0", n)
+	}
+}
+
 // Once the 30-day retention purge has removed a batch's hs_applied_batch row,
 // the batch id no longer dedupes. A late redelivery of the same batch must then
 // be stopped by the position guard, and must not change any row.

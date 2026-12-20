@@ -180,6 +180,7 @@ func TestRemoveSpoke_DeletesAllNodeScopedMetaKeys(t *testing.T) {
 			"agent_version:" + id,
 			"push_error:" + id,
 			"push_skipped:" + id,
+			"epoch_floor:" + id,
 		} {
 			if _, err := f.pool.Exec(ctx, `INSERT INTO hs_meta (key, value) VALUES ($1, '{}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, k); err != nil {
 				t.Fatalf("seed %s: %v", k, err)
@@ -203,8 +204,8 @@ func TestRemoveSpoke_DeletesAllNodeScopedMetaKeys(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM hs_meta WHERE key LIKE '%:store-keep'`).Scan(&kept); err != nil {
 		t.Fatalf("count kept meta: %v", err)
 	}
-	if kept < 4 {
-		t.Fatalf("kept hs_meta keys for store-keep = %d, want >= 4", kept)
+	if kept < 5 {
+		t.Fatalf("kept hs_meta keys for store-keep = %d, want >= 5", kept)
 	}
 }
 
