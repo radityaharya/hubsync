@@ -42,6 +42,7 @@ var (
 	pkColsSQL                 = sqlfs.Must("apply_pk_cols.sql")
 	columnsSQL                = sqlfs.Must("apply_columns.sql")
 	secondarySQL              = sqlfs.Must("apply_secondary_constraint.sql")
+	splitUnsafeSQL            = sqlfs.Must("apply_split_unsafe.sql")
 	incomingFKDeleteActionSQL = sqlfs.Must("apply_incoming_fk_delete_action.sql")
 	savepointSQL              = sqlfs.Must("apply_savepoint.sql")
 	rollbackSavepointSQL      = sqlfs.Must("apply_rollback_savepoint.sql")
@@ -307,6 +308,7 @@ type tableMeta struct {
 	deleteSQL              string
 	fastDeleteSQL          string
 	secondaryConstraint    bool
+	splitUnsafe            bool // triggers or key checks that make UPDATE+INSERT differ from ON CONFLICT
 	incomingFKDeleteAction bool
 	LWW                    bool // any enabled hs_route for this table has lww = true
 	Relay                  bool // an enabled store->store hs_route exists for this table
@@ -979,6 +981,11 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		return nil, fmt.Errorf("apply: read constraints %s: %w", tableName, err)
 	}
 
+	var splitUnsafe bool
+	if err := tx.QueryRow(ctx, splitUnsafeSQL, schema, table).Scan(&splitUnsafe); err != nil {
+		return nil, fmt.Errorf("apply: read triggers %s: %w", tableName, err)
+	}
+
 	var incomingFKDeleteAction bool
 	if err := tx.QueryRow(ctx, incomingFKDeleteActionSQL, schema, table).Scan(&incomingFKDeleteAction); err != nil {
 		return nil, fmt.Errorf("apply: read incoming FK constraints %s: %w", tableName, err)
@@ -1007,6 +1014,7 @@ func loadTableMeta(ctx context.Context, tx pgx.Tx, tableName string) (*tableMeta
 		writable:               writable,
 		identityAlways:         identitySet,
 		secondaryConstraint:    secondary,
+		splitUnsafe:            splitUnsafe,
 		incomingFKDeleteAction: incomingFKDeleteAction,
 		LWW:                    lww,
 		Relay:                  isRelay,

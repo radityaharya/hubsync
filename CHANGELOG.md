@@ -215,6 +215,13 @@ First public version.
   epoch is exactly what the receiver wanted. It now goes back to `ready` with
   its attempts cleared in the same statement.
 
+- The fast upsert's `UPDATE` plus `INSERT` split is used only where it gives the
+  same rows as `INSERT ... ON CONFLICT DO UPDATE`. A table with a row-level
+  `BEFORE INSERT` or `BEFORE UPDATE` trigger, or a `CHECK` or domain on a key
+  column, keeps the `ON CONFLICT` form. The split skipped the insert trigger
+  for an existing row, inserted an extra row when an update trigger rewrote the
+  key, and let `numeric` 1.0 pass a key check that 1.00 failed.
+
 - The batch cut reads the cursor row `FOR SHARE`, so `admin rewind` cannot
   commit between the cut's read and its batch insert. Before, a cut that had
   already read the old cursor inserted a batch starting after the rewound

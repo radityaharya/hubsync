@@ -429,9 +429,10 @@ func buildFastUpsertSQL(m *tableMeta, cols []string) string {
 	// therefore left to the INSERT form, which has the reference semantics.
 	// A non-key GENERATED ALWAYS AS IDENTITY column is written by the INSERT but
 	// never by the UPDATE, so its NOT NULL and CHECK would go unchecked for an
-	// existing row: that table keeps the INSERT form too.
+	// existing row: that table keeps the INSERT form too, and so does a table
+	// with a BEFORE row trigger or a check on its key (apply_split_unsafe.sql).
 	splittable := len(setExprs) > 0 && len(m.pkCols) > 0 && len(cols) == len(m.writable) &&
-		!m.hasNonKeyIdentity(cols)
+		!m.hasNonKeyIdentity(cols) && !m.splitUnsafe
 	for i, c := range m.pkCols {
 		j, ok := colIdx[c]
 		if !ok {
