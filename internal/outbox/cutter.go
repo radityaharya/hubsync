@@ -61,12 +61,16 @@ var (
 	ErrDeliveryGap = errors.New("outbox: delivery gap")
 
 	errBatchConflict = errors.New("outbox: open batch conflict")
+	// errCursorMoved: a rewind or reload changed the cursor between the cut's
+	// read and its batch insert; the cut starts over.
+	errCursorMoved = errors.New("outbox: cursor moved during cut")
 )
 
 var (
 	sqlOpenBatch     = sqlfs.Must("outbox_open_batch.sql")
 	sqlCutCandidates = sqlfs.Must("outbox_cut_candidates.sql")
 	sqlInsertBatch   = sqlfs.Must("outbox_insert_batch.sql")
+	sqlVerifyCursor  = sqlfs.Must("outbox_cut_verify_cursor.sql")
 	sqlBatchContent  = sqlfs.Must("outbox_batch_content.sql")
 	sqlBatchCount    = sqlfs.Must("outbox_batch_count.sql")
 	sqlBatchCounts   = sqlfs.Must("outbox_batch_counts.sql")
@@ -239,6 +243,9 @@ func (c *cutter) Next(ctx context.Context, peer, channel string) (*Batch, error)
 		if err == nil {
 			return b, nil
 		}
+		if errors.Is(err, errCursorMoved) {
+			continue
+		}
 		if !errors.Is(err, errBatchConflict) {
 			return nil, err
 		}
@@ -398,6 +405,19 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 				return errBatchConflict
 			}
 			return fmt.Errorf("outbox: insert batch: %w", err)
+		}
+		// Lock the cursor now that the batch is in, so a rewind or reload either
+		// waits for this cut (and deletes the batch) or has committed and shows.
+		var curNo int64
+		switch err := tx.QueryRow(ctx, sqlVerifyCursor, peer, channel).Scan(&curNo); {
+		case errors.Is(err, pgx.ErrNoRows):
+			if g.HasCursor {
+				return errCursorMoved
+			}
+		case err != nil:
+			return fmt.Errorf("outbox: verify cursor: %w", err)
+		case !g.HasCursor || curNo != ackedNo:
+			return errCursorMoved
 		}
 		out = rec
 		return nil

@@ -227,10 +227,13 @@ First public version.
   for an existing row, inserted an extra row when an update trigger rewrote the
   key, and let `numeric` 1.0 pass a key check that 1.00 failed.
 
-- The batch cut reads the cursor row `FOR SHARE`, so `admin rewind` cannot
-  commit between the cut's read and its batch insert. Before, a cut that had
-  already read the old cursor inserted a batch starting after the rewound
-  cursor; its ack then moved the cursor forward again and undid the rewind.
+- The batch cut locks the cursor row `FOR SHARE` after it has inserted its batch
+  and starts over if the cursor moved, so `admin rewind` cannot commit between
+  the cut's read and its batch insert. Before, a cut that had already read the
+  old cursor inserted a batch starting after the rewound cursor; its ack then
+  moved the cursor forward again and undid the rewind. The lock is taken after
+  the batch, not before: the first version took it first and deadlocked (40P01)
+  with `Ack`, a batch skip, rewind, reload and load finish.
 
 - A snapshot load on a spoke resets its own `failed` batches to the hub to
   `ready` with attempts cleared, in the load transaction. `admin node reload`

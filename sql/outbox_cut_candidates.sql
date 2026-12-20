@@ -12,12 +12,12 @@
 -- Every output row repeats the cursor, max_rows and gap inputs; when there is
 -- no candidate a single row with NULL commit_no is returned so the caller still
 -- learns them.
--- The cursor row is read FOR SHARE and so held until the cut commits: a rewind
--- (which updates it) waits for the batch to be inserted and then deletes it,
--- instead of committing between this read and the insert and leaving a batch
--- that starts after the rewound cursor.
+-- The cursor is read without a lock: the cut checks it again, locked, after it
+-- has inserted the batch (outbox_cut_verify_cursor.sql). Locking it here would
+-- take cursor before batch, the reverse of Ack, Skip, rewind, reload and load
+-- finish, and deadlock with them.
 WITH cur AS (
-  SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = $2 FOR SHARE), 0) AS acked_no,
+  SELECT coalesce((SELECT acked_no FROM hs_cursor WHERE peer = $1 AND channel = $2), 0) AS acked_no,
          EXISTS (SELECT 1 FROM hs_cursor WHERE peer = $1 AND channel = $2) AS has_cursor
 ),
 ch AS (

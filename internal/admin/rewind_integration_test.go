@@ -507,3 +507,69 @@ func waitForBlockedInsert(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 	}
 	t.Fatal("the cut's insert never blocked on the open batch")
 }
+
+// A cut waits on an open batch another transaction is writing; that
+// transaction then updates the cursor (as Ack, a skip, a rewind and a reload
+// all do after they have touched the batch). The cut must not hold a lock on
+// the cursor while it waits, or the two wait for each other (40P01).
+func TestAdminRewind_CutDoesNotHoldCursorWhileWaitingOnBatch(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const peer = "store-018"
+	rewindRegisterNode(t, ctx, pool, peer)
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`); err != nil {
+		t.Fatalf("insert channel: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rewindSeedTxn(t, ctx, pool, "trading", 1, 1, "one", now.Add(-2*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 2, 2, "two", now.Add(-time.Hour))
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	b, err := cutter.Next(ctx, peer, "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next = (%+v, %v)", b, err)
+	}
+	if err := cutter.Ack(ctx, b.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts)
+		VALUES (gen_random_uuid(), $1, 'trading', 1, 2, 1, 1, 'ready', 0)`, peer); err != nil {
+		t.Fatalf("holder insert: %v", err)
+	}
+	cutDone := make(chan error, 1)
+	go func() {
+		_, err := cutter.Next(ctx, peer, "trading")
+		cutDone <- err
+	}()
+	waitForBlockedInsert(t, ctx, pool)
+
+	upd := make(chan error, 1)
+	go func() {
+		_, err := holder.Exec(ctx, `UPDATE hs_cursor SET updated_at = now() WHERE peer = $1 AND channel = 'trading'`, peer)
+		upd <- err
+	}()
+	select {
+	case err := <-upd:
+		if err != nil {
+			t.Fatalf("cursor update: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cursor update waits on the cut: the cut holds the cursor while it waits on the batch")
+	}
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatalf("holder commit: %v", err)
+	}
+	select {
+	case err := <-cutDone:
+		if err != nil {
+			t.Fatalf("cut: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("cut never returned")
+	}
+}
