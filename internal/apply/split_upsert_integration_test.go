@@ -56,6 +56,29 @@ func TestAdvSplitUpsert_MatchesOnConflictSemantics(t *testing.T) {
 			next:  `{"k":1.00,"v":"b"}`,
 			state: `SELECT coalesce(string_agg(k::text || ':' || v, ',' ORDER BY k), '') FROM app.su_chk`,
 		},
+		{
+			name: "before_insert_trigger_on_a_partition",
+			ddl: []string{
+				`CREATE TABLE app.su_part (id int, v text, PRIMARY KEY (id)) PARTITION BY RANGE (id)`,
+				`CREATE TABLE app.su_part_1 PARTITION OF app.su_part FOR VALUES FROM (0) TO (1000)`,
+				`CREATE FUNCTION app.su_part_upper() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := upper(NEW.v); RETURN NEW; END $$`,
+				`CREATE TRIGGER su_part_upper BEFORE INSERT ON app.su_part_1 FOR EACH ROW EXECUTE FUNCTION app.su_part_upper()`,
+			},
+			table: "app.su_part",
+			first: `{"id":1,"v":"a"}`,
+			next:  `{"id":1,"v":"b"}`,
+			state: `SELECT coalesce(string_agg(id || ':' || v, ',' ORDER BY id), '') FROM app.su_part`,
+		},
+		{
+			name: "check_on_a_column_generated_from_the_key",
+			ddl: []string{
+				`CREATE TABLE app.su_gen (k numeric PRIMARY KEY, s int GENERATED ALWAYS AS (scale(k)) STORED CHECK (s = 1), v text)`,
+			},
+			table: "app.su_gen",
+			first: `{"k":1.0,"v":"a"}`,
+			next:  `{"k":1.00,"v":"b"}`,
+			state: `SELECT coalesce(string_agg(k::text || ':' || v, ',' ORDER BY k), '') FROM app.su_gen`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,7 +89,7 @@ func TestAdvSplitUpsert_MatchesOnConflictSemantics(t *testing.T) {
 					mustExec(t, pool, q)
 				}
 				pkCol := "id"
-				if tc.table == "app.su_chk" {
+				if tc.table == "app.su_chk" || tc.table == "app.su_gen" {
 					pkCol = "k"
 				}
 				registerTable(t, pool, tc.table, "trading", pkCol)
@@ -93,5 +116,31 @@ func TestAdvSplitUpsert_MatchesOnConflictSemantics(t *testing.T) {
 			}
 			t.Logf("outcomes: %v", outcome)
 		})
+	}
+}
+
+// An AFTER row trigger sees the rows in the order the statement writes them:
+// the upsert writes them in batch order, the split updates every existing row
+// before it inserts any new one.
+func TestAdvSplitUpsert_AfterTriggerSeesBatchOrder(t *testing.T) {
+	var outcomes []string
+	for _, p := range advPaths {
+		pool := setupDB(t)
+		mustExec(t, pool, `CREATE TABLE app.su_after (id int PRIMARY KEY, v text)`)
+		mustExec(t, pool, `CREATE TABLE app.su_after_log (n serial, what text)`)
+		mustExec(t, pool, `CREATE FUNCTION app.su_after_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO app.su_after_log (what) VALUES (TG_OP || ':' || NEW.id); RETURN NULL; END $$`)
+		registerTable(t, pool, "app.su_after", "trading", "id")
+		mustExec(t, pool, `CREATE TRIGGER su_after_ai AFTER INSERT OR UPDATE ON app.su_after FOR EACH ROW EXECUTE FUNCTION app.su_after_log()`)
+		a := advApplier(t, pool, p.force)
+		advMustApply(t, a, batchRow{c: 1, seq: 1, table: "app.su_after", op: "I", pk: `{"id":1}`, row: `{"id":1,"v":"a"}`})
+		mustExec(t, pool, `TRUNCATE app.su_after_log`)
+		advMustApply(t, a,
+			batchRow{c: 2, seq: 1, table: "app.su_after", op: "I", pk: `{"id":2}`, row: `{"id":2,"v":"x"}`},
+			batchRow{c: 3, seq: 1, table: "app.su_after", op: "U", pk: `{"id":1}`, row: `{"id":1,"v":"b"}`},
+		)
+		outcomes = append(outcomes, advScalar(t, pool, `SELECT string_agg(what, ',' ORDER BY n) FROM app.su_after_log`))
+	}
+	if outcomes[0] != outcomes[1] {
+		t.Errorf("fast = %q, sequential = %q: an AFTER trigger must see the same order on both paths", outcomes[0], outcomes[1])
 	}
 }
