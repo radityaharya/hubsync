@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { axisTicks, heatColor, niceTimeAxis, heatLevel, niceCeil, scaleY, sparklinePoints, topologyRadiusFraction } from "./charts"
+import { axisTicks, heatColor, niceTimeAxis, heatLevel, niceCeil, scaleY, sparklinePoints, tooltipTime, topologyRadiusFraction } from "./charts"
 
 describe("chart scale helpers", () => {
   it("picks nice axis ceilings", () => {
@@ -57,5 +57,17 @@ describe("niceTimeAxis", () => {
     if (value === 1846) expect(got).toEqual(want)
     if (value === 45 || value === 0) expect(got).toEqual({ max: 60, ticks: [0, 15, 30, 45, 60] })
     void count
+  })
+})
+
+describe("tooltipTime", () => {
+  it("reads t from the hovered row, not the series label", () => {
+    expect(tooltipTime([{ payload: { t: 1_700_000_000, p99: 5 } }])?.getTime()).toBe(1_700_000_000_000)
+  })
+
+  it("returns null without a usable t", () => {
+    expect(tooltipTime(undefined)).toBeNull()
+    expect(tooltipTime([])).toBeNull()
+    expect(tooltipTime([{ payload: { t: "p99" } }])).toBeNull()
   })
 })

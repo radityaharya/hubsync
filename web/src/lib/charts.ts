@@ -95,3 +95,12 @@ export function topologyRadiusFraction(lagSeconds: number, state: string): numbe
   if (clamped <= 30) return 0.13 + ((clamped - 1) / 29) * 0.14
   return 0.27 + ((clamped - 30) / 270) * 0.13
 }
+
+// tooltipTime reads the hovered row's `t` (unix seconds) from a recharts
+// tooltip payload. ChartTooltipContent passes labelFormatter the series label,
+// not the x value, so the time has to come from the row itself.
+export function tooltipTime(payload: ReadonlyArray<{ payload?: unknown }> | undefined): Date | null {
+  const row = payload?.[0]?.payload as { t?: unknown } | undefined
+  const t = row?.t
+  return typeof t === "number" && Number.isFinite(t) ? new Date(t * 1000) : null
+}

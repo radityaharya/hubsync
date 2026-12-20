@@ -6,6 +6,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart"
 import type { Point } from "@/api/schema"
+import { tooltipTime } from "@/lib/charts"
 import { fmtClock, fmtInt } from "@/lib/format"
 
 export function RateBarsChart({
@@ -34,7 +35,10 @@ export function RateBarsChart({
             cursor={{ fill: "transparent" }}
             content={
               <ChartTooltipContent
-                labelFormatter={(value) => fmtClock(new Date(Number(value) * 1000))}
+                labelFormatter={(_, payload) => {
+                  const d = tooltipTime(payload)
+                  return d ? fmtClock(d) : ""
+                }}
                 formatter={(value) => (
                   <div className="flex w-full justify-between gap-3 font-mono text-xs">
                     <span className="text-[#9AA6A2]">{label}</span>
