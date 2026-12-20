@@ -573,3 +573,70 @@ func TestAdminRewind_CutDoesNotHoldCursorWhileWaitingOnBatch(t *testing.T) {
 		t.Fatal("cut never returned")
 	}
 }
+
+// A rewind can leave acked_no where it is and still bump the epoch. A cut that
+// had read the old epoch must notice, or its batch carries an epoch the hub
+// refuses on every resend.
+func TestAdminRewind_CutRestartsWhenOnlyTheEpochMoved(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const peer = "store-019"
+	rewindRegisterNode(t, ctx, pool, peer)
+	if _, err := pool.Exec(ctx, `INSERT INTO hs_channel (channel, max_rows) VALUES ('trading', 1)`); err != nil {
+		t.Fatalf("insert channel: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rewindSeedTxn(t, ctx, pool, "trading", 1, 1, "one", now.Add(-3*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 2, 2, "two", now.Add(-2*time.Hour))
+	rewindSeedTxn(t, ctx, pool, "trading", 3, 3, "three", now.Add(-time.Hour))
+	cutter := outbox.New(outbox.Options{Pool: pool})
+	b, err := cutter.Next(ctx, peer, "trading")
+	if err != nil || b == nil {
+		t.Fatalf("Next = (%+v, %v)", b, err)
+	}
+	if err := cutter.Ack(ctx, b.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder: %v", err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `INSERT INTO hs_batch (batch_id, peer, channel, from_no, to_no, txn_count, row_count, status, attempts)
+		VALUES (gen_random_uuid(), $1, 'trading', 1, 2, 1, 1, 'ready', 0)`, peer); err != nil {
+		t.Fatalf("holder insert: %v", err)
+	}
+	type result struct {
+		b   *outbox.Batch
+		err error
+	}
+	cutDone := make(chan result, 1)
+	go func() {
+		b, err := cutter.Next(ctx, peer, "trading")
+		cutDone <- result{b, err}
+	}()
+	waitForBlockedInsert(t, ctx, pool)
+	if _, err := pool.Exec(ctx, `UPDATE hs_cursor SET epoch = epoch + 1 WHERE peer = $1 AND channel = 'trading'`, peer); err != nil {
+		t.Fatalf("bump epoch: %v", err)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("holder rollback: %v", err)
+	}
+	var res result
+	select {
+	case res = <-cutDone:
+	case <-time.After(20 * time.Second):
+		t.Fatal("cut never returned")
+	}
+	if res.err != nil || res.b == nil {
+		t.Fatalf("cut = (%+v, %v)", res.b, res.err)
+	}
+	var curEpoch int64
+	if err := pool.QueryRow(ctx, `SELECT epoch FROM hs_cursor WHERE peer = $1 AND channel = 'trading'`, peer).Scan(&curEpoch); err != nil {
+		t.Fatalf("read cursor epoch: %v", err)
+	}
+	if res.b.Epoch != curEpoch {
+		t.Fatalf("batch epoch %d, cursor epoch %d: the cut kept an epoch from before the bump", res.b.Epoch, curEpoch)
+	}
+}

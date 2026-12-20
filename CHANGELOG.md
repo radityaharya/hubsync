@@ -235,7 +235,9 @@ First public version.
   old cursor inserted a batch starting after the rewound cursor; its ack then
   moved the cursor forward again and undid the rewind. The lock is taken after
   the batch, not before: the first version took it first and deadlocked (40P01)
-  with `Ack`, a batch skip, rewind, reload and load finish.
+  with `Ack`, a batch skip, rewind, reload and load finish. The check covers the
+  epoch as well as `acked_no`: a rewind can bump the epoch and leave `acked_no`
+  where it was, which left a batch with an epoch the hub refuses.
 
 - A snapshot load on a spoke resets its own `failed` batches to the hub to
   `ready` with attempts cleared, in the load transaction. `admin node reload`

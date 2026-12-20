@@ -4,6 +4,8 @@ package apply_test
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -142,5 +144,22 @@ func TestAdvSplitUpsert_AfterTriggerSeesBatchOrder(t *testing.T) {
 	}
 	if outcomes[0] != outcomes[1] {
 		t.Errorf("fast = %q, sequential = %q: an AFTER trigger must see the same order on both paths", outcomes[0], outcomes[1])
+	}
+}
+
+// Hubsync's own capture trigger (an AFTER row trigger on every capturing table)
+// must not turn the split off: it records each row on its own and does not care
+// about the order. A relay hub's tables all carry it.
+func TestAdvSplitUnsafe_CaptureTriggerAloneStaysSplittable(t *testing.T) {
+	pool := setupDB(t)
+	mustExec(t, pool, `CREATE TABLE app.su_cap (id int PRIMARY KEY, v text)`)
+	mustExec(t, pool, `CREATE TRIGGER hs_cap_su_cap AFTER INSERT OR UPDATE OR DELETE ON app.su_cap
+		FOR EACH ROW EXECUTE FUNCTION hs_capture_row('trading', 'id')`)
+	sqlText, err := os.ReadFile("../../sql/apply_split_unsafe.sql")
+	if err != nil {
+		t.Fatalf("read sql: %v", err)
+	}
+	if got := advScalar(t, pool, "SELECT x::text FROM ("+strings.NewReplacer("$1", "'app'", "$2", "'su_cap'").Replace(string(sqlText))+"\n) x(x)"); got != "false" {
+		t.Fatalf("split unsafe = %s for a table with only the capture trigger, want false", got)
 	}
 }

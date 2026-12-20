@@ -408,15 +408,12 @@ func (c *cutter) cut(ctx context.Context, peer, channel string) (*Batch, error) 
 		}
 		// Lock the cursor now that the batch is in, so a rewind or reload either
 		// waits for this cut (and deletes the batch) or has committed and shows.
-		var curNo int64
-		switch err := tx.QueryRow(ctx, sqlVerifyCursor, peer, channel).Scan(&curNo); {
-		case errors.Is(err, pgx.ErrNoRows):
-			if g.HasCursor {
-				return errCursorMoved
-			}
-		case err != nil:
+		var curNo *int64
+		var curEpoch int64
+		if err := tx.QueryRow(ctx, sqlVerifyCursor, peer, channel).Scan(&curNo, &curEpoch); err != nil {
 			return fmt.Errorf("outbox: verify cursor: %w", err)
-		case !g.HasCursor || curNo != ackedNo:
+		}
+		if curEpoch != rec.Epoch || (curNo != nil) != g.HasCursor || (curNo != nil && *curNo != ackedNo) {
 			return errCursorMoved
 		}
 		out = rec
