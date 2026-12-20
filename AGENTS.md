@@ -52,7 +52,7 @@ Hubsync syncs PostgreSQL between a hub and many spokes (stores) with an outbox, 
 
 ## Known open items (do not "fix" silently)
 
-Tracked in `docs/spec.md` sections 13 and 15 and `docs/runbooks/limits.md`: the 72-hour soak has never run (GitHub jobs stop at 6 hours); managed Postgres (RDS, Cloud SQL, Azure) is unverified; hub apply measured 8,554 rows/s against a 10,000 target; the failed-auth limiter runs after the token lookup; some design notes in `docs/design/` are proposals only.
+Tracked in `docs/spec.md` sections 13 and 15 and `docs/runbooks/limits.md`: the 72-hour soak has never run (GitHub jobs stop at 6 hours); managed Postgres (RDS, Cloud SQL, Azure) is unverified; hub apply measured 8,554 rows/s against a 10,000 target in the full 13-million-row run (not repeated since the 429 fix; the small CI run reads 22k to 59k rows/s); the failed-auth limiter runs after the token lookup; some design notes in `docs/design/` are proposals only.
 
 ## Skills in `.claude/skills/`
 

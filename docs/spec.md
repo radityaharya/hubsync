@@ -1265,7 +1265,7 @@ Full-scale results from `scripts/bench-full.sh` on a shared, loaded 12-CPU devel
 | Statement-mode capture, 30,000-row update: at most 3x bare (F-003) | 2.95x | pass |
 | Commit ticket ceiling: above 500 capturing commits/s | 1,341 commits/s peak | pass |
 | Batch cut plus stream: 20,000 rows in under 1 s from a 10-million-row outbox | p95 186 ms | pass |
-| Hub apply: 10,000 rows/s across 16 workers, 100 spokes posting stocktakes | 8,554 rows/s (13 million rows in 25 min) | miss on this host; re-measure on hub hardware before sizing a 100-store night |
+| Hub apply: 10,000 rows/s across 16 workers, 100 spokes posting stocktakes | 8,554 rows/s (13 million rows in 25 min), measured before the hub stopped answering busy pairs with 429 | miss on this host; the default CI run (300 rows per spoke, far smaller) reads 22k to 59k rows/s with no 429s since that fix, but the 13-million-row run has not been repeated, so the 10,000 target is neither met nor re-measured; re-measure on hub hardware before sizing a 100-store night |
 
 CI guardrails (`make bench-check`, GitHub-hosted runner; gated metrics also fail on a more than 25% regression against `main` history):
 
