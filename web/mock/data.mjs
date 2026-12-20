@@ -956,6 +956,7 @@ export function buildPerformance(range = "24h") {
       lock_waits_per_min: 12,
       cache_hit: 0.992,
       statements: [],
+      statements_note: "pg_stat_statements not installed",
     },
     capture: { mean_ms: 0.7, tables: [] },
     network: [

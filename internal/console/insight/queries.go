@@ -301,15 +301,17 @@ func (i *Insight) hasPgStatStatements(ctx context.Context) (bool, error) {
 	return n > 0, nil
 }
 
-func (i *Insight) slowStatements(ctx context.Context) []dto.StatementStat {
-	out := []dto.StatementStat{}
+// slowStatements reads the slowest statements; ok is false when the query
+// failed, so the caller can tell a failure from an empty view.
+func (i *Insight) slowStatements(ctx context.Context) (out []dto.StatementStat, ok bool) {
+	out = []dto.StatementStat{}
 	if i.pool == nil {
-		return out
+		return out, false
 	}
 	rows, err := i.pool.Query(ctx, sqlSlowStatements)
 	if err != nil {
 		i.queryWarn("pg_stat_statements", err)
-		return out
+		return out, false
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -318,7 +320,7 @@ func (i *Insight) slowStatements(ctx context.Context) []dto.StatementStat {
 		var meanMs, totalMs float64
 		if err := rows.Scan(&query, &calls, &meanMs, &totalMs); err != nil {
 			i.queryWarn("pg_stat_statements", err)
-			return out
+			return []dto.StatementStat{}, false
 		}
 		out = append(out, dto.StatementStat{
 			Text:      truncateNormalisedSQL(query, 200),
@@ -329,9 +331,9 @@ func (i *Insight) slowStatements(ctx context.Context) []dto.StatementStat {
 	}
 	if err := rows.Err(); err != nil {
 		i.queryWarn("pg_stat_statements", err)
-		return []dto.StatementStat{}
+		return []dto.StatementStat{}, false
 	}
-	return out
+	return out, true
 }
 
 func (i *Insight) hubStorage(ctx context.Context) (bytes int64, days int, ok bool) {
